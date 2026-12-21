@@ -35,6 +35,7 @@ findings = [
   "The local soc/sm8850 layer is selected by feeds.toml (origin local feeds soc/sm8850), so no SoC git commit pin is required until the layer moves to a reviewed UniXNU-sm8850-common.",
   "The official example package.sh treats 16 KiB as the 27/macos default and resolves 4 KiB through a *_4k_defconfig override; this board's base defconfigs are already 4 KiB, so package.sh must be called without --page-size (see packaging).",
   "soc/sm8850/dts/sm8850.dtsi keeps the y700g5-macos hardware-verified version; wuji-only nodes (gpu/gmu/gpu_smmu/qupv3_4/spi19/spmi_arb/spmi0) were not merged in P0.",
+  "The device-local patches/mesa and patches/adreno-metal directories were removed: a device repository directory with the same name as an upstream base patch module (patches/mesa) shadows it during unixnu tree assembly, which dropped the upstream 39-patch Turnip/A840 series from the tree. Device patches now only cover XNU (xnu/core, xnu/series) and pre-os, while Mesa patches come from UniXNU main.",
 ]
 completion = [
   "On a Unix host: unixnu fetch, defconfig, status and tree exit 0 for the default iPadOS 27 profile and status resolves the macOS override; porting-record check exits 0 with all selected components covered.",
@@ -42,10 +43,10 @@ completion = [
 limits = [
   "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
   "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits), but the manual package.yml workflow has not been dispatched yet.",
+  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched twice (runs 50717087479 and 50717997756), both failed before the kernel build and were fixed in follow-up commits.",
 ]
 next_action = [
-  "Dispatch the package workflow (os 27 first), run unixnu fetch/tree on macOS/Linux, then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
+  "Push the patches/mesa shadowing fix, trigger package #3 (os 27, gpu_backend native, init_data on), then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
 ]
 evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
@@ -272,11 +273,11 @@ evidence = []
 id = "gpu"
 status = "planned"
 components = ["ArmSmmu4K", "AdrenoPM4"]
-paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "patches/mesa/**", "patches/adreno-metal/**", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
 inputs = [
   "Adreno 840v2 (gen80200), base chip_id 0x44050a01, runtime 3-slice chip_id 0x44050a31, gmu_chipid 0x08020100, GMU region 0x3D37000, GPU SMMU 0x3DA0000, microcode carve-out gpu_microcode_region 0x9959a000.",
   "Firmware inputs: gen80200_gmu.bin, gen80200_sqe.fw, gen80200_aqe.fw, gen80200_zap.mbn (hashes pending local extraction; see proprietary-files.txt).",
-  "Inherited from wuji: patches/mesa (7 patches, gen8/a840) and patches/adreno-metal (2 patches) for the Turnip/AdrenoMetal fallback userspace; BaldurA840/BaldurSoftMetal board packages for the macOS M4 path.",
+  "Mesa/Turnip and AdrenoMetal patches now come from the upstream UniXNU base module patches/mesa (pinned by scripts/data/adreno-compiler-inputs.json; the device-local wuji copies that shadowed it were removed). BaldurA840/BaldurSoftMetal board packages remain for the macOS M4 path.",
 ]
 configuration = [
   'board.toml [payload] kernel_args: gpu-metal=1, gpu-addon=1, baldur-a840=2, tu-debug=sysmem, tu-cb=0; [board.hardware] apps_smmu = "0x15000000".',
@@ -290,7 +291,7 @@ procedure = [
 findings = [
   "y700g5-macos M3 reached launchd with BaldurSoftMetal software rendering; hardware GPU (M4) was not yet validated when this repository was created.",
   "The catalog only carries Adreno740/Adreno650 drivers; gen8 Adreno 840v2 needs new work, so AdrenoPM4 remains selected but unused on iPadOS 27 in P0.",
-  "wuji's mesa/adreno-metal patches are included locally as ready-to-apply userspace patches; they are not yet part of any automatic build step here.",
+  "wuji's device-local patches/mesa (7 patches) shadowed the upstream patches/mesa module: feeds resolution checks the device repository before the UniXNU base, so tree/patches/mesa lost all 39 upstream Turnip/A840 patches. Package run 50717997756 therefore stopped in build-native-metal-plugin.py on the missing freedreno-tools-nir.patch. The device-local patches/mesa and patches/adreno-metal directories were removed so the upstream base module is used again.",
 ]
 completion = [
   "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
@@ -302,7 +303,9 @@ limits = [
 next_action = [
   "Extract gen80200_* from the local ZUXOS 2.0.12.088 vendor image, fill proprietary-files.txt, then trial-build the macOS GPU addon and scope a gen8 native path.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "https://github.com/UniXNU/UniXNU/tree/main/patches/mesa", result = "Upstream UniXNU main carries the complete patches/mesa module (39 Turnip/A840 patches listed in scripts/data/adreno-compiler-inputs.json, Mesa commit 85fda3b3); the device repository no longer shadows it." },
+]
 
 [[area]]
 id = "network"
@@ -425,17 +428,18 @@ findings = [
   "Output layout is out/baldur/ipados-27.0.1-24A446/baldur_ipados27/ and out/baldur/macos-27.3-26C5035r/baldur_macos/ (board name / OS profile / defconfig stem).",
   "The package.yml seed guard was relaxed from exactly 8 hex digits to 1-16 nonzero hex digits because this board's platform seed is the Qualcomm SoC serial (/sys/devices/soc0/serial_number, 8 hex digits as set in the UNIXNU_UNIQUE_CHIP_ID Actions secret on 2026-12-21); the public default 00000001 remains the fallback when no secret is configured.",
   "scripts/package.sh was first pushed as mode 100644 (copied on Windows), so package run 50717087479 failed at the package step with Permission denied before any build started; the shell scripts are now stored as 100755 in the git index so macOS checkouts can execute scripts/package.sh directly.",
+  "Package run 50717997756 (run #2) passed permissions, resolved refs, fetched feeds, preflighted all 114 patch entries and extracted the iPadOS 27 IPSW, then failed in build-boot-runtime.py -> build-native-metal-plugin.py because tree/patches/mesa/freedreno-tools-nir.patch was missing: the device repository's patches/mesa directory shadowed the upstream UniXNU base patches/mesa module. Both device-local patch directories (patches/mesa, patches/adreno-metal) were removed so the upstream 39-patch Mesa series is linked into the tree again.",
 ]
 completion = [
   "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
 ]
 limits = [
-  "No release/build has been run yet; package.sh --dry-run and --check still need execution on macOS/Linux.",
-  "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; it has not been run on GitHub.",
+  "On GitHub, package run 50717997756 reached the runtime build (Mesa clone) but not the kernel build, pack or verify steps yet; the fixed series still needs a fresh run.",
+  "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; the UEFI overlay step succeeded in run 50717997756, but the full firmware build and kernel patch apply are unverified in CI.",
   "The macOS override pack path is inherited from y700g5-macos and not re-validated against the format-2 payload/bootimg steps.",
 ]
 next_action = [
-  "Run scripts/package.sh --dry-run/--check on macOS, then trigger the package workflow in a fork with UNIXNU_UNIQUE_CHIP_ID set.",
+  "Push the patches/mesa shadowing fix and trigger package #3 (os 27, gpu_backend native, init_data on); watch the Mesa/Turnip build, then the kernel patch apply and pack steps.",
 ]
 evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },

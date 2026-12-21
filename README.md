@@ -42,7 +42,7 @@
 - `dts/baldur.dts` — 板级 DTS（来自 `y700g5-macos`，已过 M1/M2 实机验证）。
 - `firmware/` — 纯开源 UEFI overlay：`BootShim/BootShim.S`、`Configs/baldur.toml`、`Platforms/Lenovo/baldurPkg`，以及 `patches/darwinboot/0001-darwinboot-lzma-kernel.patch`。
 - `package/` — 板级 `Baldur*` 组件包（ArmCpu、EarlyConsole、UsbCdc、GopDisplay、Ufs、SourceStorage、Macos27Services、SoftMetal、A840）。
-- `patches/` — 设备补丁：`xnu/core/0001..0015`（`core/series` 为 macOS override 用）、`xnu/series`（iPadOS 27 用，P1 需 rebase）、`pre-os/`（macOS override 用）、`mesa/`（7）、`adreno-metal/`（2，自 wuji 迁入）。
+- `patches/` — 设备补丁：`xnu/core/0001..0015`（`core/series` 为 macOS override 用）、`xnu/series`（iPadOS 27 用，P1 需 rebase）、`pre-os/`（macOS override 用）。`mesa/` 与 `adreno-metal/` 已移除：设备仓同名目录会遮蔽上游 `UniXNU/UniXNU` 的 `patches/mesa` 模块（39 个 Turnip/A840 补丁），Mesa 补丁改由上游 main 提供。
 - `scripts/package.sh` — 官方 `examples/device/scripts/package.sh` 打包入口；其余 `scripts/build-baldur-*.py`、`sync-uefi-baldur.py`、`build-uefi.sh`、`probe-device.sh` 等来自 `y700g5-macos`。
 - `tools/ci_audit.py` — 离线仓库审计；`tools/baldur_bootargs.py`、`ci_*.py` 为 `y700g5-macos` 时期 macOS 流水线遗留辅助。
 - `proprietary-files.txt` — 4 个 `gen80200_*` 固件输入清单（SHA-256 待本机提取后回填；固件本体不入库）。
