@@ -1,10 +1,15 @@
 # Device XNU 12377.121.6 patch series for the default iPadOS 27.0.1 (24A446)
 # profile.  Applied after arch, soc and os series.
 #
-# P0 status: carry-over files from y700g5-macos (M2/M3), kept in core/.
-# P1 must rebase these onto the official iPadOS 27 stack and remove duplicates
-# with soc:patches/xnu-12377 (native-smp-secondary, 0003-gunyah-virtual-timer-only,
-# 0004-sm8850-mpidr-aff2-cpu-number) and with os:patches/xnu/series.
+# P1 rebase status (2026-12-21, validated by applying the full 114-entry stack
+# on a clean xnu ac9718fb checkout):
+#  - 0009 serial_console.c hunk rebased for xnu-12377 (console_mirror removed
+#    from _cnputc; the USB CDC putc hook now precedes cons_ops[idx].putc).
+#  - 0011-baldur-zone-map-va.patch dropped: it targeted the pre-12377 zalloc
+#    layout (ZONE_MAP_VA_SIZE 16 GiB small-address block); xnu-12377 rewrote
+#    zalloc.c / kmem_range placement (non-macOS ZONE_MAP_MAX 8 GiB,
+#    ZONE_MAP_VA_SIZE 24 GiB) so the old hunk no longer exists. Re-evaluate at
+#    hardware boot (P2) only if kmem_range_init panics.
 # 0013/0014 (owner model) and 0015 (SoftMetal) are macOS-only and stay out of
 # this series; they remain in core/series for the macOS 27.3 override.
 core/0001-baldur-bootstrap-tables-16g.patch
@@ -17,5 +22,4 @@ core/0007-baldur-lockdown-mode-state-public.patch
 core/0008-baldur-macos-desiredvnodes.patch
 core/0009-baldur-early-console-and-usb-cdc.patch
 core/0010-baldur-scanout-writecombine.patch
-core/0011-baldur-zone-map-va.patch
 core/0012-baldur-macos-user-va-pmap.patch

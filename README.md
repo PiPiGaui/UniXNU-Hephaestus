@@ -38,11 +38,11 @@
 - `board.toml` — Format 2 板级配置（`schema_version = 2`）：组件、defconfig、补丁链顺序、固件 overlay、`[userdata]`、`[payload]` / `[payload.runtime]` / ADT，以及 `macos-27.3-26C5035r` 的 `[os_overrides]`。
 - `configs/baldur_ipados27_defconfig`（默认）、`configs/baldur_macos_defconfig`（macOS override）。
 - `feeds.toml` — 两个本地源：`sm8850`（`kind = "soc"`，`local = "soc/sm8850"`）与 `baldur`（`kind = "package"`，`local = "package"`）。
-- `soc/sm8850/` — 本地过渡 SoC 层（`soc.toml`、`configs/sm8850.config`、`dts/sm8850.dtsi`、`include/sm8850_hw.h`、`patches/xnu-12377/` 4 个补丁）。在官方审核过的 `UniXNU-sm8850-common` 出现前随本仓维护。
+- `soc/sm8850/` — 本地过渡 SoC 层（`soc.toml`、`configs/sm8850.config`、`dts/sm8850.dtsi`、`include/sm8850_hw.h`、`patches/xnu-12377/` 2 个补丁）。在官方审核过的 `UniXNU-sm8850-common` 出现前随本仓维护。
 - `dts/baldur.dts` — 板级 DTS（来自 `y700g5-macos`，已过 M1/M2 实机验证）。
 - `firmware/` — 纯开源 UEFI overlay：`BootShim/BootShim.S`、`Configs/baldur.toml`、`Platforms/Lenovo/baldurPkg`，以及 `patches/darwinboot/0001-darwinboot-lzma-kernel.patch`。
 - `package/` — 板级 `Baldur*` 组件包（ArmCpu、EarlyConsole、UsbCdc、GopDisplay、Ufs、SourceStorage、Macos27Services、SoftMetal、A840）。
-- `patches/` — 设备补丁：`xnu/core/0001..0015`（`core/series` 为 macOS override 用）、`xnu/series`（iPadOS 27 用，P1 需 rebase）、`pre-os/`（macOS override 用）。`mesa/` 与 `adreno-metal/` 已移除：设备仓同名目录会遮蔽上游 `UniXNU/UniXNU` 的 `patches/mesa` 模块（39 个 Turnip/A840 补丁），Mesa 补丁改由上游 main 提供。
+- `patches/` — 设备补丁：`xnu/core/0001..0015`（`core/series` 为 macOS override 用）、`xnu/series`（iPadOS 27 用；P1 已 rebase：`0009` 的 `serial_console.c` 段适配 xnu-12377 去掉 `console_mirror` 后的 `_cnputc`，`0011` 因 xnu-12377 重写 `zalloc.c` 而暂时移出，`0004`/`native-smp-secondary` 与上游 `arm64-aff2-mpidr-and-16cpus.patch` 重复已删）、`pre-os/`（macOS override 用）。`mesa/` 与 `adreno-metal/` 已移除：设备仓同名目录会遮蔽上游 `UniXNU/UniXNU` 的 `patches/mesa` 模块（39 个 Turnip/A840 补丁），Mesa 补丁改由上游 main 提供。
 - `scripts/package.sh` — 官方 `examples/device/scripts/package.sh` 打包入口；其余 `scripts/build-baldur-*.py`、`sync-uefi-baldur.py`、`build-uefi.sh`、`probe-device.sh` 等来自 `y700g5-macos`。
 - `tools/ci_audit.py` — 离线仓库审计；`tools/baldur_bootargs.py`、`ci_*.py` 为 `y700g5-macos` 时期 macOS 流水线遗留辅助。
 - `proprietary-files.txt` — 4 个 `gen80200_*` 固件输入清单（SHA-256 待本机提取后回填；固件本体不入库）。
@@ -90,7 +90,8 @@ CI 见 `.github/workflows/package.yml`（手动触发，`os` 可选 `27` / `maco
 
 ## 已知 P0 遗留（P1 起处理）
 
-- `patches/xnu/series` 仍列 `y700g5-macos` 时期的 `core/0001..0012`，尚未按官方 iPadOS 27 补丁链 rebase，且与 `soc:patches/xnu-12377`（`native-smp-secondary`、`0003`、`0004`）及 `os:patches/xnu/series` 有重叠；`0013`–`0015` 仅保留给 macOS override。
+- XNU 补丁链已按 xnu-12377.121.6 做 P1 重基：整条 114 → 111 条序列（上游 `patches/` 95 + 上游 `profiles/` 3 + soc 2 + 设备 core 11）在干净的 `ac9718fb` 树上本地逐条 `git apply` 通过；`0011-baldur-zone-map-va.patch` 因 xnu-12377 重写 `zalloc.c`（非 macOS 为 `ZONE_MAP_MAX 8 GiB` / `ZONE_MAP_VA_SIZE 24 GiB`）暂时移出，若 P2 实机启动在 `kmem_range_init` 报 VA 不足再按新布局重写；`0013`–`0015` 仅保留给 macOS override。
+- `[payload.runtime]` 目前 `gpu_addon = false`、`appsync = false`：上游 `build-boot-runtime.py` 的 AppSync 分支需要 owner addon，二者需在 P3 接入 A840 NGPUADD2 addon 时一起打开。
 - `proprietary-files.txt` 4 条哈希待本机提取后填写；`[payload.runtime]` 的 `audio_tool` / `wifi_tool` / `bluetooth_tool` 为 P4 预留注释。
 - `scripts/build-uefi.sh` 仍面向 `y700g5-macos` 的 Docker 流程（`upstream/Mu-Silicium`），未接入 Format 2 `unixnu build firmware`。
 - `tools/ci_*.py`、`tools/baldur_bootargs.py` 沿用 `y700g5-macos` 路径假设，P1 再按 Format 2 结构适配或移除。

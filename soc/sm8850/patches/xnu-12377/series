@@ -1,8 +1,10 @@
 # SM8850 (canoe) XNU 12377 SoC patches in application order.
-# native-smp-secondary preserves AFF2|AFF1|AFF0 for SM8850 6+2 Oryon secondary boot.
-# 0003 drops the Gunyah-trapping CNTP_CTL_EL0 write; 0004 preserves AFF2 in ml_get_cpu_number.
+# P1 rebase (2026-12-21): upstream patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch
+# now carries the MPIDR AFF2 handling for BCM2837 (ml_get_cpu_number mask and the
+# start.s reset_vector AFF2|AFF1|AFF0 mask plus MAX_CPUS 16), so the wuji-carry-over
+# native-smp-secondary.patch and 0004-sm8850-mpidr-aff2-cpu-number.patch were dropped
+# as duplicates (0004 no longer applied after the upstream patch).
+# 0003 drops the Gunyah-trapping CNTP_CTL_EL0 write; not covered upstream.
 # sheng-platform-power provides the bsd_init context expected by os-series zzz-boot-progress.patch.
-native-smp-secondary.patch
 0003-gunyah-virtual-timer-only.patch
-0004-sm8850-mpidr-aff2-cpu-number.patch
 sheng-platform-power.patch

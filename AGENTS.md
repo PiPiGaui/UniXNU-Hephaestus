@@ -9,11 +9,14 @@
 - CPU page size is 4 KiB for both profiles (`[arch] page_size = 4096`, `CONFIG_XNU_ARM64_16K_PAGES=n`).
   Run `scripts/package.sh --os 27` or `--os macos` WITHOUT `--page-size`; passing `--page-size 4k` makes
   the script look for a non-existent `*_4k_defconfig`.
-- `soc/sm8850/` is a local transition layer (feed `kind = "soc"`, `local = "soc/sm8850"`). Its 4 xnu-12377
+- `soc/sm8850/` is a local transition layer (feed `kind = "soc"`, `local = "soc/sm8850"`). Its 2 xnu-12377
   patches are carried from UniXNU-wuji and must not be edited without also checking `soc/sm8850/README.md`.
-- `patches/xnu/series` (iPadOS 27) is a P0 carry-over of `y700g5-macos` core patches `0001..0012`; it is not
-  yet rebased on the official iPadOS 27 stack and overlaps `soc:patches/xnu-12377` and `os:patches/xnu/series`.
-  `0013..0015` are macOS-only and stay only in `patches/xnu/core/series` for the macOS override.
+- `patches/xnu/series` (iPadOS 27) was rebased in P1 on xnu-12377.121.6: the full 111-patch order
+  (upstream 95 + profiles 3 + soc 2 + core 11) applies cleanly with `git apply` on a clean
+  `ac9718fb` tree. `0009` carries the rebased `serial_console.c` hunk (no `console_mirror` in 12377);
+  `0011` was dropped because xnu-12377 rewrote `zalloc.c`/kmem VA layout; `0004` and
+  `native-smp-secondary` were dropped because upstream `arm64-aff2-mpidr-and-16cpus.patch` covers
+  them. `0013..0015` are macOS-only and stay only in `patches/xnu/core/series` for the macOS override.
 - Hardware traps (verified on device):
   - TLMM real base is `0x0F100000` (vendor DT says `0x0F000000`; reading it hangs and resets).
   - Do not read MDSS `0x09800000` before display clocks are on.

@@ -6,16 +6,18 @@ Transition layer carried inside `UniXNU-baldur` until a reviewed
 - `dts/sm8850.dtsi`, `include/sm8850_hw.h` and `configs/sm8850.config`:
   from `minghangfeng-maker/y700g5-macos@e87afd94` (TB323FU / baldur,
   verified against the stock board DTS and the M0/M1/M2 bring-up).
-- `patches/xnu-12377/`: from `K1ym/UniXNU-wuji@e1e7e096` (`ipados27` branch).
-  - `native-smp-secondary.patch` — keeps AFF2|AFF1|AFF0 for the 6+2 Oryon
-    secondary boot.
+- `patches/xnu-12377/`: from `K1ym/UniXNU-wuji@e1e7e096` (`ipados27` branch), 2 patches left
+  after the P1 rebase on xnu-12377.121.6:
   - `0003-gunyah-virtual-timer-only.patch` — drops the physical-timer masking
     write that Gunyah traps under EL1.
-  - `0004-sm8850-mpidr-aff2-cpu-number.patch` — preserves AFF2 in
-    `ml_get_cpu_number`.
   - `sheng-platform-power.patch` — supplies the `bsd_init.c` block that the
     official iPadOS 27 `zzz-boot-progress.patch` quotes as context. It compiles
     to nothing unless `XNU_SHENG_PMGR` is defined, so it is safe on baldur.
+
+  Dropped in P1 because upstream `patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch`
+  now carries the same changes: `native-smp-secondary.patch` (start.s AFF2|AFF1|AFF0
+  mask for BCM2837) and `0004-sm8850-mpidr-aff2-cpu-number.patch` (`ml_get_cpu_number`
+  AFF2 mask). Both upstream files also set BCM2837 `MAX_CPUS` to 16.
 
 ## Known hazards (live findings on SM8850)
 

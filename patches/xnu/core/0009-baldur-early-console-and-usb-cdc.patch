@@ -25,10 +25,9 @@ index 7244f57f..f5c01eb4 100644
  #if __arm64__
  #if DEBUG
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 7aae9366..4d5760f8 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -256,7 +256,20 @@ get_cons_ops_index(void)
+@@ -252,7 +252,20 @@
  static inline void
  _cnputc(char c, bool poll)
  {
@@ -50,7 +49,7 @@ index 7aae9366..4d5760f8 100644
  	bool in_debugger = (kernel_debugger_entry_count > 0);
  	const uint32_t idx = get_cons_ops_index();
  
-@@ -266,6 +279,9 @@ _cnputc(char c, bool poll)
+@@ -262,6 +275,9 @@
  		_cnputc('\r', poll);
  	}
  
@@ -58,9 +57,9 @@ index 7aae9366..4d5760f8 100644
 +	baldur_usb_cdc_putc(c);
 +#endif
  	cons_ops[idx].putc(c, poll);
- 	if (console_mirror) {
- 		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
-@@ -284,10 +300,33 @@ _cnputc(char c, bool poll)
+ }
+ 
+@@ -277,10 +293,33 @@
   *             waiting for an interrupt when the hardware device isn't ready
   * @param size The number of characters to print to the console.
   */
