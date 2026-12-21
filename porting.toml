@@ -422,6 +422,7 @@ findings = [
   "Ubuntu-style CI cannot run hdiutil: the official package.yml targets a macos-26 runner and caches UniXNU/.cache/apple-auth-deps for the apple-auth-compat step that both profiles request (apple_auth_compat defaults to true for ios27 and is explicitly true in the macOS override).",
   "Output layout is out/baldur/ipados-27.0.1-24A446/baldur_ipados27/ and out/baldur/macos-27.3-26C5035r/baldur_macos/ (board name / OS profile / defconfig stem).",
   "The package.yml seed guard was relaxed from exactly 8 hex digits to 1-16 nonzero hex digits because this board's platform seed is the Qualcomm SoC serial (/sys/devices/soc0/serial_number, 8 hex digits as set in the UNIXNU_UNIQUE_CHIP_ID Actions secret on 2026-12-21); the public default 00000001 remains the fallback when no secret is configured.",
+  "scripts/package.sh was first pushed as mode 100644 (copied on Windows), so package run 50717087479 failed at the package step with Permission denied before any build started; the shell scripts are now stored as 100755 in the git index so macOS checkouts can execute scripts/package.sh directly.",
 ]
 completion = [
   "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
@@ -439,6 +440,7 @@ evidence = [
   { kind = "source", reference = "scripts/package.sh", result = "Official examples/device packaging entry copied unchanged; board.toml supplies all inputs (package, os_overrides, firmware preflight, payload/runtime/ADT)." },
   { kind = "source", reference = "board.toml", result = "Payload, runtime, ADT and boot image sections complete for both profiles; verified parseable by unixnu status/defconfig." },
   { kind = "source", reference = ".github/workflows/package.yml", result = "Workflow accepts a 1-16 hex platform seed from the optional workflow input or the UNIXNU_UNIQUE_CHIP_ID secret and passes it to both profile builds; the seed value itself is never committed." },
+  { kind = "host", reference = "scripts/package.sh", command = "git ls-files -s scripts/package.sh", revision = "a4a2a2abbe1a7db4ab42f6612b6e3f3d37f86e52", result = "Mode confirmed 100644 in the tree at the failed run; updated to 100755 so the workflow package step can execute it." },
 ]
 
 [[area]]
