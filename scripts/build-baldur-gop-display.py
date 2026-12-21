@@ -1273,14 +1273,20 @@ def main():
 
     def record_source(path: Path) -> tuple[str, str]:
         resolved = path.resolve()
-        for base in (tree.resolve(), framework.resolve(), device.resolve()):
-            try:
-                relative = resolved.relative_to(base)
-            except ValueError:
-                continue
-            if (tree / relative).is_file():
-                return str(relative), sha256_file(tree / relative)
-        raise SystemExit(f'Cannot record the archive source inside the resolved tree: {path}')
+        try:
+            relative = resolved.relative_to(tree.resolve())
+        except ValueError:
+            # Device package and framework driver sources live outside the
+            # assembled tree. The framework validates report names as
+            # (root / name), where an absolute name replaces root, so record
+            # their absolute path exactly like upstream sheng-gop27.py's
+            # source_name() fallback.
+            if resolved.is_file():
+                return str(resolved), sha256_file(resolved)
+            raise SystemExit(f'Cannot record the archive source: {path} is not a file')
+        if not (tree / relative).is_file():
+            raise SystemExit(f'Cannot record the archive source inside the resolved tree: {path}')
+        return str(relative), sha256_file(tree / relative)
 
     source_paths: list[Path] = [
         Path(__file__).resolve(),
@@ -1291,7 +1297,7 @@ def main():
         output / 'GopDisplayTraits.h',
         output / 'GopDisplayTraits.cpp',
     ]
-    source_paths += sorted(p for p in (tree / 'package/BaldurGopDisplay').iterdir() if p.is_file())
+    source_paths += sorted(p for p in (device / 'package/BaldurGopDisplay').iterdir() if p.is_file())
     source_paths += sorted(p for p in gop_dir.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h'))
     source_sha256 = dict(record_source(p) for p in source_paths)
 

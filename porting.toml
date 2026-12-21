@@ -51,10 +51,10 @@ completion = [
 limits = [
   "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
   "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched ten times (runs 50717087479 permission denied, 50717997756 device patches/mesa shadowing, 50720013727 missing tree/drivers/Adreno740, 50722748342 kernel archive plan demanding component:Adreno740, 50724107171 addon-add-dir.py 'None' because appsync needs an owner addon, 50725724463 kernel patch 0004 conflict after the runtime stage, 50728866939 gop-display FileNotFoundError on upstream.lock.json after the bootstrap XNU compile, 50732124588 gop-display vtable audit against the stale 25-method fixture after the bootstrap XNU compile, 50734578667 gop-display 483-vs-379 IOService prefix mismatch after the fixture sync, 50737854134 archive-12 missing native-legacy-display archive/report), each fixed in a follow-up commit; no run has reached the real XNU link, pack or verify step yet.",
+  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched eleven times (runs 50717087479 permission denied, 50717997756 device patches/mesa shadowing, 50720013727 missing tree/drivers/Adreno740, 50722748342 kernel archive plan demanding component:Adreno740, 50724107171 addon-add-dir.py 'None' because appsync needs an owner addon, 50725724463 kernel patch 0004 conflict after the runtime stage, 50728866939 gop-display FileNotFoundError on upstream.lock.json after the bootstrap XNU compile, 50732124588 gop-display vtable audit against the stale 25-method fixture after the bootstrap XNU compile, 50734578667 gop-display 483-vs-379 IOService prefix mismatch after the fixture sync, 50737854134 archive-12 missing native-legacy-display archive/report, 50741985981 archive-11 source_sha256 path outside the assembled tree after two runner-acquisition cancellations), each fixed in a follow-up commit; no run has reached the real XNU link, pack or verify step yet.",
 ]
 next_action = [
-  "Push the native-legacy-display archive path/report fix (build-baldur-gop-display.py, iPadOS/macOS defconfig archive lists), trigger package #11 (os 27, init_data on, gpu_addon = false, appsync = false) and watch archive-12, the real XNU link, pack and verify; keep the A840 GPU addon and AppSync as a separate P3 item, and verify the macOS 27.3 profile's 272-slot IOService prefix as well.",
+  "Push the source_sha256 outside-tree path fix (build-baldur-gop-display.py records tree-relative names for tree files and absolute paths for device-package/framework driver sources), trigger package #12 (os 27, init_data on, gpu_addon = false, appsync = false) and watch archive-11's report, archive-12, the real XNU link, pack and verify; keep the A840 GPU addon and AppSync as a separate P3 item, and verify the macOS 27.3 profile's 272-slot IOService prefix as well.",
 ]
 evidence = [
   { kind = "source", reference = "scripts/legacy-display-26C5035r.json", result = "Fixture synced to the upstream 27-method 26C5035r revision for pinned GopFramebuffer 53f49cd; archive-11 vtable audit inputs now match the driver." },
@@ -136,9 +136,11 @@ limits = [
   "Whether ArmCpu needs any further SM8850 SoC patch for Oryon cores is unverified; MPIDR AFF2 for cpu6/cpu7 now relies on upstream arm64-aff2-mpidr-and-16cpus.patch instead of the removed wuji patches.",
 ]
 next_action = [
-  "Watch package #7 through the XNU compile; on device boot (P2) verify all 8 CPUs enumerate (ml_get_cpu_number for AFF2=1 cores) and the Gunyah virtual-timer patch holds.",
+  "Watch package #12 through the XNU compile; on device boot (P2) verify all 8 CPUs enumerate (ml_get_cpu_number for AFF2=1 cores) and the Gunyah virtual-timer patch holds.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "Display/archive follow-ups only touch CONFIG_XNU_NATIVE_LEGACY_DISPLAY and drop the duplicate gop archive from CONFIG_XNU_EXTRA_LD_ARCHIVES; 4 KiB page size, ARM_DT_PLATFORM, ARMCPU and native timer options are unchanged." },
+]
 
 [[area]]
 id = "memory"
@@ -209,7 +211,9 @@ limits = [
 next_action = [
   "Run scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data on macOS, then check the generated runtime.json / inputs.json for the trust components and data seed.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "configs/baldur_macos_defconfig", result = "Gop display archive follow-up only changes the force-loaded display archive path/name; UFS/SourceStorage, Data size and trust options are unchanged." },
+]
 
 [[area]]
 id = "display"
@@ -239,6 +243,7 @@ findings = [
   "Package run 50732124588 (run #8) got past the upstream.lock.json failure: archive-11 compiled NativeLegacyDisplay.cpp and then failed its own vtable audit with 'Owned vtable is not an exact authenticated-pointer array of 483 entries'. The device fixture legacy-display-26C5035r.json was an older 25-method snapshot while pinned GopFramebuffer 53f49cd implements 27 owned methods (protectionBits slot 367, finfoSupportIOSharedQueue slot 461); the old script also stripped the override from finfoSupportIOSharedQueue to make it compile against the stale fixture. The fixture is replaced by the current upstream 26C5035r revision (same kernelcache SHA-256 d1003b51...db9fe9, same 483 slots / 272 base slots, 27 methods), generate_abi_header() now emits NATIVE_LEGACY_PROTECTION_BITS=1 so the driver's protectionBits override is compiled, the finfoSupportIOSharedQueue override is kept, and a failing audit now reports the missing slot indices, vtable address and containing section/relocation count.",
   "Package run 50734578667 (run #9) stopped again in archive-11: the target iPadOS 27.0.1 xnu-12377 headers compile a 379-entry NativeLegacyDisplay vtable (168 IOService base slots + 211 family slots), not the fixture's 483 (macOS 26C5035r IOService prefix 272), so the exact-483 audit failed at slot 379. The family layout is consistent relative to base_slots (24A446 and 26C5035r legacy slots match, with only rebound diversity differences), so build-baldur-gop-display.py now derives compiled_base from the contiguous authenticated prefix, audits the 211 legacy slots relative to it, emits GopDisplayTraits in compiled slot space (base, owned slots, diversity), and GopDisplayStart.cpp's legacyEntry remaps fixture slot numbers through BALDUR_GOP_LEGACY_SLOT.",
   "Package run 50737854134 (run #10) passed archive-11 with the derived 168+211 vtable layout and the archive step, then archive-12's real XNU link failed before linking: build-xnu-4k-baseline.sh requires build/native-legacy-display/libNativeLegacyDisplay.late.a with a build-report.json (archive_sha256 and source_sha256) whenever CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y, while the board archive was still at build/baldur-gop-display/libBaldurGopDisplay.a and also listed in CONFIG_XNU_EXTRA_LD_ARCHIVES. The script now emits the framework archive path/name and report source hashes; the iPadOS defconfig removes the duplicate EXTRA_LD_ARCHIVES entry and the macOS defconfig references the renamed archive.",
+  "Package run 50741985981 (run #11) executed on attempt 3 after attempts 1-2 were cancelled before job start because GitHub hosted macos-26 arm64 runners were not acquired within 15 minutes. archive-11 compiled the 379-slot audit and emitted build/native-legacy-display/libNativeLegacyDisplay.late.a (sha256 a5da2e9a67e89577...), then failed writing build-report.json: the new source_sha256 collection listed tree/package/BaldurGopDisplay, but the device package lives outside the assembled framework tree at device/package/BaldurGopDisplay, raising FileNotFoundError at line 1294 before archive-12. record_source() now keeps tree-relative names for files inside the tree and records absolute paths for device-package and framework driver sources outside it, matching upstream sheng-gop27.py's source_name() fallback and build-xnu-4k-baseline.sh's (root / name) hash check.",
 ]
 completion = [
   "A known frame appears with correct geometry and colors through GOP, then the OS console/boot UI renders and backlight/brightness control works.",
@@ -248,13 +253,13 @@ limits = [
   "lcd brightness/backlight path is unverified on iPadOS 27.",
 ]
 next_action = [
-  "Watch package #11: archive-11 must emit the framework-owned build/native-legacy-display/libNativeLegacyDisplay.late.a and hash-qualified build-report.json, archive-12's real XNU link must accept the report check and resolve all force-loaded GopDisplay symbols (including native_legacy_display_probe/late_probe), then pack and verify; at P2 boot confirm the iPadOS 27 offline probe path reaches BALDUR GopDisplay start on the GOP framebuffer, then evaluate the wuji legacy-display patches for P3.",
+  "Watch package #12: archive-11 must emit the framework-owned build/native-legacy-display/libNativeLegacyDisplay.late.a and hash-qualified build-report.json, archive-12's real XNU link must accept the report check and resolve all force-loaded GopDisplay symbols (including native_legacy_display_probe/late_probe), then pack and verify; at P2 boot confirm the iPadOS 27 offline probe path reaches BALDUR GopDisplay start on the GOP framebuffer, then evaluate the wuji legacy-display patches for P3.",
 ]
 evidence = [
   { kind = "source", reference = "scripts/legacy-display-26C5035r.json", result = "Replaced with the current upstream 26C5035r revision: 483 slots, 272 base slots, 0x23a0 instance, 27 owned methods (adds protectionBits slot 367 and finfoSupportIOSharedQueue slot 461), kernelcache SHA-256 d1003b51...db9fe9 unchanged." },
   { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Framework pin now comes from git rev-parse HEAD:drivers/GopFramebuffer and the 26C5035r fixture kernelcache field is checked against FIXTURE_KERNELCACHE_SHA256 d1003b51...db9fe9; no upstream.lock.json dependency; generated ABI header defines NATIVE_LEGACY_PROTECTION_BITS=1 when the fixture classifies protectionBits; the finfoSupportIOSharedQueue override is kept; vtable audit failure prints missing slots, vtable VA and section/nreloc; GopDisplayProbe.cpp added to the stage object list." },
   { kind = "source", reference = "package/BaldurGopDisplay/GopDisplayProbe.cpp", result = "Defines native_legacy_display_probe and native_legacy_display_late_probe as single-schedule wrappers that run native_baldur_gop_display_start on a kernel thread after 3 s." },
-  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Archive output is now build/native-legacy-display/libNativeLegacyDisplay.late.a with build-report.json archive_sha256 and source_sha256 (driver, generated ABI/traits, package and scripts relative to the resolved tree), matching build-xnu-4k-baseline.sh's NATIVE_LEGACY_DISPLAY=1 contract; configs/baldur_ipados27_defconfig no longer duplicates the force-load in CONFIG_XNU_EXTRA_LD_ARCHIVES and baldur_macos_defconfig points at the renamed archive." },
+  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Archive output is now build/native-legacy-display/libNativeLegacyDisplay.late.a with build-report.json archive_sha256 and source_sha256 (tree files use tree-relative names; device-package and framework driver sources outside the assembled tree use absolute paths, as upstream source_name() does), matching build-xnu-4k-baseline.sh's NATIVE_LEGACY_DISPLAY=1 contract; configs/baldur_ipados27_defconfig no longer duplicates the force-load in CONFIG_XNU_EXTRA_LD_ARCHIVES and baldur_macos_defconfig points at the renamed archive." },
 ]
 
 [[area]]
@@ -328,6 +333,7 @@ next_action = [
 ]
 evidence = [
   { kind = "source", reference = "https://github.com/UniXNU/UniXNU/tree/main/patches/mesa", result = "Upstream UniXNU main carries the complete patches/mesa module (39 Turnip/A840 patches listed in scripts/data/adreno-compiler-inputs.json, Mesa commit 85fda3b3); the device repository no longer shadows it." },
+  { kind = "source", reference = "configs/baldur_macos_defconfig", result = "Archive follow-up only repoints the force-loaded display archive to build/native-legacy-display/libNativeLegacyDisplay.late.a plus the iPadOS gop display archive; Adreno840/A840 GPU selection and CONFIG_XNU_NATIVE_ADRENO stay unchanged." },
 ]
 
 [[area]]
@@ -459,17 +465,18 @@ findings = [
   "Package run 50732124588 (run #8) is the first run whose kernel archive stage compiled the pinned GopFramebuffer NativeLegacyDisplay.cpp; archive-11 then failed its vtable audit because scripts/legacy-display-26C5035r.json was a stale 25-method fixture (pinned driver 53f49cd owns 27 methods). The fixture is synced and the ABI header enables NATIVE_LEGACY_PROTECTION_BITS; the audit error now reports missing slots/section details for the next run.",
   "Package run 50734578667 (run #9) passed archive-01..10 and reached archive-11, where the vtable audit failed because the target iPadOS 27 IOService prefix is 168 slots (379 total) versus the 483-slot macOS 26C5035r fixture; the build script now derives the compiled prefix and audits/emits traits relative to it (package #10).",
   "Package run 50737854134 (run #10) passed archive-11 with that derived layout and archive-12 started the real XNU link via build-fileset-release-reference.py, then failed at build-xnu-4k-baseline.sh's NATIVE_LEGACY_DISPLAY=1 check: build/native-legacy-display/libNativeLegacyDisplay.late.a (and its build-report.json archive_sha256/source_sha256) was missing because board scripting still wrote build/baldur-gop-display/libBaldurGopDisplay.a. The archive builder now emits the framework contract path/report and the defconfigs were aligned.",
+  "Package run 50741985981 (run #11) ran on attempt 3 after two runner-acquisition cancellations; archive-11 compiled and packed the 379-slot NativeLegacyDisplay archive but died writing build-report.json because source_sha256 listed tree/package/BaldurGopDisplay while the device package is staged outside the assembled tree at device/package/BaldurGopDisplay. The script now records tree-relative names for tree files and absolute paths for out-of-tree device-package and framework driver sources, mirroring upstream source_name(); archive-12's real link, pack and verify remain unverified.",
 ]
 completion = [
   "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
 ]
 limits = [
-  "On GitHub, package runs #1-#6 stopped before the XNU compile (permissions, device patches/mesa shadowing, missing tree/drivers/Adreno740, wrong Adreno740 archive plan, appsync without an owner addon, kernel patch 0004 conflict) and runs #7-#10 stopped in the archive stage after the bootstrap XNU compile (gop-display upstream.lock.json; 25-vs-27-method fixture audit; 483-vs-379 IOService prefix audit; archive-12 requiring the framework native-legacy-display archive path and hash-qualified report); no run has completed the real kernel link, pack and verify yet. Both gpu_addon and appsync are off until the P3 A840 addon is injected.",
+  "On GitHub, package runs #1-#6 stopped before the XNU compile (permissions, device patches/mesa shadowing, missing tree/drivers/Adreno740, wrong Adreno740 archive plan, appsync without an owner addon, kernel patch 0004 conflict) and runs #7-#11 stopped in the archive stage after the bootstrap XNU compile (gop-display upstream.lock.json; 25-vs-27-method fixture audit; 483-vs-379 IOService prefix audit; archive-12 requiring the framework native-legacy-display archive path and hash-qualified report; archive-11 source_sha256 listing tree/package/BaldurGopDisplay outside the assembled tree); no run has completed the real kernel link, pack and verify yet. Both gpu_addon and appsync are off until the P3 A840 addon is injected.",
   "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; the UEFI overlay step succeeded in runs #2-#6, but the full firmware build and XNU compile are unverified in CI.",
   "The macOS override pack path is inherited from y700g5-macos and not re-validated against the format-2 payload/bootimg steps; the same P1 base has not been re-checked through the macOS override order (pre-os series + core/series).",
 ]
 next_action = [
-  "Trigger package #11 (os 27, init_data on, gpu_addon = false, appsync = false) with the native-legacy-display archive path/report fix and watch archive-12's real XNU link, pack and verify; a prebuilt A840 GPU addon (with appsync) can be injected later via --gpu-addon/--owner-trust-cache.",
+  "Trigger package #12 (os 27, init_data on, gpu_addon = false, appsync = false) with the source_sha256 outside-tree path fix and watch archive-11's report, archive-12's real XNU link, pack and verify; a prebuilt A840 GPU addon (with appsync) can be injected later via --gpu-addon/--owner-trust-cache.",
 ]
 evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
