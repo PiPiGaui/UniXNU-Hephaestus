@@ -1131,9 +1131,12 @@ def main():
         'surface_accessors': {},
     }
 
-    output = tree / 'build/baldur-gop-display'
+    # XNU's build-xnu-4k-baseline.sh force-loads this exact owned archive when
+    # XNU_NATIVE_LEGACY_DISPLAY=1 (CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y) and
+    # verifies its build-report.json archive/source hashes before linking.
+    output = tree / 'build/native-legacy-display'
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / 'libBaldurGopDisplay.a'
+    archive = output / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
 
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
@@ -1264,13 +1267,38 @@ def main():
         if defined.count(symbol) != 1:
             raise SystemExit(f'{symbol} is not defined exactly once in the archive')
 
-    coalesce_weak_for_fixup_chains(tree, output, objects, 'baldur-gop-display')
-    pack_archive_and_invalidate(tree, archive, objects, 'gop-display')
+    coalesce_weak_for_fixup_chains(tree, output, objects, 'native-legacy-display')
+    pack_archive_and_invalidate(tree, archive, objects, 'native-legacy-display')
     digest = sha256_file(archive)
+
+    def record_source(path: Path) -> tuple[str, str]:
+        resolved = path.resolve()
+        for base in (tree.resolve(), framework.resolve(), device.resolve()):
+            try:
+                relative = resolved.relative_to(base)
+            except ValueError:
+                continue
+            if (tree / relative).is_file():
+                return str(relative), sha256_file(tree / relative)
+        raise SystemExit(f'Cannot record the archive source inside the resolved tree: {path}')
+
+    source_paths: list[Path] = [
+        Path(__file__).resolve(),
+        tree / 'scripts/baldur_archive_util.py',
+        tree / 'scripts/legacy-display-26C5035r.json',
+        output / 'OriginalLegacyFramebufferABI.h',
+        gen_display,
+        output / 'GopDisplayTraits.h',
+        output / 'GopDisplayTraits.cpp',
+    ]
+    source_paths += sorted(p for p in (tree / 'package/BaldurGopDisplay').iterdir() if p.is_file())
+    source_paths += sorted(p for p in gop_dir.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h'))
+    source_sha256 = dict(record_source(p) for p in source_paths)
 
     (output / 'build-report.json').write_text(json.dumps({
         'archive': str(archive),
         'archive_sha256': digest,
+        'source_sha256': source_sha256,
         'layout_header_sha256': sha(device / 'package/BaldurGopDisplay/GopDisplayLayout.h'),
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),

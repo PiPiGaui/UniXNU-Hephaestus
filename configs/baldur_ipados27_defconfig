@@ -22,6 +22,9 @@ CONFIG_XNU_NATIVE_PAN=y
 # scanout and 120 Hz TE (wuji legacy-display work) land in P3.
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
 CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+# The owned display archive is force-loaded by build-xnu-4k-baseline.sh as
+# build/native-legacy-display/libNativeLegacyDisplay.late.a when
+# CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; do not list it again in EXTRA_LD_ARCHIVES.
 # GPU: no catalog Adreno 840v2 driver yet; the P3 backend (AdrenoPM4 + Turnip or
 # BaldurA840) enables the native path and its archive.
 # CONFIG_XNU_NATIVE_ADRENO is not set
@@ -41,5 +44,5 @@ CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
 # Board archives reached through [kernel] archives (package/Baldur*).
 # build-baldur-armcpu.py replaces the canonical build/armcpu/libArmCpu.a, so it
 # is not listed here.
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a -Wl,-force_load,{tree}/build/baldur-gop-display/libBaldurGopDisplay.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a"
 CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1 -DXNU_BALDUR_GOP=1"

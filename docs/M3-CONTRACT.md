@@ -49,7 +49,7 @@
   - `{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a`
   - `{tree}/build/baldur-source-storage/libBaldurSourceStorage.a`
   - `{tree}/build/baldur-macos27-services/libBaldurMacos27Services.a`
-  - `{tree}/build/baldur-gop-display/libBaldurGopDisplay.a`
+  - `{tree}/build/native-legacy-display/libNativeLegacyDisplay.late.a`
 - `CONFIG_XNU_EXTRA_CFLAGS` 必须包含：
   - `-DXNU_BALDUR_EARLY_CONSOLE=1`
   - `-DXNU_BALDUR_USB_CDC=1`
