@@ -41,6 +41,10 @@ from baldur_archive_util import (  # noqa: E402
 
 FIXTURE = 'legacy-display-26C5035r.json'
 DISPLAY_SOURCE = 'NativeLegacyDisplay.cpp'
+# Kernelcache the reviewed 483-slot IOMobileFramebufferLegacy ABI fixture was
+# extracted from (macOS 27.3 26C5035r). Format 2 pins its sources in unixnu.lock
+# and ships no upstream.lock.json, so the fixture is checked against this value.
+FIXTURE_KERNELCACHE_SHA256 = 'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9'
 
 # Four macOS-gated family slots (setNotifyTagMaskGated 318, supportedFrameInfo 320,
 # factoryPortal 361, executeFactoryConfigurations 362) are rebound by XnuPrelink to a
@@ -1080,13 +1084,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
 
 
 def main():
-    device, tree, framework, lock = resolve_context()
-    if revision(framework) != lock['unixnu']['commit']:
-        raise SystemExit('Framework revision differs from upstream.lock.json')
-
+    device, tree, framework, _ = resolve_context()
     gop_dir = framework / 'drivers/GopFramebuffer'
+    # The framework checkout records the pinned submodule commit as its gitlink.
     expected_gop = subprocess.check_output(
-        ['git', '-C', str(framework), 'rev-parse', lock['unixnu']['commit'] + ':drivers/GopFramebuffer'],
+        ['git', '-C', str(framework), 'rev-parse', 'HEAD:drivers/GopFramebuffer'],
         text=True).strip()
     if revision(gop_dir) != expected_gop:
         raise SystemExit('Initialize the pinned drivers/GopFramebuffer submodule before native build')
@@ -1101,7 +1103,7 @@ def main():
 
     fixture_path = device / 'scripts' / FIXTURE
     abi = json.loads(fixture_path.read_text())
-    if abi['kernelcache_sha256'] != lock['ipsw']['kernelcache_sha256']:
+    if abi['kernelcache_sha256'] != FIXTURE_KERNELCACHE_SHA256:
         raise SystemExit('Fixture is not the pinned 26C5035r kernelcache')
     if len(abi['slots']) != 483 or abi['base_slots'] != 272 or int(abi['instance_size'], 16) != 0x23A0:
         raise SystemExit('Fixture shape does not match 26C5035r IOMobileFramebufferLegacy ABI')
@@ -1204,7 +1206,7 @@ def main():
     # driver archive for the SM8850P, so no Adreno macro is defined and
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
     stage_flags = []
-    for source in (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp', output / 'GopDisplayTraits.cpp'):
+    for source in (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp', device / 'package/BaldurGopDisplay/GopDisplayProbe.cpp', output / 'GopDisplayTraits.cpp'):
         obj = output / (source.stem + '.o')
         command = build_compile_cmd(cpp_record, source, obj, includes, stage_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]

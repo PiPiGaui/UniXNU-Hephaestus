@@ -17,6 +17,11 @@
   `0011` was dropped because xnu-12377 rewrote `zalloc.c`/kmem VA layout; `0004` and
   `native-smp-secondary` were dropped because upstream `arm64-aff2-mpidr-and-16cpus.patch` covers
   them. `0013..0015` are macOS-only and stay only in `patches/xnu/core/series` for the macOS override.
+- The iPadOS 27 display archive (`scripts/build-baldur-gop-display.py` + `package/BaldurGopDisplay/`) is
+  Format 2 native: it has no `upstream.lock.json` dependency (framework pin = gitlink
+  `HEAD:drivers/GopFramebuffer`; fixture = pinned 26C5035r kernelcache SHA-256), and `GopDisplayProbe.cpp`
+  provides `native_legacy_display_probe` / `native_legacy_display_late_probe` required by the upstream
+  offline patches when `CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y`.
 - Hardware traps (verified on device):
   - TLMM real base is `0x0F100000` (vendor DT says `0x0F000000`; reading it hangs and resets).
   - Do not read MDSS `0x09800000` before display clocks are on.

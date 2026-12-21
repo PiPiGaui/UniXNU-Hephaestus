@@ -31,7 +31,11 @@ def resolve_context() -> tuple[Path, Path, Path, dict]:
     if not catalog.is_symlink():
         raise SystemExit("Expected framework components.toml symlink in resolved UniXNU tree")
     framework = catalog.resolve().parent
-    lock = json.loads((device / "upstream.lock.json").read_text())
+    # Format 2 device repositories pin their sources in unixnu.lock and carry no
+    # y700g5-macos upstream.lock.json; keep the fourth slot as an empty mapping
+    # so recipes that still unpack it stay usable on the default profile.
+    lock_path = device / "upstream.lock.json"
+    lock = json.loads(lock_path.read_text()) if lock_path.is_file() else {}
     return device, tree, framework, lock
 
 
