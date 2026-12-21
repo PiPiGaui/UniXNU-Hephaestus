@@ -1,0 +1,418 @@
+schema_version = 2
+
+# UniXNU-baldur: Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P).
+# Default OS profile: iPadOS 27.0.1 (24A446, arm64e, 4 KiB pages).
+# The macOS 27.3 (26C5035r) bring-up from y700g5-macos is preserved as an
+# [os_overrides] table so one branch serves both targets.
+#
+# Board baseline (read-only verification, 2026-12-20):
+#   RoW/PRC model TB323FU, build TB323FU_CN_OPEN_USER_Q00020.0_A16_ZUXOS_2.0.12.088_ST_260610,
+#   16 GiB RAM (15,606,732 kB), 512 GB UFS, CSOT 1904x3040 dual-DSI LCD,
+#   slot _a, bootloader locked / green.  Never OTA while relying on the efisp + GBL chain.
+
+[board]
+name = "baldur"
+soc = "SM8850P"
+soc_source = "sm8850"
+os_profile = "ipados-27.0.1-24A446"
+kit = "baldur"
+model_id = "TB323FU"
+description = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P): iPadOS 27.0.1 bring-up merging y700g5-macos UEFI/storage with UniXNU-wuji iPadOS 27 support"
+example = false
+
+[arch]
+# iPadOS 27 / arm64e builds use 4 KiB CPU pages (matching xnu-12377 arm64e runtime).
+page_size = 4096
+
+[components]
+# iPadOS 27.0.1 (24A446, arm64e) core + connectivity selection carried from
+# UniXNU-wuji (same SM8850 / Adreno 840v2 / WCN7860 family), plus the board's
+# GOP display and verified-root stack.
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "VerifiedRoot",
+  "QcomGeniSpi",
+  "QcaBluetooth",
+  "ArmSmmu4K",
+  "AdrenoPM4",
+]
+
+[device_tree]
+source = "device:dts/baldur.dts"
+include_dirs = ["soc:dts"]
+
+[kernel]
+defconfig = "baldur_ipados27_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8850.config",
+  "os:configs/ipados.config",
+]
+# Order: arch (base XNU) -> SoC (Gunyah/MPIDR/platform) -> OS (official iPadOS 27
+# Darwin 26 syscall/KPI/auth series) -> device (baldur patches rebased on 12377).
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu-12377/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:SoftwareAES",
+  "component:AppleKeyStoreState",
+  "build-baldur-armcpu.py",
+  "build-baldur-early-console.py",
+  "build-baldur-usb-cdc.py",
+  "build-baldur-gop-display.py",
+  "build-fileset-release-reference.py --tree . --lto",
+]
+
+[firmware]
+baseline = "mu_silicium"
+device = "baldur"
+config = "baldur"
+dsc = "Platforms/Lenovo/baldurPkg/baldur.dsc"
+fd = "Build/baldurPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+fd_base = "0xc6900000"
+fd_size = "0x00300000"
+boot_partition_max_bytes = 100663296
+# Overlay the baldurPkg / Configs / BootShim clean-room files into the Mu-Silicium
+# checkout before the EDK II build (runs with UNIXNU_UEFI and UNIXNU_DEVICE set).
+preflight = ["scripts/sync-uefi-baldur.py"]
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Lenovo",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Lenovo",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "0"
+DEVICE_MODEL = "baldur"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "baldur-ipados27"
+
+[board.hardware]
+display = "1904x3040 CSOT dual-DSI LCD"
+timebase_hz = 19200000
+dram_base = "0x8c0000000"
+gic_distributor = "0x17000000"
+gic_redistributors = "0x17080000"
+gic_redistributor_stride = "0x40000"
+tlmm = "0xf100000"
+apps_smmu = "0x15000000"
+apps_smmu_size = "0x200000"
+ufs_host = "0x1d84000"
+ufs_phy = "0x1d80000"
+ufs_irq = 265
+ufs_smmu_base = "0x15000000"
+ufs_smmu_sid = "0x60"
+usb_dwc3 = "0x0a600000"
+usb_qscratch = "0x0a6f8800"
+usb_gcc_page = "0x139000"
+usb_irq = 133
+usb_smmu_sid = "0x40"
+framebuffer_base = "0xfc800000"
+framebuffer_aperture = "0x2b00000"
+framebuffer_width = 1904
+framebuffer_height = 3040
+framebuffer_stride = 7616
+framebuffer_format = "a8r8g8b8"
+vol_up_gpio = 101
+
+# TB323FU LUN 0 GPT geometry (4 KiB logical blocks): dedicated ~322.9 GiB
+# "unixnu" partition (LBA 39216128..123871226) beside a 128 GiB Android slot.
+# Stage 1 boot writes nothing; Stage 2 writes only unixnu.
+[userdata]
+target_partition = "unixnu"
+first_lba = 39216128
+last_lba = 123871226
+lba_bytes = 4096
+data_gib = 64
+
+[bootimg]
+dtb_node = [{ path = "/reserved-memory/splash_region", props = [{ name = "label", type = "s", value = "cont_splash_region" }, { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] }] }]
+
+[bootimg.image]
+kernel_compression = "none"
+
+[payload]
+volume = "BALDUR"
+size_mib = 176
+loader = "firmware"
+title = "UniXNU"
+timeout = 3
+tools = true
+kernel_args = [
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "dk=0",
+  "smp=1",
+  "smp-gic=1",
+  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  "cpus=8",
+  "timebase-hz=24000000",
+  "kern.maxvnodes=65536",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "window-auto=0",
+  # iPadOS 27 runtime: Data seed / AKS / trust-cache / AppSync.
+  "data-persist=2",
+  "no-lc=1",
+  "aks=1",
+  "aks-sls=3",
+  "appsync=1",
+  "disable-watchdogd=1",
+  "offline-mobile-graphics-load=1",
+  # Display (GOP stage 1, DPU 120 Hz legacy path in P3).
+  "vsync=120",
+  "vsync-fixed=1",
+  "baldur-gop=1",
+  "fb-half=2",
+  "fb-bgra=1",
+  "fb-gpu=1",
+  "dpu-scanout=2",
+  "dpu-vsync-irq=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "backlight=1",
+  # Storage (BaldurUfs / BaldurSourceStorage; names kept from y700g5-macos).
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "baldur-root-partition=unixnu",
+  "apfs-boot-shim=1",
+  # GPU (gpu-metal / Adreno 840v2; final backend decided in P3).
+  "gpu-metal=1",
+  "gpu-addon=1",
+  "baldur-a840=2",
+  "tu-debug=sysmem",
+  "tu-cb=0",
+  # Early console (USB CDC / usbmux once XDCI lands).
+  "baldur-early-console=1",
+  "baldur-usb-cdc=1",
+  "stderr-log=1",
+]
+
+[payload.runtime]
+# iPadOS 27.0.1 (24A446) runtime inputs. Apple IPSW and the platform seed are
+# never stored here: pass --ipsw / UNIXNU_IPSW and --unique-chip-id / UNIXNU_UNIQUE_CHIP_ID.
+# A first install needs --init-data (or a preserved --data-ramdisk seed).
+tool = "scripts/build-boot-runtime.py"
+target = "ios27"
+build = "24A446"
+data_gib = 64
+skip_setup = true
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+appsync = true
+# P4 will add the wuji-derived audio / Wi-Fi / Bluetooth runtime builders here:
+#   audio_tool     = "scripts/build-baldur-audio-hal.py"       (TODO: AW882xx codec on baldur)
+#   wifi_tool      = "scripts/build-baldur-wifi-userspace.py"  (TODO: WCN7860 on baldur)
+#   bluetooth_tool = "scripts/build-baldur-bluetooth-userspace.py" (TODO: WCN7860 BT on baldur)
+
+[payload.adt]
+# iPad17,3 (J820AP, T8142) identity matching profiles/os/ipados-27.0.1-24A446.
+chip_id = "8142"
+# 8.00 GiB contiguous high RAM window inside the 13 GiB TB323FU DDR span.
+owned_memory_size = "0x200000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+loader_inputs = true
+packed_data_ramdisk = true
+persistent_data = true
+unique_chip_id = "required"
+
+[adt.root.string]
+# Platform identity of iPad17,3 from the official profile (the macOS override
+# restores Mac17,11 / K114c below).
+model = "J820AP"
+target-type = "J820AP"
+
+[adt.chosen.u32]
+# SM8850P has no Apple CTRR; omitting triggers ml_unsafe_kernel_text() assertion.
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.defaults.u32]
+# No Apple PMGR or SEP: report a virtual platform so AMFI does not wait for ApplePMGRNub.
+vmm-present = 1
+sleep-disabled = 1
+"kern.maxvnodes" = 65536
+
+[adt.product.string]
+model = "J820AP"
+product-name = "Lenovo Legion Tab Y700 Gen 5"
+product-soc-name = "Snapdragon 8 Elite Gen 5"
+# Override the J820AP P3A display profile so scanout selects 8-bit BGRA for GOP.
+artwork-display-gamut = "sRGB"
+ideal-screen-colorspace = "sRGB"
+
+[adt.product.u32]
+thin-bezel = 1
+# TB323FU has no camera notch.
+partially-occluded-display = 0
+oled-display = 0
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+home-button-type = 2
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-27.0.1-24A446" = "baldur_ipados27_defconfig"
+"macos-27.3-26C5035r" = "baldur_macos_defconfig"
+
+# ---------------------------------------------------------------------------
+# macOS 27.3 (26C5035r) override: the y700g5-macos bring-up path (M0-M3),
+# kept so the single branch can still produce the macOS bring-up images while
+# iPadOS 27 support is merged (P0-P4).
+# ---------------------------------------------------------------------------
+[os_overrides."macos-27.3-26C5035r".components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+
+[os_overrides."macos-27.3-26C5035r".kernel]
+defconfig = "baldur_macos_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8850.config",
+  "os:configs/macos.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "device:patches/pre-os/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/core/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-baldur-armcpu.py",
+  "build-libpthread-kernel.py",
+  "build-baldur-early-console.py",
+  "build-baldur-usb-cdc.py",
+  "build-baldur-source-storage.py",
+  "build-baldur-macos27-services.py",
+  "build-baldur-a840.py",
+  "build-baldur-gop-display.py",
+]
+
+[os_overrides."macos-27.3-26C5035r".payload]
+size_mib = 80
+kernel_args = [
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "timebase-hz=24000000",
+  "kern.maxvnodes=65536",
+  "window-auto=0",
+  "disable-watchdogd=1",
+  "no-lc=1",
+  "baldur-early-console=1",
+  "baldur-usb-cdc=1",
+  "native-source-storage=1",
+  "native-ufs-root=1",
+  "baldur-root-partition=unixnu",
+  "data-persist=2",
+  "apfs-boot-shim=1",
+  "aks=1",
+  "aks-sls=3",
+  "acm_fastsim=1",
+  "kc-segment-release=0",
+  "baldur-gop=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-pm=1",
+  "offline-legacy-phase=4",
+  "offline-legacy-register=1",
+  "offline-legacy-cpu-present=1",
+  "fb-half=2",
+  "fb-bgra=1",
+  "gpu-metal=1",
+  "gpu-addon=1",
+  "baldur-a840=2",
+  "tu-debug=sysmem",
+  "tu-cb=0",
+  "stderr-log=1",
+  "vsync=60",
+  "vsync-fixed=1",
+  "ml-timeout-sched-preemption=0",
+  "sched_preemption_disable_debug_mode=0",
+  "ml-timeout-interrupt-masked=0",
+  "interrupt-masked-debug-mode=0",
+]
+
+[os_overrides."macos-27.3-26C5035r".payload.adt]
+# Mac17,11 / T6050 identity for macos-27.3-26C5035r.
+chip_id = "0x6050"
+
+[os_overrides."macos-27.3-26C5035r".adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+manufacturer = "Apple Inc."
+secure-root-prefix = "md"
+
+[os_overrides."macos-27.3-26C5035r".adt.chosen.u32]
+board-id = 4
+
+[os_overrides."macos-27.3-26C5035r".payload.runtime]
+target = "macos27"
+build = "26C5035r"
+data_gib = 128
+skip_setup = false
+appsync = false
+gpu_addon = true
+apple_auth_compat = true
+
+[os_overrides."macos-27.3-26C5035r".bootimg.image]
+ramdisk_compression = "uefi-chunks"
+ramdisk_max_bytes = 100000000

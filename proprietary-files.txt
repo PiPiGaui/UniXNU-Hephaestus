@@ -1,0 +1,15 @@
+# Required firmware inputs: relative path | source | SHA-256 | consumer
+#
+# Source device: Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P), firmware
+# TB323FU_CN_OPEN_USER_Q00020.0_A16_ZUXOS_2.0.12.088_ST_260610 (Android 16).
+# Extract the four Adreno 840v2 (gen80200) firmware files read-only from THIS
+# device's own vendor image and keep the local copies under the Git-ignored
+# .cache/firmware/; no firmware is ever committed.
+#
+# The SHA-256 column is intentionally REQUIRED until the local extraction on this
+# device is done: the TB324ZC (wuji) hashes are different inputs and must not be
+# copied here. Fill each hash from sha256sum of the extracted file.
+firmware/gen80200_gmu.bin | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_gmu.bin) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU GMU firmware loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_sqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_sqe.fw) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU SQE microcode loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_aqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_aqe.fw) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU AQE microcode loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_zap.mbn | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_zap.mbn) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU ZAP shader loaded from the GpuAddon (BaldurA840 / M4)

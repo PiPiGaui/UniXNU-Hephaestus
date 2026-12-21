@@ -1,0 +1,45 @@
+# TB323FU / baldur (SM8850P) iPadOS 27.0.1 (24A446, arm64e, 4 KiB pages) defconfig.
+# P0 baseline for the y700g5-macos + UniXNU-wuji merge.  P1 rebases the device
+# patches in patches/xnu/ and confirms each switch against the rebuilt XNU.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+
+# On-device verified (SM8850): DT panic region avoids the fixed 0x3c0fc000 wedge;
+# Gunyah traps CNTP_* so the virtual timer patch (soc:patches/xnu-12377) is required.
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+# iPadOS 27 / arm64e builds use 4 KiB CPU pages.
+CONFIG_XNU_ARM64_16K_PAGES=n
+CONFIG_XNU_NATIVE_PAN=y
+
+# Display: the M1-verified GOP framebuffer is the P0/P1 bring-up path; DPU direct
+# scanout and 120 Hz TE (wuji legacy-display work) land in P3.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n
+# GPU: no catalog Adreno 840v2 driver yet; the P3 backend (AdrenoPM4 + Turnip or
+# BaldurA840) enables the native path and its archive.
+# CONFIG_XNU_NATIVE_ADRENO is not set
+
+# Storage: BaldurUfs + VerifiedRoot.  The macOS owner model switches
+# (CONFIG_XNU_OWNER_ROOT_*/MOUNT/...) are intentionally not carried into the
+# iPadOS 27 configuration; the single UUID placeholder below is required by
+# unixnu runtime.prepare, which rewrites it in .config to the installation
+# Data seed UUID (keep exactly one CONFIG_XNU_OWNER_DATA_VOLUME_UUID line).
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_NATIVE_UFS=n
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_VERIFIED_ROOT_PROBE=n
+CONFIG_XNU_BOOT_PROGRESS=n
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+
+# Board archives reached through [kernel] archives (package/Baldur*).
+# build-baldur-armcpu.py replaces the canonical build/armcpu/libArmCpu.a, so it
+# is not listed here.
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/baldur-early-console/libBaldurEarlyConsole.a -Wl,-force_load,{tree}/build/baldur-usb-cdc/libBaldurUsbCdc.a -Wl,-force_load,{tree}/build/baldur-gop-display/libBaldurGopDisplay.a"
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_BALDUR_EARLY_CONSOLE=1 -DXNU_BALDUR_USB_CDC=1 -DXNU_BALDUR_GOP=1"

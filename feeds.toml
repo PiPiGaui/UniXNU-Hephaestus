@@ -1,0 +1,15 @@
+# Local SoC and device package feeds for UniXNU-baldur (TB323FU).
+# Upstream Apple OSS sources come from UniXNU/UniXNU feeds.toml and the
+# profiles/os/ipados-27.0.1-24A446 profile.
+#
+# sm8850 is a local transition layer until a reviewed UniXNU-sm8850-common is
+# published; replace it with a git source pinned to a 40-character commit then.
+[[source]]
+name = "sm8850"
+kind = "soc"
+local = "soc/sm8850"
+
+[[source]]
+name = "baldur"
+kind = "package"
+local = "package"
