@@ -248,7 +248,11 @@ gpu_addon = false
 data_gib = 64
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
-appsync = true
+# AppSync is staged into the GPU/owner addon by scripts/build-boot-runtime.py
+# (its appsync branch calls addon-add-dir.py unconditionally). With
+# gpu_addon = false there is no addon to extend, so AppSync stays off until a
+# prebuilt A840 NGPUADD2 addon is supplied (P3); re-enable both together.
+appsync = false
 # P4 will add the wuji-derived audio / Wi-Fi / Bluetooth runtime builders here:
 #   audio_tool     = "scripts/build-baldur-audio-hal.py"       (TODO: AW882xx codec on baldur)
 #   wifi_tool      = "scripts/build-baldur-wifi-userspace.py"  (TODO: WCN7860 on baldur)
