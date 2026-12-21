@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       unique_chip_id:
-        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
+        description: "Optional 1-16 hex-digit platform seed; Qualcomm chip serial is 16 hex (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
         type: string
         default: ""
       data_seed_url:
@@ -211,8 +211,8 @@ jobs:
           INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
         run: |
           SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
-          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
-            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{1,16}$ ]] || [[ "$SEED" =~ ^0+$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be nonzero 1-16 hex digits (Qualcomm chip serial: 16 hex), got '$SEED'" >&2
             exit 1
           fi
           if [ -n "$INPUT_DATA_GIB" ] && ! [[ "$INPUT_DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then

@@ -399,7 +399,7 @@ components = []
 paths = ["board.toml", "configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**"]
 inputs = [
   "UniXNU release flow (deps, preflight, patches, build, pack, verify) driven by scripts/package.sh from the official examples/device template.",
-  "Platform seed UNIXNU_UNIQUE_CHIP_ID (8 hex digits; CI default 00000001) and the Mu-Silicium checkout passed with --uefi; neither is stored in the repository.",
+  "Platform seed UNIXNU_UNIQUE_CHIP_ID (this Qualcomm board uses the 16-hex-digit 64-bit chip serial; the workflow accepts 1-16 nonzero hex digits and falls back to the public default 00000001) and the Mu-Silicium checkout passed with --uefi; neither is stored in the repository.",
   "iPadOS 27.0.1 IPSW 24A446 (iPad17,3) downloaded by unixnu via the official profile; macOS override IPSW 26C5035r (Mac17,11) as before.",
 ]
 configuration = [
@@ -412,8 +412,8 @@ configuration = [
 procedure = [
   "On macOS/Linux: scripts/package.sh --dry-run --os 27 (prints resolved device, unixnu, os, page size, defconfig and unixnu release command).",
   "scripts/package.sh --check --os 27 --uefi ../uefi-baldur (fetch, preflight, patch plan; stops before building).",
-  "UNIXNU_UNIQUE_CHIP_ID=<8 hex> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data (first iPadOS 27 install).",
-  "UNIXNU_UNIQUE_CHIP_ID=<8 hex> scripts/package.sh --os macos --uefi ../uefi-baldur (macOS 27.3 override).",
+  "UNIXNU_UNIQUE_CHIP_ID=<16-hex chip serial> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data (first iPadOS 27 install).",
+  "UNIXNU_UNIQUE_CHIP_ID=<16-hex chip serial> scripts/package.sh --os macos --uefi ../uefi-baldur (macOS 27.3 override).",
 ]
 findings = [
   "scripts/package.sh is the official examples/device version: it defaults the platform seed to the public 00000001 when UNIXNU_UNIQUE_CHIP_ID is unset and exports UNIXNU_PAGE_SIZE from its --page-size label; unixnu itself derives the real 4 KiB page size from the defconfig (CONFIG_XNU_ARM64_16K_PAGES=n) and board.toml [arch] page_size = 4096.",

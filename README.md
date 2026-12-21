@@ -61,15 +61,15 @@ python3 scripts/porting-record.py check --device ../UniXNU-baldur
 
 ```sh
 # iPadOS 27.0.1（默认 profile）
-UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data
+UNIXNU_UNIQUE_CHIP_ID=<1~16位十六进制，本机为16位chip serial> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data
 
 # macOS 27.3（override）
-UNIXNU_UNIQUE_CHIP_ID=<8位十六进制> scripts/package.sh --os macos --uefi ../uefi-baldur
+UNIXNU_UNIQUE_CHIP_ID=<1~16位十六进制，本机为16位chip serial> scripts/package.sh --os macos --uefi ../uefi-baldur
 ```
 
 `--uefi ../uefi-baldur` 需要一份 Mu-Silicium 检出（`y700g5-macos` 锁定 `Project-Silicium/Mu-Silicium@08e225dcf92bf954fae48ac6eda3d2d572191d12`），
 其 `baldurPkg` / `Configs/baldur.toml` / `BootShim` 由 `board.toml [firmware] preflight` 的 `scripts/sync-uefi-baldur.py` 从本仓 `firmware/` 幂等同步。
-CI 见 `.github/workflows/package.yml`（手动触发，`os` 可选 `27` / `macos`；默认平台种子 `00000001`，可用 secret `UNIXNU_UNIQUE_CHIP_ID` 覆盖）。
+CI 见 `.github/workflows/package.yml`（手动触发，`os` 可选 `27` / `macos`；默认平台种子 `00000001`，可用 secret `UNIXNU_UNIQUE_CHIP_ID` 覆盖；本板为 Qualcomm 64 位 chip serial，secret 接受 1~16 位非零十六进制）。
 
 ## 安全红线
 
