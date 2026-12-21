@@ -42,13 +42,13 @@ completion = [
 limits = [
   "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
   "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The repository has a local P0 commit (b98da665198480caa00b4bf8b7471cc0b3d9b728) and no remote yet; Actions workflows have not run on GitHub.",
+  "The public repository https://github.com/buhuisi/UniXNU-baldur (main at 5ccdec49286626525bd7a23c6e9bd941ae8a103b) holds the two P0 commits; the manual package.yml workflow has not been dispatched and no UNIXNU_UNIQUE_CHIP_ID secret is set yet.",
 ]
 next_action = [
-  "Push the P0 commit, run unixnu fetch/status/tree on macOS/Linux, then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
+  "Add the UNIXNU_UNIQUE_CHIP_ID repository secret, run unixnu fetch/status/tree on macOS/Linux, then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
 ]
 evidence = [
-  { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "b98da665198480caa00b4bf8b7471cc0b3d9b728", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
+  { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
   { kind = "source", reference = "board.toml", result = "Format 2 board.toml with the default iPadOS 27.0.1 profile and the macOS 27.3 override; parsed by unixnu status and defconfig on 2026-12-21 and checked by scripts/porting-record.py." },
   { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "4 KiB CPU-page defconfig for xnu-12377 with ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER, DT_PANIC_REGION, NATIVE_PAN, NATIVE_LEGACY_DISPLAY, the three Baldur* extra LD archives and the runtime-bound CONFIG_XNU_OWNER_DATA_VOLUME_UUID placeholder." },
 ]
@@ -433,7 +433,7 @@ next_action = [
   "Run scripts/package.sh --dry-run/--check on macOS, then trigger the package workflow in a fork with UNIXNU_UNIQUE_CHIP_ID set.",
 ]
 evidence = [
-  { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "b98da665198480caa00b4bf8b7471cc0b3d9b728", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
+  { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
   { kind = "source", reference = "scripts/package.sh", result = "Official examples/device packaging entry copied unchanged; board.toml supplies all inputs (package, os_overrides, firmware preflight, payload/runtime/ADT)." },
   { kind = "source", reference = "board.toml", result = "Payload, runtime, ADT and boot image sections complete for both profiles; verified parseable by unixnu status/defconfig." },
 ]
