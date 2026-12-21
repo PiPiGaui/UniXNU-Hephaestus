@@ -115,6 +115,10 @@ uint64_t *gLegacyTable = nullptr;
 template <typename Fn>
 Fn legacyEntry(unsigned slot)
 {
+    // Source call sites spell legacy slots in the fixture's macOS numbering;
+    // BALDUR_GOP_LEGACY_SLOT maps them onto this target's compiled table while
+    // leaving already-compiled IOService base indices untouched.
+    slot = BALDUR_GOP_LEGACY_SLOT(slot);
     const volatile uint64_t *entries = (const volatile uint64_t *)gLegacyVtable;
     uintptr_t slotModifier = ptrauth_blend_discriminator((void *)&entries[slot],
                                                         baldur_gop_slot_diversity[slot]);

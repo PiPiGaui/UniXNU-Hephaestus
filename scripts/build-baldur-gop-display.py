@@ -91,9 +91,10 @@ def object_layout(data):
             for index in range(nsects):
                 section = offset + 72 + index * 80
                 name = data[section:section + 16].rstrip(b'\0').decode()
+                segname = data[section + 16:section + 32].rstrip(b'\0').decode() or segment
                 sva, vsize, fileoff = struct.unpack_from('<QQI', data, section + 32)
                 reloff, nreloc = struct.unpack_from('<2I', data, section + 56)
-                sections.append({'segment': segment, 'name': name, 'va': sva, 'size': vsize,
+                sections.append({'segment': segname, 'name': name, 'va': sva, 'size': vsize,
                                  'fileoff': fileoff, 'reloff': reloff, 'nreloc': nreloc})
         elif command == 0x2:
             symoff, nsyms, stroff, _ = struct.unpack_from('<4I', data, offset + 8)
@@ -136,17 +137,31 @@ def demangled_label(symbol, class_name='NativeLegacyDisplay'):
     return rest[len(digits):len(digits) + length]
 
 
-def generate_traits(path, abi, owned_slots, ioservice_slots):
+def generate_traits(path, abi, owned_slots, ioservice_slots, compiled_base, diversities):
+    """Emit the traits header/arrays in the *compiled* vtable index space.
+
+    The fixture is an macOS 26C5035r IOMobileFramebufferLegacy vtable (272
+    IOService slots + 211 family slots). A target whose IOService exposes a
+    shorter vtable (iPadOS 27.0.1 = 168 slots) keeps the identical family
+    layout, shifted down by the base difference; every runtime slot constant
+    and diversity entry must follow the compiled object, not the fixture.
+    """
     offsets = (('SURFACE_DESCRIPTOR', 0x30, 8), ('SURFACE_WIDTH', 0x58, 8),
                ('SURFACE_HEIGHT', 0x60, 8), ('SURFACE_STRIDE', 0x68, 8),
                ('SURFACE_FORMAT', 0x80, 4), ('SURFACE_PLANES', 0x98, 4))
+    fixture_base = abi['base_slots']
     lines = [
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
         f'// Generated from {FIXTURE} by scripts/build-baldur-gop-display.py. Do not edit.',
         '#pragma once',
         f'#define BALDUR_GOP_INSTANCE_SIZE 0x{int(abi["instance_size"], 16):x}u',
-        f'#define BALDUR_GOP_BASE_SLOTS {abi["base_slots"]}u',
-        f'#define BALDUR_GOP_SLOT_COUNT {len(abi["slots"])}u',
+        f'#define BALDUR_GOP_BASE_SLOTS {fixture_base}u',
+        f'#define BALDUR_GOP_COMPILED_BASE {compiled_base}u',
+        f'#define BALDUR_GOP_SLOT_COUNT {compiled_base + len(abi["slots"]) - fixture_base}u',
+        # Source constants such as legacyEntry<Fn>(423) are fixture slot numbers;
+        # map them to the compiled table's slot for this target IOService.
+        f'#define BALDUR_GOP_LEGACY_SLOT(n) ((n) >= {fixture_base}u ? '
+        f'(BALDUR_GOP_COMPILED_BASE + ((n) - {fixture_base}u)) : (n))',
         f'#define BALDUR_GOP_METACLASS_VA 0x{int(abi["bindings"]["__ZN25IOMobileFramebufferLegacy10gMetaClassE"], 16):x}ull',
         f'#define BALDUR_GOP_VTABLE_VA 0x{int(abi["vtable"], 16):x}ull',
     ]
@@ -170,9 +185,9 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
         f'extern "C" const unsigned baldur_gop_owned_slots[{len(owned_slots)}] = {{',
         '    ' + ', '.join(str(slot) for slot in owned_slots),
         '};',
-        f'extern "C" const unsigned short baldur_gop_slot_diversity[{len(abi["slots"])}] = {{',
+        f'extern "C" const unsigned short baldur_gop_slot_diversity[{len(diversities)}] = {{',
     ]
-    values = [int(diversity, 16) for _, diversity in abi['slots']]
+    values = diversities
     for start in range(0, len(values), 16):
         source.append('    ' + ', '.join(f'0x{value:04x}' for value in values[start:start + 16]) + ',')
     source += ['};', '']
@@ -1153,64 +1168,74 @@ def main():
 
     # Audit the compiled vtable slot by slot before the bootstrap is compiled: the
     # owned set and the IOService slot indices come from what clang actually emitted.
+    #
+    # The fixture's base_slots is the macOS 26C5035r IOService vtable prefix (272).
+    # The same family layout is compiled against the target's own IOService headers,
+    # whose vtable can be shorter (iPadOS 27.0.1: 168); the 211 family slots keep
+    # their exact relative order and diverge only by that prefix difference.
     data = objects[0].read_bytes()
     sections, symbols = object_layout(data)
-    count = len(abi['slots'])
-    entries = object_vtable(data, sections, symbols, '__ZTV19NativeLegacyDisplay', count)
-    if any(entry is None for entry in entries):
-        missing = [index for index, entry in enumerate(entries) if entry is None]
-        vtable_va = next(symbol['value'] for symbol in symbols if symbol['name'] == '__ZTV19NativeLegacyDisplay')
-        section = next((s for s in sections if s['va'] <= vtable_va < s['va'] + s['size']), None)
-        where = (f'{section["segment"]},{section["name"]} va=0x{section["va"]:x} size=0x{section["size"]:x} '
-                 f'nreloc={section["nreloc"]}' if section else 'no section')
+    fixture_base = abi['base_slots']
+    legacy_count = len(abi['slots']) - fixture_base
+    probe = object_vtable(data, sections, symbols, '__ZTV19NativeLegacyDisplay', len(abi['slots']) + 256)
+    prefix = next((index for index, entry in enumerate(probe) if entry is None), len(probe))
+    vtable_va = next(symbol['value'] for symbol in symbols if symbol['name'] == '__ZTV19NativeLegacyDisplay')
+    compiled_base = prefix - legacy_count
+    if compiled_base <= 0:
         raise SystemExit(
-            f'Owned vtable is not an exact authenticated-pointer array of {count} entries: '
-            f'missing {len(missing)} slots {missing[:32]} vtable=0x{vtable_va:x} section={where} '
-            f'classified={len(entries) - len(missing)}')
-    diversities = [int(diversity, 16) for _, diversity in abi['slots']]
+            f'Cannot derive the compiled IOService prefix from __ZTV19NativeLegacyDisplay: '
+            f'contiguous authenticated entries={prefix} legacy={legacy_count} vtable=0x{vtable_va:x}')
+    entries = probe[:prefix]
+    print(f'gop-display vtable: fixture_base={fixture_base} compiled_base={compiled_base} '
+          f'legacy={legacy_count} total={prefix}')
+    fixture_diversities = [int(diversity, 16) for _, diversity in abi['slots']]
     owned, guards, ioservice, failures = [], [], {}, []
     ioservice_diversity = {}
     owned_labels = {abi['names'][name][0] if name in abi['names'] else name for name in abi['methods']}
-    for index, (symbol, discriminator) in enumerate(entries):
+    for k in range(legacy_count):
+        index = compiled_base + k
+        slot = fixture_base + k
+        symbol, discriminator = entries[index]
+        if discriminator != fixture_diversities[slot] and slot not in REBOUND_SLOTS:
+            failures.append(f'legacy slot {slot} (compiled {index}): diversity '
+                            f'{discriminator:#x} != fixture {fixture_diversities[slot]:#x} ({symbol})')
         label = demangled_label(symbol)
-        if index < abi['base_slots']:
-            if label in IOSERVICE_SLOTS:
-                # pl43 owned these six IOService slots without checking them. The
-                # runtime re-signs their entries with baldur_gop_slot_diversity[index]
-                # because every call site builds its PAC modifier from that slot
-                # address and that 16-bit discriminator; if clang emitted anything
-                # else for the override, the very first virtual call through
-                # IOService (start/registerService/retain path) traps on the tablet.
-                if label in ioservice:
-                    raise SystemExit(f'IOService::{label} appears at slots '
-                                     f'{ioservice[label]} and {index}')
-                if not diversities[index]:
-                    raise SystemExit(f'IOService::{label} slot {index}: fixture has no diversity')
-                if discriminator != diversities[index]:
-                    failures.append(
-                        f'IOService::{label} slot {index}: compiled diversity '
-                        f'{discriminator:#x} != fixture {diversities[index]:#x}')
-                ioservice[label] = index
-                ioservice_diversity[label] = diversities[index]
-            continue
-        if discriminator != diversities[index] and index not in REBOUND_SLOTS:
-            failures.append(f'slot {index}: diversity {discriminator:#x} != {diversities[index]:#x}')
         if label is not None and label in owned_labels:
             owned.append(index)
         else:
             guards.append(index)
+    for index in range(compiled_base):
+        symbol, discriminator = entries[index]
+        label = demangled_label(symbol)
+        if label in IOSERVICE_SLOTS:
+            # pl43 owned these six IOService slots without checking them. The
+            # runtime re-signs their entries with baldur_gop_slot_diversity[index]
+            # because every call site builds its PAC modifier from that slot
+            # address and that 16-bit discriminator; if clang emitted anything
+            # else for the override, the very first virtual call through
+            # IOService (start/registerService/retain path) traps on the tablet.
+            # The discriminator is clang's own (the override carries `override`,
+            # so it must match the base declaration); it differs from fixture base
+            # slots when the target IOService has a different vtable layout.
+            if label in ioservice:
+                raise SystemExit(f'IOService::{label} appears at slots '
+                                 f'{ioservice[label]} and {index}')
+            ioservice[label] = index
+            ioservice_diversity[label] = discriminator
     if failures:
         raise SystemExit('\n'.join(failures[:8]))
-    expected_owned = set(abi['methods'].values())
+    expected_owned = {compiled_base + (slot - fixture_base) for slot in abi['methods'].values()}
     if set(owned) != expected_owned:
-        raise SystemExit(f'Owned slots {sorted(owned)} differ from the classified methods {sorted(expected_owned)}')
-    if len(set(owned) | set(guards)) != count - abi['base_slots']:
+        raise SystemExit(f'Owned slots {sorted(owned)} differ from the classified methods {sorted(expected_owned)} '
+                         f'(fixture base {fixture_base}, compiled base {compiled_base})')
+    if len(set(owned) | set(guards)) != legacy_count:
         raise SystemExit('Legacy slot coverage is not exact')
     for name in IOSERVICE_SLOTS:
         if name not in ioservice:
             raise SystemExit(f'IOService::{name} slot was not located in the owned vtable')
+    diversities = [discriminator for _, discriminator in entries]
 
-    generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), ioservice)
+    generate_traits(output / 'GopDisplayTraits.h', abi, sorted(owned), ioservice, compiled_base, diversities)
     # M3 runs NativeSoftGpu + NativeSoftMetal only: there is no Adreno hardware
     # driver archive for the SM8850P, so no Adreno macro is defined and
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
@@ -1250,7 +1275,9 @@ def main():
         'gop_revision': expected_gop,
         'fixture_sha256': report.get('fixture_sha256', sha(fixture_path)),
         'instance_size': report.get('instance_size', abi['instance_size']),
-        'slot_count': report.get('slot_count', len(abi['slots'])),
+        'slot_count': len(abi['slots']),
+        'compiled_base_slots': compiled_base,
+        'compiled_slot_count': len(entries),
         'diversity_sha256': report.get('diversity', ''),
         'owned_slots': sorted(owned),
         'guard_slots': len(guards),
