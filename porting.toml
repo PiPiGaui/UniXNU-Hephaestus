@@ -90,7 +90,9 @@ limits = [
 next_action = [
   "On a Unix host with the pinned Mu-Silicium checkout: run sync-uefi-baldur.py, then unixnu build firmware and record FD size and sha256.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "scripts/build-uefi.sh", result = "Docker-based UEFI helper stored as 100755 in git so Unix checkouts can execute it; P1 still needs to wire it to the format-2 firmware flow or retire it." },
+]
 
 [[area]]
 id = "cpu"
@@ -474,7 +476,9 @@ limits = [
 next_action = [
   "First boot: capture the early-console output and the UniXNU firmware log, then record the confirmation stage in porting.toml.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "scripts/probe-device.sh", result = "Read-only device probe helper stored as 100755 in git for direct execution on a Unix host." },
+]
 
 [[area]]
 id = "cellular"
