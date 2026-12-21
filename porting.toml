@@ -18,7 +18,7 @@ inputs = [
 ]
 configuration = [
   'board.toml: schema_version = 2; [board] name = "baldur", soc = "SM8850P", soc_source = "sm8850", os_profile = "ipados-27.0.1-24A446", kit = "baldur", model_id = "TB323FU", example = false; [arch] page_size = 4096.',
-  'components.include = 14 IDs: ArmDTPlatform, ArmCpu, SoftwareAES, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState, VerifiedRoot, QcomGeniSpi, QcaBluetooth, ArmSmmu4K, AdrenoPM4, Adreno740, NativeMetal; Adreno740 + NativeMetal follow the upstream UniXNU-wuji mainline GPU stack so tree/drivers/Adreno740 exists for the Mesa/Turnip configure step.',
+  'components.include = 12 IDs: ArmDTPlatform, ArmCpu, SoftwareAES, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState, VerifiedRoot, QcomGeniSpi, QcaBluetooth, ArmSmmu4K, AdrenoPM4. Adreno740 + NativeMetal were tried for the Mesa/Turnip configure step and reverted: they are the A740/SM8550 kernel driver + A740 frontend, not this board Adreno 840v2 (gen80200); selecting Adreno740 also requires a component:Adreno740 kernel archive entry. [payload.runtime] sets gpu_addon = false so iPadOS 27 build/pack can proceed without a GPU addon while P3 defines the A840 addon path.',
   'kernel: defconfig = "baldur_ipados27_defconfig"; config_fragments = arch:configs/common.config, soc:configs/sm8850.config, os:configs/ipados.config; patch_series = arch:patches/xnu/series -> soc:patches/xnu-12377/series -> os:patches/xnu/series -> device:patches/xnu/series; 12 archive entries ending with build-fileset-release-reference.py --tree . --lto.',
   'feeds.toml: [[source]] name = "sm8850" kind = "soc" local = "soc/sm8850"; [[source]] name = "baldur" kind = "package" local = "package" (local transition layer; no UniXNU-sm8850-common exists).',
   'package: [package] unixnu = "../UniXNU"; [package.defconfig] maps "ipados-27.0.1-24A446" -> baldur_ipados27_defconfig and "macos-27.3-26C5035r" -> baldur_macos_defconfig.',
@@ -36,7 +36,7 @@ findings = [
   "The official example package.sh treats 16 KiB as the 27/macos default and resolves 4 KiB through a *_4k_defconfig override; this board's base defconfigs are already 4 KiB, so package.sh must be called without --page-size (see packaging).",
   "soc/sm8850/dts/sm8850.dtsi keeps the y700g5-macos hardware-verified version; wuji-only nodes (gpu/gmu/gpu_smmu/qupv3_4/spi19/spmi_arb/spmi0) were not merged in P0.",
   "The device-local patches/mesa and patches/adreno-metal directories were removed: a device repository directory with the same name as an upstream base patch module (patches/mesa) shadows it during unixnu tree assembly, which dropped the upstream 39-patch Turnip/A840 series from the tree. Device patches now only cover XNU (xnu/core, xnu/series) and pre-os, while Mesa patches come from UniXNU main.",
-  "board.toml now selects Adreno740 + NativeMetal (14 components) and sets [payload.runtime] gpu_backend = \"native\": package run 50720013727 reached the Mesa/Turnip configure step but failed because tree/drivers/Adreno740 was not linked, since the previous 12-component selection only carried AdrenoPM4. The upstream UniXNU-wuji board selects Adreno740 + NativeMetal for the same native GPU backend.",
+  "board.toml briefly selected Adreno740 + NativeMetal (14 components) with gpu_backend = \"native\" to satisfy package run 50720013727's Mesa configure check for tree/drivers/Adreno740. That was wrong for this hardware: the catalog has no Adreno 840 component, Adreno740 is the A740/SM8550 kernel GPU driver (hardware: Adreno 740, SM8550; verified on sheng) and NativeMetal is its A740 AIR->NIR->IR3+PM4 frontend. Selecting Adreno740 also makes the kernel archive plan demand component:Adreno740 (package run 50722748342 failed with '[kernel] archives needs component entries for: Adreno740'). Both components were reverted; the board is back to 12 components (AdrenoPM4 kept) and [payload.runtime] gpu_addon = false for the first iPadOS 27 build.",
 ]
 completion = [
   "On a Unix host: unixnu fetch, defconfig, status and tree exit 0 for the default iPadOS 27 profile and status resolves the macOS override; porting-record check exits 0 with all selected components covered.",
@@ -44,10 +44,10 @@ completion = [
 limits = [
   "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
   "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched three times (runs 50717087479 permission denied, 50717997756 device patches/mesa shadowing, 50720013727 missing tree/drivers/Adreno740), all fixed in follow-up commits and none has reached the kernel build yet.",
+  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched four times (runs 50717087479 permission denied, 50717997756 device patches/mesa shadowing, 50720013727 missing tree/drivers/Adreno740, 50722748342 kernel archive plan demanding component:Adreno740), all fixed in follow-up commits and none has reached the kernel build yet.",
 ]
 next_action = [
-  "Push the Adreno740 + NativeMetal board.toml fix, trigger package #4 (os 27, gpu_backend native, init_data on) and watch the Mesa/Turnip build, kernel patch apply and pack steps.",
+  "Push the Adreno740/NativeMetal revert (12 components, gpu_addon = false), trigger package #5 (os 27, init_data on) and watch the kernel build, pack and verify steps; keep the A840 GPU addon as a separate P3 item.",
 ]
 evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
@@ -273,7 +273,7 @@ evidence = []
 [[area]]
 id = "gpu"
 status = "planned"
-components = ["ArmSmmu4K", "AdrenoPM4", "Adreno740", "AdrenoFirmware", "Sm8550Platform", "NativeMetal"]
+components = ["ArmSmmu4K", "AdrenoPM4"]
 paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
 inputs = [
   "Adreno 840v2 (gen80200), base chip_id 0x44050a01, runtime 3-slice chip_id 0x44050a31, gmu_chipid 0x08020100, GMU region 0x3D37000, GPU SMMU 0x3DA0000, microcode carve-out gpu_microcode_region 0x9959a000.",
@@ -283,27 +283,28 @@ inputs = [
 configuration = [
   'board.toml [payload] kernel_args: gpu-metal=1, gpu-addon=1, baldur-a840=2, tu-debug=sysmem, tu-cb=0; [board.hardware] apps_smmu = "0x15000000".',
   "configs/baldur_ipados27_defconfig: CONFIG_XNU_NATIVE_ADRENO not set; no GPU archive in the iPadOS 27 [kernel] archives list yet (macOS override keeps build-baldur-a840.py + BaldurSoftMetal).",
-  'macOS runtime override: target = "macos27", build = "26C5035r", gpu_addon = true, apple_auth_compat = true; iPadOS runtime: gpu_backend native (default).',
+  'macOS runtime override: target = "macos27", build = "26C5035r", gpu_addon = true, apple_auth_compat = true; iPadOS runtime: gpu_addon = false (no catalog Adreno 840v2 component; the A740 catalog driver is not a substitute).',
 ]
 procedure = [
   "Stage the 4 gen80200 files in the Git-ignored .cache/firmware/, record their SHA-256 in proprietary-files.txt, then build the GPU addon through the runtime builder on macOS.",
-  "P3: pick the iPadOS 27 backend: mainline native (AdrenoPM4 + NativeMetal, requires catalog support for gen8) or the BaldurA840/SoftMetal addon path.",
+  "P3 for iPadOS 27: build a separate Adreno 840 (gen80200) NGPUADD2 gpu-addon the way UniXNU-wuji does (separate build-gpu-addon workflow: upstream Mesa Turnip + A840 chip-id patch, metal2vulkan bridge, NativeAdrenoMetal.bundle) and pass it with --gpu-addon/--owner-trust-cache, or wire the board's own BaldurA840 archive (package/BaldurA840 + build-baldur-a840.py, currently only in the macOS override) into the iPadOS kernel. Do not select Adreno740/NativeMetal: they are the A740/SM8550 kernel driver and frontend.",
 ]
 findings = [
   "y700g5-macos M3 reached launchd with BaldurSoftMetal software rendering; hardware GPU (M4) was not yet validated when this repository was created.",
   "The catalog only carries Adreno740/Adreno650 drivers; gen8 Adreno 840v2 needs new work, so AdrenoPM4 remains selected but unused on iPadOS 27 in P0.",
   "wuji's device-local patches/mesa (7 patches) shadowed the upstream patches/mesa module: feeds resolution checks the device repository before the UniXNU base, so tree/patches/mesa lost all 39 upstream Turnip/A840 patches. Package run 50717997756 therefore stopped in build-native-metal-plugin.py on the missing freedreno-tools-nir.patch. The device-local patches/mesa and patches/adreno-metal directories were removed so the upstream base module is used again.",
-  "Package run 50720013727 then passed the Mesa patch apply but failed in build-turnip-darwin.py --configure-only: src/freedreno/vulkan/meson.build wants tree/drivers/Adreno740, which was not linked because the board selected only AdrenoPM4. Upstream UniXNU-wuji uses the same SM8850 family with Adreno740 + NativeMetal (mainline AIR->NIR->ir3->PM4 frontend) and gpu_backend = native; board.toml now selects both components (14 total), so the native GPU userspace stack can build while hardware validation on TB323FU stays P3.",
+  "Package run 50720013727 then passed the Mesa patch apply but failed in build-turnip-darwin.py --configure-only: src/freedreno/vulkan/meson.build wants tree/drivers/Adreno740, which was not linked because the board selected only AdrenoPM4. Selecting Adreno740 + NativeMetal to satisfy that was a mistake: the catalog has no Adreno 840v2 entry; Adreno740 is the A740/SM8550 kernel driver (build_stage = kernel, dependencies Sm8550Platform/AdrenoFirmware) and NativeMetal is the A740 AIR->NIR->IR3+PM4 frontend. Package run 50722748342 failed at the kernel archive plan with '[kernel] archives needs component entries for: Adreno740', and even with that archive it would link the wrong (SM8550) GPU driver into XNU. Both components are reverted; P3 builds a separate A840 NGPUADD2 addon (wuji-style) or uses BaldurA840.",
+  "UniXNU-wuji (same SM8850 / Adreno 840v2) does not select Adreno740/NativeMetal on iPadOS 27: its board.toml keeps 12 components (AdrenoPM4 last), its defconfig leaves CONFIG_XNU_NATIVE_ADRENO unset, and its build-gpu-addon.yml builds a standalone NGPUADD2 addon from upstream Mesa Turnip (39 patches) + wuji-a840-kgsl-chipid.patch (44 patches total, targets GPU 840 0x44050A01), metal2vulkan and NativeAdrenoMetal.bundle. Wuji's drivers/Adreno740 checkout is used only as the NativeAdrenoABI.h/PM4 header source, not as a kernel component.",
 ]
 completion = [
   "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
 ]
 limits = [
-  "No working hardware GPU path for iPadOS 27 in P0; firmware SHA-256 values and the vendor extraction path still need to be confirmed on this device.",
-  "macOS M4 contract (docs/M4-CONTRACT.md) is unverified on hardware and depends on the GpuAddon NGPUADD2 layout.",
+  "No working hardware GPU path for iPadOS 27 in P0/P1; firmware SHA-256 values and the vendor extraction path still need to be confirmed on this device. The iPadOS 27 gpu addon is disabled (gpu_addon = false) until the A840 path is built.",
+  "macOS M4 contract (docs/M4-CONTRACT.md) is unverified on hardware and depends on the GpuAddon NGPUADD2 layout; scripts/build-baldur-adreno-metal.py references patches/mesa/baldur-turnip-a840.patch, which is not present in this repository (legacy y700g5 helper; wuji A840 patches were removed with the shadowing fix).",
 ]
 next_action = [
-  "Extract gen80200_* from the local ZUXOS 2.0.12.088 vendor image, fill proprietary-files.txt, then trial-build the macOS GPU addon and scope a gen8 native path.",
+  "P3: extract gen80200_* from the local ZUXOS 2.0.12.088 vendor image, fill proprietary-files.txt, then either port the wuji A840 NGPUADD2 addon workflow or extend the board's BaldurA840 archive to iPadOS 27; keep the GPU out of the first bring-up build.",
 ]
 evidence = [
   { kind = "source", reference = "https://github.com/UniXNU/UniXNU/tree/main/patches/mesa", result = "Upstream UniXNU main carries the complete patches/mesa module (39 Turnip/A840 patches listed in scripts/data/adreno-compiler-inputs.json, Mesa commit 85fda3b3); the device repository no longer shadows it." },
@@ -431,18 +432,18 @@ findings = [
   "The package.yml seed guard was relaxed from exactly 8 hex digits to 1-16 nonzero hex digits because this board's platform seed is the Qualcomm SoC serial (/sys/devices/soc0/serial_number, 8 hex digits as set in the UNIXNU_UNIQUE_CHIP_ID Actions secret on 2026-12-21); the public default 00000001 remains the fallback when no secret is configured.",
   "scripts/package.sh was first pushed as mode 100644 (copied on Windows), so package run 50717087479 failed at the package step with Permission denied before any build started; the shell scripts are now stored as 100755 in the git index so macOS checkouts can execute scripts/package.sh directly.",
   "Package run 50717997756 (run #2) passed permissions, resolved refs, fetched feeds, preflighted all 114 patch entries and extracted the iPadOS 27 IPSW, then failed in build-boot-runtime.py -> build-native-metal-plugin.py because tree/patches/mesa/freedreno-tools-nir.patch was missing: the device repository's patches/mesa directory shadowed the upstream UniXNU base patches/mesa module. Both device-local patch directories (patches/mesa, patches/adreno-metal) were removed so the upstream 39-patch Mesa series is linked into the tree again.",
-  "Package run 50720013727 (run #3) applied all 39 upstream Mesa patches, created the meson venv and ran build-turnip-darwin.py --configure-only, then failed on the missing include dir tree/drivers/Adreno740 (and a non-fatal curses.h probe warning). Fixed in board.toml by selecting the Adreno740 + NativeMetal components and explicit gpu_backend = \"native\".",
+  "Package run 50720013727 (run #3) applied all 39 upstream Mesa patches, created the meson venv and ran build-turnip-darwin.py --configure-only, then failed on the missing include dir tree/drivers/Adreno740 (and a non-fatal curses.h probe warning). Selecting the Adreno740 + NativeMetal components to fix that was wrong (A740/SM8550 driver, not A840): package run 50722748342 (run #4) passed all 114 patch preflights and then failed at the archive plan with 'unixnu: [kernel] archives needs component entries for: Adreno740'. Both components and gpu_backend = native were reverted; [payload.runtime] now sets gpu_addon = false for the first iPadOS 27 build, so no GPU addon or ABI-header directory is required at build time.",
 ]
 completion = [
   "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
 ]
 limits = [
-  "On GitHub, package run 50720013727 (run #3) reached the Mesa/Turnip configure step (after runs #1 and #2 failed on script permissions and device patches/mesa shadowing) but not the kernel build, pack or verify steps yet; the Adreno740 + NativeMetal fix still needs a fresh run.",
-  "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; the UEFI overlay step succeeded in every run so far, but the full firmware build and kernel patch apply are unverified in CI.",
+  "On GitHub, package runs #1-#4 stopped before the kernel build (permissions, device patches/mesa shadowing, missing tree/drivers/Adreno740, wrong Adreno740 archive plan). The GPU addon is disabled for now; the next run tests fetch/preflight, the kernel patch apply and build, pack and verify with gpu_addon = false.",
+  "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; the UEFI overlay step succeeded in runs #2-#4, but the full firmware build and kernel build are unverified in CI.",
   "The macOS override pack path is inherited from y700g5-macos and not re-validated against the format-2 payload/bootimg steps.",
 ]
 next_action = [
-  "Push the Adreno740 + NativeMetal board.toml fix and trigger package #4 (os 27, gpu_backend native, init_data on); watch the Mesa/Turnip build, then the kernel patch apply and pack steps.",
+  "Trigger package #5 (os 27, init_data on, gpu_addon = false) and watch the kernel build, pack and verify steps; a prebuilt A840 GPU addon can be injected later via --gpu-addon/--owner-trust-cache.",
 ]
 evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },

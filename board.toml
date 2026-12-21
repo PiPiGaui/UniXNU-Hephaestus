@@ -41,11 +41,12 @@ include = [
   "QcaBluetooth",
   "ArmSmmu4K",
   "AdrenoPM4",
-  # Mainline GPU stack (as in UniXNU-wuji): NativeMetal is the direct Adreno
-  # Metal frontend and Adreno740 supplies the driver ABI headers that the
-  # Turnip/Mesa configure step expects at tree/drivers/Adreno740.
-  "Adreno740",
-  "NativeMetal",
+  # GPU: this board is Adreno 840v2 (gen80200, SM8850P), not Adreno 740.
+  # The catalog only has Adreno740 (A740/SM8550 kernel driver) and NativeMetal
+  # (A740 frontend); selecting Adreno740 links the SM8550 A740 driver into XNU
+  # (it is a kernel-stage component), so it is NOT used here. AdrenoPM4 stays
+  # as the PM4 kit the A840 path will share; the A840 GPU stack is a separate
+  # NGPUADD2 gpu-addon work item (see porting.toml gpu area, P3).
 ]
 
 [device_tree]
@@ -239,7 +240,11 @@ kernel_args = [
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
 build = "24A446"
-gpu_backend = "native"
+# No catalog Adreno 840 driver exists yet, and Adreno740/NativeMetal are the
+# A740/SM8550 stack, not this GPU. Keep the GPU addon out of the first iPadOS 27
+# image so the kernel/pack pipeline can be validated; P3 supplies a prebuilt
+# A840 (gen80200) NGPUADD2 addon or the BaldurA840 archive.
+gpu_addon = false
 data_gib = 64
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
