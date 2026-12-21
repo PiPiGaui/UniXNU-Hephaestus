@@ -1968,7 +1968,9 @@
   "setGammaTable": 307,
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
-  "swapSetColorMatrix": 343
+  "swapSetColorMatrix": 343,
+  "finfoSupportIOSharedQueue": 461,
+  "protectionBits": 367
  },
  "leaves": [],
  "prototypes": {
@@ -1996,7 +1998,9 @@
   "setGammaTable": "IOReturn setGammaTable(void *)",
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
-  "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)"
+  "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
+  "protectionBits": "uint64_t protectionBits()"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2014,6 +2018,7 @@
   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
   "_native_legacy_set_refresh_properties": "0xfffffe000ac329d0",
   "_native_legacy_swap_info_dispatch": "0xfffffe000ac2e8a0",
+  "_native_legacy_relbufinfo_notify_dispatch": "0xfffffe000ac2e780",
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
@@ -2432,7 +2437,7 @@
    "opaque366_170640",
    "Ev"
   ],
-  "opaque367": [
+  "protectionBits": [
    "opaque367_159458",
    "Ev"
   ],
@@ -2808,7 +2813,7 @@
    "opaque460_137093",
    "Ev"
   ],
-  "opaque461": [
+  "finfoSupportIOSharedQueue": [
    "opaque461_202156",
    "Ev"
   ],

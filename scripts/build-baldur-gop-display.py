@@ -194,6 +194,9 @@ def generate_abi_header(path, abi):
         else:
             renames.append((int(base[len('opaque'):]), base))
     renames.sort()
+    # Pinned GopFramebuffer 53f49cd overrides IOMobileFramebuffer::protectionBits (slot 367)
+    # only when this macro is defined; without the override the class stays abstract.
+    protection_define = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
     header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original macOS 27 (26C5035r) IOMobileFramebufferLegacy,
 // generated from {FIXTURE}. Every original slot is declared under a name whose
@@ -216,7 +219,7 @@ static constexpr unsigned kLegacyDefaultSurface={display['default_surface']};
 #define NATIVE_LEGACY_DYNAMIC_BINDING 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
 #define NATIVE_LEGACY_DEFAULT_SURFACE 0
-#define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
+{protection_define}#define NATIVE_LEGACY_LEAVES(LEAF) {' '.join(f'LEAF({slot})' for slot in leaf_slots)}
 extern "C" void native_baldur_gop_adopt(void *);
 extern "C" void native_legacy_parent_free(void *);
 extern "C" bool native_legacy_parent_start(void *,IOService *);
@@ -495,8 +498,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode){native_legacy_mode_observed(5,0,0,kIOReturnBadArgument);return kIOReturnBadArgument;}*mode=colorRemapMode;native_legacy_mode_observed(5,*mode,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
         ('    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}\n',
          '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {IOReturn r=legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;native_legacy_mode_observed(6,0,0,r);return r;}\n'),
-        ('    bool finfoSupportIOSharedQueue() override {return false;}\n',
-         '    bool finfoSupportIOSharedQueue() {return false;}\n'),
     )
     for before, after in patches:
         if text.count(before) != 1:
@@ -1157,7 +1158,15 @@ def main():
     count = len(abi['slots'])
     entries = object_vtable(data, sections, symbols, '__ZTV19NativeLegacyDisplay', count)
     if any(entry is None for entry in entries):
-        raise SystemExit('Owned vtable is not an exact authenticated-pointer array of 483 entries')
+        missing = [index for index, entry in enumerate(entries) if entry is None]
+        vtable_va = next(symbol['value'] for symbol in symbols if symbol['name'] == '__ZTV19NativeLegacyDisplay')
+        section = next((s for s in sections if s['va'] <= vtable_va < s['va'] + s['size']), None)
+        where = (f'{section["segment"]},{section["name"]} va=0x{section["va"]:x} size=0x{section["size"]:x} '
+                 f'nreloc={section["nreloc"]}' if section else 'no section')
+        raise SystemExit(
+            f'Owned vtable is not an exact authenticated-pointer array of {count} entries: '
+            f'missing {len(missing)} slots {missing[:32]} vtable=0x{vtable_va:x} section={where} '
+            f'classified={len(entries) - len(missing)}')
     diversities = [int(diversity, 16) for _, diversity in abi['slots']]
     owned, guards, ioservice, failures = [], [], {}, []
     ioservice_diversity = {}
