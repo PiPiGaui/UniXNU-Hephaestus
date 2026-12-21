@@ -2,6 +2,14 @@
 
 **联想拯救者 Y700 五代（TB323FU / `baldur`，SM8850P）的 UniXNU Format 2 设备仓库。**
 
+## 定位与免责声明
+
+- **这是技术研究与 bring-up 记录，不是刷机教程。** 仓库面向参与 UniXNU 移植的开发者和自动化 Agent；不提供逐步刷机指引，也不承诺任何可用性。
+- **当前不可日常使用。** P0 只完成设备仓库骨架与构建配置：`unixnu status` / `defconfig` 解析通过，首次 CI 打包进行中，**尚无任何经实机验证的 iPadOS 27 或 macOS 镜像**。触控、GPU 桌面、音频、Wi-Fi/蓝牙、电源管理等仍为 P1–P4 待办；iPadOS 27 没有软件渲染兜底，桌面点亮依赖尚未验证的 GPU 链路。
+- **不包含、不提供 Apple 固件或系统镜像。** 本仓不含任何 Apple 二进制、IPSW、专有固件或密钥（见 `.gitignore`）；`proprietary-files.txt` 只记录需要从自有设备提取的固件路径与校验值。
+- **风险自负。** 刷机涉及写入分区，可能导致数据丢失、设备变砖、失去保修或无法接收 OTA。作者与贡献者不对任何损坏负责；没有完成离线全量备份前不要动手（见下方「安全红线」）。
+- **如果你的目标只是把 Y700 当成 iPad 日常使用：现在做不到，不建议为此折腾。** 更现实的日常方案是 Linux 桌面路线；本仓是冲着玩、做研究和长期观察的项目。
+
 一条分支同时服务两个目标：
 
 | OS profile | 角色 | 内核 / ABI | 设备身份（ADT） | 主 defconfig |
@@ -9,8 +17,8 @@
 | `ipados-27.0.1-24A446`（默认） | 主线：合并 `UniXNU-wuji` 的 iPadOS 27 支持 | xnu-12377.121.6 / arm64e / 4 KiB 页 | `iPad17,3` / `J820AP`，`chip_id 8142`，`board-id 12` | `baldur_ipados27_defconfig` |
 | `macos-27.3-26C5035r`（`[os_overrides]`） | 保留 `y700g5-macos` 的 M0–M4 桌面 bring-up 路径 | xnu-12377.121.6 / arm64e / 4 KiB 页 | `Mac17,11` / `K114cAP`，`chip_id 0x6050`，`board-id 4` | `baldur_macos_defconfig` |
 
-> 状态：**P0 骨架完成**（2026-12-21）。`unixnu status` / `defconfig` 在本机对两个 profile 均解析通过；
-> 尚未在本仓库内完成 `fetch` / `tree` / `build`，也尚未提交推送。逐项状态与证据见 [porting.toml](porting.toml)。
+> 状态：**P0 骨架完成**（2026-12-21），已发布到 GitHub（`main` 分支），`checks` 与 `Device documentation` 工作流通过。
+> `unixnu status` / `defconfig` 对两个 profile 均解析通过；尚未在实机上验证任何镜像，首次 `package` 构建进行中。逐项状态与证据见 [porting.toml](porting.toml)。
 
 ## 硬件与固件基线（2026-12-20 只读核验）
 
@@ -23,7 +31,7 @@
 | 存储 | 512 GB UFS；LUN 0 GPT 含 `unixnu` 分区 `first_lba 39216128 .. last_lba 123871226`（4 KiB LBA，约 322.93 GiB），保留 128 GiB Android |
 | 屏幕 / 帧缓冲 | CSOT 8.8" `1904 × 3040` 120 Hz 双 DSI LCD；`0xfc800000` + `0x2b00000`，stride `7616`，`a8r8g8b8`（必须 Write-Combine 映射） |
 | 按键 | Volume Up：`TLMM GPIO 101`；Power / Volume Down：`PMK8850 PON`（SPMI `0xC426000`） |
-| 启动状态 | `locked` / `green` / 槽位 `_a`；仅通过 LTBox 匹配国行（PRC）的 `gbl_root_baldur` 进入，当前无 Root |
+| 启动状态 | `locked` / `green`；2026-12-20 摸底为槽位 `_a`，2026-12-21 复核为 `_b`（刷写前以设备实际为准）；仅通过 LTBox 匹配国行（PRC）的 `gbl_root_baldur` 进入，当前无 Root |
 
 ## 目录结构
 
