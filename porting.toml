@@ -8,9 +8,9 @@ summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 
 
 [[area]]
 id = "configuration"
-status = "implemented"
+status = "host-verified"
 components = ["SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
-paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", ".github/**"]
+paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", ".github/**", "records/p0/**"]
 inputs = [
   "UniXNU main checkout with unixnu.lock pins: xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f (12377.121.6), corecrypto-2023 11fba65b12d8830630e248dfa8344caf8b065f26, IOStorageFamily 7edb88fbae296fb7c8ce2f64e115e116e566d51c, IOHIDFamily e31e90a24c27ad6cbe981650d12a1a4124065b03, libpthread 1f4f5265b319111142f1bf3a27d4484ef5a98314, libplatform b7ed7cf5cf7dd12b98672435db2225a860f199d8, libdispatch 701f4d1a24ae9c6863901bbbb22624b7d1b87321, AvailabilityVersions 149b1777f3e8c2133042d8e188f72e3adf6a7110, edk2 cfb93724a06ff86ff5ba971413368a7809ee42a5.",
   "OS profile ipados-27.0.1-24A446: iPad17,3 / J820AP, slide -0x1000000, board-id 12, chip_id 8142, root UUID 2F8E6EED-68D5-4261-B8A3-12571BAA2DD4; optional override macos-27.3-26C5035r: Mac17,11 / K114cAP, chip_id 0x6050, board-id 4.",
@@ -42,14 +42,15 @@ completion = [
 limits = [
   "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
   "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The repository is not committed or pushed yet (no 40-character revision for host evidence).",
+  "The repository has a local P0 commit (b98da665198480caa00b4bf8b7471cc0b3d9b728) and no remote yet; Actions workflows have not run on GitHub.",
 ]
 next_action = [
-  "Commit the P0 tree, run unixnu fetch/status/tree on macOS/Linux, then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
+  "Push the P0 commit, run unixnu fetch/status/tree on macOS/Linux, then start P1 by rebasing patches/xnu/series and re-checking each defconfig switch against the rebuilt XNU.",
 ]
 evidence = [
+  { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "b98da665198480caa00b4bf8b7471cc0b3d9b728", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
   { kind = "source", reference = "board.toml", result = "Format 2 board.toml with the default iPadOS 27.0.1 profile and the macOS 27.3 override; parsed by unixnu status and defconfig on 2026-12-21 and checked by scripts/porting-record.py." },
-  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "4 KiB CPU-page defconfig for xnu-12377 with ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER, DT_PANIC_REGION, NATIVE_PAN, NATIVE_LEGACY_DISPLAY and the three Baldur* extra LD archives." },
+  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "4 KiB CPU-page defconfig for xnu-12377 with ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER, DT_PANIC_REGION, NATIVE_PAN, NATIVE_LEGACY_DISPLAY, the three Baldur* extra LD archives and the runtime-bound CONFIG_XNU_OWNER_DATA_VOLUME_UUID placeholder." },
 ]
 
 [[area]]
@@ -395,7 +396,7 @@ evidence = []
 id = "packaging"
 status = "implemented"
 components = []
-paths = ["board.toml", "configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml"]
+paths = ["board.toml", "configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**"]
 inputs = [
   "UniXNU release flow (deps, preflight, patches, build, pack, verify) driven by scripts/package.sh from the official examples/device template.",
   "Platform seed UNIXNU_UNIQUE_CHIP_ID (8 hex digits; CI default 00000001) and the Mu-Silicium checkout passed with --uefi; neither is stored in the repository.",
@@ -432,6 +433,7 @@ next_action = [
   "Run scripts/package.sh --dry-run/--check on macOS, then trigger the package workflow in a fork with UNIXNU_UNIQUE_CHIP_ID set.",
 ]
 evidence = [
+  { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "b98da665198480caa00b4bf8b7471cc0b3d9b728", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
   { kind = "source", reference = "scripts/package.sh", result = "Official examples/device packaging entry copied unchanged; board.toml supplies all inputs (package, os_overrides, firmware preflight, payload/runtime/ADT)." },
   { kind = "source", reference = "board.toml", result = "Payload, runtime, ADT and boot image sections complete for both profiles; verified parseable by unixnu status/defconfig." },
 ]

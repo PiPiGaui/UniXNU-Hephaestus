@@ -1,0 +1,50 @@
+UniXNU-baldur P0 verification (host-only, 2026-12-21)
+=====================================================
+
+Host: Windows, Git Bash + Python 3.13.14, PyYAML 6.0.5. UniXNU main checkout snapshot
+(p0src/UniXNU-main, downloaded 2026-12-21; unixnu.lock xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f).
+No device boot, IPSW fetch, unixnu fetch/tree or build was run.
+
+1. unixnu status --json -D <UniXNU-baldur>
+   exit 0; board.name=baldur; 12 components
+   (ArmDTPlatform, ArmCpu, SoftwareAES, XnuPrelink, DarwinBoot, GopFramebuffer,
+    AppleKeyStoreState, VerifiedRoot, QcomGeniSpi, QcaBluetooth, ArmSmmu4K, AdrenoPM4);
+   114 patch_order entries; arch arm64e page_size=4096; soc sm8850 -> sm8850;
+   os ipados-27.0.1-24A446 (xnu 12377.121.6, xnu_revision ac9718fb...); defconfig
+   baldur_ipados27_defconfig.
+
+2. unixnu defconfig baldur_ipados27_defconfig -D <UniXNU-baldur>
+   exit 0; generated .config contains:
+   CONFIG_XNU_ARM64_16K_PAGES=n
+   CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
+
+3. unixnu status --json --os macos-27.3-26C5035r -D <UniXNU-baldur>
+   exit 0; override components [ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot];
+   defconfig baldur_macos_defconfig; 12 archives; payload.size_mib=80;
+   187 patch_order entries; patch_series [arch, device:pre-os, os, device:xnu/core];
+   payload.adt.chip_id=0x6050; runtime target=macos27 build=26C5035r data_gib=128
+   skip_setup=false appsync=false gpu_addon=true apple_auth_compat=true.
+
+4. python3 scripts/porting-record.py check --device <UniXNU-baldur>  (from UniXNU)
+   exit 0; "baldur: 14 structured areas checked."
+
+5. scripts/package.sh --dry-run --os 27 --unixnu <UniXNU>
+   exit 0; os 27 (ipados-27.0.1-24A446); defconfig <board.toml default>;
+   command: unixnu release -D <repo> --os 27 --gpu-backend native.
+   (package.sh prints page_size 16k as its built-in label; unixnu derives 4096 from
+   the defconfig. Do not pass --page-size.)
+
+6. scripts/package.sh --dry-run --os macos --unixnu <UniXNU>
+   exit 0; os macos-27 (macos-27.3-26C5035r); gpu_backend native.
+
+7. scripts/package.sh --dry-run --os 27 --page-size 4k --unixnu <UniXNU>
+   exit 2: error: --page-size 4k requested, but .../configs/baldur_ipados27_4k_defconfig
+   was not found. Expected: base defconfigs are already 4 KiB; never pass --page-size.
+
+8. python3 tools/ci_audit.py
+   exit 0; "ci_audit: OK (198 files checked)"; workflows parsed with PyYAML;
+   dtc not installed on this host (DTS compile skipped).
+
+Base commit validated: b98da665198480caa00b4bf8b7471cc0b3d9b728
+Not yet verified: unixnu fetch/tree/build, package.sh --check/release,
+GitHub Actions workflows on a runner, on-device boot.
