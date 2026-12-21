@@ -59,7 +59,7 @@ evidence = [
 id = "firmware"
 status = "planned"
 components = ["DarwinBoot"]
-paths = ["firmware/**", "board.toml", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "docker/**", "proprietary-files.txt"]
+paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "docker/**", "proprietary-files.txt"]
 inputs = [
   "Mu-Silicium baseline Project-Silicium/Mu-Silicium pinned in y700g5-macos upstream.lock.json at 08e225dcf92bf954fae48ac6eda3d2d572191d12, with KaanapaliPkg (SM8850) and submodules Mu, Mu_OEM_Sample, Silicium-ACPI and OpensslLib.",
   "TB323FU xbl_config_a facts: FD_BASE 0xc6900000, FD_SIZE 0x300000, UEFI stack 0xC6E0D000 (0x40000), framebuffer 0xFC800000 + 0x2B00000 (1904x3040, stride 7616, a8r8g8b8), boot_a limit 100663296 bytes.",
@@ -134,7 +134,7 @@ evidence = []
 id = "memory"
 status = "planned"
 components = ["ArmSmmu4K"]
-paths = ["dts/baldur.dts", "soc/sm8850/dts/sm8850.dtsi", "device/memory-map-baseline.txt", "hardware.toml", "board.toml"]
+paths = ["dts/baldur.dts", "soc/sm8850/dts/sm8850.dtsi", "device/memory-map-baseline.txt", "hardware.toml"]
 inputs = [
   "16 GiB LPDDR from the stock /memory ranges: contiguous high bank 0x8c0000000..0xc0000000 (13 GiB); 0xc0000000..0x1000000000 is the TLS/LLCC area (llcc_lpi_region 0xff800000..0x1000000000). Reserved holes below 0x8c0000000 include gunyah, mpss 0x8aa00000, gpu_microcode 0x9959a000, adspslpi 0xa1400000, tz_merged 0xd8000000, lcp_dare 0x880000000.",
   "splash_region 0xfc800000..0xff300000 (0x2b00000); APPS SMMU 0x15000000 (0x200000); UFS SID 0x60, USB SID 0x40, GMU SID 0x5.",
@@ -168,7 +168,7 @@ evidence = []
 id = "storage"
 status = "planned"
 components = ["VerifiedRoot"]
-paths = ["package/BaldurUfs/**", "package/BaldurSourceStorage/**", "scripts/build-baldur-source-storage.py", "scripts/win-edl-setup-lun0-unixnu.py", "board.toml", "configs/baldur_macos_defconfig"]
+paths = ["package/BaldurUfs/**", "package/BaldurSourceStorage/**", "scripts/build-baldur-source-storage.py", "scripts/win-edl-setup-lun0-unixnu.py", "configs/baldur_macos_defconfig"]
 inputs = [
   "UFS host ufshc@1d84000, PHY 0x1d80000, IRQ SPI 265, APPS SMMU SID 0x60, LUN 0 with 4 KiB logical blocks.",
   "TB323FU LUN 0 GPT: dedicated unixnu partition (target_partition = unixnu) first_lba 39216128 .. last_lba 123871226 (~322.93 GiB) beside a 128 GiB Android slot; Android data/root untouched.",
@@ -205,7 +205,7 @@ evidence = []
 id = "display"
 status = "planned"
 components = ["GopFramebuffer"]
-paths = ["package/BaldurGopDisplay/**", "scripts/build-baldur-gop-display.py", "package/BaldurSoftMetal/**", "dts/baldur.dts", "board.toml"]
+paths = ["package/BaldurGopDisplay/**", "scripts/build-baldur-gop-display.py", "package/BaldurSoftMetal/**", "dts/baldur.dts"]
 inputs = [
   "CSOT 8.8-inch 1904x3040 120 Hz dual-DSI LCD; UEFI GOP framebuffer at 0xFC800000 + 0x2B00000, stride 7616, pixel format a8r8g8b8, must be mapped write-combine.",
   "No mainline DPU/MDSS driver in this repository's P0 scope: GOP scanout is the bring-up path, mirroring y700g5-macos M1-M3.",
@@ -240,7 +240,7 @@ evidence = []
 id = "input"
 status = "planned"
 components = ["QcomGeniSpi"]
-paths = ["dts/baldur.dts", "board.toml", "docs/ROADMAP.md"]
+paths = ["dts/baldur.dts", "docs/ROADMAP.md"]
 inputs = [
   "Volume Up: TLMM GPIO 101 at 0x0F100000 (active low); Volume Down / Power: PMK8850 PON (pon_pwrkey / pon_resin), SPMI 0x0C426000.",
   "Touch controller target for M4: NT36536 (with stylus support) on the SM8850 QUP/SPI bus; not yet inventoried in P0.",
@@ -311,7 +311,7 @@ evidence = [
 id = "network"
 status = "planned"
 components = ["QcaBluetooth"]
-paths = ["dts/baldur.dts", "board.toml", "patches/xnu/core/0001-baldur-bootstrap-tables-16g.patch"]
+paths = ["dts/baldur.dts", "patches/xnu/core/0001-baldur-bootstrap-tables-16g.patch"]
 inputs = [
   "WCN7860-family Wi-Fi (Peach derivative on SM8850) on PCIe and Bluetooth on UART/USB; firmware lives in the modem image (TB323FU ZUXOS 2.0.12.088) and is not yet inventoried.",
   "Component QcaBluetooth is selected from the wuji iPadOS 27 selection; no Wi-Fi component is available in the catalog.",
@@ -342,7 +342,7 @@ evidence = []
 id = "audio"
 status = "planned"
 components = []
-paths = ["board.toml", "docs/ROADMAP.md"]
+paths = ["docs/ROADMAP.md"]
 inputs = [
   "Audio target for M5: AW882xx speaker amplifiers + ADSP (LPASS) as recorded in docs/ROADMAP.md; codec/DSP firmware not yet inventoried for TB323FU.",
 ]
@@ -371,7 +371,7 @@ evidence = []
 id = "power"
 status = "planned"
 components = []
-paths = ["soc/sm8850/patches/xnu-12377/sheng-platform-power.patch", "patches/pre-os/baldur-platform-power-context.patch", "board.toml"]
+paths = ["soc/sm8850/patches/xnu-12377/sheng-platform-power.patch", "patches/pre-os/baldur-platform-power-context.patch"]
 inputs = [
   "PMIC PMK8850 / PMH0110 family on SPMI (0xC426000), battery/charger managed by SoCCP; no standalone fuel-gauge IC is expected (matches wuji SM8850 findings).",
   "No Apple PMGR and no SEP on SM8850P; ADT reports vmm-present = 1 and sleep-disabled = 1.",
@@ -402,7 +402,7 @@ evidence = []
 id = "packaging"
 status = "implemented"
 components = []
-paths = ["board.toml", "configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**"]
+paths = ["configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**"]
 inputs = [
   "UniXNU release flow (deps, preflight, patches, build, pack, verify) driven by scripts/package.sh from the official examples/device template.",
   "Platform seed UNIXNU_UNIQUE_CHIP_ID (this Qualcomm board uses the 16-hex-digit 64-bit chip serial; the workflow accepts 1-16 nonzero hex digits and falls back to the public default 00000001) and the Mu-Silicium checkout passed with --uefi; neither is stored in the repository.",
@@ -488,7 +488,7 @@ evidence = [
 id = "cellular"
 status = "not-applicable"
 components = []
-paths = ["board.toml"]
+paths = ["docs/ROADMAP.md"]
 inputs = [
   "TB323FU is the Wi-Fi tablet variant (no cellular modem/SIM in the hardware baseline): 512 GB UFS + Wi-Fi; docs/ROADMAP.md lists WCN7860 Wi-Fi/Bluetooth as the M4 network target.",
 ]
