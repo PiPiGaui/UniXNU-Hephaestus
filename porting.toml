@@ -420,6 +420,7 @@ findings = [
   "Because the base defconfigs are already 4 KiB, passing --page-size 4k makes package.sh look for baldur_ipados27_4k_defconfig / baldur_macos_4k_defconfig and abort; call it with --os 27 / --os macos and no --page-size.",
   "Ubuntu-style CI cannot run hdiutil: the official package.yml targets a macos-26 runner and caches UniXNU/.cache/apple-auth-deps for the apple-auth-compat step that both profiles request (apple_auth_compat defaults to true for ios27 and is explicitly true in the macOS override).",
   "Output layout is out/baldur/ipados-27.0.1-24A446/baldur_ipados27/ and out/baldur/macos-27.3-26C5035r/baldur_macos/ (board name / OS profile / defconfig stem).",
+  "The package.yml seed guard was relaxed from exactly 8 hex digits to 1-16 nonzero hex digits because this board's platform seed is the Qualcomm SoC serial (/sys/devices/soc0/serial_number, 8 hex digits as set in the UNIXNU_UNIQUE_CHIP_ID Actions secret on 2026-12-21); the public default 00000001 remains the fallback when no secret is configured.",
 ]
 completion = [
   "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
@@ -436,6 +437,7 @@ evidence = [
   { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
   { kind = "source", reference = "scripts/package.sh", result = "Official examples/device packaging entry copied unchanged; board.toml supplies all inputs (package, os_overrides, firmware preflight, payload/runtime/ADT)." },
   { kind = "source", reference = "board.toml", result = "Payload, runtime, ADT and boot image sections complete for both profiles; verified parseable by unixnu status/defconfig." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Workflow accepts a 1-16 hex platform seed from the optional workflow input or the UNIXNU_UNIQUE_CHIP_ID secret and passes it to both profile builds; the seed value itself is never committed." },
 ]
 
 [[area]]
