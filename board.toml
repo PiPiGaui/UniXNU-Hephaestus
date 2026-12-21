@@ -41,6 +41,11 @@ include = [
   "QcaBluetooth",
   "ArmSmmu4K",
   "AdrenoPM4",
+  # Mainline GPU stack (as in UniXNU-wuji): NativeMetal is the direct Adreno
+  # Metal frontend and Adreno740 supplies the driver ABI headers that the
+  # Turnip/Mesa configure step expects at tree/drivers/Adreno740.
+  "Adreno740",
+  "NativeMetal",
 ]
 
 [device_tree]
@@ -234,6 +239,7 @@ kernel_args = [
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
 build = "24A446"
+gpu_backend = "native"
 data_gib = 64
 skip_setup = true
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
