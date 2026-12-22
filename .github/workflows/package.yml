@@ -182,7 +182,7 @@ jobs:
               ln -sf "/tmp/llvm-prebuilt/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
             # Keep non-clang LLVM utilities on PATH without shadowing Xcode clang
-            for name in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            for name in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-as; do
               ln -sf "/tmp/llvm-prebuilt/bin/$name" "$LOCAL_BIN/$name"
             done
             curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_universal.tar.gz" | tar -xz -C "$LOCAL_BIN" ipsw
@@ -227,29 +227,32 @@ jobs:
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
-          if [ "$GPU_BACKEND" = "native" ]; then
-            if ! command -v rustup >/dev/null 2>&1; then
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-            fi
-            RUST_CHANNEL="stable"
-            if [ -f "NativeMetal/rust-toolchain.toml" ]; then
-              PARSED=$(python3 - <<'PY'
+          # Both m2v (build-adreno-metal-bridge.py: cargo +1.98.0) and native (NativeMetal) require Rust + rust-src.
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          RUST_CHANNEL="1.98.0"
+          if [ "$GPU_BACKEND" = "native" ] && [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
           import tomllib
           from pathlib import Path
           tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
           print(tc.get('channel', 'stable'))
           PY
-              )
-              [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+            )
+            if [ -n "$PARSED" ] && [ "$PARSED" != "1.98.0" ]; then
+              rustup toolchain install "$PARSED" --profile minimal --component rust-src
+              RUST_CHANNEL="$PARSED"
             fi
-            rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-            rustup default "$RUST_CHANNEL"
           fi
+          rustup default "$RUST_CHANNEL"
 
           # Fail fast, naming any missing tool, before starting the build.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd glslangValidator; do
+                   mformat mcopy ipsw unifdef zstd glslangValidator llvm-as cargo; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do

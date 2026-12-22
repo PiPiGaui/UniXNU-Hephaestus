@@ -41,12 +41,7 @@ include = [
   "QcaBluetooth",
   "ArmSmmu4K",
   "AdrenoPM4",
-  # GPU: this board is Adreno 840v2 (gen80200, SM8850P), not Adreno 740.
-  # The catalog only has Adreno740 (A740/SM8550 kernel driver) and NativeMetal
-  # (A740 frontend); selecting Adreno740 links the SM8550 A740 driver into XNU
-  # (it is a kernel-stage component), so it is NOT used here. AdrenoPM4 stays
-  # as the PM4 kit the A840 path will share; the A840 GPU stack is a separate
-  # NGPUADD2 gpu-addon work item (see porting.toml gpu area, P3).
+  "AdrenoMetal",
 ]
 
 [device_tree]
@@ -79,9 +74,13 @@ archives = [
   "build-baldur-armcpu.py",
   "build-baldur-early-console.py",
   "build-baldur-usb-cdc.py",
+  "build-baldur-a840.py",
   "build-baldur-gop-display.py",
   "build-fileset-release-reference.py --tree . --lto",
 ]
+
+[kernel.embedded_components]
+Adreno740 = "build-baldur-a840.py"
 
 [firmware]
 baseline = "mu_silicium"
@@ -331,7 +330,11 @@ remove = [
 ]
 
 [os_overrides."macos-27.3-26C5035r".components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "AdrenoMetal"]
+
+[os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
+# AdrenoMetal depends on Adreno740 for NativeAdrenoABI.h; baldur supplies the SM8850P A840v2 kernel driver instead.
+Adreno740 = "build-baldur-a840.py"
 
 [os_overrides."macos-27.3-26C5035r".kernel]
 defconfig = "baldur_macos_defconfig"
