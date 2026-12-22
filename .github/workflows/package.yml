@@ -20,9 +20,9 @@ on:
         options: ["macos", "27"]
         default: "macos"
       runner:
-        description: "GitHub macOS ARM64 runner image"
+        description: "GitHub macOS runner image"
         type: choice
-        options: ["macos-26", "macos-15"]
+        options: ["macos-26", "macos-15", "macos-15-intel", "macos-14"]
         default: "macos-26"
       gpu_backend:
         description: "Metal GPU backend (m2v: Adreno 840v2 Turnip + AdrenoMetal; native: Adreno 740 NativeMetal)"
