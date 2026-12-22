@@ -17,13 +17,13 @@ on:
       os:
         description: "OS profile of the images"
         type: choice
-        options: ["27", "macos"]
-        default: "27"
+        options: ["macos", "27"]
+        default: "macos"
       gpu_backend:
-        description: "Metal GPU backend (native: NativeMetal mainline; m2v: deprecated AdrenoMetal fallback)"
+        description: "Metal GPU backend (m2v: Adreno 840v2 Turnip + AdrenoMetal; native: Adreno 740 NativeMetal)"
         type: choice
-        options: ["native", "m2v"]
-        default: "native"
+        options: ["m2v", "native"]
+        default: "m2v"
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
@@ -159,7 +159,7 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang shaderc spirv-tools
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
@@ -277,6 +277,11 @@ jobs:
         working-directory: device
         run: UNIXNU_UEFI="$PWD/../uefi-baldur" python3 scripts/sync-uefi-baldur.py
 
+      - name: stage Adreno 840v2 Turnip Mesa patches
+        if: inputs.gpu_backend == 'm2v'
+        working-directory: device
+        run: python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
+
       - name: package
         working-directory: device
         env:
@@ -288,6 +293,7 @@ jobs:
           OS_PROFILE: ${{ inputs.os }}
           GPU_BACKEND: ${{ inputs.gpu_backend }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+          RUSTFLAGS: "-C llvm-args=-enable-machine-outliner=never"
         run: |
           if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
             export UNIXNU_LAB_PASSWORD="password"
@@ -323,6 +329,17 @@ jobs:
           path: |
             ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+
+      - name: build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          if-no-files-found: ignore
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/logs/**
+            UniXNU/out/baldur/**/**/*.log
 
       - name: images
         uses: actions/upload-artifact@v4

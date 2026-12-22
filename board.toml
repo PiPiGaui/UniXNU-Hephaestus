@@ -121,7 +121,8 @@ ENABLE_SECUREBOOT = "0"
 DEVICE_MODEL = "baldur"
 MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
-BUILDID_STRING = "baldur-ipados27"
+BALDUR_PHASE = "2"
+BUILDID_STRING = "baldur-macos27"
 
 [board.hardware]
 display = "1904x3040 CSOT dual-DSI LCD"
@@ -323,6 +324,12 @@ unixnu = "../UniXNU"
 # kept so the single branch can still produce the macOS bring-up images while
 # iPadOS 27 support is merged (P0-P4).
 # ---------------------------------------------------------------------------
+[os_overrides."macos-27.3-26C5035r"]
+remove = [
+  "payload.runtime.appsync",
+  "payload.runtime.apple_auth_compat",
+]
+
 [os_overrides."macos-27.3-26C5035r".components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot"]
 
@@ -355,7 +362,7 @@ archives = [
 ]
 
 [os_overrides."macos-27.3-26C5035r".payload]
-size_mib = 80
+size_mib = 200
 kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
@@ -377,6 +384,8 @@ kernel_args = [
   "apfs-boot-shim=1",
   "aks=1",
   "aks-sls=3",
+  "aks-data-identity=2",
+  "aks-keybag=1",
   "acm_fastsim=1",
   "kc-segment-release=0",
   "baldur-gop=1",
@@ -396,17 +405,23 @@ kernel_args = [
   "tu-debug=sysmem",
   "tu-cb=0",
   "stderr-log=1",
-  "vsync=60",
+  "vsync=120",
   "vsync-fixed=1",
   "ml-timeout-sched-preemption=0",
   "sched_preemption_disable_debug_mode=0",
   "ml-timeout-interrupt-masked=0",
   "interrupt-masked-debug-mode=0",
 ]
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
+]
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.
-chip_id = "0x6050"
+chip_id = "6050"
 
 [os_overrides."macos-27.3-26C5035r".adt.root.string]
 model = "Mac17,11"
@@ -422,11 +437,12 @@ board-id = 4
 [os_overrides."macos-27.3-26C5035r".payload.runtime]
 target = "macos27"
 build = "26C5035r"
+data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 128
-skip_setup = false
-appsync = false
+skip_setup = true
+boot_shims = true
 gpu_addon = true
-apple_auth_compat = true
+gpu_backend = "m2v"
 
 [os_overrides."macos-27.3-26C5035r".bootimg.image]
 ramdisk_compression = "uefi-chunks"
