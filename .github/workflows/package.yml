@@ -146,6 +146,7 @@ jobs:
 
       - name: select Xcode
         run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
           XCODE_DEV=""
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
             XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
@@ -163,44 +164,92 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
       - name: tools
+        env:
+          GPU_BACKEND: ${{ inputs.gpu_backend }}
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang shaderc spirv-tools
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU and macOS targets cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
+          ARCH="$(uname -m)"
+          LOCAL_BIN="$HOME/.local/bin"
+          mkdir -p "$LOCAL_BIN"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          if [ "$ARCH" = "x86_64" ]; then
+            echo "::notice::x86_64 macOS runner — using prebuilt LLVM 19.1.7, ipsw, and glslang binaries"
+            curl -fsSL -o /tmp/llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+            mkdir -p /tmp/llvm-prebuilt
+            tar -xf /tmp/llvm.tar.xz -C /tmp/llvm-prebuilt --strip-components=1
+            rm -f /tmp/llvm.tar.xz
+            for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "/tmp/llvm-prebuilt/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            # Keep non-clang LLVM utilities on PATH without shadowing Xcode clang
+            for name in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "/tmp/llvm-prebuilt/bin/$name" "$LOCAL_BIN/$name"
+            done
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_universal.tar.gz" | tar -xz -C "$LOCAL_BIN" ipsw
+            mkdir -p /tmp/glslang-prebuilt
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" | tar -xz -C /tmp/glslang-prebuilt
+            cp -f /tmp/glslang-prebuilt/bin/glslangValidator "$LOCAL_BIN/glslangValidator"
+            [ -x /tmp/glslang-prebuilt/bin/glslang ] && cp -f /tmp/glslang-prebuilt/bin/glslang "$LOCAL_BIN/glslang" || true
+            chmod +x "$LOCAL_BIN/ipsw" "$LOCAL_BIN/glslangValidator"
+            # Install only tiny/missing utilities; avoid Homebrew source-building LLVM/CMake/Rust on x86_64
+            for spec in "dtc:dtc" "mtools:mformat" "unifdef:unifdef" "bison:bison" "ninja:ninja" "cmake:cmake" "zstd:zstd" "pkgconf:pkg-config"; do
+              formula="${spec%%:*}"
+              bin="${spec##*:}"
+              if [ "$formula" = "bison" ]; then
+                [ -x "/usr/local/opt/bison/bin/bison" ] || brew install --formula "$formula"
+              elif ! command -v "$bin" >/dev/null 2>&1; then
+                brew install --formula "$formula"
+              fi
+            done
+            BISON_PREFIX=$(brew --prefix bison 2>/dev/null || echo "/usr/local/opt/bison")
+            {
+              echo "$LOCAL_BIN"
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+            export PATH="$LOCAL_BIN:$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+          else
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang shaderc spirv-tools
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU and macOS targets cleanly.
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          fi
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
-          RUST_CHANNEL="stable"
-          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
-            PARSED=$(python3 - <<'PY'
+          if [ "$GPU_BACKEND" = "native" ]; then
+            if ! command -v rustup >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            fi
+            RUST_CHANNEL="stable"
+            if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+              PARSED=$(python3 - <<'PY'
           import tomllib
           from pathlib import Path
           tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
           print(tc.get('channel', 'stable'))
           PY
-            )
-            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+              )
+              [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+            fi
+            rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+            rustup default "$RUST_CHANNEL"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-          rustup default "$RUST_CHANNEL"
 
           # Fail fast, naming any missing tool, before starting the build.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd glslangValidator; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
