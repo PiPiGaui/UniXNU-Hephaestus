@@ -6,10 +6,12 @@
 # device's own vendor image and keep the local copies under the Git-ignored
 # .cache/firmware/; no firmware is ever committed.
 #
-# The SHA-256 column is intentionally REQUIRED until the local extraction on this
-# device is done: the TB324ZC (wuji) hashes are different inputs and must not be
-# copied here. Fill each hash from sha256sum of the extracted file.
-firmware/gen80200_gmu.bin | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_gmu.bin) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU GMU firmware loaded from the GpuAddon (BaldurA840 / M4)
-firmware/gen80200_sqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_sqe.fw) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU SQE microcode loaded from the GpuAddon (BaldurA840 / M4)
-firmware/gen80200_aqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_aqe.fw) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU AQE microcode loaded from the GpuAddon (BaldurA840 / M4)
-firmware/gen80200_zap.mbn | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_zap.mbn) | REQUIRED-FILL-FROM-LOCAL-EXTRACTION | GPU ZAP shader loaded from the GpuAddon (BaldurA840 / M4)
+# SHA-256 values were filled on 2026-12-22 from a read-only extraction of THIS
+# device's own ZUXOS 2.0.12.088 image (ArmadaOS 9008 global backup, super -> vendor_a
+# ext4 /firmware/gen80200_*), not copied from TB324ZC (wuji). Re-extract with
+# scripts/extract-gen80200-firmware.py (or the same super/vendor_a offsets) if the
+# local copies under .cache/firmware/ are ever lost.
+firmware/gen80200_gmu.bin | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_gmu.bin) | 06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d | GPU GMU firmware loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_sqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_sqe.fw) | e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932 | GPU SQE microcode loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_aqe.fw | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_aqe.fw) | ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68 | GPU AQE microcode loaded from the GpuAddon (BaldurA840 / M4)
+firmware/gen80200_zap.mbn | TB323FU ZUXOS 2.0.12.088 vendor image (vendor_a:/firmware/gen80200_zap.mbn) | 19309d420db552f2d55087f1a048a57a010c42c549652286451cb5fc6c557e16 | GPU ZAP shader loaded from the GpuAddon (BaldurA840 / M4)

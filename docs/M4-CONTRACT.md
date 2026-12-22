@@ -28,11 +28,11 @@ Verified bit-for-bit against `upstream/tb323fu-linux` (`memory-map-zui-18.0.12.1
   - `kgsl-smmu@0x03da0000` (`0x40000`, 24 SMRs, 21 CBs, 36-bit IAS/OAS, SID 5 = GMU, SID 0 = `gfx3d_user`)
   - `aop_cmd_db_region@0x81c60000` (`0x20000`)
   - `gpu_microcode_region@0x9959a000` (`0x2000`, TZ PAS 13 ZAP window)
-- **Firmware entries in `NGPUADD2`**:
-  - `firmware/gen80200_gmu.bin`
-  - `firmware/gen80200_sqe.fw`
-  - `firmware/gen80200_aqe.fw`
-  - `firmware/gen80200_zap.mbn`
+- **Firmware entries in `NGPUADD2`** (extracted from TB323FU ZUXOS 2.0.12.088 `vendor_a:/firmware/` on 2026-12-22 with `scripts/extract-gen80200-firmware.py`; SHA-256 recorded in `proprietary-files.txt`, local copies in `.cache/firmware/`):
+  - `firmware/gen80200_gmu.bin` — 112,030 B, `06f4484f…daa44d`
+  - `firmware/gen80200_sqe.fw` — 119,156 B, `e2d4e742…78f12932`
+  - `firmware/gen80200_aqe.fw` — 25,880 B, `ed7916ca…0d3721b68`
+  - `firmware/gen80200_zap.mbn` — 12,088 B, `19309d42…5fc6c557e16`
 - **Pinned Turnip / NativeAdreno ABI**:
   - Compiled directly against `.work/UniXNU/drivers/Adreno740/NativeAdrenoABI.h` (`NativeAdrenoAbiVersion = 2`, `NativeAdrenoAbiMaxBuffers = 128`, `NativeAdrenoAbiScopedMaxBuffers = 160`).
   - `NativeAdrenoMethodQuery`: returns `abi_version = NativeAdrenoAbiVersion`, `input_bits = baldur_a840_input_bits()` (36 when 36-bit SMMU active, else 32), `output_bits = 36`, `flags = NativeAdrenoParamsHostImport`, `max_bo_bytes = 256 MiB`.

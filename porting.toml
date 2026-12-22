@@ -68,7 +68,7 @@ evidence = [
 id = "firmware"
 status = "planned"
 components = ["DarwinBoot"]
-paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "docker/**", "proprietary-files.txt"]
+paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "scripts/extract-gen80200-firmware.py", "docker/**", "proprietary-files.txt"]
 inputs = [
   "Mu-Silicium baseline Project-Silicium/Mu-Silicium pinned in y700g5-macos upstream.lock.json at 08e225dcf92bf954fae48ac6eda3d2d572191d12, with KaanapaliPkg (SM8850) and submodules Mu, Mu_OEM_Sample, Silicium-ACPI and OpensslLib.",
   "TB323FU xbl_config_a facts: FD_BASE 0xc6900000, FD_SIZE 0x300000, UEFI stack 0xC6E0D000 (0x40000), framebuffer 0xFC800000 + 0x2B00000 (1904x3040, stride 7616, a8r8g8b8), boot_a limit 100663296 bytes.",
@@ -88,6 +88,7 @@ findings = [
   "On y700g5-macos the same overlay passed M1 (UniXNU Phase 1 menu on the 1904x3040 panel) and M2 (Phase 2 embedded payload with DarwinBoot LZMA handoff) on hardware; P0 only relocated the files under firmware/ and added the sync preflight.",
   "No TB323FU stock DXE binaries are stored here: the board package is clean-room open source and must stay free of unpatched Qualcomm DXE (ClockDxe, PmicDxeLa, HALIOMMUDxe, ArmSmmuDetach).",
   "The DarwinBoot LZMA patch is still outside the Format 2 tree/patch model; it must be applied to the UniXNU DarwinBoot checkout before a firmware build.",
+  "proprietary-files.txt now carries the four TB323FU gen80200_* SHA-256 values (2026-12-22): extracted read-only from the 12-10 9008 backup super -> vendor_a ext4 /firmware with scripts/extract-gen80200-firmware.py, not copied from wuji; the local blobs remain in .cache/firmware/ only.",
 ]
 completion = [
   "Firmware image builds from a clean format-2 checkout, enters UniXNU through BootShim/DarwinBoot, publishes the framebuffer and preserves the documented memory reservations inside the 3 MiB FD window.",
@@ -95,7 +96,7 @@ completion = [
 limits = [
   "unixnu build firmware has not been run for this repository; scripts/build-uefi.sh still assumes upstream/Mu-Silicium and the y700g5-uefi-builder container.",
   "The DarwinBoot LZMA patch is not wired as a format-2 patch step.",
-  "proprietary-files.txt SHA-256 values are pending the local extraction on this device.",
+  "proprietary-files.txt SHA-256 values are filled (2026-12-22): the four gen80200_* files were extracted read-only from this device's own ZUXOS 2.0.12.088 backup image (super -> vendor_a ext4 /firmware) via scripts/extract-gen80200-firmware.py; the GPU firmware itself is tracked by the gpu area.",
 ]
 next_action = [
   "On a Unix host with the pinned Mu-Silicium checkout: run sync-uefi-baldur.py, then unixnu build firmware and record FD size and sha256.",
@@ -299,10 +300,10 @@ evidence = []
 id = "gpu"
 status = "planned"
 components = ["ArmSmmu4K", "AdrenoPM4"]
-paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
 inputs = [
   "Adreno 840v2 (gen80200), base chip_id 0x44050a01, runtime 3-slice chip_id 0x44050a31, gmu_chipid 0x08020100, GMU region 0x3D37000, GPU SMMU 0x3DA0000, microcode carve-out gpu_microcode_region 0x9959a000.",
-  "Firmware inputs: gen80200_gmu.bin, gen80200_sqe.fw, gen80200_aqe.fw, gen80200_zap.mbn (hashes pending local extraction; see proprietary-files.txt).",
+  "Firmware inputs: gen80200_gmu.bin, gen80200_sqe.fw, gen80200_aqe.fw, gen80200_zap.mbn; SHA-256 recorded in proprietary-files.txt since 2026-12-22 (extracted from TB323FU ZUXOS 2.0.12.088 vendor_a; local copies in Git-ignored .cache/firmware/).",
   "Mesa/Turnip and AdrenoMetal patches now come from the upstream UniXNU base module patches/mesa (pinned by scripts/data/adreno-compiler-inputs.json; the device-local wuji copies that shadowed it were removed). BaldurA840/BaldurSoftMetal board packages remain for the macOS M4 path.",
 ]
 configuration = [
@@ -311,7 +312,7 @@ configuration = [
   'macOS runtime override: target = "macos27", build = "26C5035r", gpu_addon = true, apple_auth_compat = true; iPadOS runtime: gpu_addon = false (no catalog Adreno 840v2 component; the A740 catalog driver is not a substitute).',
 ]
 procedure = [
-  "Stage the 4 gen80200 files in the Git-ignored .cache/firmware/, record their SHA-256 in proprietary-files.txt, then build the GPU addon through the runtime builder on macOS.",
+  "Stage the 4 gen80200 files in the Git-ignored .cache/firmware/ and record their SHA-256 in proprietary-files.txt: DONE 2026-12-22 by scripts/extract-gen80200-firmware.py --backup <ArmadaOS 9008 zip> (reads super liblp metadata -> vendor_a ext4 -> firmware/gen80200_*, checks each hash against proprietary-files.txt); next build the GPU addon through the runtime builder on macOS.",
   "P3 for iPadOS 27: build a separate Adreno 840 (gen80200) NGPUADD2 gpu-addon the way UniXNU-wuji does (separate build-gpu-addon workflow: upstream Mesa Turnip + A840 chip-id patch, metal2vulkan bridge, NativeAdrenoMetal.bundle) and pass it with --gpu-addon/--owner-trust-cache, or wire the board's own BaldurA840 archive (package/BaldurA840 + build-baldur-a840.py, currently only in the macOS override) into the iPadOS kernel. Do not select Adreno740/NativeMetal: they are the A740/SM8550 kernel driver and frontend.",
 ]
 findings = [
@@ -325,15 +326,16 @@ completion = [
   "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
 ]
 limits = [
-  "No working hardware GPU path for iPadOS 27 in P0/P1; firmware SHA-256 values and the vendor extraction path still need to be confirmed on this device. The iPadOS 27 gpu addon is disabled (gpu_addon = false) and AppSync is off with it (appsync = false; upstream stages AppSync into the owner addon) until the A840 NGPUADD2 addon path is built.",
+  "No working hardware GPU path for iPadOS 27 in P0/P1; the firmware inputs and their vendor extraction path are confirmed on this device since 2026-12-22, but no A840 addon has been built from them yet. The iPadOS 27 gpu addon is disabled (gpu_addon = false) and AppSync is off with it (appsync = false; upstream stages AppSync into the owner addon) until the A840 NGPUADD2 addon path is built.",
   "macOS M4 contract (docs/M4-CONTRACT.md) is unverified on hardware and depends on the GpuAddon NGPUADD2 layout; scripts/build-baldur-adreno-metal.py references patches/mesa/baldur-turnip-a840.patch, which is not present in this repository (legacy y700g5 helper; wuji A840 patches were removed with the shadowing fix).",
 ]
 next_action = [
-  "P3: extract gen80200_* from the local ZUXOS 2.0.12.088 vendor image, fill proprietary-files.txt, then either port the wuji A840 NGPUADD2 addon workflow or extend the board's BaldurA840 archive to iPadOS 27; keep the GPU out of the first bring-up build.",
+  "P3 (extraction done): build the A840 NGPUADD2 addon on macOS from the staged .cache/firmware/ gen80200_* inputs, either porting the wuji A840 NGPUADD2 addon workflow or extending the board's BaldurA840 archive to iPadOS 27; keep the GPU out of the first bring-up build.",
 ]
 evidence = [
   { kind = "source", reference = "https://github.com/UniXNU/UniXNU/tree/main/patches/mesa", result = "Upstream UniXNU main carries the complete patches/mesa module (39 Turnip/A840 patches listed in scripts/data/adreno-compiler-inputs.json, Mesa commit 85fda3b3); the device repository no longer shadows it." },
   { kind = "source", reference = "configs/baldur_macos_defconfig", result = "Archive follow-up only repoints the force-loaded display archive to build/native-legacy-display/libNativeLegacyDisplay.late.a plus the iPadOS gop display archive; Adreno840/A840 GPU selection and CONFIG_XNU_NATIVE_ADRENO stay unchanged." },
+  { kind = "host", reference = "scripts/extract-gen80200-firmware.py", command = "python scripts/extract-gen80200-firmware.py --backup D:/联想/ArmadaOS-9008-Backup-TB323FU-20261210-043850-de85dda1.zip --out D:/tmp_fw_out", revision = "5c18f79ebeaf976aad1ac896fe554cb180ed1f71", result = "2026-12-22 read-only extraction from the 12-10 9008 backup (super -> vendor_a ext4 /firmware): gen80200_gmu.bin 112030 B sha256 06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d; gen80200_sqe.fw 119156 B e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932; gen80200_aqe.fw 25880 B ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68; gen80200_zap.mbn 12088 B 19309d420db552f2d55087f1a048a57a010c42c549652286451cb5fc6c557e16 (ELF). Staged in .cache/firmware/; hashes written to proprietary-files.txt; re-run of the script reproduced identical bytes." },
 ]
 
 [[area]]
