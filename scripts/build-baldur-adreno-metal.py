@@ -106,6 +106,20 @@ def apply_a840_turnip_hunks(mesa: Path) -> None:
         raise SystemExit("tu_knl_darwin.cc: missing darwin_submit_chunk anchor")
     if '__asm__ volatile("dsb sy"' not in knl_text:
         knl_text = knl_text.replace(submit_anchor, submit_add, 1)
+
+    # Enable writeback/inner-shareable mappings whenever kernel advertises OwnedCoherent (wuji-08).
+    wb_anchor = (
+        "         .permissions = read_only ? 1u : 3u,\n"
+        "         .writeback = 0,\n"
+        "         .shareability = 2,\n"
+    )
+    wb_replace = (
+        "         .permissions = read_only ? 1u : 3u,\n"
+        "         .writeback = !!(dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? 1u : 0u,\n"
+        "         .shareability = !!(dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? 3u : 2u,\n"
+    )
+    if wb_anchor in knl_text:
+        knl_text = knl_text.replace(wb_anchor, wb_replace, 1)
     knl.write_text(knl_text)
 
     # A8XX TEX_LINE_OFFSET is in bits, not bytes.
@@ -425,6 +439,129 @@ def apply_a840_turnip_hunks(mesa: Path) -> None:
             fd6_text = fd6_text.replace(old, new, 1)
         fd6.write_text(fd6_text)
 
+    # Gen8 A840v2 IR3 FP16 FTZ + preamble hoist + phi chain + mutable UBWC + bindless invalidate (wuji-03..05).
+    # Each hunk checks its anchor cleanly so upstream updates never break the patch stage.
+    opt_preamble = mesa / "src/freedreno/ir3/ir3_nir_opt_preamble.c"
+    if opt_preamble.is_file():
+        t = opt_preamble.read_text()
+        a = "      case nir_intrinsic_load_ssbo:\n      case nir_intrinsic_load_ssbo_ir3:\n"
+        r = a + "      case nir_intrinsic_load_global:\n      case nir_intrinsic_load_global_ir3:\n"
+        if a in t and "nir_intrinsic_load_global_ir3:" not in t:
+            opt_preamble.write_text(t.replace(a, r, 1))
+
+    arr_ssa = mesa / "src/freedreno/ir3/ir3_array_to_ssa.c"
+    if arr_ssa.is_file():
+        t = arr_ssa.read_text()
+        a = "   if (!reg)\n      return NULL;\n   if (reg->instr->opc == OPC_META_PHI)\n      return reg->instr->data;\n"
+        r = "   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)\n      reg = reg->instr->data;\n"
+        if a in t:
+            arr_ssa.write_text(t.replace(a, r, 1))
+
+    tu_dev = mesa / "src/freedreno/vulkan/tu_device.cc"
+    if tu_dev.is_file():
+        t = tu_dev.read_text()
+        a = (
+            "   if (pdevice->info->chip >= A8XX) {\n"
+            "      p->shaderDenormFlushToZeroFloat16      = false;\n"
+            "      p->shaderDenormPreserveFloat16         = true;\n"
+            "   } else {\n"
+            "      p->shaderDenormFlushToZeroFloat16      = true;\n"
+            "      p->shaderDenormPreserveFloat16         = false;\n"
+            "   }\n"
+        )
+        r = (
+            "   p->shaderDenormFlushToZeroFloat16      = true;\n"
+            "   p->shaderDenormPreserveFloat16         = false;\n"
+        )
+        if a in t:
+            tu_dev.write_text(t.replace(a, r, 1))
+
+    tu_img = mesa / "src/freedreno/vulkan/tu_image.cc"
+    if tu_img.is_file():
+        t = tu_img.read_text()
+        a = "   if (!fmt_list || !fmt_list->viewFormatCount)\n      return false;\n"
+        r = (
+            "   if (!fmt_list || !fmt_list->viewFormatCount) {\n"
+            "      static const bool mutable_ubwc = []() {\n"
+            "         const char *v = getenv(\"TU_MUTABLE_UBWC\");\n"
+            "         return !v || strcmp(v, \"0\") != 0;\n"
+            "      }();\n"
+            "      if (mutable_ubwc &&\n"
+            "          dev->physical_device->info->props.ubwc_all_formats_compatible &&\n"
+            "          !(create_info->flags & (VK_IMAGE_CREATE_ALIAS_BIT |\n"
+            "                                  VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) &&\n"
+            "          !vk_format_is_compressed(create_info->format) &&\n"
+            "          vk_format_get_plane_count(create_info->format) == 1 &&\n"
+            "          vk_format_get_blocksizebits(create_info->format) >= 16 &&\n"
+            "          create_info->format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&\n"
+            "          create_info->format != VK_FORMAT_R64_UINT &&\n"
+            "          create_info->format != VK_FORMAT_R64_SINT &&\n"
+            "          ubwc_possible(dev, create_info->format, create_info->imageType,\n"
+            "                        create_info->flags, create_info->usage,\n"
+            "                        create_info->usage, dev->physical_device->info,\n"
+            "                        create_info->samples, create_info->mipLevels,\n"
+            "                        dev->use_z24uint_s8uint))\n"
+            "         return true;\n"
+            "      return false;\n"
+            "   }\n"
+        )
+        if a in t and "TU_MUTABLE_UBWC" not in t:
+            tu_img.write_text(t.replace(a, r, 1))
+
+    lrz_h = mesa / "src/freedreno/fdl/freedreno_lrz_layout.h"
+    if lrz_h.is_file():
+        t = lrz_h.read_text()
+        a1 = "      lrz_layout->lrz_pitch =\n         align(surface_width_in_blocks * per_slice_block_width_in_tiles, 64);\n"
+        r1 = "      lrz_layout->lrz_pitch =\n         align(surface_width_in_blocks * per_slice_block_width_in_tiles, 32);\n"
+        a2 = (
+            "   /* Fast-clear buffer is 1bit/block */\n"
+            "   lrz_layout->lrz_fc_size = fdl6_lrz_get_fc_size<CHIP>(\n"
+            "      layout->width0 + extra_width, layout->height0 + extra_height,\n"
+            "      layout->nr_samples, array_layers);\n"
+        )
+        r2 = (
+            "   if constexpr (CHIP >= A8XX) {\n"
+            "      uint32_t fc_slice_pitch = align(lrz_layout->lrz_slice_pitch * 2 / 256, 256) / 8;\n"
+            "      uint32_t fc_layer_pitch = align(fc_slice_pitch * dev_info->num_slices, 64);\n"
+            "      uint32_t lrz_fc_size = fc_layer_pitch * array_layers;\n"
+            "      if (lrz_fc_size > fd_lrzfc_layout<CHIP>::FC_SIZE)\n"
+            "         lrz_fc_size = 0;\n"
+            "      lrz_layout->lrz_fc_size = lrz_fc_size;\n"
+            "   } else {\n"
+            "      lrz_layout->lrz_fc_size = fdl6_lrz_get_fc_size<CHIP>(\n"
+            "         layout->width0 + extra_width, layout->height0 + extra_height,\n"
+            "         layout->nr_samples, array_layers);\n"
+            "   }\n"
+        )
+        if a1 in t:
+            t = t.replace(a1, r1, 1)
+        if a2 in t and "fc_slice_pitch" not in t:
+            t = t.replace(a2, r2, 1)
+        lrz_h.write_text(t)
+
+    cb_cc = mesa / "src/freedreno/vulkan/tu_clear_blit.cc"
+    if cb_cc.is_file():
+        t = cb_cc.read_text()
+        a = (
+            "   } else if (is_swapped_format<CHIP>(src_format,\n"
+            "                                      src_image->layout[0].is_mutable) ||\n"
+            "              is_swapped_format<CHIP>(dst_format,\n"
+            "                                      src_image->layout[0].is_mutable)) {\n"
+        )
+        r = (
+            "   } else if (is_swapped_format<CHIP>(src_format,\n"
+            "                                      src_image->layout[0].is_mutable) ||\n"
+            "              is_swapped_format<CHIP>(dst_format,\n"
+            "                                      dst_image->layout[0].is_mutable)) {\n"
+        )
+        if a in t:
+            t = t.replace(a, r, 1)
+        a2 = "   } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {\n"
+        r2 = "   } else if (!dst_image->layout[0].ubwc || dst_image->layout[0].is_mutable) {\n"
+        if a2 in t:
+            t = t.replace(a2, r2, 1)
+        cb_cc.write_text(t)
+
 
 def ensure_mesa_source(ux: Path) -> None:
     pins_path = ux / "scripts/data/adreno-compiler-inputs.json"
@@ -493,6 +630,12 @@ def ensure_mesa_source(ux: Path) -> None:
         "src/freedreno/vulkan/tu_util.h",
         "src/freedreno/vulkan/tu_util.cc",
         "src/freedreno/fdl/fd6_view.cc",
+        "src/freedreno/ir3/ir3_nir_opt_preamble.c",
+        "src/freedreno/ir3/ir3_array_to_ssa.c",
+        "src/freedreno/vulkan/tu_device.cc",
+        "src/freedreno/vulkan/tu_image.cc",
+        "src/freedreno/fdl/freedreno_lrz_layout.h",
+        "src/freedreno/vulkan/tu_clear_blit.cc",
     )
     pre_files = {rel: (mesa_dir / rel).read_bytes() for rel in touched}
     apply_a840_turnip_hunks(mesa_dir)

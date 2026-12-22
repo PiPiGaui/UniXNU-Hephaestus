@@ -354,6 +354,7 @@ extern "C" volatile uint32_t native_ufs_extra_uncached;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
 extern "C" volatile uint32_t native_ufs_extra_atos[8];
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
+#if !defined(BALDUR_EXTERNAL_DPU)
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
 // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
@@ -442,6 +443,7 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
   gDpuTables = l1; gDpuCb = cb;
   native_ufs_dpu_state = 0x80000000U | bank;
 }
+#endif /* !BALDUR_EXTERNAL_DPU */
 static uintptr_t gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
 
@@ -1492,6 +1494,7 @@ static bool hostBringUp (const char **why)
 #endif
   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =
   // <&apps_smmu 0x1c00 0x2>`), the first step of letting the display fetch the compositor's pages. Nothing is written.
+#if !defined(BALDUR_EXTERNAL_DPU)
   uint32_t dpu = 0, scanout = 0;
   PE_parse_boot_argn ("dpu", &dpu, sizeof (dpu));
   PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));
@@ -1535,6 +1538,7 @@ static bool hostBringUp (const char **why)
       native_ufs_dpu_state = 0xdead0001U;
     }
   }
+#endif /* !BALDUR_EXTERNAL_DPU */
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
   if (gRootDiagnosticEnabled) {
@@ -1910,6 +1914,7 @@ extern "C" volatile uint32_t native_ufs_extra_atos[8] = { 0, 0, 0, 0 };
 // [1] sCR0, [2] IDR0, [3] IDR1; for 0x1c00 at [4] and 0x1c02 at [13]: group | bank << 16 (all ones: no match), SMR, S2CR, CBAR, CBA2R, SCTLR,
 // TTBR0 low, high, TCR; [22], [23] the two banks' FSR.
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24] = {};
+#if !defined(BALDUR_EXTERNAL_DPU)
 // The display bank's stage 1 (dpu-scanout): bit 31 on, low bits the bank; 0xdead000n the step that refused it (1 bank not as expected,
 // 2 no memory, 3 the bank ignored the table registers, 4 TLB sync timeout, 5 the display's fetches faulted with translation on).
 extern "C" volatile uint32_t native_ufs_dpu_state = 0;
@@ -1938,6 +1943,7 @@ extern "C" uint32_t native_ufs_dpu_map (unsigned slot, const uint64_t *pages, un
   IOLockUnlock (gDpuLock);
   return synced ? kDpuWindow + slot * kDpuSlotBytes : 0;
 }
+#endif /* !BALDUR_EXTERNAL_DPU */
 
 extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
 {

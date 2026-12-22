@@ -634,12 +634,21 @@ poll_worker (void *arg, wait_result_t wr_)
   thread_block (THREAD_CONTINUE_NULL);   /* migrate to the boot CPU */
   thread_running = 1u;
   for (;;) {
+    if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
+      break;
+    }
     if (trylock (&dev_lock)) {
       pump (64);
       unlock (&dev_lock);
     }
     assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);
     thread_block (THREAD_CONTINUE_NULL);
+  }
+  thread_running = 0u;
+  thread_terminate (current_thread ());
+  for (;;) {
+    __asm__ volatile ("wfi");
   }
 }
 
@@ -708,4 +717,22 @@ const char *
 baldur_usb_cdc_error (void)
 {
   return hw_err;
+}
+
+void
+baldur_usb_cdc_quiesce (void)
+{
+  if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE)) {
+    return;
+  }
+  for (unsigned i = 0; i < 2000u && !trylock (&dev_lock); i++) {
+    spin_us (100);
+  }
+  __atomic_store_n (&active, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n (&capture, 0u, __ATOMIC_RELEASE);
+  if (regs != 0) {
+    /* Stop DWC3 device run/stop so BaldurUsb takes a quiet controller. */
+    wr (regs, 0xc704u, rd (regs, 0xc704u) & ~(1u << 31));
+  }
+  unlock (&dev_lock);
 }

@@ -10,6 +10,23 @@
 	model = "Lenovo Legion Tab Y700 Gen 5";
 	compatible = "lenovo,baldur", "qcom,sm8850";
 
+	// Export /arm-io/wlan in ADT before launchd evaluates wifid/airportd.
+	wlan {
+		compatible = "qcom,wcn7860";
+		unixnu,adt-name = "wlan";
+		status = "okay";
+	};
+
+	// Export /arm-io/bluetooth in ADT before launchd evaluates bluetoothd/BlueTool.
+	bluetooth {
+		device_type = "bluetooth";
+		compatible = "qcom,wcn7860-bt";
+		unixnu,adt-name = "bluetooth";
+		transport-encoding = <1>;
+		transport-speed = <3200000>;
+		status = "okay";
+	};
+
 	// 13 GiB contiguous hole-free high DDR window (0x8c0000000..0xc00000000)
 	// on 16 GB TB323FU units. DarwinBoot owns a 0x200000000 (8 GiB) window
 	// inside this span and publishes firmware reservations via /chosen.

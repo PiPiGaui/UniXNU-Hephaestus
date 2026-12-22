@@ -33,6 +33,10 @@ void baldur_usb_cdc_thread_start (void);
 int baldur_usb_cdc_ready (void);
 const char *baldur_usb_cdc_error (void);
 
+/* Quiesce early polled CDC-ACM so BaldurUsb (AppleUSBXHCI/XDCI) can safely
+ * claim DWC3 0x0A600000 without concurrent register access. */
+void baldur_usb_cdc_quiesce (void);
+
 #endif /* !__ASSEMBLER__ */
 
 #endif /* BALDUR_USB_CDC_H */

@@ -152,6 +152,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         "-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1",
         "-DNATIVE_VERIFIED_POLICY_HANDOFF=1",
         "-DBALDUR_UFS_NO_BOOT_OBSERVER=1",
+        "-DBALDUR_EXTERNAL_DPU=1",
         "-include",
         str(osx),
     ]

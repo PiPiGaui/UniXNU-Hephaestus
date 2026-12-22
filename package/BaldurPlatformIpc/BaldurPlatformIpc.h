@@ -1,0 +1,110 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Shared Platform IPC, Power Manager, SPMI/RPMh/TLMM, GENI I2C, UFS LUN 4
+ * Read-Only Firmware Loader, and Oryon SCMI CPUFreq Public C API.
+ */
+#ifndef BALDUR_PLATFORM_IPC_H
+#define BALDUR_PLATFORM_IPC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Shared Apps RSC DRV2 (0x18920000) atomic lock across GPU, ADSP, WCN, Camera, Display */
+extern volatile uint32_t baldur_rpmh_drv2_owner;
+
+/* Shared telemetry counters updated by Touch & Display drivers for CPUFreq governor */
+extern volatile uint32_t baldur_input_touch_events;
+extern volatile uint32_t baldur_screen_state; /* bit 0 = screen OFF */
+
+/* Unified kernel logger */
+__attribute__((format(printf, 1, 2))) void baldur_boot_log(const char *fmt, ...);
+
+/* Platform IPC bootstrap (called once from Macos27Services) */
+void baldur_platform_ipc_start(void);
+
+/* ---- Refcounted WCN7860 Power Manager (Wi-Fi 7 + Bluetooth 6.0) ---- */
+enum baldur_wcn_radio {
+	BALDUR_WCN_WLAN = 0U,
+	BALDUR_WCN_BT   = 1U,
+};
+
+#define BALDUR_WCN_OWNER_WLAN (1U << BALDUR_WCN_WLAN)
+#define BALDUR_WCN_OWNER_BT   (1U << BALDUR_WCN_BT)
+
+int      baldur_wcn_power_get(unsigned radio);
+int      baldur_wcn_power_put(unsigned radio);
+unsigned baldur_wcn_power_owners(void);
+uint32_t baldur_wcn_power_rail_mask(void);
+int      baldur_wcn_set_bt_en(bool high);
+int      baldur_wcn_vote_pcie0_phy_rails(uint32_t *mask_out);
+
+/* ---- Generic SM8850P RPMh VRM / Clock Voter & SPMI v8 EE0 GPIO ---- */
+int baldur_rpmh_vote_vrm(const char *name, const char *alt_name,
+                         uint32_t mv, uint32_t mode, bool enable);
+int baldur_rpmh_vote_clk(const char *name, const char *alt_name, bool enable);
+int baldur_rpmh_vote_audio_rails(uint32_t *mask_out);
+int baldur_rpmh_vote_usb_rails(uint32_t *mask_out);
+int baldur_rpmh_vote_camera_rails(bool rear, bool enable);
+
+/* SPMI v8 EE0 GPIO helper with mandatory PERPH_TYPE==0x10 safety check */
+int baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin,
+                         uint8_t out_src, bool is_alt_func);
+/* Read-only SPMI v8 observer register read (cached mapping for PON/sensor polling). */
+int baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out);
+
+/* ---- TLMM GPIO / Pinmux helper (handles SM8850 eGPIO BIT(11)/BIT(12)) ---- */
+int  baldur_tlmm_config_gpio(uint32_t pin, bool output, bool high,
+                             uint32_t pull, uint32_t drv_str);
+int  baldur_tlmm_config_func(uint32_t pin, uint32_t func,
+                             uint32_t pull, uint32_t drv_str);
+int  baldur_tlmm_set_out(uint32_t pin, bool high);
+int  baldur_tlmm_read_in(uint32_t pin);
+
+/* ---- Shared Apps-SMMU (0x15000000) Mutex ---- */
+int  baldur_apps_smmu_lock(void);
+void baldur_apps_smmu_unlock(void);
+
+/* ---- Kernel-level Polled GENI I2C Bus Manager (I2C4 Audio, I2C5 FSA4480, I2C12 Backlight) ---- */
+enum baldur_i2c_bus_id {
+	BALDUR_I2C_BUS_4_AUDIO     = 0U, /* QUP1 SE4 0x00A90000 (AW882xx @ 0x34/0x37) */
+	BALDUR_I2C_BUS_5_USBC      = 1U, /* QUP1 SE5 0x00A94000 (FSA4480 @ 0x43/0x42) */
+	BALDUR_I2C_BUS_12_BACKLIGHT = 2U, /* QUP2 SE4 0x00890000 (AW99706 @ 0x76) */
+	BALDUR_I2C_BUS_COUNT       = 3U,
+};
+
+int baldur_i2c_ensure_bus(unsigned bus_id, uint32_t khz);
+int baldur_i2c_probe(unsigned bus_id, uint8_t addr);
+int baldur_i2c_write(unsigned bus_id, uint8_t addr, const uint8_t *tx, size_t len);
+int baldur_i2c_read(unsigned bus_id, uint8_t addr, uint8_t *rx, size_t len);
+int baldur_i2c_write_read(unsigned bus_id, uint8_t addr,
+                          const uint8_t *tx, size_t tx_len,
+                          uint8_t *rx, size_t rx_len);
+int baldur_i2c_reg_write8(unsigned bus_id, uint8_t addr, uint8_t reg, uint8_t val);
+int baldur_i2c_reg_read8(unsigned bus_id, uint8_t addr, uint8_t reg, uint8_t *val_out);
+int baldur_i2c_reg_write16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_t val);
+int baldur_i2c_reg_read16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_t *val_out);
+
+/* ---- Strictly Read-Only UFS LUN 4 Firmware Loader (modem_a/b & bluetooth_a/b) ---- */
+/* Caller frees *out_buf with IOFreeData(*out_buf, *out_len). */
+int baldur_ufs_read_modem_file(const char *path, uint8_t **out_buf, size_t *out_len);
+int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_len);
+int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
+
+/* ---- SM8850P Oryon Dual-Cluster SCMI CPUFreq ---- */
+void   baldur_cpufreq_schedule_start(void);
+void   baldur_cpufreq_kick_touch(void);
+void   baldur_cpufreq_wake_now(void);
+void   baldur_cpufreq_set_mode(uint32_t mode);
+size_t baldur_cpufreq_format_diag(char *buf, size_t cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BALDUR_PLATFORM_IPC_H */

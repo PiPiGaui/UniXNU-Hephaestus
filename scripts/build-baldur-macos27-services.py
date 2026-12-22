@@ -119,11 +119,14 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         orig_aes.replace(anchor_methods, hw_overrides, 1).replace(macro_aes, aes_binding, 1)
     )
 
-    # Generate BaldurEthernetSlots.h from 26C5035r IONetworkingFamily ABI fixture.
+    # Generate BaldurEthernetSlots.h from 26C5035r IONetworkingFamily ABI fixture
+    # (both IOEthernetController and IOEthernetInterface + IONetworkMedium helpers).
     eth_abi = json.loads((device / "scripts/net-ether-26C5035r.json").read_text())
     eth_slots = eth_abi["slots"]
+    iface_slots = eth_abi["interface_slots"]
     eth_bindings = eth_abi["bindings"]
     eth_divs = ", ".join(f"{int(d, 16):#06x}" for _, d in eth_slots)
+    iface_divs = ", ".join(f"{int(d, 16):#06x}" for _, d in iface_slots)
     (output / "BaldurEthernetSlots.h").write_text(
         "#pragma once\n"
         "#include <stdint.h>\n"
@@ -132,7 +135,17 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         f'#define BALDUR_ETH_C2_VA {int(eth_bindings["__ZN20IOEthernetControllerC2EPK11OSMetaClass"], 16):#x}ULL\n'
         f'#define BALDUR_ETH_INSTANCE_SIZE {int(eth_abi["instance_size"], 16):#x}U\n'
         f"#define BALDUR_ETH_SLOT_COUNT {len(eth_slots)}U\n"
+        f'#define BALDUR_ETH_IFACE_METACLASS_VA {int(eth_bindings["__ZN19IOEthernetInterface10gMetaClassE"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_IFACE_VTABLE_VA {int(eth_abi["interface_vtable"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_IFACE_C2_VA {int(eth_bindings["__ZN19IOEthernetInterfaceC2EPK11OSMetaClass"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_IFACE_INSTANCE_SIZE {int(eth_abi["interface_instance_size"], 16):#x}U\n'
+        f"#define BALDUR_ETH_IFACE_SLOT_COUNT {len(iface_slots)}U\n"
+        f'#define BALDUR_ETH_SET_SUBTYPE_VA {int(eth_bindings["__ZN18IONetworkInterface19setInterfaceSubTypeEj"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_MEDIUM_NEW_VA {int(eth_bindings["__ZN15IONetworkMedium6mediumEjyjjPKc"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_MEDIUM_ADD_VA {int(eth_bindings["__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"], 16):#x}ULL\n'
+        f'#define BALDUR_ETH_MEDIUM_GET_VA {int(eth_bindings["__ZN15IONetworkMedium17getMediumWithTypeEPK12OSDictionaryjj"], 16):#x}ULL\n'
         f"static const uint16_t baldur_eth_slot_diversity[{len(eth_slots)}] = {{ {eth_divs} }};\n"
+        f"static const uint16_t baldur_eth_iface_slot_diversity[{len(iface_slots)}] = {{ {iface_divs} }};\n"
     )
 
     svc_dir = device / "package/BaldurMacos27Services"

@@ -728,12 +728,14 @@ extern "C" void native_legacy_surface_rejected(uint64_t width, uint64_t height, 
  * direct scanout is unavailable. Offsets are relative to 0xae01000, i.e. caihong's (measured
  * from 0xae00000) minus 0x1000; the CTL flush word agrees at 0x15018 == 0x16018 - 0x1000. */
 namespace {
-constexpr uint64_t kScanoutCtlBase = 0x0ae01000ull;
-constexpr uint32_t kScanoutCtlBytes = 0x8f000u;
-/* INTF frame counters, one per DSI link. caihong reads these at 0x360ac / 0x370ac. */
-constexpr uint32_t kIntfFrameCounter[2] = {0x350acu, 0x360acu};
-/* CTL flush/status word. Bits 0..1 assert while a flush is pending. */
-constexpr uint32_t kCtlFlushStatus = 0x15018u;
+/* SM8850P (Kaanapali / TB323FU) MDSS + DPU v13.0 offsets relative to MDSS (0x09800000):
+ *   INTF_1 (DSI0 master) = 0x0018F000, INTF_FRAME_COUNT = +0x0AC -> 0x0018F0AC
+ *   INTF_2 (DSI1 slave)  = 0x00190000, INTF_FRAME_COUNT = +0x0AC -> 0x001900AC
+ *   CTL_0                = 0x00020000, CTL_FLUSH        = +0x018 -> 0x00020018 */
+constexpr uint64_t kScanoutCtlBase = 0x09800000ull;
+constexpr uint32_t kScanoutCtlBytes = 0x1c9000u;
+constexpr uint32_t kIntfFrameCounter[2] = {0x18f0acu, 0x1900acu};
+constexpr uint32_t kCtlFlushStatus = 0x20018u;
 
 /* One frame of polling. A wait longer than this cannot help a copy that takes 10 ms anyway. */
 constexpr unsigned kScanoutWaitPolls = 64;

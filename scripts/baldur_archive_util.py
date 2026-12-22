@@ -228,8 +228,10 @@ def pack_archive_and_invalidate(
     tree: Path,
     archive: Path,
     objects: list[Path],
-    stamp_name: str,
+    stamp_name: str | None = None,
 ) -> None:
+    if not stamp_name:
+        stamp_name = archive.stem.lower()
     archive.parent.mkdir(parents=True, exist_ok=True)
     archive.unlink(missing_ok=True)
     subprocess.run(["xcrun", "ar", "rcs", str(archive), *[str(o) for o in objects]], check=True)

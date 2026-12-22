@@ -760,118 +760,65 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
             raise SystemExit('NativeLegacyDisplay.cpp color patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
 
-    # startDirect() returns silently when any of its five preconditions fails, and every DPU
-    # counter stays at zero in that case, so a boot log cannot tell "the DPU never armed"
-    # apart from "the DPU armed and then stalled". Report which condition refused, and probe
-    # the active SM8650 SSPP/CTL registers dynamically instead of hardcoding Sheng's
-    # kVig={0x4000,0x6000} / kCtlFlush=0x15018 / mask=0x3 (v36 flipped only the left half of
-    # the 3200x2000 dual-LM panel while the right half stayed on the UEFI splash).
+    # Redirect direct scanout (dpu-scanout=1/2) away from upstream's hardcoded SM8550
+    # 0x0ae01000 MDP window to SM8850P DPU v13.0 (BaldurDpu13.cpp) with fail-safe atomic
+    # SMMU CB rollback and AW99706 swap-wake notification.
     direct_patches = (
+        ('extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n',
+         'extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);\n'
+         'extern "C" bool baldur_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride,uint32_t mode);\n'
+         'extern "C" bool baldur_dpu_flip(uint32_t iova,uint32_t stride);\n'
+         'extern "C" bool baldur_dpu_flush_pending(uint32_t *raw_flush);\n'
+         'extern "C" bool baldur_dpu_faulted(void);\n'
+         'extern "C" uint32_t baldur_dpu_vig0_addr(void);\n'
+         'extern "C" uint32_t baldur_dpu_panel_iova(void);\n'
+         'extern "C" uint32_t baldur_dpu_panel_stride(void);\n'
+         'extern "C" void baldur_backlight_note_frame(void);\n'),
+        ('    IOMemoryMap *mdpMap=nullptr;\n    volatile uint32_t *mdp=nullptr;\n',
+         ''),
+        ('        if(!directBoot && mdp && directSlots[entry].iova && mdp[(kVig[0]+0x14)/4]==directSlots[entry].iova)',
+         '        if(!directBoot && directSlots[entry].iova && baldur_dpu_vig0_addr()==directSlots[entry].iova)'),
         ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
-         '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
-         '    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };\n'
-         '    TbDirectPipe tbDirectPipes[8]={};\n'
-         '    unsigned tbDirectPipeCount=0;\n'
-         '    uint32_t tbDirectFlushMask=0x3u;\n'
-         '    uint32_t tbDirectCtlFlush[4]={0x15018u,0,0,0};\n'
-         '    unsigned tbDirectCtlCount=1;\n'
-         '    uint32_t tbDirectBootIova=kBootIova;\n'
-         '    uint32_t tbDirectBootStride=kBootStride;\n'
-         '    void tbProbeDirectPipes() {\n'
-         '        PE_Video video={};\n'
-         '        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;\n'
-         '        if(PE_current_console(&video)==0 && video.v_baseAddr && video.v_baseAddr<0x100000000ull) {\n'
-         '            bootBase=uint32_t(video.v_baseAddr);\n'
-         '            bootStride=uint32_t(video.v_rowBytes);\n'
-         '            uint64_t span=uint64_t(video.v_height)*uint64_t(video.v_rowBytes);\n'
-         '            if(span<0x2b00000ull) span=0x2b00000ull;\n'
-         '            bootEnd=bootBase+uint32_t(span);\n'
-         '        }\n'
-         '        tbDirectBootIova=bootBase; tbDirectBootStride=bootStride;\n'
-         '        struct SsppInfo { uint32_t off; uint32_t bit; const char *name; };\n'
-         '        static constexpr SsppInfo kSspps[]={\n'
-         '            {0x4000u,1u<<0,"VIG0"},{0x6000u,1u<<1,"VIG1"},\n'
-         '            {0x8000u,1u<<2,"VIG2"},{0xa000u,1u<<18,"VIG3"},\n'
-         '            {0x24000u,1u<<11,"DMA0"},{0x26000u,1u<<12,"DMA1"},\n'
-         '            {0x28000u,1u<<24,"DMA2"},{0x2a000u,1u<<25,"DMA3"},\n'
-         '            {0x2c000u,1u<<13,"DMA4"},{0x2e000u,1u<<14,"DMA5"},\n'
-         '        };\n'
-         '        tbDirectPipeCount=0; tbDirectFlushMask=0;\n'
-         '        for(const auto &s : kSspps) {\n'
-         '            const uint32_t a0=mdp[(s.off+0x14u)/4u], st0=mdp[(s.off+0x24u)/4u]&0xffffu;\n'
-         '            if(a0>=bootBase && a0<bootEnd && tbDirectPipeCount<8) {\n'
-         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x14u,s.off+0x24u,a0-bootBase,s.bit};\n'
-         '                tbDirectFlushMask|=s.bit;\n'
-         '                printf("BALDUR GopDisplay: direct pipe %s rec0 off=%x addr=%08x delta=%x stride=%u bit=%08x\\n",\n'
-         '                       s.name,s.off,a0,a0-bootBase,st0,s.bit);\n'
-         '            }\n'
-         '            const uint32_t a1=mdp[(s.off+0x1cu)/4u], st1=mdp[(s.off+0x28u)/4u]&0xffffu;\n'
-         '            const uint32_t mr=mdp[(s.off+0x170u)/4u];\n'
-         '            if(a1>=bootBase && a1<bootEnd && ((mr&1u) || (bootStride && st1==bootStride)) && tbDirectPipeCount<8) {\n'
-         '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x1cu,s.off+0x28u,a1-bootBase,s.bit};\n'
-         '                tbDirectFlushMask|=s.bit;\n'
-         '                printf("BALDUR GopDisplay: direct pipe %s rec1 off=%x addr=%08x delta=%x stride=%u mr=%x bit=%08x\\n",\n'
-         '                       s.name,s.off,a1,a1-bootBase,st1,mr,s.bit);\n'
-         '            }\n'
-         '        }\n'
-         '        tbDirectCtlCount=0;\n'
-         '        for(unsigned c=0;c<4;++c) {\n'
-         '            const uint32_t base=0x15000u+c*0x1000u;\n'
-         '            const uint32_t intf=mdp[(base+0xf4u)/4u];\n'
-         '            if(intf && tbDirectCtlCount<4) {\n'
-         '                tbDirectCtlFlush[tbDirectCtlCount++]=base+0x18u;\n'
-         '                printf("BALDUR GopDisplay: direct ctl%u active intf=%08x flush_off=%x\\n",c,intf,base+0x18u);\n'
-         '            }\n'
-         '        }\n'
-         '        if(tbDirectCtlCount==0) { tbDirectCtlFlush[0]=kCtlFlush; tbDirectCtlCount=1; }\n'
-         '        if(tbDirectPipeCount==0) {\n'
-         '            tbDirectPipes[0]={0x4014u,0x4024u,0,1u<<0};\n'
-         '            tbDirectPipes[1]={0x6014u,0x6024u,0,1u<<1};\n'
-         '            tbDirectPipeCount=2; tbDirectFlushMask=0x3u;\n'
-         '            printf("BALDUR GopDisplay: direct pipe fallback VIG0+VIG1 boot=%08x..%08x\\n",bootBase,bootEnd);\n'
-         '        }\n'
-         '    }\n'),
-        ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n',
-         '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {\n'
-         '            printf("BALDUR GopDisplay: direct refused mode=%u map=%d state=%d armed=%d primary=%d dpu_state=%08x\\n",\n'
-         '                   mode,(&native_ufs_dpu_map)?1:0,(&native_ufs_dpu_state)?1:0,\n'
-         '                   (&native_ufs_dpu_state)?((native_ufs_dpu_state>>31)?1:0):0,primary?1:0,\n'
-         '                   (&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U);\n'
+         ''),
+        ('        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;\n'
+         '        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);\n'
+         '        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;\n'
+         '        if(memory)memory->release();\n',
+         '        if(mode<1 || !primary)return;\n'
+         '        PE_Video dv={};uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);\n'
+         '        if(PE_current_console(&dv) || !baldur_dpu_direct_start(dv.v_baseAddr,dw,dh,uint32_t(dv.v_rowBytes),mode)) {\n'
+         '            printf("BALDUR GopDisplay: SM8850 DPU13 direct start refused mode=%u\\n",mode);\n'
          '            return;\n'
          '        }\n'
-         '        printf("BALDUR GopDisplay: direct armed mode=%u dpu_state=%08x primary=%d\\n",\n'
-         '               mode,(&native_ufs_dpu_state)?(unsigned)native_ufs_dpu_state:0U,primary?1:0);\n'),
+         '        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31))return;\n'
+         '        printf("BALDUR GopDisplay: SM8850 DPU13 direct armed mode=%u dpu_state=%08x\\n",mode,(unsigned)native_ufs_dpu_state);\n'),
+        ('        if(!mdpMap || !directPages || !addedLatch) {\n',
+         '        if(!directPages || !addedLatch) {\n'
+         '            printf("BALDUR GopDisplay: direct setup failed pages=%d latch=%d\\n",directPages?1:0,addedLatch?1:0);\n'),
+        ('            OSSafeReleaseNULL(mdpMap);',
+         '            '),
         ('        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n',
-         '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
-         '        tbProbeDirectPipes();\n'),
+         ''),
         ('        directOn=true;\n'
          '        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);\n',
          '        directOn=true;\n'
          '        __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);\n'
-         '        printf("BALDUR GopDisplay: direct live mdp=%p pages=%p pipes=%u mask=%08x ctls=%u\\n",\n'
-         '               (void *)mdp,(void *)directPages,tbDirectPipeCount,tbDirectFlushMask,tbDirectCtlCount);\n'),
-        ('        if(!mdpMap || !directPages || !addedLatch) {\n',
-         '        if(!mdpMap || !directPages || !addedLatch) {\n'
-         '            printf("BALDUR GopDisplay: direct setup failed mdp=%d pages=%d latch=%d fence=%d\\n",\n'
-         '                   mdpMap?1:0,directPages?1:0,latchTimer?1:0,fenceTimer?1:0);\n'),
+         '        printf("BALDUR GopDisplay: SM8850 DPU13 direct live pages=%p\\n",(void *)directPages);\n'),
         ('        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        mdp[kCtlFlush/4]=0x3;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n',
-         '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
-         '            const TbDirectPipe &p=tbDirectPipes[i];\n'
-         '            mdp[p.addrOff/4u]=iova+p.delta;\n'
-         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(effStride&0xffffu);\n'
-         '        }\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'
-         '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
-         '        __asm__ volatile("dsb sy" ::: "memory");\n'),
+         '        if(!baldur_dpu_flip(iova,effStride)){directOn=false;directBoot=true;shownSlot=-1;}\n'),
         ('        const uint32_t flush=mdp[kCtlFlush/4];\n'
          '        bool pending=(flush&0x3)!=0;\n',
-         '        const uint32_t flush=mdp[tbDirectCtlFlush[0]/4u];\n'
-         '        bool pending=(flush&tbDirectFlushMask)!=0;\n'),
+         '        uint32_t flush=0;\n'
+         '        bool pending=baldur_dpu_flush_pending(&flush);\n'
+         '        if(baldur_dpu_faulted()){directOn=false;directBoot=true;shownSlot=-1;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
-         '        flip(tbDirectBootIova,tbDirectBootStride);directBoot=true;shownSlot=-1;\n'),
+         '        flip(baldur_dpu_panel_iova(),baldur_dpu_panel_stride());directBoot=true;shownSlot=-1;\n'),
+        ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n',
+         '        baldur_backlight_note_frame();\n'
+         '        if(directOn && !half && !gpuBypass && !latchRequest) {\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:

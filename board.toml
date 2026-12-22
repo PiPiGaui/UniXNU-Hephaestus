@@ -356,13 +356,22 @@ archives = [
   "build-baldur-early-console.py",
   "build-baldur-usb-cdc.py",
   "build-baldur-source-storage.py",
-  "build-baldur-macos27-services.py",
+  "build-baldur-platform-ipc.py",
   "build-baldur-a840.py",
+  "build-baldur-dpu-display.py",
+  "build-baldur-touch.py",
+  "build-baldur-ath12k.py",
+  "build-baldur-qca-bluetooth.py",
+  "build-baldur-wireless.py",
+  "build-baldur-audio.py",
+  "build-baldur-usb-dp.py",
+  "build-baldur-camera.py",
+  "build-baldur-macos27-services.py",
   "build-baldur-gop-display.py",
 ]
 
 [os_overrides."macos-27.3-26C5035r".payload]
-size_mib = 200
+size_mib = 256
 kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
@@ -399,14 +408,26 @@ kernel_args = [
   "offline-legacy-cpu-present=1",
   "fb-half=2",
   "fb-bgra=1",
+  "fb-gpu=1",
+  "dpu-scanout=2",
+  "dpu-vblank=1",
+  "backlight=1",
+  "cpufreq=1",
   "gpu-metal=1",
   "gpu-addon=1",
   "baldur-a840=2",
   "tu-debug=sysmem",
   "tu-cb=0",
+  "touch=1",
+  "wifi=3",
+  "bluetooth=1",
+  "adsp=2",
+  "audio=2",
+  "usb=1",
+  "dp=3",
+  "cam=1",
   "stderr-log=1",
-  "vsync=120",
-  "vsync-fixed=1",
+  "vsync=165",
   "ml-timeout-sched-preemption=0",
   "sched_preemption_disable_debug_mode=0",
   "ml-timeout-interrupt-masked=0",
@@ -422,6 +443,10 @@ text_fixups = [
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.
 chip_id = "6050"
+# Reserve fixed <4 GiB DMA pools outside XNU VM allocator:
+#   0xb0000000..0xb7ffffff (128 MiB): WCN7860 PCIe0 Wi-Fi 7 MHI/CE/DP DMA pool
+#   0xd0000000..0xd007ffff (512 KiB): ADSP AudioReach period + IPC scratch buffers
+owned_memory_outside_reserved = ["0xb0000000:0x8000000", "0xd0000000:0x80000"]
 
 [os_overrides."macos-27.3-26C5035r".adt.root.string]
 model = "Mac17,11"
@@ -443,6 +468,14 @@ skip_setup = true
 boot_shims = true
 gpu_addon = true
 gpu_backend = "m2v"
+audio_tool = "scripts/build-baldur-audio-hal.py"
+audio_target = "arm64e-apple-macos27.0"
+audio_driver = "BaldurAudio.driver"
+wifi_tool = "scripts/build-baldur-wifi-userspace.py"
+wifi_target = "macos27"
+wifi_bin_prefix = "bin"
+bluetooth_tool = "scripts/build-baldur-bluetooth-userspace.py"
+bluetooth_target = "macos27"
 
 [os_overrides."macos-27.3-26C5035r".bootimg.image]
 ramdisk_compression = "uefi-chunks"

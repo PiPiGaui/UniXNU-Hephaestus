@@ -1,0 +1,1186 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Unified Platform Power Manager (RPMh VRM / SPMI v8 EE0 GPIO / TLMM eGPIO),
+ * Shared Apps-SMMU Mutex, Polled GENI I2C Controller Hub (I2C4 / I2C5 / I2C12),
+ * and Strictly Read-Only UFS LUN 4 FAT12/16 Firmware Loader.
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+
+#include "BaldurHardware.h"
+#include "BaldurGccArbiter.h"
+#include "BaldurGeniI2c.h"
+#include "BaldurPlatformIpc.h"
+#include "BaldurUfsFat.h"
+
+/* Read-only UFS partition exports from BaldurUfs (NativeUfs.cpp) */
+extern "C" {
+int native_ufs_part_find_ab(const char *baseName, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+    __attribute__((weak_import));
+int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+    __attribute__((weak_import));
+}
+
+volatile uint32_t baldur_rpmh_drv2_owner    = 0U;
+volatile uint32_t baldur_input_touch_events = 0U;
+volatile uint32_t baldur_screen_state       = 0U;
+
+namespace {
+
+constexpr uint32_t kPwrDrv2Owner    = 0x424C4452U; /* "BLDR" */
+constexpr uint32_t kCmdDbMagic      = 0x0C0330DBU;
+constexpr uint32_t kCmdDbRscHdrOff  = 0x08U;
+constexpr uint32_t kCmdDbRscStride  = 0x10U;
+constexpr uint32_t kCmdDbDataOff    = 0x90U;
+constexpr uint32_t kCmdDbEntStride  = 0x18U;
+constexpr uint32_t kCmdDbEntAddrOff = 0x10U;
+
+/* SM8850 TLMM eGPIO bits (pinctrl-kaanapali) */
+constexpr uint32_t kTlmmEgpioPresent = (1U << 11);
+constexpr uint32_t kTlmmEgpioEnable  = (1U << 12);
+
+struct RailSpec {
+	const char *name;
+	const char *alt_name;
+	uint32_t    mv;
+	uint32_t    mode;
+};
+
+/* Verified from baldur-wifi.dtsi */
+static const RailSpec kSharedWcnRails[6] = {
+	{ "L2G_E0", "ldog2", 1800U, 7U }, /* vdd-wlan-aon */
+	{ "L3G_E0", "ldog3", 1200U, 7U }, /* vdd-wlan-io12 */
+	{ "S1J_E1", "smpj1", 1000U, 7U }, /* vdd-wlan-cx (892..1000 mV) */
+	{ "S2J_E1", "smpj2", 1000U, 7U }, /* vdd-wlan-dig (892..1000 mV) */
+	{ "S7F_E0", "smpf7", 1340U, 7U }, /* vdd-wlan-rfa2 */
+	{ "S8F_E0", "smpf8", 1960U, 7U }, /* vdd-wlan-rfa1 */
+};
+
+static const RailSpec kWlanAntRail = { "L3K_E1", "ldok3", 1200U, 7U };
+static const RailSpec kBtAntRail   = { "L6K_E1", "ldok6", 1800U, 7U };
+
+static const RailSpec kPcie0PhyRails[2] = {
+	{ "L3I_E0", "ldoi3",  880U, 5U },
+	{ "L1D_E0", "ldod1", 1200U, 5U },
+};
+
+/* Verified from baldur-audio.dtsi (AW882xx + WCD9395) */
+static const RailSpec kAudioRails[3] = {
+	{ "L12B_E0", "ldob12", 1800U, 7U }, /* AW882xx VDDIO + Panel VDDIO */
+	{ "L15B_E0", "ldob15", 1800U, 7U }, /* WCD9395 buck/rxtx/io */
+	{ "L1G_E0",  "ldog1",  1200U, 7U }, /* WCD9395 PX */
+};
+
+/* Verified from baldur-usb.dtsi (M31 eUSB2 + QMP USB3-DP + PMIH0108 repeater) */
+static const RailSpec kUsbRails[4] = {
+	{ "L15B_E0", "ldob15", 1800U, 7U },
+	{ "L5B_E0",  "ldob5",  3100U, 7U },
+	{ "L4F_E0",  "ldof4",   880U, 5U },
+	{ "L1D_E0",  "ldod1",  1200U, 5U },
+};
+
+/* Verified from baldur-camera.dtsi */
+static const RailSpec kRearCamRails[6] = {
+	{ "L10B_E0", "ldob10", 1800U, 7U }, /* VIO */
+	{ "L11B_E0", "ldob11", 1072U, 7U }, /* VDIG */
+	{ "L7B_E0",  "ldob7",  2848U, 7U }, /* VANA */
+	{ "L6B_E0",  "ldob6",  2800U, 7U }, /* VAF */
+	{ "L3I_E0",  "ldoi3",   880U, 5U }, /* CSIPHY3 0p9 */
+	{ "L1D_E0",  "ldod1",  1200U, 5U }, /* CSIPHY3 1p2 */
+};
+
+static const RailSpec kFrontCamRails[5] = {
+	{ "L10B_E0", "ldob10", 1800U, 7U }, /* VIO */
+	{ "L18B_E0", "ldob18", 1304U, 7U }, /* VDIG */
+	{ "L16B_E0", "ldob16", 2904U, 7U }, /* VANA */
+	{ "L3D_E0",  "ldod3",   880U, 5U }, /* CSIPHY2 0p9 */
+	{ "L1D_E0",  "ldod1",  1200U, 5U }, /* CSIPHY2 1p2 */
+};
+
+struct RegWin {
+	IOMemoryMap      *map;
+	volatile uint8_t *va;
+};
+
+static IOLock  *gPwrLock  = nullptr;
+static IOLock  *gSmmuLock = nullptr;
+static IOLock  *gTlmmLock = nullptr;
+static IOLock  *gUfsLock  = nullptr;
+static RegWin   gTlmmWin  = {};
+static RegWin   gGccWin   = {};
+static RegWin   gSpmiObsWin = {};
+static bool     gSpmiObsIsV8 = false;
+static uint32_t gSpmiBus0Cnt = 0U;
+static uint32_t gSpmiBus1Cnt = 0U;
+static uint16_t gSpmiApidCachePpid[8] = {};
+static int16_t  gSpmiApidCacheVal[8]  = {-1,-1,-1,-1,-1,-1,-1,-1};
+static uint8_t  gSpmiApidCacheBus[8]  = {};
+static uint32_t gWcnOwners = 0U;
+static uint32_t gWcnRailMask = 0U;
+static uint32_t gIpcStarted = 0U;
+
+struct I2cBusState {
+	IOLock              *lock;
+	RegWin               win;
+	struct wuji_geni_i2c geni;
+	bool                 ready;
+};
+
+static I2cBusState gI2cBus[BALDUR_I2C_BUS_COUNT] = {};
+
+struct UfsFatCtx {
+	uint32_t lun;
+};
+
+static struct wuji_fat16_vol gModemVol = {};
+static struct wuji_fat16_vol gBtVol    = {};
+static UfsFatCtx             gModemCtx = {};
+static UfsFatCtx             gBtCtx    = {};
+static bool                  gModemMounted = false;
+static bool                  gBtMounted    = false;
+
+IOLock *getAtomicLock(IOLock **slot)
+{
+	IOLock *l = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+	if (l) return l;
+	IOLock *cand = IOLockAlloc();
+	if (!cand) return nullptr;
+	if (!__atomic_compare_exchange_n(slot, &l, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOLockFree(cand);
+		return l;
+	}
+	return cand;
+}
+
+bool mapWin(RegWin &w, uint64_t phys, uint64_t size)
+{
+	if (w.va) return true;
+	IODeviceMemory *m = IODeviceMemory::withRange(phys, size);
+	if (!m) return false;
+	w.map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+	m->release();
+	if (!w.map) return false;
+	w.va = reinterpret_cast<volatile uint8_t *>(w.map->getVirtualAddress());
+	return w.va != nullptr;
+}
+
+void unmapWin(RegWin &w)
+{
+	if (w.map) w.map->release();
+	w.map = nullptr;
+	w.va  = nullptr;
+}
+
+inline uint32_t rd32(volatile uint8_t *b, uint32_t off)
+{
+	uint32_t v = *reinterpret_cast<volatile uint32_t *>(b + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v)
+{
+	__asm__ volatile("dsb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(b + off) = v;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint32_t cmdDbFind(volatile uint8_t *db, const char *name)
+{
+	if (!db || !name) return 0U;
+	if (rd32(db, 0x04U) != kCmdDbMagic) return 0U;
+	char key[8] = {};
+	for (size_t i = 0; i < 8U && name[i]; ++i) key[i] = name[i];
+
+	for (uint32_t r = 0; r < 8U; ++r) {
+		uint32_t rh = kCmdDbRscHdrOff + r * kCmdDbRscStride;
+		uint32_t w0 = rd32(db, rh);
+		uint32_t w1 = rd32(db, rh + 4U);
+		uint16_t slv  = (uint16_t)(w0 & 0xFFFFU);
+		uint16_t hoff = (uint16_t)((w0 >> 16) & 0xFFFFU);
+		uint16_t cnt  = (uint16_t)((w1 >> 16) & 0xFFFFU);
+		if (slv == 0U) break;
+		if (cnt == 0U || cnt > 1024U) continue;
+		uint32_t base = kCmdDbDataOff + (uint32_t)hoff;
+		for (uint32_t e = 0; e < cnt; ++e) {
+			uint32_t eo = base + e * kCmdDbEntStride;
+			if (eo + kCmdDbEntStride > BALDUR_CMD_DB_SIZE) break;
+			uint32_t nw0 = rd32(db, eo);
+			uint32_t nw1 = rd32(db, eo + 4U);
+			char cur[8];
+			memcpy(cur, &nw0, 4U);
+			memcpy(cur + 4, &nw1, 4U);
+			if (memcmp(cur, key, 8U) == 0) {
+				return rd32(db, eo + kCmdDbEntAddrOff);
+			}
+		}
+	}
+	return 0U;
+}
+
+bool acquireDrv2Lock(uint32_t max_ms)
+{
+	for (uint32_t n = 0U; n < 100U; ++n) {
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(&baldur_rpmh_drv2_owner, &expected, kPwrDrv2Owner,
+		                                false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return true;
+		}
+		IODelay(10);
+	}
+	for (uint32_t waited = 0U; waited < max_ms; ++waited) {
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(&baldur_rpmh_drv2_owner, &expected, kPwrDrv2Owner,
+		                                false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			return true;
+		}
+		IOSleep(1);
+	}
+	return false;
+}
+
+void releaseDrv2Lock(void)
+{
+	uint32_t expected = kPwrDrv2Owner;
+	(void)__atomic_compare_exchange_n(&baldur_rpmh_drv2_owner, &expected, 0U,
+	                                  false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas, uint32_t count)
+{
+	if (!rsc || count == 0U || count > 4U) return false;
+	if (!acquireDrv2Lock(2000U)) {
+		baldur_boot_log("BALDUR-PWR: DRV2 lock timeout (owner=0x%08x)\n",
+		                __atomic_load_n(&baldur_rpmh_drv2_owner, __ATOMIC_RELAXED));
+		return false;
+	}
+
+	uint32_t rscVer = rd32(rsc, 0x00U);
+	uint32_t maj = (rscVer >> 16) & 0xFFU;
+	bool isV3 = (maj == 0U || maj >= 3U);
+
+	const uint32_t tcs        = BALDUR_APPS_RSC_TCS_OFF;
+	const uint32_t offIrqEn   = 0x00U;
+	const uint32_t offIrqClr  = 0x08U;
+	const uint32_t offWait    = isV3 ? 0x20U : 0x10U;
+	const uint32_t offCtrl    = isV3 ? 0x24U : 0x14U;
+	const uint32_t offStat    = isV3 ? 0x28U : 0x18U;
+	const uint32_t offEnable  = isV3 ? 0x2CU : 0x1CU;
+	const uint32_t offMsgId   = isV3 ? 0x34U : 0x30U;
+	const uint32_t offAddr    = isV3 ? 0x38U : 0x34U;
+	const uint32_t offData    = isV3 ? 0x3CU : 0x38U;
+	const uint32_t offCmdStat = isV3 ? 0x40U : 0x3CU;
+	const uint32_t cmdStride  = isV3 ? 0x18U : 0x14U;
+	const uint32_t cmdMask    = (1U << count) - 1U;
+
+	bool idle = false;
+	for (unsigned i = 0; i < 4000U; ++i) {
+		if (rd32(rsc, tcs + offStat) == 1U) { idle = true; break; }
+		IODelay(2);
+	}
+	if (!idle) {
+		releaseDrv2Lock();
+		return false;
+	}
+
+	const uint32_t oldIrqEn = rd32(rsc, tcs + offIrqEn);
+	wr32(rsc, tcs + offIrqEn, oldIrqEn & ~1U);
+	wr32(rsc, tcs + offIrqClr, 1U);
+
+	uint32_t ctrl = rd32(rsc, tcs + offCtrl);
+	if (ctrl != 0U) {
+		wr32(rsc, tcs + offCtrl, ctrl & ~0x01000000U);
+		wr32(rsc, tcs + offCtrl, 0U);
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		wr32(rsc, tcs + offMsgId + i * cmdStride, 0x00010108U);
+		wr32(rsc, tcs + offAddr  + i * cmdStride, addrs[i]);
+		wr32(rsc, tcs + offData  + i * cmdStride, datas[i]);
+	}
+	wr32(rsc, tcs + offWait, cmdMask);
+	wr32(rsc, tcs + offEnable, cmdMask);
+	wr32(rsc, tcs + offCtrl, 0x00010000U);
+	wr32(rsc, tcs + offCtrl, 0x01010000U);
+
+	bool done = false;
+	for (unsigned i = 0; i < 10000U; ++i) {
+		IODelay(5);
+		bool ok = (rd32(rsc, tcs + offStat) == 1U);
+		for (uint32_t c = 0; ok && c < count; ++c) {
+			uint32_t v = rd32(rsc, tcs + offCmdStat + c * cmdStride);
+			if (v == 0xFFFFFFFFU || (v & 0x00010100U) != 0x00010100U) {
+				ok = false;
+			}
+		}
+		if (ok) { done = true; break; }
+	}
+
+	if (done) {
+		wr32(rsc, tcs + offCtrl, 0x00010000U);
+		wr32(rsc, tcs + offCtrl, 0U);
+		wr32(rsc, tcs + offEnable, 0U);
+		wr32(rsc, tcs + offWait, 0U);
+		wr32(rsc, tcs + offIrqClr, 1U);
+		uint32_t curIrq = rd32(rsc, tcs + offIrqEn);
+		wr32(rsc, tcs + offIrqEn, (curIrq & ~1U) | (oldIrqEn & 1U));
+	}
+
+	releaseDrv2Lock();
+	return done;
+}
+
+bool voteOneVrm(volatile uint8_t *db, volatile uint8_t *rsc,
+                const char *name, const char *alt, uint32_t mv, uint32_t mode, bool enable)
+{
+	uint32_t addr = cmdDbFind(db, name);
+	if (!addr && alt) addr = cmdDbFind(db, alt);
+	if (!addr) {
+		baldur_boot_log("BALDUR-PWR: cmd-db missing %s\n", name);
+		return false;
+	}
+	if (enable) {
+		const uint32_t addrs[3] = { addr + 8U, addr + 0U, addr + 4U };
+		const uint32_t datas[3] = { mode, mv, 1U };
+		return rscSendActive(rsc, addrs, datas, 3U);
+	}
+	const uint32_t a = addr + 4U, v = 0U;
+	return rscSendActive(rsc, &a, &v, 1U);
+}
+
+int spmiWait(volatile uint8_t *ch)
+{
+	for (unsigned i = 0; i < 50000U; ++i) {
+		uint32_t st = rd32(ch, 0x08U);
+		if (st & 1U) return (st & 0xEU) ? -EIO : 0;
+	}
+	return -ETIMEDOUT;
+}
+
+int spmiRead8(volatile uint8_t *base, uint32_t stride, uint32_t apid, uint8_t reg, uint8_t *out)
+{
+	volatile uint8_t *ch = base + (size_t)stride * apid;
+	wr32(ch, 0x00U, (1U << 27) | ((uint32_t)reg << 4));
+	int rc = spmiWait(ch);
+	if (rc == 0 && out) *out = (uint8_t)(rd32(ch, 0x18U) & 0xFFU);
+	return rc;
+}
+
+int spmiWrite8(volatile uint8_t *base, uint32_t stride, uint32_t apid, uint8_t reg, uint8_t val)
+{
+	volatile uint8_t *ch = base + (size_t)stride * apid;
+	wr32(ch, 0x10U, val);
+	wr32(ch, 0x00U, (0U << 27) | ((uint32_t)reg << 4));
+	return spmiWait(ch);
+}
+
+int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc)
+{
+	RegWin core = {}, cmap = {}, owner = {}, chnls = {}, obs = {};
+	const uint64_t ownerPa = (bus == 0U) ? BALDUR_SPMI_OWNER0_PA : BALDUR_SPMI_OWNER1_PA;
+	if (!mapWin(core, BALDUR_SPMI_CORE_PA, 0x3000ULL) ||
+	    !mapWin(cmap, BALDUR_SPMI_CHNL_MAP_PA, 0x8000ULL) ||
+	    !mapWin(owner, ownerPa, 0x8000ULL)) {
+		unmapWin(core); unmapWin(cmap); unmapWin(owner);
+		return -ENOMEM;
+	}
+	uint32_t ver     = rd32(core.va, 0x00U);
+	uint32_t feat0   = rd32(core.va, 0x04U);
+	uint32_t feat1   = rd32(core.va, 0x08U);
+	bool     isV8    = (ver >= 0x80000000U);
+	uint32_t bus0Cnt = isV8 ? (feat0 & 0x1FFFU) : 512U;
+	uint32_t bus1Cnt = isV8 ? (feat1 & 0x1FFFU) : 0U;
+	uint32_t start   = (bus == 0U || !isV8) ? 0U : bus0Cnt;
+	uint32_t end     = (bus == 0U || !isV8) ? bus0Cnt : (bus0Cnt + bus1Cnt);
+
+	int apid = -1, owFound = -1;
+	for (uint32_t i = start; i < end && i < 8192U; ++i) {
+		uint32_t m = rd32(cmap.va, i * 4U);
+		if (!m || (m & 0xFFFU) != ppid) continue;
+		uint32_t owAbs = rd32(owner.va, i * 4U) & 7U;
+		uint32_t owRel = rd32(owner.va, (i - start) * 4U) & 7U;
+		int ow = (owAbs == 0U || owRel == 0U) ? 0 : (int)owAbs;
+		if (apid < 0 || ow == 0) { apid = (int)i; owFound = ow; }
+	}
+	unmapWin(core); unmapWin(cmap); unmapWin(owner);
+
+	if (apid < 0 || owFound != 0) {
+		baldur_boot_log("BALDUR-PWR: spmi bus%u ppid=0x%03x not EE0 (apid=%d ow=%d)\n",
+		                bus, ppid, apid, owFound);
+		return -EACCES;
+	}
+	if (!mapWin(chnls, BALDUR_SPMI_CHNLS_PA, 0x400000ULL) ||
+	    !mapWin(obs, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
+		unmapWin(obs); unmapWin(chnls);
+		return -ENOMEM;
+	}
+
+	const uint32_t rwStride  = isV8 ? 0x200U : 0x1000U;
+	const uint32_t obsStride = isV8 ? 0x20U  : 0x1000U;
+	uint8_t oType = 0, oSub = 0, cType = 0, cSub = 0;
+	int orc = spmiRead8(obs.va, obsStride, (uint32_t)apid, 0x04U, &oType);
+	if (!orc) orc = spmiRead8(obs.va, obsStride, (uint32_t)apid, 0x05U, &oSub);
+	int crc = spmiRead8(chnls.va, rwStride, (uint32_t)apid, 0x04U, &cType);
+	if (!crc) crc = spmiRead8(chnls.va, rwStride, (uint32_t)apid, 0x05U, &cSub);
+	if (orc != 0 || crc != 0 || oType != 0x10U || cType != 0x10U || oSub != cSub) {
+		baldur_boot_log("BALDUR-PWR: spmi ppid=0x%03x SAFETY ABORT obs(%d,%02x/%02x) chn(%d,%02x/%02x)\n",
+		                ppid, orc, oType, oSub, crc, cType, cSub);
+		unmapWin(obs); unmapWin(chnls);
+		return -EIO;
+	}
+
+	int rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x42U, 5U);
+	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x41U, vin);
+	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x45U, 3U);
+	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x40U, 1U);
+	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x44U, isAltFunc ? 2U : outSrc);
+	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x46U, 0x80U);
+	unmapWin(obs); unmapWin(chnls);
+	return rc;
+}
+
+uint32_t i2cMmioRd32(void *ctx, uint32_t off)
+{
+	return rd32(static_cast<volatile uint8_t *>(ctx), off);
+}
+
+void i2cMmioWr32(void *ctx, uint32_t off, uint32_t val)
+{
+	wr32(static_cast<volatile uint8_t *>(ctx), off, val);
+}
+
+void i2cDelayUs(void *, uint32_t us)
+{
+	IODelay(us);
+}
+
+int ufsFatReadBlocks(void *ctx, uint64_t lba, uint32_t count, void *dst)
+{
+	if (!ctx || !native_ufs_part_read) return -1;
+	const UfsFatCtx *u = static_cast<const UfsFatCtx *>(ctx);
+	return native_ufs_part_read(u->lun, lba, count, dst) ? 0 : -1;
+}
+
+bool ensureUfsFatMountedLocked(bool isBt)
+{
+	if (!native_ufs_part_find_ab || !native_ufs_part_read) {
+		return false;
+	}
+	bool &mounted = isBt ? gBtMounted : gModemMounted;
+	if (mounted) return true;
+
+	uint32_t lun = 0U;
+	uint64_t first = 0ULL, blocks = 0ULL;
+	const char *part = isBt ? "bluetooth" : "modem";
+	if (!native_ufs_part_find_ab(part, &lun, &first, &blocks)) {
+		baldur_boot_log("BALDUR-FAT: partition %s_a/b not found on UFS\n", part);
+		return false;
+	}
+	UfsFatCtx &uctx = isBt ? gBtCtx : gModemCtx;
+	struct wuji_fat16_vol &vol = isBt ? gBtVol : gModemVol;
+	uctx.lun = lun;
+	int rc = wuji_fat16_mount(&vol, ufsFatReadBlocks, &uctx, 4096U, first, blocks);
+	if (rc != WUJI_FAT16_OK) {
+		baldur_boot_log("BALDUR-FAT: mount %s (lun=%u first=%llu blocks=%llu) failed rc=%d\n",
+		                part, lun, (unsigned long long)first, (unsigned long long)blocks, rc);
+		return false;
+	}
+	mounted = true;
+	baldur_boot_log("BALDUR-FAT: mounted %s (lun=%u %s clusters=%u)\n",
+	                part, lun, vol.is_fat12 ? "FAT12" : "FAT16", vol.clusters);
+	return true;
+}
+
+} /* namespace */
+
+extern "C" void
+baldur_boot_log(const char *fmt, ...)
+{
+	char buf[384];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	printf("%s", buf);
+}
+
+extern "C" void
+baldur_platform_ipc_start(void)
+{
+	if (__atomic_exchange_n(&gIpcStarted, 1U, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	(void)getAtomicLock(&gPwrLock);
+	(void)getAtomicLock(&gSmmuLock);
+	(void)getAtomicLock(&gTlmmLock);
+	(void)getAtomicLock(&gUfsLock);
+	baldur_boot_log("BALDUR-IPC: SM8850P platform core online\n");
+	baldur_cpufreq_schedule_start();
+}
+
+/* ---- Refcounted WCN7860 Power Manager ---- */
+
+extern "C" int
+baldur_wcn_power_get(unsigned radio)
+{
+	if (radio > BALDUR_WCN_BT) return -EINVAL;
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	const uint32_t bit = (1U << radio);
+	if ((gWcnOwners & bit) != 0U) {
+		IOLockUnlock(l);
+		return 0;
+	}
+	const bool firstOwner = (gWcnOwners == 0U);
+	if (radio == BALDUR_WCN_WLAN && (gWcnOwners & BALDUR_WCN_OWNER_BT) == 0U) {
+		(void)spmiConfigureGpioLocked(1U, BALDUR_SPMI_BT_EN_PPID, 1U, 0x00U, false);
+	}
+
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) ||
+	    !mapWin(rscW, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+
+	int rc = 0;
+	if (firstOwner) {
+		uint32_t mask = 0U;
+		for (size_t i = 0; i < 6U; ++i) {
+			if (voteOneVrm(dbW.va, rscW.va, kSharedWcnRails[i].name,
+			               kSharedWcnRails[i].alt_name, kSharedWcnRails[i].mv,
+			               kSharedWcnRails[i].mode, true)) {
+				mask |= (1U << i);
+			} else {
+				rc = -EIO;
+			}
+			IOSleep(5);
+		}
+		uint32_t wcal = cmdDbFind(dbW.va, "vrm.wcal");
+		if (wcal) {
+			uint32_t a = wcal + 4U, v = 1U;
+			(void)rscSendActive(rscW.va, &a, &v, 1U);
+		}
+		static const char *const kRfClks[] = { "C1A_E0", "rfclka1", "rfclkd1", "rfclk1" };
+		for (size_t i = 0; i < 4U; ++i) {
+			uint32_t rf = cmdDbFind(dbW.va, kRfClks[i]);
+			if (rf) {
+				uint32_t a = rf + 4U, v = 1U;
+				(void)rscSendActive(rscW.va, &a, &v, 1U);
+				break;
+			}
+		}
+		gWcnRailMask = (gWcnRailMask & ~0x3FU) | mask;
+	}
+
+	if (rc == 0 && radio == BALDUR_WCN_WLAN) {
+		if (voteOneVrm(dbW.va, rscW.va, kWlanAntRail.name, kWlanAntRail.alt_name,
+		               kWlanAntRail.mv, kWlanAntRail.mode, true)) {
+			gWcnRailMask |= (1U << 6);
+		}
+		IOSleep(5);
+		uint32_t qpc = cmdDbFind(dbW.va, "QPC0");
+		if (qpc) {
+			uint32_t v = (1U << 30) | (1U << 29) | (0x400U << 14) | 0x400U;
+			(void)rscSendActive(rscW.va, &qpc, &v, 1U);
+		}
+	} else if (rc == 0 && radio == BALDUR_WCN_BT) {
+		if (voteOneVrm(dbW.va, rscW.va, kBtAntRail.name, kBtAntRail.alt_name,
+		               kBtAntRail.mv, kBtAntRail.mode, true)) {
+			gWcnRailMask |= (1U << 7);
+		}
+		IOSleep(5);
+	}
+
+	if (rc == 0) {
+		gWcnOwners |= bit;
+	}
+	unmapWin(rscW); unmapWin(dbW);
+	IOLockUnlock(l);
+	baldur_boot_log("BALDUR-PWR: WCN get radio=%u owners=0x%x mask=0x%02x rc=%d\n",
+	                radio, gWcnOwners, gWcnRailMask, rc);
+	return rc;
+}
+
+extern "C" int
+baldur_wcn_power_put(unsigned radio)
+{
+	if (radio > BALDUR_WCN_BT) return -EINVAL;
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	const uint32_t bit = (1U << radio);
+	if ((gWcnOwners & bit) == 0U) {
+		IOLockUnlock(l);
+		return 0;
+	}
+	gWcnOwners &= ~bit;
+
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) ||
+	    !mapWin(rscW, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+
+	if (radio == BALDUR_WCN_WLAN) {
+		(void)voteOneVrm(dbW.va, rscW.va, kWlanAntRail.name, kWlanAntRail.alt_name, 0U, 0U, false);
+		gWcnRailMask &= ~(1U << 6);
+	} else if (gWcnOwners == 0U) {
+		(void)voteOneVrm(dbW.va, rscW.va, kBtAntRail.name, kBtAntRail.alt_name, 0U, 0U, false);
+		gWcnRailMask &= ~(1U << 7);
+	}
+
+	if (gWcnOwners == 0U) {
+		for (int i = 5; i >= 0; --i) {
+			(void)voteOneVrm(dbW.va, rscW.va, kSharedWcnRails[i].name,
+			                 kSharedWcnRails[i].alt_name, 0U, 0U, false);
+			IOSleep(2);
+		}
+		gWcnRailMask = 0U;
+	}
+	unmapWin(rscW); unmapWin(dbW);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" unsigned baldur_wcn_power_owners(void) { return gWcnOwners; }
+extern "C" uint32_t baldur_wcn_power_rail_mask(void) { return gWcnRailMask; }
+
+extern "C" int
+baldur_wcn_set_bt_en(bool high)
+{
+	return baldur_spmi_set_gpio(1U, BALDUR_SPMI_BT_EN_PPID, 1U, high ? 0x80U : 0x00U, false);
+}
+
+extern "C" int
+baldur_wcn_vote_pcie0_phy_rails(uint32_t *mask_out)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) ||
+	    !mapWin(rscW, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	uint32_t mask = 0U;
+	for (size_t i = 0; i < 2U; ++i) {
+		if (voteOneVrm(dbW.va, rscW.va, kPcie0PhyRails[i].name, kPcie0PhyRails[i].alt_name,
+		               kPcie0PhyRails[i].mv, kPcie0PhyRails[i].mode, true)) {
+			mask |= (1U << i);
+		}
+		IOSleep(2);
+	}
+	unmapWin(rscW); unmapWin(dbW);
+	IOLockUnlock(l);
+	if (mask_out) *mask_out = mask;
+	return (mask == 3U) ? 0 : -EIO;
+}
+
+extern "C" int
+baldur_rpmh_vote_vrm(const char *name, const char *alt_name,
+                     uint32_t mv, uint32_t mode, bool enable)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) ||
+	    !mapWin(rscW, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	bool ok = voteOneVrm(dbW.va, rscW.va, name, alt_name, mv, mode, enable);
+	unmapWin(rscW); unmapWin(dbW);
+	IOLockUnlock(l);
+	return ok ? 0 : -EIO;
+}
+
+extern "C" int
+baldur_rpmh_vote_clk(const char *name, const char *alt_name, bool enable)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	RegWin dbW = {}, rscW = {};
+	if (!mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE) ||
+	    !mapWin(rscW, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE)) {
+		unmapWin(rscW); unmapWin(dbW);
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	uint32_t addr = cmdDbFind(dbW.va, name);
+	if (!addr && alt_name) addr = cmdDbFind(dbW.va, alt_name);
+	bool ok = false;
+	if (addr) {
+		uint32_t a = addr + 4U, v = enable ? 1U : 0U;
+		ok = rscSendActive(rscW.va, &a, &v, 1U);
+	}
+	unmapWin(rscW); unmapWin(dbW);
+	IOLockUnlock(l);
+	return ok ? 0 : -EIO;
+}
+
+extern "C" int
+baldur_rpmh_vote_audio_rails(uint32_t *mask_out)
+{
+	uint32_t mask = 0U;
+	for (size_t i = 0; i < 3U; ++i) {
+		if (baldur_rpmh_vote_vrm(kAudioRails[i].name, kAudioRails[i].alt_name,
+		                         kAudioRails[i].mv, kAudioRails[i].mode, true) == 0) {
+			mask |= (1U << i);
+		}
+		IOSleep(2);
+	}
+	if (mask_out) *mask_out = mask;
+	return (mask & 1U) ? 0 : -EIO;
+}
+
+extern "C" int
+baldur_rpmh_vote_usb_rails(uint32_t *mask_out)
+{
+	uint32_t mask = 0U;
+	for (size_t i = 0; i < 4U; ++i) {
+		if (baldur_rpmh_vote_vrm(kUsbRails[i].name, kUsbRails[i].alt_name,
+		                         kUsbRails[i].mv, kUsbRails[i].mode, true) == 0) {
+			mask |= (1U << i);
+		}
+		IOSleep(2);
+	}
+	if (mask_out) *mask_out = mask;
+	return (mask == 0xFU) ? 0 : -EIO;
+}
+
+extern "C" int
+baldur_rpmh_vote_camera_rails(bool rear, bool enable)
+{
+	const RailSpec *rails = rear ? kRearCamRails : kFrontCamRails;
+	const size_t n = rear ? 6U : 5U;
+	int errs = 0;
+	for (size_t i = 0; i < n; ++i) {
+		if (baldur_rpmh_vote_vrm(rails[i].name, rails[i].alt_name,
+		                         rails[i].mv, rails[i].mode, enable) != 0) {
+			++errs;
+		}
+		IOSleep(2);
+	}
+	(void)baldur_rpmh_vote_clk("divclk1", "C5A_E0", enable);
+	return errs ? -EIO : 0;
+}
+
+extern "C" int
+baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t out_src, bool is_alt_func)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	int rc = spmiConfigureGpioLocked(bus, ppid, vin, out_src, is_alt_func);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out)
+{
+	if (!val_out || ppid > 0xFFFU || bus > 1U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	if (!gSpmiObsWin.va) {
+		RegWin core = {};
+		if (!mapWin(core, BALDUR_SPMI_CORE_PA, 0x3000ULL)) {
+			IOLockUnlock(l);
+			return -ENOMEM;
+		}
+		uint32_t ver   = rd32(core.va, 0x00U);
+		uint32_t feat0 = rd32(core.va, 0x04U);
+		uint32_t feat1 = rd32(core.va, 0x08U);
+		unmapWin(core);
+		gSpmiObsIsV8 = (ver >= 0x80000000U);
+		gSpmiBus0Cnt = gSpmiObsIsV8 ? (feat0 & 0x1FFFU) : 512U;
+		gSpmiBus1Cnt = gSpmiObsIsV8 ? (feat1 & 0x1FFFU) : 0U;
+		if (!mapWin(gSpmiObsWin, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
+			IOLockUnlock(l);
+			return -ENOMEM;
+		}
+	}
+
+	int apid = -1;
+	for (unsigned k = 0; k < 8U; ++k) {
+		if (gSpmiApidCacheVal[k] >= 0 && gSpmiApidCacheBus[k] == (uint8_t)bus &&
+		    gSpmiApidCachePpid[k] == (uint16_t)ppid) {
+			apid = gSpmiApidCacheVal[k];
+			break;
+		}
+	}
+	if (apid < 0) {
+		RegWin cmap = {};
+		if (mapWin(cmap, BALDUR_SPMI_CHNL_MAP_PA, 0x8000ULL)) {
+			uint32_t start = (bus == 0U || !gSpmiObsIsV8) ? 0U : gSpmiBus0Cnt;
+			uint32_t end   = (bus == 0U || !gSpmiObsIsV8) ? gSpmiBus0Cnt : (gSpmiBus0Cnt + gSpmiBus1Cnt);
+			for (uint32_t i = start; i < end && i < 8192U; ++i) {
+				uint32_t m = rd32(cmap.va, i * 4U);
+				if (m && (m & 0xFFFU) == ppid) { apid = (int)i; break; }
+			}
+			unmapWin(cmap);
+		}
+		if (apid >= 0) {
+			for (unsigned k = 0; k < 8U; ++k) {
+				if (gSpmiApidCacheVal[k] < 0) {
+					gSpmiApidCacheBus[k]  = (uint8_t)bus;
+					gSpmiApidCachePpid[k] = (uint16_t)ppid;
+					gSpmiApidCacheVal[k]  = (int16_t)apid;
+					break;
+				}
+			}
+		}
+	}
+	int rc = -ENOENT;
+	if (apid >= 0) {
+		const uint32_t obsStride = gSpmiObsIsV8 ? 0x20U : 0x1000U;
+		rc = spmiRead8(gSpmiObsWin.va, obsStride, (uint32_t)apid, reg, val_out);
+	}
+	IOLockUnlock(l);
+	return rc;
+}
+
+/* ---- TLMM eGPIO-aware Pin Configuration ---- */
+
+extern "C" int
+baldur_tlmm_config_gpio(uint32_t pin, bool output, bool high, uint32_t pull, uint32_t drv_str)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	const uint32_t off = pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE;
+	uint32_t cfg = rd32(gTlmmWin.va, off + 0x00U);
+	uint32_t egpio = (cfg & kTlmmEgpioPresent) ? (kTlmmEgpioPresent | kTlmmEgpioEnable) : 0U;
+	uint32_t ncfg = (pull & 3U) | ((drv_str & 7U) << 6) | (output ? (1U << 9) : 0U) | egpio;
+	if (output) {
+		wr32(gTlmmWin.va, off + 0x04U, high ? 2U : 0U);
+	}
+	wr32(gTlmmWin.va, off + 0x00U, ncfg);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" int
+baldur_tlmm_config_func(uint32_t pin, uint32_t func, uint32_t pull, uint32_t drv_str)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	const uint32_t off = pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE;
+	uint32_t cfg = rd32(gTlmmWin.va, off + 0x00U);
+	uint32_t egpio = (cfg & kTlmmEgpioPresent) ? (kTlmmEgpioPresent | kTlmmEgpioEnable) : 0U;
+	uint32_t ncfg = (pull & 3U) | ((func & 0xFU) << 2) | ((drv_str & 7U) << 6) | egpio;
+	wr32(gTlmmWin.va, off + 0x00U, ncfg);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" int
+baldur_tlmm_set_out(uint32_t pin, bool high)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	wr32(gTlmmWin.va, pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 0x04U, high ? 2U : 0U);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" int
+baldur_tlmm_read_in(uint32_t pin)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	uint32_t v = rd32(gTlmmWin.va, pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 0x04U) & 1U;
+	IOLockUnlock(l);
+	return (int)v;
+}
+
+extern "C" int
+baldur_apps_smmu_lock(void)
+{
+	IOLock *l = getAtomicLock(&gSmmuLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	return 0;
+}
+
+extern "C" void
+baldur_apps_smmu_unlock(void)
+{
+	IOLock *l = __atomic_load_n(&gSmmuLock, __ATOMIC_ACQUIRE);
+	if (l) IOLockUnlock(l);
+}
+
+/* ---- Polled GENI I2C Controller Hub ---- */
+
+extern "C" int
+baldur_i2c_ensure_bus(unsigned bus_id, uint32_t khz)
+{
+	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
+	I2cBusState &b = gI2cBus[bus_id];
+	IOLock *l = getAtomicLock(&b.lock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (b.ready) {
+		IOLockUnlock(l);
+		return 0;
+	}
+
+	uint64_t pa = 0ULL;
+	uint32_t sda = 0U, scl = 0U, func = 1U;
+	if (!mapWin(gGccWin, BALDUR_GCC_PA, 0x60000ULL)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	if (bus_id == BALDUR_I2C_BUS_4_AUDIO) {
+		pa = BALDUR_I2C4_PA; sda = BALDUR_I2C4_GPIO_SDA; scl = BALDUR_I2C4_GPIO_SCL; func = 1U;
+		(void)baldur_gcc_52008_mmio_rmw(
+		    reinterpret_cast<volatile uint32_t *>(gGccWin.va + BALDUR_GCC_VOTE_REG_52008),
+		    BALDUR_GCC_OWNER_AUDI, BALDUR_GCC_52008_AUDIO_ALL, 0U, nullptr, nullptr);
+	} else if (bus_id == BALDUR_I2C_BUS_5_USBC) {
+		pa = BALDUR_I2C5_PA; sda = BALDUR_I2C5_GPIO_SDA; scl = BALDUR_I2C5_GPIO_SCL; func = 1U;
+		(void)baldur_gcc_52008_mmio_rmw(
+		    reinterpret_cast<volatile uint32_t *>(gGccWin.va + BALDUR_GCC_VOTE_REG_52008),
+		    BALDUR_GCC_OWNER_USBC, BALDUR_GCC_52008_USBC_MUX_ALL, 0U, nullptr, nullptr);
+	} else {
+		pa = BALDUR_I2C12_PA; sda = BALDUR_I2C12_GPIO_SDA; scl = BALDUR_I2C12_GPIO_SCL; func = 1U;
+		(void)baldur_gcc_52010_mmio_rmw(
+		    reinterpret_cast<volatile uint32_t *>(gGccWin.va + BALDUR_GCC_VOTE_REG_52010),
+		    BALDUR_GCC_OWNER_BLIT, BALDUR_GCC_52010_BACKLIGHT_ALL, 0U, nullptr, nullptr);
+	}
+	IODelay(200);
+	(void)baldur_tlmm_config_func(sda, func, 3U /* pull-up */, 0U /* 2mA */);
+	(void)baldur_tlmm_config_func(scl, func, 3U /* pull-up */, 0U /* 2mA */);
+
+	if (!mapWin(b.win, pa, 0x4000ULL)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	memset(&b.geni, 0, sizeof(b.geni));
+	b.geni.ops.ctx      = const_cast<uint8_t *>(b.win.va);
+	b.geni.ops.rd32     = i2cMmioRd32;
+	b.geni.ops.wr32     = i2cMmioWr32;
+	b.geni.ops.delay_us = i2cDelayUs;
+	b.geni.bus_khz      = khz ? khz : 400U;
+	b.geni.poll_only    = true;
+	int rc = wuji_geni_i2c_init(&b.geni);
+	if (rc == 0) {
+		b.ready = true;
+		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx ready (%u kHz, fw=0x%x)\n",
+		                bus_id, (unsigned long long)pa, b.geni.bus_khz, b.geni.info.fw_revision);
+	} else {
+		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx init failed rc=%d proto=%u\n",
+		                bus_id, (unsigned long long)pa, rc, b.geni.info.protocol);
+	}
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_i2c_probe(unsigned bus_id, uint8_t addr)
+{
+	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
+	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
+	IOLock *l = gI2cBus[bus_id].lock;
+	IOLockLock(l);
+	int rc = wuji_geni_i2c_probe_addr(&gI2cBus[bus_id].geni, addr);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_i2c_write(unsigned bus_id, uint8_t addr, const uint8_t *tx, size_t len)
+{
+	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
+	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
+	IOLock *l = gI2cBus[bus_id].lock;
+	IOLockLock(l);
+	int rc = wuji_geni_i2c_write(&gI2cBus[bus_id].geni, addr, tx, len);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_i2c_read(unsigned bus_id, uint8_t addr, uint8_t *rx, size_t len)
+{
+	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
+	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
+	IOLock *l = gI2cBus[bus_id].lock;
+	IOLockLock(l);
+	int rc = wuji_geni_i2c_read(&gI2cBus[bus_id].geni, addr, rx, len);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_i2c_write_read(unsigned bus_id, uint8_t addr,
+                      const uint8_t *tx, size_t tx_len,
+                      uint8_t *rx, size_t rx_len)
+{
+	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
+	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
+	IOLock *l = gI2cBus[bus_id].lock;
+	IOLockLock(l);
+	int rc = wuji_geni_i2c_write_read(&gI2cBus[bus_id].geni, addr, tx, tx_len, rx, rx_len);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_i2c_reg_write8(unsigned bus_id, uint8_t addr, uint8_t reg, uint8_t val)
+{
+	uint8_t b[2] = { reg, val };
+	return baldur_i2c_write(bus_id, addr, b, 2U);
+}
+
+extern "C" int
+baldur_i2c_reg_read8(unsigned bus_id, uint8_t addr, uint8_t reg, uint8_t *val_out)
+{
+	return baldur_i2c_write_read(bus_id, addr, &reg, 1U, val_out, 1U);
+}
+
+extern "C" int
+baldur_i2c_reg_write16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_t val)
+{
+	uint8_t b[3] = { reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xFFU) };
+	return baldur_i2c_write(bus_id, addr, b, 3U);
+}
+
+extern "C" int
+baldur_i2c_reg_read16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_t *val_out)
+{
+	if (!val_out) return -EINVAL;
+	uint8_t rx[2] = {};
+	int rc = baldur_i2c_write_read(bus_id, addr, &reg, 1U, rx, 2U);
+	if (rc == 0) *val_out = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
+	return rc;
+}
+
+/* ---- Read-Only UFS LUN 4 FAT12/16 Firmware Loader ---- */
+
+extern "C" int
+baldur_ufs_read_modem_file(const char *path, uint8_t **out_buf, size_t *out_len)
+{
+	if (!path || !out_buf || !out_len) return -EINVAL;
+	*out_buf = nullptr;
+	*out_len = 0;
+	IOLock *l = getAtomicLock(&gUfsLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!ensureUfsFatMountedLocked(false)) {
+		IOLockUnlock(l);
+		return -ENODEV;
+	}
+	size_t sz = 0U;
+	int rc = wuji_fat16_read_file(&gModemVol, path, nullptr, 0U, &sz);
+	if (rc != WUJI_FAT16_OK || sz == 0U) {
+		IOLockUnlock(l);
+		return -ENOENT;
+	}
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+	if (!buf) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	rc = wuji_fat16_read_file(&gModemVol, path, buf, sz, &sz);
+	IOLockUnlock(l);
+	if (rc != WUJI_FAT16_OK) {
+		IOFreeData(buf, sz);
+		return -EIO;
+	}
+	*out_buf = buf;
+	*out_len = sz;
+	return 0;
+}
+
+extern "C" int
+baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_len)
+{
+	char mapped[64] = {};
+	if (!wuji_wifi_fw_map_name(fw_key, mapped, sizeof(mapped))) {
+		return -ENOENT;
+	}
+	return baldur_ufs_read_modem_file(mapped, out_buf, out_len);
+}
+
+extern "C" int
+baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len)
+{
+	if (!req_name || !out_buf || !out_len) return -EINVAL;
+	*out_buf = nullptr;
+	*out_len = 0;
+	char mapped[64] = {};
+	if (!wuji_fat_map_qca_bt_fw(req_name, mapped, sizeof(mapped))) {
+		return -ENOENT;
+	}
+	IOLock *l = getAtomicLock(&gUfsLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!ensureUfsFatMountedLocked(true)) {
+		IOLockUnlock(l);
+		return -ENODEV;
+	}
+	size_t sz = 0U;
+	int rc = wuji_fat_bt_read_file(&gBtVol, mapped, nullptr, 0U, &sz);
+	if (rc != WUJI_FAT16_OK || sz == 0U) {
+		IOLockUnlock(l);
+		return -ENOENT;
+	}
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+	if (!buf) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	rc = wuji_fat_bt_read_file(&gBtVol, mapped, buf, sz, &sz);
+	IOLockUnlock(l);
+	if (rc != WUJI_FAT16_OK) {
+		IOFreeData(buf, sz);
+		return -EIO;
+	}
+	*out_buf = buf;
+	*out_len = sz;
+	return 0;
+}

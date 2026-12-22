@@ -1,0 +1,307 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * SM8850P (TB323FU / baldur) DPU v13.0 + Apps-SMMU v500 + AW99706A pure helpers.
+ */
+#include "BaldurDpuProto.h"
+
+uint64_t
+baldur_dpu_smmu_leaf(uint64_t pa)
+{
+	/* ARMv8 4K stage-1 page descriptor: valid+page (3), AF (bit10), SH=Outer (2<<8),
+	 * AP=RW/EL0+EL1 (1<<6), nG (bit11), PXN+UXN (3<<53), AttrIndx=0 (Normal NC). */
+	return (pa & 0xFFFFFFFFF000ULL) | 3ULL | (1ULL << 10) | (2ULL << 8) |
+	       (1ULL << 6) | (1ULL << 11) | (3ULL << 53);
+}
+
+uint64_t
+baldur_dpu_smmu_l1_block(uint64_t pa_1g)
+{
+	/* ARMv8 4K stage-1 L1 1 GiB block descriptor: valid+block (1), AF, SH=Outer, RW, nG, XN, NC. */
+	return (pa_1g & 0xFFFFC0000000ULL) | 1ULL | (1ULL << 10) | (2ULL << 8) |
+	       (1ULL << 6) | (1ULL << 11) | (3ULL << 53);
+}
+
+bool
+baldur_dpu_validate_vig_pair(uint32_t width, uint32_t height, uint32_t stride,
+                             uint32_t panel_pa, const struct baldur_dpu_vig_regs vig[2])
+{
+	if (!vig || width == 0U || (width & 1U) != 0U || height == 0U || stride < width * 4U) {
+		return false;
+	}
+	const uint32_t half_w = width / 2U;
+	const uint32_t want_size = (height << 16) | half_w;
+	for (unsigned p = 0U; p < 2U; p++) {
+		if (vig[p].addr != panel_pa) {
+			return false;
+		}
+		if ((vig[p].stride & 0xFFFFU) != (stride & 0xFFFFU)) {
+			return false;
+		}
+		if (vig[p].size != want_size) {
+			return false;
+		}
+		if (vig[p].xy != p * half_w) {
+			return false;
+		}
+	}
+	return true;
+}
+
+int
+baldur_dpu_pick_active_ctl(const struct baldur_dpu_ctl_regs ctls[BALDUR_DPU_CTL_COUNT])
+{
+	if (!ctls) {
+		return -1;
+	}
+	int best = -1;
+	uint32_t best_score = 0U;
+	for (int c = 0; c < (int)BALDUR_DPU_CTL_COUNT; c++) {
+		if (ctls[c].top == 0xFFFFFFFFU && ctls[c].intf_active == 0xFFFFFFFFU) {
+			continue;
+		}
+		uint32_t score = 0U;
+		if ((ctls[c].fetch_active & BALDUR_DPU_FETCH_VIG01_MASK) == BALDUR_DPU_FETCH_VIG01_MASK) {
+			score += 1000U;
+		} else if ((ctls[c].fetch_active & BALDUR_DPU_FETCH_VIG01_MASK) != 0U) {
+			score += 400U;
+		}
+		if (ctls[c].intf_active != 0U && ctls[c].intf_active != 0xFFFFFFFFU) {
+			score += 500U;
+		}
+		if (ctls[c].layer0 != 0U && ctls[c].layer0 != 0xFFFFFFFFU) {
+			score += 100U;
+		}
+		if (ctls[c].layer1 != 0U && ctls[c].layer1 != 0xFFFFFFFFU) {
+			score += 100U;
+		}
+		if (ctls[c].top != 0U && ctls[c].top != 0xFFFFFFFFU) {
+			score += 50U;
+		}
+		if (score > best_score) {
+			best_score = score;
+			best = c;
+		}
+	}
+	return best;
+}
+
+uint32_t
+baldur_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                         uint32_t nsmr, uint32_t ncb, uint16_t sid,
+                         uint32_t *out_smr_idx, uint32_t *out_s2cr)
+{
+	if (!smrs || !s2crs || nsmr == 0U || ncb == 0U) {
+		return ~0U;
+	}
+	if (nsmr > 128U) {
+		nsmr = 128U;
+	}
+	uint32_t found_idx = ~0U;
+	uint32_t found_s2cr = 0U;
+	for (uint32_t i = 0U; i < nsmr; i++) {
+		const uint32_t smr = smrs[i];
+		if ((smr >> 31) == 0U) {
+			continue;
+		}
+		const uint32_t mask = (smr >> 16) & 0x7FFFU;
+		const uint32_t id   = smr & 0x7FFFU;
+		if ((((uint32_t)sid ^ id) & ~mask & 0x7FFFU) == 0U) {
+			if (found_idx != ~0U) {
+				return ~0U;
+			}
+			found_idx  = i;
+			found_s2cr = s2crs[i];
+		}
+	}
+	if (found_idx == ~0U) {
+		return ~0U;
+	}
+	const uint32_t type = (found_s2cr >> 16) & 3U;
+	const uint32_t bank = found_s2cr & 0xFFU;
+	if (type != 0U || bank >= ncb) {
+		return ~0U;
+	}
+	if (out_smr_idx) {
+		*out_smr_idx = found_idx;
+	}
+	if (out_s2cr) {
+		*out_s2cr = found_s2cr;
+	}
+	return bank;
+}
+
+uint32_t
+baldur_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                          uint32_t nsmr, const uint32_t *cb_sctlr, uint32_t ncb)
+{
+	if (!smrs || !s2crs || !cb_sctlr || nsmr == 0U || ncb < 3U) {
+		return ~0U;
+	}
+	if (nsmr > 128U) {
+		nsmr = 128U;
+	}
+	if (ncb > 128U) {
+		ncb = 128U;
+	}
+
+	uint64_t used[2] = { 0ULL, 0ULL };
+	for (uint32_t i = 0U; i < nsmr; i++) {
+		if ((smrs[i] & 0x80000000U) == 0U) {
+			continue;
+		}
+		if (((s2crs[i] >> 16) & 3U) != 0U) {
+			continue;
+		}
+		const uint32_t cb = s2crs[i] & 127U;
+		used[cb / 64U] |= (1ULL << (cb % 64U));
+	}
+
+	/* Scan down from ncb - 2 so UEFI's shared bypass bank (ncb - 1) and low CB0..CB2 stay untouched. */
+	for (uint32_t b = ncb - 1U; b-- > 1U;) {
+		if (((used[b / 64U] >> (b % 64U)) & 1ULL) != 0ULL) {
+			continue;
+		}
+		if ((cb_sctlr[b] & 1U) != 0U) {
+			continue;
+		}
+		return b;
+	}
+	return ~0U;
+}
+
+bool
+baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
+                          uint32_t panel_pa, uint64_t panel_bytes)
+{
+	if (!pt_va || pt_pa == 0ULL || (pt_pa & 0xFFFULL) != 0ULL || panel_bytes == 0ULL) {
+		return false;
+	}
+	const uint32_t slot_l1_idx  = BALDUR_DPU_SLOT_BASE >> 30;
+	const uint32_t panel_l1_idx = panel_pa >> 30;
+	if (slot_l1_idx == panel_l1_idx || panel_l1_idx >= 64U) {
+		return false;
+	}
+	const uint32_t slot_l3 = BALDUR_DPU_SLOTS * BALDUR_DPU_SLOT_L3_PER_SLOT; /* 64 */
+	const uint32_t slot_l2_idx = (BALDUR_DPU_SLOT_BASE >> 21) & 0x1FFU;
+	if (slot_l2_idx + slot_l3 > 512U) {
+		return false;
+	}
+
+	const size_t n_u64 = (size_t)BALDUR_DPU_PT_TOTAL_PAGES * 512U;
+	for (size_t i = 0U; i < n_u64; i++) {
+		pt_va[i] = 0ULL;
+	}
+
+	uint64_t *l1       = pt_va + (size_t)0U * 512U;
+	uint64_t *l2_slots = pt_va + (size_t)1U * 512U;
+
+	/* L1[2] (0x80000000..0xBFFFFFFF) -> 4 x 32 MiB 4K IOSurface slots.
+	 * L1[3] (0xC0000000..0xFFFFFFFF) -> 1 GiB identity block covering cont_splash (0xFC800000) & low DMA (0xD0000000). */
+	l1[slot_l1_idx]  = (pt_pa + 1ULL * 0x1000ULL) | 3ULL;
+	l1[panel_l1_idx] = baldur_dpu_smmu_l1_block((uint64_t)panel_l1_idx << 30);
+
+	for (uint32_t k = 0U; k < slot_l3; k++) {
+		l2_slots[slot_l2_idx + k] =
+		    (pt_pa + (uint64_t)(BALDUR_DPU_PT_L3_FIRST_PAGE + k) * 0x1000ULL) | 3ULL;
+	}
+	return true;
+}
+
+uint32_t
+baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, unsigned count)
+{
+	if (!pt_va || !pages || slot >= BALDUR_DPU_SLOTS || count == 0U || count > BALDUR_DPU_SLOT_PAGES) {
+		return 0U;
+	}
+	uint64_t *l3 = pt_va + (size_t)(BALDUR_DPU_PT_L3_FIRST_PAGE + slot * BALDUR_DPU_SLOT_L3_PER_SLOT) * 512U;
+	for (unsigned i = 0U; i < BALDUR_DPU_SLOT_PAGES; i++) {
+		l3[i] = (i < count) ? baldur_dpu_smmu_leaf(pages[i]) : 0ULL;
+	}
+	return BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
+}
+
+uint32_t
+baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz)
+{
+	if (base_vtotal < BALDUR_PANEL_HEIGHT + 30U || base_hz == 0U || target_hz == 0U) {
+		return base_vtotal;
+	}
+	if (target_hz >= base_hz) {
+		return base_vtotal;
+	}
+	if (target_hz < 30U) {
+		target_hz = 30U;
+	}
+	uint64_t vt = ((uint64_t)base_vtotal * (uint64_t)base_hz + (uint64_t)(target_hz / 2U)) / (uint64_t)target_hz;
+	if (vt < base_vtotal) {
+		vt = base_vtotal;
+	}
+	if (vt > 20000ULL) {
+		vt = 20000ULL;
+	}
+	return (uint32_t)vt;
+}
+
+uint32_t
+baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec)
+{
+	if (ticks_per_sec == 0ULL) {
+		return 0U;
+	}
+	const uint64_t whole_s = dt_ticks / ticks_per_sec;
+	const uint64_t rem     = dt_ticks % ticks_per_sec;
+	if (whole_s >= 4294ULL) {
+		return 0xFFFFFFFFU;
+	}
+	const uint64_t us = whole_s * 1000000ULL + (rem * 1000000ULL) / ticks_per_sec;
+	return (us > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)us;
+}
+
+uint16_t
+baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits)
+{
+	if (fixed_nits_16_16 <= 0 || max_nits == 0U) {
+		return 0U;
+	}
+	const uint64_t num = (uint64_t)(uint32_t)fixed_nits_16_16 * (uint64_t)BALDUR_AW99706_MAX_BRIGHTNESS;
+	const uint64_t den = (uint64_t)max_nits << 16;
+	uint64_t lvl = (num + (den / 2ULL)) / den;
+	if (lvl > BALDUR_AW99706_MAX_BRIGHTNESS) {
+		lvl = BALDUR_AW99706_MAX_BRIGHTNESS;
+	}
+	return (uint16_t)lvl;
+}
+
+uint16_t
+baldur_bl_millinits_to_level(int32_t milli_nits, uint32_t max_nits)
+{
+	if (milli_nits <= 0 || max_nits == 0U) {
+		return 0U;
+	}
+	const uint64_t num = (uint64_t)(uint32_t)milli_nits * (uint64_t)BALDUR_AW99706_MAX_BRIGHTNESS;
+	const uint64_t den = (uint64_t)max_nits * 1000ULL;
+	uint64_t lvl = (num + (den / 2ULL)) / den;
+	if (lvl > BALDUR_AW99706_MAX_BRIGHTNESS) {
+		lvl = BALDUR_AW99706_MAX_BRIGHTNESS;
+	}
+	return (uint16_t)lvl;
+}
+
+uint16_t
+baldur_bl_slider_to_level(int32_t fixed_frac_16_16)
+{
+	if (fixed_frac_16_16 <= 0) {
+		return 0U;
+	}
+	if (fixed_frac_16_16 >= 0x10000) {
+		return (uint16_t)BALDUR_AW99706_MAX_BRIGHTNESS;
+	}
+	/* Perceptual quadratic curve (x^2) matching Apple CoreBrightness slider feel on LCDs. */
+	const uint64_t x = (uint64_t)(uint32_t)fixed_frac_16_16;
+	const uint64_t x2 = (x * x) >> 16;
+	uint64_t lvl = (x2 * (uint64_t)BALDUR_AW99706_MAX_BRIGHTNESS + 0x8000ULL) >> 16;
+	if (lvl > BALDUR_AW99706_MAX_BRIGHTNESS) {
+		lvl = BALDUR_AW99706_MAX_BRIGHTNESS;
+	}
+	return (uint16_t)lvl;
+}

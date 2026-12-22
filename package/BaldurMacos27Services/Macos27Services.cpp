@@ -25,6 +25,14 @@ extern "C" IOService *native_keyevents_allocate(void);
 extern "C" IOService *native_aes_allocate(void);
 extern "C" IOService *native_soft_gpu_allocate(void) __attribute__((weak_import));
 extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
+extern "C" void baldur_platform_ipc_start(void) __attribute__((weak_import));
+extern "C" void baldur_dpu_display_init(void) __attribute__((weak_import));
+extern "C" void baldur_touch_start(void) __attribute__((weak_import));
+extern "C" void baldur_wifi_start(void) __attribute__((weak_import));
+extern "C" void baldur_bt_start(void) __attribute__((weak_import));
+extern "C" void baldur_audio_start(void) __attribute__((weak_import));
+extern "C" void baldur_usb_dp_start(void) __attribute__((weak_import));
+extern "C" void baldur_camera_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
@@ -191,9 +199,16 @@ extern "C" void native_baldur_services_start(void)
         return;
     }
 
-    /* Pre-cache A840v2 firmware blobs from NGPUADD2 synchronously before launchd
-     * invokes native_gpu_addon_release() and frees /chosen/memory-map/GpuAddon. */
+    /* Pre-cache A840v2, NT36536 touch, and AW882xx ACF firmware blobs from
+     * NGPUADD2 synchronously before launchd invokes native_gpu_addon_release()
+     * and frees /chosen/memory-map/GpuAddon. */
     (void)baldur_addon_fw_precache_a840();
+
+    /* 0. Bring up shared SM8850P platform IPC, power/SMMU/TLMM/I2C locks, and
+     * Oryon dual-cluster SCMI CPUFreq before any peripheral driver starts. */
+    if (baldur_platform_ipc_start) {
+        baldur_platform_ipc_start();
+    }
 
     /* 1. Load IOCryptoAcceleratorFamily so IOAESAccelerator metaclass is live. */
     OSReturn aesLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");
@@ -259,6 +274,34 @@ extern "C" void native_baldur_services_start(void)
 
     if (baldur_ethernet_probe) {
         baldur_ethernet_probe();
+    }
+
+    if (baldur_dpu_display_init) {
+        baldur_dpu_display_init();
+    }
+
+    if (baldur_touch_start) {
+        baldur_touch_start();
+    }
+
+    if (baldur_wifi_start) {
+        baldur_wifi_start();
+    }
+
+    if (baldur_bt_start) {
+        baldur_bt_start();
+    }
+
+    if (baldur_audio_start) {
+        baldur_audio_start();
+    }
+
+    if (baldur_usb_dp_start) {
+        baldur_usb_dp_start();
+    }
+
+    if (baldur_camera_start) {
+        baldur_camera_start();
     }
 
     if (native_baldur_gop_display_start) {
