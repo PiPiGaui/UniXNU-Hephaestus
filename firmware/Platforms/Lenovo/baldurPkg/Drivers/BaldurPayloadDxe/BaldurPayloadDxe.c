@@ -71,7 +71,6 @@ LzmaUefiDecompress (
 
 STATIC UINT8                  *mPayload;
 STATIC UINTN                   mStoredSize;
-STATIC UINT64                  mEntryFdt;
 STATIC BOOLEAN                 mPacked;
 STATIC UINT64                  mLogicalSize;
 STATIC UINT32                  mChunkCount;
@@ -313,7 +312,6 @@ BaldurPayloadDxeEntry (
 
   mPayload     = NULL;
   mStoredSize  = 0;
-  mEntryFdt    = 0;
   mPacked      = FALSE;
   mLogicalSize = 0;
   mChunkCount  = 0;
@@ -329,7 +327,6 @@ BaldurPayloadDxeEntry (
   }
 
   Info        = (BALDUR_PAYLOAD_INFO *)GET_GUID_HOB_DATA (Hob);
-  mEntryFdt   = Info->EntryFdt;
   mPayload    = (UINT8 *)(UINTN)Info->Base;
   mStoredSize = (UINTN)Info->Size;
 
