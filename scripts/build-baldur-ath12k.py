@@ -84,9 +84,23 @@ def ensure_module_checkout(module_dir: Path) -> None:
 
 
 def patch_fetch_sources_pinned_commit(module: Path) -> None:
-    """Fix upstream fetch-sources.py when a locked branch (e.g. FreeBSD releng/15.1) advances."""
+    """Fix upstream fetch-sources.py when a locked branch advances and prefer GitHub's
+    --filter=blob:none-capable mirror for stable Linux (still verified by exact commit SHA)."""
     fs = module / "tools/fetch-sources.py"
     txt = fs.read_text()
+    old_clone = (
+        '        subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],\n'
+        '                        "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)\n'
+    )
+    new_clone = (
+        '        clone_url = ("https://github.com/gregkh/linux.git"\n'
+        '                     if source["url"] == "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"\n'
+        '                     else source["url"])\n'
+        '        subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],\n'
+        '                        "--filter=blob:none", "--sparse", clone_url, str(directory)], check=True)\n'
+    )
+    if "github.com/gregkh/linux.git" not in txt and old_clone in txt:
+        txt = txt.replace(old_clone, new_clone, 1)
     old = (
         '    revision = git(directory, "rev-parse", "HEAD")\n'
         '    if revision != source["commit"]:\n'
@@ -103,7 +117,8 @@ def patch_fetch_sources_pinned_commit(module: Path) -> None:
     )
     if "fetch\", \"--depth\", \"1\", \"origin\", source[\"commit\"]" not in txt:
         assert txt.count(old) == 1, "fetch-sources.py pinned commit anchor mismatch"
-        fs.write_text(txt.replace(old, new, 1))
+        txt = txt.replace(old, new, 1)
+    fs.write_text(txt)
 
 
 def apply_peach_patches(module: Path) -> list[str]:

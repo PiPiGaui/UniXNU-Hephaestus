@@ -35,6 +35,19 @@ def ensure_component(component: Path) -> None:
         subprocess.run(["git", "-C", str(component), "checkout", "--quiet", ATH12K_COMMIT], check=True)
     fs = component / "tools/fetch-sources.py"
     txt = fs.read_text()
+    old_clone = (
+        '        subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],\n'
+        '                        "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)\n'
+    )
+    new_clone = (
+        '        clone_url = ("https://github.com/gregkh/linux.git"\n'
+        '                     if source["url"] == "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"\n'
+        '                     else source["url"])\n'
+        '        subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],\n'
+        '                        "--filter=blob:none", "--sparse", clone_url, str(directory)], check=True)\n'
+    )
+    if "github.com/gregkh/linux.git" not in txt and old_clone in txt:
+        txt = txt.replace(old_clone, new_clone, 1)
     old = (
         '    revision = git(directory, "rev-parse", "HEAD")\n'
         '    if revision != source["commit"]:\n'
@@ -50,7 +63,8 @@ def ensure_component(component: Path) -> None:
             '    if revision != source["commit"]:\n'
             '        raise SystemExit(f"{name}: expected {source[\'commit\']}, found {revision}; preserve the existing checkout and select the locked source")\n'
         )
-        fs.write_text(txt.replace(old, new, 1))
+        txt = txt.replace(old, new, 1)
+    fs.write_text(txt)
     subprocess.run(["bash", str(component / "tools/fetch-sources.sh")], check=True)
 
 
