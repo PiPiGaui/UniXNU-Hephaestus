@@ -57,6 +57,9 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 +	baldur_usb_cdc_putc(c);
 +#endif
  	cons_ops[idx].putc(c, poll);
+ 	if (console_mirror) {
+ 		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
+ 	}
  }
  
 @@ -277,10 +293,33 @@
