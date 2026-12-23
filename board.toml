@@ -373,8 +373,16 @@ archives = [
   "build-baldur-gop-display.py",
 ]
 
+[os_overrides."macos-27.3-26C5035r".userdata]
+target_partition = "userdata"
+first_lba = 5661480
+last_lba = 123346687
+lba_bytes = 4096
+data_gib = 128
+
 [os_overrides."macos-27.3-26C5035r".payload]
 size_mib = 256
+root_policies = "{tree}/build/baldur-source-storage/root-policies.bin"
 kernel_args = [
   "debug=0x14e",
   "kt_fixed_zones=120",
@@ -391,7 +399,7 @@ kernel_args = [
   "baldur-usb-cdc=1",
   "native-source-storage=1",
   "native-ufs-root=1",
-  "baldur-root-partition=unixnu",
+  "baldur-root-partition=userdata",
   "data-persist=2",
   "apfs-boot-shim=1",
   "aks=1",

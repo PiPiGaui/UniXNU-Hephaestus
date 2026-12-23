@@ -137,10 +137,12 @@ def defer_constructor(obj: Path, late: Path, init_symbol: str) -> None:
 
 
 def scan_external_strong_symbols(tree: Path, self_dir: Path) -> set[str]:
-    """Collect strong external symbols already defined by sibling archives."""
+    """Collect strong external symbols already defined by sibling kernel archives."""
+    skip_prefixes = ("adreno-metal-plugin", "native-metal-plugin", "mesa-tu", "turnip-", "verified-root")
     archives = [
         p for p in sorted((tree / "build").glob("*/*.a"))
         if p.parent.resolve() != self_dir.resolve()
+        and not p.parent.name.startswith(skip_prefixes)
     ]
     if not archives:
         return set()

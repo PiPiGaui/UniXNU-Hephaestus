@@ -36,9 +36,16 @@ ARCHIVE_DIR = Path("build/baldur-source-storage")
 ARCHIVE_NAME = "libBaldurSourceStorage.a"
 
 
-def prepare_root_anchor(device: Path, output: Path) -> Path:
-    """Resolve the owner RSA-3072 VROOTKEY anchor from the policy dir or a compile-only placeholder."""
-    policy_dir = Path(os.environ.get("BALDUR_POLICY_DIR", str(device / "scripts/policies/26C5035r")))
+def prepare_root_anchor(device: Path, tree: Path, output: Path) -> Path:
+    """Resolve the owner RSA-3072 VROOTKEY anchor from local verified policies or placeholder."""
+    candidates = []
+    if os.environ.get("BALDUR_POLICY_DIR"):
+        candidates.append(Path(os.environ["BALDUR_POLICY_DIR"]))
+    candidates.extend([
+        tree / "build/verified-root-26C5035r",
+        device / "scripts/policies/26C5035r",
+    ])
+    policy_dir = next((p for p in candidates if (p / "OS/trusted-key.bin").is_file()), candidates[0])
     key_file = policy_dir / "OS/trusted-key.bin"
     anchor = output / "RootAnchor.c"
     if key_file.is_file():
@@ -92,7 +99,7 @@ def main() -> None:
 
     storage = tree / "refer/IOStorageFamily"
     headers.prepare(storage, STORAGE_PIN, output / "headers")
-    anchor = prepare_root_anchor(device, output)
+    anchor = prepare_root_anchor(device, tree, output)
 
     verified_root = framework / "kits/VerifiedRoot"
     virtio_block = framework / "drivers/VirtioMmioBlock"
