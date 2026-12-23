@@ -6,11 +6,11 @@
  */
 #include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #include <IOKit/IOLib.h>
 #include <sys/errno.h>
+#include <sys/systm.h>
 
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "BaldurWireless.h"
