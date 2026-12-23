@@ -4,11 +4,11 @@
 
 [适配记录](porting.toml) · [主机验证](records/2026-12-23-host.md) · [板级配置](board.toml) · [UniXNU 移植指南](https://unixnu.com/zh/porting/)
 
-> **开发中，暂不适合日常使用。** 早期本地镜像曾显示 macOS 桌面，触控和外接鼠标仍无响应。后续调试版在启动时发生内核崩溃。两次测试都使用了本地改动，仍需用公开提交复现桌面。
+> **开发中，暂不适合日常使用。** 早期本地镜像曾显示 macOS 桌面，触控和外接鼠标仍无响应。后续调试版在启动时发生内核崩溃。这些测试使用了本地改动，仍需用公开提交复现桌面。
 
 ## 实机进度
 
-测试设备为国行 TB323FU（代号 `baldur`），搭载 SM8850P、Adreno 840v2、16 GiB 内存、512 GB UFS 和 1904 × 3040 双 DSI 屏幕。原厂固件基线为 ZUXOS 2.0.12.088。
+测试设备为国行 TB323FU（代号 `baldur`），搭载 SM8850P、Adreno 840v2、16 GiB 内存、512 GB UFS 和 1904 × 3040 双 DSI 屏幕。这台设备的 Android 系统版本为 **ZUXOS 2.0.12.043**。上游[硬件记录](device/host-probe-20261220.txt)和 [GPU 固件哈希](proprietary-files.txt)来自 **2.0.12.088**。
 
 以下为 2026 年 12 月 23 日的实机观察，按启动镜像的 SHA-256 前缀区分版本。
 
@@ -16,6 +16,7 @@
 | --- | --- | --- |
 | `b1051d1ff14ed438` | `dpu-scanout=1` 下显示 macOS 桌面，亮灭屏和音量键有响应 | 触摸屏不响应，两个 USB-C 口分别经扩展坞接鼠标均无指针响应 |
 | `4be16839ccac55da` | 日志显示 APFS 挂载、`launchd` 启动、SPI19 DMA 初始化、`NT36536 probe rc=0` 和 `DWC3 ready` | 随后发生 panic，`ESR=0x96000010`。当时未记录故障指令地址，无法确定触发源 |
+| `9103401debbc2dad` | 回读校验通过，重启后返回 Fastboot，未出现 UniXNU 菜单 | 本轮未进入 XNU，无法据此评估触控和 USB 修改 |
 
 [公开配置](board.toml) 中 macOS 的默认值仍为 `dpu-scanout=2`，该路径的黑屏问题尚未确认修复。桌面画面只能说明显示链路曾经工作。Metal 硬件加速、高刷新率、Wi-Fi、蓝牙、扬声器、麦克风、外接显示和摄像头都需要分别验证。
 
@@ -60,7 +61,7 @@ bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXN
 
 ### macOS 打包入口
 
-按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。固件来源与校验值见 [proprietary-files.txt](proprietary-files.txt)，本地文件放在 `.cache/firmware/`。
+按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。GPU 固件清单见 [proprietary-files.txt](proprietary-files.txt)，触控和音频还需要[本地固件工具](scripts/inject-baldur-firmware.py)列出的输入。固件文件放在 `.cache/firmware/`。
 
 ```sh
 python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
@@ -71,7 +72,7 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 
 ### 板级限制
 
-- 原厂基线为国行 ZUXOS 2.0.12.088。其他固件版本的启动入口与内存映射尚未核对。保留完整备份，避免 OTA 改变测试基线。
+- 不同版本的固件文件、内存映射和分区布局需要单独核对。不能直接用 2.0.12.088 的哈希为 2.0.12.043 的固件文件做验证。
 - TLMM 实测基址为 `0x0F100000`。访问厂商设备树中的 `0x0F000000` 可能导致复位。显示时钟开启前不要读取 MDSS `0x09800000`。
 - 保留开源 [UEFI 覆盖层](firmware/)，避免引入会关闭屏幕扫描时钟的原厂 DXE。帧缓冲区采用 write-combine 映射。
 
