@@ -55,7 +55,7 @@ def main() -> None:
         [
             sys.executable, str(component / "tools/build-userland.py"), str(userland),
             "--bluetoothd", str(args.os_root / "usr/sbin/bluetoothd"),
-            "--os", args.target, "--pagesize", args.pagesize,
+            "--os", args.target,
         ],
         check=True,
     )
