@@ -49,7 +49,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
  	bool in_debugger = (kernel_debugger_entry_count > 0);
  	const uint32_t idx = get_cons_ops_index();
  
-@@ -262,6 +275,9 @@
+@@ -262,9 +275,12 @@
  		_cnputc('\r', poll);
  	}
  
