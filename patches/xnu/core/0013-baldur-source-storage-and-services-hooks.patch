@@ -53,10 +53,11 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 517dd4f8..58843fce 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10054,6 +10054,12 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+@@ -10577,7 +10577,13 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  	if (!error) native_owner_macos_addon_sbin(p, scratch);
  	if (!error) native_owner_macos_boot_shims(p, scratch);
  	if (!error) native_gpu_addon_release();
+ 	if (!error) native_owner_macos_materialize_library_apple();
 +#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
 +	{
 +		extern int native_boot_watchdog_policy_apply(proc_t, user_addr_t);
