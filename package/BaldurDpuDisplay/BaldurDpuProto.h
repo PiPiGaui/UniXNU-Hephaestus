@@ -112,7 +112,7 @@ extern "C" {
 /* Apps SMMU v500 (0x15000000) — NEVER write CB_TLBIALL (0x618)! */
 #define BALDUR_DPU_SMMU_PA              BALDUR_APPS_SMMU_PA
 #define BALDUR_DPU_SMMU_SIZE            0x00100000ULL
-#define BALDUR_DPU_SMMU_SID             BALDUR_DPU_SMMU_SID
+/* BALDUR_DPU_SMMU_SID (0x0800U) comes from BaldurHardware.h */
 #define BALDUR_DPU_SMMU_SID_ALT         0x1000U
 #define BALDUR_DPU_SMMU_FSR_FAULT       (0x000001FEU | (1U << 30) | (1U << 31))
 #define BALDUR_DPU_SMMU_CBA2R_VA64      1U
