@@ -1,99 +1,82 @@
-# UniXNU-baldur
+# UniXNU-baldur · 联想拯救者 Y700 五代
 
-**联想拯救者 Y700 五代（TB323FU / `baldur`，SM8850P）的 UniXNU Format 2 设备仓库。**
+[PiPiGaui](https://github.com/PiPiGaui) 在 [buhuisi/UniXNU-baldur](https://github.com/buhuisi/UniXNU-baldur) 的基础上维护这个设备移植分支，当前重点是让 **macOS 27.3（26C5035r）** 在 TB323FU 上通过 UEFI 启动，并支持触控和 USB 鼠标。
 
-## 定位与免责声明
+[适配记录](porting.toml) · [主机验证](records/2026-12-23-host.md) · [板级配置](board.toml) · [UniXNU 移植指南](https://unixnu.com/zh/porting/)
 
-- **这是技术研究与 bring-up 记录，不是刷机教程。** 仓库面向参与 UniXNU 移植的开发者和自动化 Agent；不提供逐步刷机指引，也不承诺任何可用性。
-- **当前不可日常使用。** P0 只完成设备仓库骨架与构建配置：`unixnu status` / `defconfig` 解析通过，首次 CI 打包进行中，**尚无任何经实机验证的 iPadOS 27 或 macOS 镜像**。触控、GPU 桌面、音频、Wi-Fi/蓝牙、电源管理等仍为 P1–P4 待办；iPadOS 27 没有软件渲染兜底，桌面点亮依赖尚未验证的 GPU 链路。
-- **不包含、不提供 Apple 固件或系统镜像。** 本仓不含任何 Apple 二进制、IPSW、专有固件或密钥（见 `.gitignore`）；`proprietary-files.txt` 只记录需要从自有设备提取的固件路径与校验值。
-- **风险自负。** 刷机涉及写入分区，可能导致数据丢失、设备变砖、失去保修或无法接收 OTA。作者与贡献者不对任何损坏负责；没有完成离线全量备份前不要动手（见下方「安全红线」）。
-- **如果你的目标只是把 Y700 当成 iPad 日常使用：现在做不到，不建议为此折腾。** 更现实的日常方案是 Linux 桌面路线；本仓是冲着玩、做研究和长期观察的项目。
+> **开发中，暂不适合日常使用。** 早期本地镜像曾显示 macOS 桌面，触控和外接鼠标仍无响应。后续调试版在启动时发生内核崩溃。两次测试都使用了本地改动，仍需用公开提交复现桌面。
 
-一条分支同时服务两个目标：
+## 实机进度
 
-| OS profile | 角色 | 内核 / ABI | 设备身份（ADT） | 主 defconfig |
-| --- | --- | --- | --- | --- |
-| `ipados-27.0.1-24A446`（默认） | 主线：合并 `UniXNU-wuji` 的 iPadOS 27 支持 | xnu-12377.121.6 / arm64e / 4 KiB 页 | `iPad17,3` / `J820AP`，`chip_id 8142`，`board-id 12` | `baldur_ipados27_defconfig` |
-| `macos-27.3-26C5035r`（`[os_overrides]`） | 保留 `y700g5-macos` 的 M0–M4 桌面 bring-up 路径 | xnu-12377.121.6 / arm64e / 4 KiB 页 | `Mac17,11` / `K114cAP`，`chip_id 0x6050`，`board-id 4` | `baldur_macos_defconfig` |
+测试设备为国行 TB323FU（代号 `baldur`），搭载 SM8850P、Adreno 840v2、16 GiB 内存、512 GB UFS 和 1904 × 3040 双 DSI 屏幕。原厂固件基线为 ZUXOS 2.0.12.088。
 
-> 状态：**P0 骨架完成**（2026-12-21），已发布到 GitHub（`main` 分支），`checks` 与 `Device documentation` 工作流通过。
-> `unixnu status` / `defconfig` 对两个 profile 均解析通过；尚未在实机上验证任何镜像，首次 `package` 构建进行中。逐项状态与证据见 [porting.toml](porting.toml)。
+以下为 2026 年 12 月 23 日的实机观察，按启动镜像的 SHA-256 前缀区分版本。
 
-## 硬件与固件基线（2026-12-20 只读核验）
+| 本地镜像 | 已观察到的结果 | 仍需定位 |
+| --- | --- | --- |
+| `b1051d1ff14ed438` | `dpu-scanout=1` 下显示 macOS 桌面，亮灭屏和音量键有响应 | 触摸屏不响应，两个 USB-C 口分别经扩展坞接鼠标均无指针响应 |
+| `4be16839ccac55da` | 日志显示 APFS 挂载、`launchd` 启动、SPI19 DMA 初始化、`NT36536 probe rc=0` 和 `DWC3 ready` | 随后发生 panic，`ESR=0x96000010`。当时未记录故障指令地址，无法确定触发源 |
 
-| 项目 | 实测值 |
-| --- | --- |
-| 机型 / 代号 | `TB323FU`（国行 `TB323FU_PRC`）/ `baldur` |
-| 固件 / 系统 | `TB323FU_CN_OPEN_USER_Q00020.0_A16_ZUXOS_2.0.12.088_ST_260610`（Android 16，ZUXOS 18.0） |
-| SoC / 虚拟化 | Qualcomm `SM8850P`（`canoe` / `kaanapali`），8 核 Oryon（6E + 2P），Gunyah EL2 |
-| 内存 | 16 GiB LPDDR（`/memory` 高端连续段 `0x8c0000000..0xc0000000` 共 13 GiB 无空洞）；`owned_memory_size = 0x200000000`（8 GiB） |
-| 存储 | 512 GB UFS；LUN 0 GPT 含 `unixnu` 分区 `first_lba 39216128 .. last_lba 123871226`（4 KiB LBA，约 322.93 GiB），保留 128 GiB Android |
-| 屏幕 / 帧缓冲 | CSOT 8.8" `1904 × 3040` 120 Hz 双 DSI LCD；`0xfc800000` + `0x2b00000`，stride `7616`，`a8r8g8b8`（必须 Write-Combine 映射） |
-| 按键 | Volume Up：`TLMM GPIO 101`；Power / Volume Down：`PMK8850 PON`（SPMI `0xC426000`） |
-| 启动状态 | `locked` / `green`；2026-12-20 摸底为槽位 `_a`，2026-12-21 复核为 `_b`（刷写前以设备实际为准）；仅通过 LTBox 匹配国行（PRC）的 `gbl_root_baldur` 进入，当前无 Root |
+[公开配置](board.toml) 中 macOS 的默认值仍为 `dpu-scanout=2`，该路径的黑屏问题尚未确认修复。桌面画面只能说明显示链路曾经工作。Metal 硬件加速、高刷新率、Wi-Fi、蓝牙、扬声器、麦克风、外接显示和摄像头都需要分别验证。
 
-## 目录结构
+## 本分支的改动
 
-- `board.toml` — Format 2 板级配置（`schema_version = 2`）：组件、defconfig、补丁链顺序、固件 overlay、`[userdata]`、`[payload]` / `[payload.runtime]` / ADT，以及 `macos-27.3-26C5035r` 的 `[os_overrides]`。
-- `configs/baldur_ipados27_defconfig`（默认）、`configs/baldur_macos_defconfig`（macOS override）。
-- `feeds.toml` — 两个本地源：`sm8850`（`kind = "soc"`，`local = "soc/sm8850"`）与 `baldur`（`kind = "package"`，`local = "package"`）。
-- `soc/sm8850/` — 本地过渡 SoC 层（`soc.toml`、`configs/sm8850.config`、`dts/sm8850.dtsi`、`include/sm8850_hw.h`、`patches/xnu-12377/` 2 个补丁）。在官方审核过的 `UniXNU-sm8850-common` 出现前随本仓维护。
-- `dts/baldur.dts` — 板级 DTS（来自 `y700g5-macos`，已过 M1/M2 实机验证）。
-- `firmware/` — 纯开源 UEFI overlay：`BootShim/BootShim.S`、`Configs/baldur.toml`、`Platforms/Lenovo/baldurPkg`，以及 `patches/darwinboot/0001-darwinboot-lzma-kernel.patch`。
-- `package/` — 板级 `Baldur*` 组件包（ArmCpu、EarlyConsole、UsbCdc、GopDisplay、Ufs、SourceStorage、Macos27Services、SoftMetal、A840）。
-- `patches/` — 设备补丁：`xnu/core/0001..0015`（`core/series` 为 macOS override 用）、`xnu/series`（iPadOS 27 用；P1 已 rebase：`0009` 的 `serial_console.c` 段适配 xnu-12377 去掉 `console_mirror` 后的 `_cnputc`，`0011` 因 xnu-12377 重写 `zalloc.c` 而暂时移出，`0004`/`native-smp-secondary` 与上游 `arm64-aff2-mpidr-and-16cpus.patch` 重复已删）、`pre-os/`（macOS override 用）。`mesa/` 与 `adreno-metal/` 已移除：设备仓同名目录会遮蔽上游 `UniXNU/UniXNU` 的 `patches/mesa` 模块（39 个 Turnip/A840 补丁），Mesa 补丁改由上游 main 提供。
-- `scripts/package.sh` — 官方 `examples/device/scripts/package.sh` 打包入口；其余 `scripts/build-baldur-*.py`、`sync-uefi-baldur.py`、`build-uefi.sh`、`probe-device.sh` 等来自 `y700g5-macos`。
-- `tools/ci_audit.py` — 离线仓库审计；`tools/baldur_bootargs.py`、`ci_*.py` 为 `y700g5-macos` 时期 macOS 流水线遗留辅助。
-- `proprietary-files.txt` — 4 个 `gen80200_*` 固件输入清单（SHA-256 待本机提取后回填；固件本体不入库）。
-- `unixnu.lock`、`local.toml.example`、`.github/workflows/` — 源 pin、本地覆盖示例、CI。
-- `docs/`、`device/`、`hardware.toml` — `y700g5-macos` 的 M0–M4 技术契约与只读实测基线（历史文档，构建以 `board.toml` 为准）。
+- [板级驱动接入](https://github.com/PiPiGaui/UniXNU-baldur/commit/b71012ebd61c37d659c229a21488b032869128dc) 将显示、输入、USB 和其他外设模块接入 macOS 构建。各模块的实机状态见 [porting.toml](porting.toml)。
+- [XNU 补丁适配](https://github.com/PiPiGaui/UniXNU-baldur/commit/209b400f43464942946276799176976852743a4c) 更新了补丁 0013 在 `kern_exec.c` 中的上下文，以匹配 macOS 补丁顺序。
+- [构建与存储调整](https://github.com/PiPiGaui/UniXNU-baldur/commit/4d5d1c84eede23c2b9b778871a1766c41430d6fb) 将 macOS 的目标分区和内核参数统一到 `userdata`，并让内核符号扫描跳过用户态归档。
 
-## 校验（在 macOS / Linux / WSL 的 UniXNU 检出中执行）
+## 正在排查
+
+| 方向 | 下一步验证 | 代码入口 |
+| --- | --- | --- |
+| 启动回归 | 固定显示参数，单独切换 USB 主机线程。若再次崩溃，记录 PC、LR、ESR 和 FAR，结合对应内核定位 | [早期控制台](package/BaldurEarlyConsole/) · [XNU 补丁顺序](patches/xnu/core/series) |
+| 触控 | 取得 NT36536 原始触点，再跟踪一次点击和拖动是否经 HID 到达桌面 | [SPI19 与触控](package/BaldurTouch/BaldurTouch.cpp) · [HID](package/BaldurTouch/BaldurHidInput.cpp) |
+| USB 主机 | 分别检查两个接口的角色切换、供电、设备枚举及鼠标事件 | [DWC3 与 Type-C](package/BaldurUsbDp/BaldurUsb.cpp) · [电源控制](package/BaldurPlatformIpc/BaldurPowerMgr.cpp) |
+| 显示与 GPU | 对比两种扫描输出路径，分开验证帧缓冲显示、GPU 命令完成和实际画面呈现 | [GOP](package/BaldurGopDisplay/) · [DPU](package/BaldurDpuDisplay/) · [Adreno 840](package/BaldurA840/) |
+
+## 配置与构建
+
+本仓库使用 UniXNU Format 2。同一份 [board.toml](board.toml) 保留两个系统配置，均基于 [XNU 12377.121.6](unixnu.lock)，CPU 页大小为 4 KiB。
+
+| 系统 | 配置 | 内核配置 | 目标分区 |
+| --- | --- | --- | --- |
+| macOS 27.3，当前开发重点 | `macos-27.3-26C5035r` | [baldur_macos_defconfig](configs/baldur_macos_defconfig) | `userdata`，单系统布局 |
+| iPadOS 27.0.1，仓库默认，未验证实机启动 | `ipados-27.0.1-24A446` | [baldur_ipados27_defconfig](configs/baldur_ipados27_defconfig) | `unixnu`，独立分区 |
+
+**两种布局不能混用。** macOS 目标与 Android 用户数据分区重叠，写入会破坏原数据。分区范围只对应这台测试机的布局，操作前需核对 GPT 并保留完整备份。仓库不分发系统镜像、厂商固件、设备标识或密钥。
+
+### 检查配置
+
+将本仓库与 [UniXNU 框架](https://github.com/UniXNU/UniXNU) 并排检出，框架需包含子模块。以下命令从本仓库根目录运行，使用 Python 3.11 或更新版本。
 
 ```sh
-cd ../UniXNU
-./unixnu fetch -D ../UniXNU-baldur
-./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur
-./unixnu status --json -D ../UniXNU-baldur
-./unixnu tree -D ../UniXNU-baldur
-python3 scripts/porting-record.py check --device ../UniXNU-baldur
+python3 tools/ci_audit.py
+python3 ../UniXNU/scripts/porting-record.py check --device .
+python3 ../UniXNU/unixnu status --json --os macos-27.3-26C5035r -D .
+bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
 ```
 
-离线审计（任意有 Python 3.11+ 的机器）：`python3 tools/ci_audit.py`。
+`--dry-run` 只预览命令。通用脚本对 macOS 27 和 iPadOS 27 显示默认标签 `16k`，本板的两个基础 defconfig 均关闭了 `CONFIG_XNU_ARM64_16K_PAGES`，请同时核对解析结果与最终内核配置。
 
-## 打包
+### macOS 打包入口
 
-`board.toml` 的 `[arch] page_size = 4096`，两个 defconfig 都是 4 KiB CPU 页（`CONFIG_XNU_ARM64_16K_PAGES=n`）。
-调用 `scripts/package.sh` 时**只传 `--os 27` 或 `--os macos`，不要传 `--page-size`**：页面大小由 defconfig 决定，而传 `--page-size 4k` 会让脚本去找不存在的 `*_4k_defconfig`。
+按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。固件来源与校验值见 [proprietary-files.txt](proprietary-files.txt)，本地文件放在 `.cache/firmware/`。
 
 ```sh
-# iPadOS 27.0.1（默认 profile）
-UNIXNU_UNIQUE_CHIP_ID=<1~16位十六进制，本机为16位chip serial> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data
-
-# macOS 27.3（override）
-UNIXNU_UNIQUE_CHIP_ID=<1~16位十六进制，本机为16位chip serial> scripts/package.sh --os macos --uefi ../uefi-baldur
+python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
+bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
 ```
 
-`--uefi ../uefi-baldur` 需要一份 Mu-Silicium 检出（`y700g5-macos` 锁定 `Project-Silicium/Mu-Silicium@08e225dcf92bf954fae48ac6eda3d2d572191d12`），
-其 `baldurPkg` / `Configs/baldur.toml` / `BootShim` 由 `board.toml [firmware] preflight` 的 `scripts/sync-uefi-baldur.py` 从本仓 `firmware/` 幂等同步。
-CI 见 `.github/workflows/package.yml`（手动触发，`os` 可选 `27` / `macos`；默认平台种子 `00000001`，可用 secret `UNIXNU_UNIQUE_CHIP_ID` 覆盖；本板为 Qualcomm 64 位 chip serial，secret 接受 1~16 位非零十六进制）。
+完整参数、Data 初始化和依赖安装见 [package 工作流](.github/workflows/package.yml)。以上是开发用构建入口，完整打包和真机复现仍需用同一提交重新验证。
 
-## 安全红线
+### 板级限制
 
-1. **禁止 OTA**：`ZUXOS 2.0.12.088` 是当前唯一已知的 GBL 入口与内存映射基线。
-2. **先备份再动分区**：任何写入前完成 EDL 9008 全量备份并异地留存；Stage 1 启动不写盘，Stage 2 只写 `unixnu` 分区。
-3. **禁止提交闭源/敏感文件**：固件、备份、Apple 二进制、个人 CPUID/序列号与密钥都在 `.gitignore` 中屏蔽。
-4. **禁止手刷上游 `gbl_root_canoe`**：锁 BL 状态下仅用匹配国行（PRC）的 LTBox `gbl_root_baldur`；勿改 `recovery` / `vbmeta` / `dtbo` / `vendor_boot` / `super`。
-5. **UEFI 零高通闭源 DXE**：禁止引入未打补丁的 `ClockDxe` / `PmicDxeLa` / `HALIOMMUDxe` / `ArmSmmuDetach`（会切断 LCD 扫描时钟导致白屏）。
-6. **不读 `TLMM 0x0F000000`、不在显示时钟开启前读 `MDSS 0x09800000`**（挂死/复位）。
+- 原厂基线为国行 ZUXOS 2.0.12.088。其他固件版本的启动入口与内存映射尚未核对。保留完整备份，避免 OTA 改变测试基线。
+- TLMM 实测基址为 `0x0F100000`。访问厂商设备树中的 `0x0F000000` 可能导致复位。显示时钟开启前不要读取 MDSS `0x09800000`。
+- 保留开源 [UEFI 覆盖层](firmware/)，避免引入会关闭屏幕扫描时钟的原厂 DXE。帧缓冲区采用 write-combine 映射。
 
-## 已知 P0 遗留（P1 起处理）
+## 协作与来源
 
-- XNU 补丁链已按 xnu-12377.121.6 做 P1 重基：整条 114 → 111 条序列（上游 `patches/` 95 + 上游 `profiles/` 3 + soc 2 + 设备 core 11）在干净的 `ac9718fb` 树上本地逐条 `git apply` 通过；`0011-baldur-zone-map-va.patch` 因 xnu-12377 重写 `zalloc.c`（非 macOS 为 `ZONE_MAP_MAX 8 GiB` / `ZONE_MAP_VA_SIZE 24 GiB`）暂时移出，若 P2 实机启动在 `kmem_range_init` 报 VA 不足再按新布局重写；`0013`–`0015` 仅保留给 macOS override。
-- `[payload.runtime]` 目前 `gpu_addon = false`、`appsync = false`：上游 `build-boot-runtime.py` 的 AppSync 分支需要 owner addon，二者需在 P3 接入 A840 NGPUADD2 addon 时一起打开。
-- `proprietary-files.txt` 4 条哈希待本机提取后填写；`[payload.runtime]` 的 `audio_tool` / `wifi_tool` / `bluetooth_tool` 为 P4 预留注释。
-- `scripts/build-uefi.sh` 仍面向 `y700g5-macos` 的 Docker 流程（`upstream/Mu-Silicium`），未接入 Format 2 `unixnu build firmware`。
-- `tools/ci_*.py`、`tools/baldur_bootargs.py` 沿用 `y700g5-macos` 路径假设，P1 再按 Format 2 结构适配或移除。
+复现问题时，请注明设备型号、固件版本、框架和设备仓库的提交、启动镜像哈希、启动参数及最后一段日志。提交板级改动时，按[设备适配记录规范](https://unixnu.com/zh/porting/records)同步更新对应区域，区分源码实现、主机检查和实机结果。
 
-参考：[Port a device](https://unixnu.com/porting/) · [Device repository](https://unixnu.com/porting/device-repository) · [Records](https://unixnu.com/porting/records)
+感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 提供通用框架，也感谢 [buhuisi](https://github.com/buhuisi/UniXNU-baldur) 的 Y700 五代设备仓库和早期移植工作。部分 SM8850 平台与外设代码源自 UniXNU-wuji，沿用原有许可和署名。早期的 [M2](docs/M2-CONTRACT.md)、[M3](docs/M3-CONTRACT.md) 和 [M4](docs/M4-CONTRACT.md) 文档记录了移植各阶段的设计。

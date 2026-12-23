@@ -4,143 +4,116 @@ schema_version = 1
 name = "baldur"
 soc = "SM8850P"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). P0 Format 2 repository merging the clean-room y700g5-macos UEFI/storage/display bring-up with the UniXNU-wuji iPadOS 27 support layer; default profile ipados-27.0.1-24A446, macOS 27.3 kept as [os_overrides]. Bootloader locked; nothing booted from this format-2 repository yet."
+summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU, SM8850P). This fork focuses on macOS 27.3 (26C5035r) and retains iPadOS 27.0.1 (24A446) as the default profile. One local macOS image displayed the desktop without working pointer input. A later image panicked. Neither test establishes a reproducible boot from the published revision."
 
 [[area]]
 id = "configuration"
 status = "host-verified"
 components = ["SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
-paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**"]
+paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md"]
 inputs = [
-  "UniXNU main checkout with unixnu.lock pins: xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f (12377.121.6), corecrypto-2023 11fba65b12d8830630e248dfa8344caf8b065f26, IOStorageFamily 7edb88fbae296fb7c8ce2f64e115e116e566d51c, IOHIDFamily e31e90a24c27ad6cbe981650d12a1a4124065b03, libpthread 1f4f5265b319111142f1bf3a27d4484ef5a98314, libplatform b7ed7cf5cf7dd12b98672435db2225a860f199d8, libdispatch 701f4d1a24ae9c6863901bbbb22624b7d1b87321, AvailabilityVersions 149b1777f3e8c2133042d8e188f72e3adf6a7110, edk2 cfb93724a06ff86ff5ba971413368a7809ee42a5.",
-  "OS profile ipados-27.0.1-24A446: iPad17,3 / J820AP, slide -0x1000000, board-id 12, chip_id 8142, root UUID 2F8E6EED-68D5-4261-B8A3-12571BAA2DD4; optional override macos-27.3-26C5035r: Mac17,11 / K114cAP, chip_id 0x6050, board-id 4.",
-  "Hardware baseline (2026-12-20 read-only): TB323FU ZUXOS 2.0.12.088, SM8850P, 16 GiB RAM, 512 GB UFS, 1904x3040 CSOT dual-DSI LCD, bootloader locked / green / slot _a.",
+  "The framework at 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009 resolved both profiles. unixnu.lock pins XNU 12377.121.6 at ac9718fb1af618d5ce8678d0dc6e8a58f252216f.",
+  "TB323FU, ZUXOS 2.0.12.088, 16 GiB RAM, 512 GB UFS and a 1904 x 3040 CSOT dual-DSI LCD.",
 ]
 configuration = [
-  'board.toml: schema_version = 2; [board] name = "baldur", soc = "SM8850P", soc_source = "sm8850", os_profile = "ipados-27.0.1-24A446", kit = "baldur", model_id = "TB323FU", example = false; [arch] page_size = 4096.',
-  'components.include = 12 IDs: ArmDTPlatform, ArmCpu, SoftwareAES, XnuPrelink, DarwinBoot, GopFramebuffer, AppleKeyStoreState, VerifiedRoot, QcomGeniSpi, QcaBluetooth, ArmSmmu4K, AdrenoPM4. Adreno740 + NativeMetal were tried for the Mesa/Turnip configure step and reverted: they are the A740/SM8550 kernel driver + A740 frontend, not this board Adreno 840v2 (gen80200); selecting Adreno740 also requires a component:Adreno740 kernel archive entry. [payload.runtime] sets gpu_addon = false and appsync = false so iPadOS 27 build/pack can proceed without a GPU addon while P3 defines the A840 addon path.',
-  'kernel: defconfig = "baldur_ipados27_defconfig"; config_fragments = arch:configs/common.config, soc:configs/sm8850.config, os:configs/ipados.config; patch_series = arch:patches/xnu/series -> soc:patches/xnu-12377/series -> os:patches/xnu/series -> device:patches/xnu/series; 12 archive entries ending with build-fileset-release-reference.py --tree . --lto.',
-  'feeds.toml: [[source]] name = "sm8850" kind = "soc" local = "soc/sm8850"; [[source]] name = "baldur" kind = "package" local = "package" (local transition layer; no UniXNU-sm8850-common exists).',
-  'package: [package] unixnu = "../UniXNU"; [package.defconfig] maps "ipados-27.0.1-24A446" -> baldur_ipados27_defconfig and "macos-27.3-26C5035r" -> baldur_macos_defconfig.',
-  '[os_overrides."macos-27.3-26C5035r"]: 4 components (ArmDTPlatform, ArmCpu, XnuPrelink, DarwinBoot), macOS defconfig/fragments, patch order arch -> device:patches/pre-os/series -> os -> device:patches/xnu/core/series, 12 archives in y700g5 M3 order, payload size_mib = 80 with the 45 original macOS kernel_args, chip_id 0x6050, Mac17,11 ADT, runtime macos27 / 26C5035r / data_gib 128.',
+  "Format 2 uses local feeds soc/sm8850 and package. Both profiles set 4096-byte CPU pages.",
+  "ipados-27.0.1-24A446 selects baldur_ipados27_defconfig and iPad17,3 (J820AP). Patches run in arch, SoC, OS and device order.",
+  "macos-27.3-26C5035r selects baldur_macos_defconfig and Mac17,11 (K114cAP). The pre-OS device patches follow the architecture series. The OS series precedes patches/xnu/core/series.",
 ]
 procedure = [
-  "Host validation already run (2026-12-21, Windows, p0src UniXNU main): unixnu status --json -D <repo> returned 0 with 12 components, device baldur + local feeds, 114 patch_order entries.",
-  "unixnu defconfig baldur_ipados27_defconfig -D <repo> returned 0 and generated the merged .config; unixnu status --json --os macos-27.3-26C5035r resolved the macOS override.",
-  "Next on macOS/Linux/WSL: ./unixnu fetch -D ../UniXNU-baldur; ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur; ./unixnu status --json -D ../UniXNU-baldur; ./unixnu tree -D ../UniXNU-baldur.",
-  "python3 scripts/porting-record.py check --device ../UniXNU-baldur (run from the UniXNU checkout).",
+  "From the framework checkout, run unixnu status --json with -D ../UniXNU-baldur and each full --os profile. Compare the resolved component graph, kernel archives, page size, patch paths and target partition.",
+  "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
-  "ipados-27.0.1-24A446 and macos-27.3-26C5035r both build on xnu-12377.121.6, so one unixnu.lock xnu pin serves both profiles; only the OS patch series and defconfig fragments differ.",
-  "The local soc/sm8850 layer is selected by feeds.toml (origin local feeds soc/sm8850), so no SoC git commit pin is required until the layer moves to a reviewed UniXNU-sm8850-common.",
-  "The official example package.sh treats 16 KiB as the 27/macos default and resolves 4 KiB through a *_4k_defconfig override; this board's base defconfigs are already 4 KiB, so package.sh must be called without --page-size (see packaging).",
-  "soc/sm8850/dts/sm8850.dtsi keeps the y700g5-macos hardware-verified version; wuji-only nodes (gpu/gmu/gpu_smmu/qupv3_4/spi19/spmi_arb/spmi0) were not merged in P0.",
-  "The device-local patches/mesa and patches/adreno-metal directories were removed: a device repository directory with the same name as an upstream base patch module (patches/mesa) shadows it during unixnu tree assembly, which dropped the upstream 39-patch Turnip/A840 series from the tree. Device patches now only cover XNU (xnu/core, xnu/series) and pre-os, while Mesa patches come from UniXNU main.",
-  "board.toml briefly selected Adreno740 + NativeMetal (14 components) with gpu_backend = \"native\" to satisfy package run 50720013727's Mesa configure check for tree/drivers/Adreno740. That was wrong for this hardware: the catalog has no Adreno 840 component, Adreno740 is the A740/SM8550 kernel GPU driver (hardware: Adreno 740, SM8550; verified on sheng) and NativeMetal is its A740 AIR->NIR->IR3+PM4 frontend. Selecting Adreno740 also makes the kernel archive plan demand component:Adreno740 (package run 50722748342 failed with '[kernel] archives needs component entries for: Adreno740'). Both components were reverted; the board is back to 12 components (AdrenoPM4 kept) and [payload.runtime] gpu_addon = false for the first iPadOS 27 build.",
-  "With gpu_addon = false, package run 50724107171 (run #5) reached build-boot-runtime.py after the kernel preflight, IPSW extraction, Data seed and AppSync build (all user bundles), then failed at addon-add-dir.py reading 'None': upstream build-boot-runtime.py runs the appsync branch (and bluetooth_tool / firmware_tools) without an addon-is-not-None guard, so AppSync needs an owner addon to exist. unixnu runtime.py accepts appsync with gpu_addon = false but the builder crashes; board.toml now sets appsync = false alongside gpu_addon = false and both are re-enabled together when the P3 A840 NGPUADD2 addon is passed in.",
-  "Package run 50725724463 (run #6, appsync = false) finished the runtime stage (Data seed + owner trust bundle written) and reached the kernel patch apply: 93 of 114 entries applied, then 0004-sm8850-mpidr-aff2-cpu-number.patch failed on osfmk/arm64/machine_routines.c:1414. Local replay of the full stack on a clean xnu ac9718fb checkout found exactly three conflicts: soc 0004 (identical change already in upstream arm64-aff2-mpidr-and-16cpus.patch), core 0009 serial_console.c (xnu-12377 removed the console_mirror block from _cnputc) and core 0011 zalloc.c (xnu-12377 rewrote the ZONE_MAP_VA_SIZE guards). After the P1 rebase below the whole 111-patch order applies cleanly with git apply.",
-  "P1 rebase on xnu-12377.121.6: soc series drops native-smp-secondary.patch and 0004-sm8850-mpidr-aff2-cpu-number.patch (both superseded by upstream patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch, which sets the AFF2 mask in ml_get_cpu_number and start.s for BCM2837 and MAX_CPUS 16); core/0009-baldur-early-console-and-usb-cdc.patch has only its serial_console.c section regenerated for the 12377 _cnputc (no console_mirror; USB CDC putc hook inserted before cons_ops[idx].putc); core/0011-baldur-zone-map-va.patch is removed from both series because its 16 GiB small-address zalloc hunk no longer exists (non-macOS is now ZONE_MAP_MAX 8 GiB / ZONE_MAP_VA_SIZE 24 GiB) and must be re-evaluated at P2 boot only if kmem_range_init panics.",
-  "Package run 50728866939 (run #7, P1 rebase commit) passed all 111 patches, the runtime stage and the XNU compile, then stopped twice before the real kernel link: (1) the bootstrap XNU pass reports expected undefined symbols for archives that are built after it (early console, USB CDC, corecrypto_kext_start, native_legacy_display_probe/late_probe) because XNU_BOOTSTRAP links without archives; (2) kernel archive-11 build-baldur-gop-display.py died reading device/upstream.lock.json (FileNotFoundError), a y700g5-macos pin file that Format 2 does not carry. The archive recipe now resolves the framework pin from the framework gitlink HEAD:drivers/GopFramebuffer, checks the legacy ABI fixture against the pinned 26C5035r kernelcache constant, and resolve_context() treats upstream.lock.json as optional.",
-  "Package run 50732124588 (run #8) passed all 111 patches, the runtime stage, the bootstrap XNU compile and archive-01..10, then stopped in archive-11: build-baldur-gop-display.py compiled the pinned GopFramebuffer 53f49cd source against the stale 25-method legacy-display-26C5035r fixture and its 483-slot vtable audit failed. The fixture is synced to the 27-method upstream revision and the generated ABI header now enables NATIVE_LEGACY_PROTECTION_BITS, so the class declaration matches the pinned driver exactly; archive-12, the real XNU link, pack and verify are still unverified in CI.",
-  "Package run 50734578667 (run #9) passed the bootstrap XNU compile and archive-01..10, then stopped in archive-11: the compiled NativeLegacyDisplay vtable has 379 entries (168 IOService slots from the iPadOS 27.0.1 xnu-12377 headers + 211 family slots) while the audit demanded the fixture's 483 (macOS 26C5035r IOService prefix 272). The family layout is identical relative to base_slots (the 211 legacy diversities match the 24A446 iPadOS fixture at relative offsets, with only rebound slot deltas); the build script now derives the compiled IOService prefix from the contiguous authenticated entries, audits legacy slots in relative space, emits GopDisplayTraits in compiled slot space (slot count, owned slots, base-slot indices, diversity array), and remaps fixture-numbered legacyEntry literals through BALDUR_GOP_LEGACY_SLOT.",
-  "Package run 50737854134 (run #10) passed archive-11 (compiled 379-entry vtable audit: 168 IOService + 211 legacy slots) and the archive step, then archive-12 build-fileset-release-reference.py failed in the real XNU link at build-xnu-4k-baseline.sh: test -f \"$LEGACY_DISPLAY_ARCHIVE\" failed. CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y makes the framework force-load build/native-legacy-display/libNativeLegacyDisplay.late.a and verify its build-report.json archive_sha256/source_sha256, but the board script still emitted build/baldur-gop-display/libBaldurGopDisplay.a and was force-loaded a second time through CONFIG_XNU_EXTRA_LD_ARCHIVES. build-baldur-gop-display.py now writes the framework-owned archive path/name and a source_sha256-qualified report; the iPadOS defconfig drops the duplicate EXTRA_LD_ARCHIVES entry (the build script adds the archive), and the macOS defconfig points at the new archive path.",
+  "With device revision 4d5d1c8 the macOS override resolves 10 components and 186 patches. The iPadOS default resolves 16 components and 111 patches. Each listed patch file was present.",
+  "The macOS profile inserts native_owner_macos_materialize_library_apple before patch 0013 adds the board hook. That call is part of the required kern_exec.c context.",
+  "Patch 0009 touches serial_console.c on both systems. Check the console_mirror context separately when changing the shared hunk.",
 ]
 completion = [
-  "On a Unix host: unixnu fetch, defconfig, status and tree exit 0 for the default iPadOS 27 profile and status resolves the macOS override; porting-record check exits 0 with all selected components covered.",
+  "Both profiles resolve their intended dependencies and apply all patches in order on a clean source tree. The device record covers all selected components and changed paths.",
 ]
 limits = [
-  "P0 validation ran on Windows only (status/defconfig); unixnu fetch, tree and any build require macOS or Linux (or WSL) with the XNU toolchain.",
-  "patches/xnu/series still lists macOS-era core patches 0001..0012; P1 must rebase them on the official iPadOS 27 stack and remove duplicates with soc:patches/xnu-12377 and os:patches/xnu/series.",
-  "The public repository https://github.com/buhuisi/UniXNU-baldur holds the P0 commits; the UNIXNU_UNIQUE_CHIP_ID Actions secret was set on 2026-12-21 (Qualcomm SoC serial from /sys/devices/soc0/serial_number, 8 hex digits); package.yml has been dispatched eleven times (runs 50717087479 permission denied, 50717997756 device patches/mesa shadowing, 50720013727 missing tree/drivers/Adreno740, 50722748342 kernel archive plan demanding component:Adreno740, 50724107171 addon-add-dir.py 'None' because appsync needs an owner addon, 50725724463 kernel patch 0004 conflict after the runtime stage, 50728866939 gop-display FileNotFoundError on upstream.lock.json after the bootstrap XNU compile, 50732124588 gop-display vtable audit against the stale 25-method fixture after the bootstrap XNU compile, 50734578667 gop-display 483-vs-379 IOService prefix mismatch after the fixture sync, 50737854134 archive-12 missing native-legacy-display archive/report, 50741985981 archive-11 source_sha256 path outside the assembled tree after two runner-acquisition cancellations), each fixed in a follow-up commit; no run has reached the real XNU link, pack or verify step yet.",
+  "Configuration resolution does not apply patches. The P0 report records an earlier iPadOS build plan and predates the macOS changes in this fork.",
 ]
 next_action = [
-  "Push the source_sha256 outside-tree path fix (build-baldur-gop-display.py records tree-relative names for tree files and absolute paths for device-package/framework driver sources), trigger package #12 (os 27, init_data on, gpu_addon = false, appsync = false) and watch archive-11's report, archive-12, the real XNU link, pack and verify; keep the A840 GPU addon and AppSync as a separate P3 item, and verify the macOS 27.3 profile's 272-slot IOService prefix as well.",
+  "Replay both patch series against the pinned XNU tree and retain the first failure with its framework and device commits.",
 ]
 evidence = [
-  { kind = "source", reference = "scripts/legacy-display-26C5035r.json", result = "Fixture synced to the upstream 27-method 26C5035r revision for pinned GopFramebuffer 53f49cd; archive-11 vtable audit inputs now match the driver." },
-  { kind = "host", reference = "records/p0/verification.txt", command = "./unixnu status --json -D ../UniXNU-baldur && ./unixnu defconfig baldur_ipados27_defconfig -D ../UniXNU-baldur && ./unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur && python3 scripts/porting-record.py check --device ../UniXNU-baldur", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Windows host (Python 3.13.14, UniXNU main snapshot): status exit 0 with 12 components and 114 patch_order entries; defconfig exit 0; macOS override status exit 0 with 4 components and 187 patch_order entries; porting-record check: baldur 14 structured areas checked." },
-  { kind = "source", reference = "board.toml", result = "Format 2 board.toml with the default iPadOS 27.0.1 profile and the macOS 27.3 override; parsed by unixnu status and defconfig on 2026-12-21 and checked by scripts/porting-record.py." },
-  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "4 KiB CPU-page defconfig for xnu-12377 with ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER, DT_PANIC_REGION, NATIVE_PAN, NATIVE_LEGACY_DISPLAY, the three Baldur* extra LD archives and the runtime-bound CONFIG_XNU_OWNER_DATA_VOLUME_UUID placeholder." },
-  { kind = "source", reference = ".github/workflows/package.yml", result = "CI packaging accepts a 1-16 nonzero hex platform seed from the workflow input or UNIXNU_UNIQUE_CHIP_ID secret (set 2026-12-21); checks.yml and porting-record.yml run on every push." },
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "python -B unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Resolved macOS 26C5035r with the standalone userdata layout and 21 kernel archive entries." },
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "python -B unixnu status --json --os ipados-27.0.1-24A446 -D ../UniXNU-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Resolved iPadOS 24A446 with the unixnu partition and 13 kernel archive entries." },
+  { kind = "source", reference = "board.toml", result = "Selects profile-specific patch series, archive plans and storage layouts." },
+  { kind = "source", reference = "patches/xnu/core/0013-baldur-source-storage-and-services-hooks.patch", result = "Matches the macOS library materialization call before the board-specific code." },
+  { kind = "source", reference = "https://github.com/buhuisi/UniXNU-baldur/blob/79c035eeaf789785fc4566c6850cba1ce188f8ed/porting.toml", result = "Upstream P0 and P1 build history, including the earlier iPadOS archive and display fixture changes." },
 ]
 
 [[area]]
 id = "firmware"
-status = "planned"
+status = "implemented"
 components = ["DarwinBoot"]
-paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "scripts/extract-gen80200-firmware.py", "docker/**", "proprietary-files.txt"]
+paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "scripts/extract-gen80200-firmware.py", "docker/**", "proprietary-files.txt", "scripts/inject-baldur-firmware.py"]
 inputs = [
-  "Mu-Silicium baseline Project-Silicium/Mu-Silicium pinned in y700g5-macos upstream.lock.json at 08e225dcf92bf954fae48ac6eda3d2d572191d12, with KaanapaliPkg (SM8850) and submodules Mu, Mu_OEM_Sample, Silicium-ACPI and OpensslLib.",
-  "TB323FU xbl_config_a facts: FD_BASE 0xc6900000, FD_SIZE 0x300000, UEFI stack 0xC6E0D000 (0x40000), framebuffer 0xFC800000 + 0x2B00000 (1904x3040, stride 7616, a8r8g8b8), boot_a limit 100663296 bytes.",
-  "Clean-room overlay firmware/: BootShim/BootShim.S, Configs/baldur.toml, Platforms/Lenovo/baldurPkg (DSC/FDF/Sec/Drivers/Library/Include/DeviceBuild.py), DarwinBoot LZMA patch firmware/patches/darwinboot/0001-darwinboot-lzma-kernel.patch.",
+  "Project-Silicium/Mu-Silicium at 08e225dcf92bf954fae48ac6eda3d2d572191d12 with its submodules.",
+  "The TB323FU xbl_config_a layout specifies FD_BASE 0xc6900000, FD_SIZE 0x300000, UEFI stack 0xC6E0D000 (0x40000), framebuffer 0xFC800000 + 0x2B00000 (1904x3040, stride 7616, a8r8g8b8), boot_a limit 100663296 bytes.",
 ]
 configuration = [
-  'board.toml [firmware]: config = "baldur", dsc = "Platforms/Lenovo/baldurPkg/baldur.dsc", fd = "Build/baldurPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd", fd_base = "0xc6900000", fd_size = "0x00300000", boot_partition_max_bytes = 100663296, preflight = ["scripts/sync-uefi-baldur.py"].',
-  '[firmware.defines]: ENABLE_SECUREBOOT = "0", DEVICE_MODEL = "baldur", MEMORY_PROTECTION = "TRUE", SHIP_MODE = "FALSE", BUILDID_STRING = "baldur-ipados27".',
-  "[firmware] submodules (Common/Mu, Common/Mu_OEM_Sample, Silicium-ACPI, OpensslLib) and packages ({uefi}, {uefi}/Platforms/Lenovo, {tree}/package, {tree}/drivers/DarwinBoot, {edk2}, Qualcomm/Silicium/Silicium-ACPI packages) copied from the verified y700g5 build.",
+  "The board.toml firmware section sets config = \"baldur\", dsc = \"Platforms/Lenovo/baldurPkg/baldur.dsc\", fd = \"Build/baldurPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd\", fd_base = \"0xc6900000\", fd_size = \"0x00300000\", boot_partition_max_bytes = 100663296, preflight = [\"scripts/sync-uefi-baldur.py\"].",
+  "The firmware build selects BALDUR_PHASE=2 and BUILDID_STRING=baldur-macos27. The FD occupies 0x300000 bytes at 0xc6900000.",
 ]
 procedure = [
-  "UNIXNU_UEFI=<Mu-Silicium checkout> UNIXNU_DEVICE=<this repo> python3 scripts/sync-uefi-baldur.py (also runs as the [firmware] preflight; idempotent, byte-compared copy of baldurPkg, Configs/baldur.toml and BootShim).",
-  "Format 2 target: ./unixnu build firmware --uefi ../uefi-baldur -D ../UniXNU-baldur (not yet exercised).",
-  "Standalone y700g5 path kept for reference: PHASE=1|2 ./scripts/build-uefi.sh RELEASE inside Dockerfile.uefi-builder against upstream/Mu-Silicium.",
+  "Use scripts/sync-uefi-baldur.py to copy the open board overlay into the firmware checkout. The package preflight also runs this step.",
+  "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
-  "On y700g5-macos the same overlay passed M1 (UniXNU Phase 1 menu on the 1904x3040 panel) and M2 (Phase 2 embedded payload with DarwinBoot LZMA handoff) on hardware; P0 only relocated the files under firmware/ and added the sync preflight.",
-  "No TB323FU stock DXE binaries are stored here: the board package is clean-room open source and must stay free of unpatched Qualcomm DXE (ClockDxe, PmicDxeLa, HALIOMMUDxe, ArmSmmuDetach).",
-  "The DarwinBoot LZMA patch is still outside the Format 2 tree/patch model; it must be applied to the UniXNU DarwinBoot checkout before a firmware build.",
-  "proprietary-files.txt now carries the four TB323FU gen80200_* SHA-256 values (2026-12-22): extracted read-only from the 12-10 9008 backup super -> vendor_a ext4 /firmware with scripts/extract-gen80200-firmware.py, not copied from wuji; the local blobs remain in .cache/firmware/ only.",
+  "The platform package preserves the existing panel scanout. Stock Qualcomm DXE binaries can disable the clocks that sustain it.",
+  "The local macOS 27.3 (26C5035r) image b1051d1ff14ed438 reached a visible desktop. Image identifiers in this record are boot image SHA-256 prefixes.",
 ]
 completion = [
   "Firmware image builds from a clean format-2 checkout, enters UniXNU through BootShim/DarwinBoot, publishes the framebuffer and preserves the documented memory reservations inside the 3 MiB FD window.",
 ]
 limits = [
-  "unixnu build firmware has not been run for this repository; scripts/build-uefi.sh still assumes upstream/Mu-Silicium and the y700g5-uefi-builder container.",
-  "The DarwinBoot LZMA patch is not wired as a format-2 patch step.",
-  "proprietary-files.txt SHA-256 values are filled (2026-12-22): the four gen80200_* files were extracted read-only from this device's own ZUXOS 2.0.12.088 backup image (super -> vendor_a ext4 /firmware) via scripts/extract-gen80200-firmware.py; the GPU firmware itself is tracked by the gpu area.",
+  "A matching clean source revision and full firmware handoff log are missing for the local images. The four GPU firmware hashes in proprietary-files.txt cover only the gen80200 inputs.",
 ]
 next_action = [
-  "On a Unix host with the pinned Mu-Silicium checkout: run sync-uefi-baldur.py, then unixnu build firmware and record FD size and sha256.",
+  "Build the FD from pinned checkouts and save its hash with the exact boot image, profile and menu parameters.",
 ]
 evidence = [
-  { kind = "source", reference = "scripts/build-uefi.sh", result = "Docker-based UEFI helper stored as 100755 in git so Unix checkouts can execute it; P1 still needs to wire it to the format-2 firmware flow or retire it." },
+  { kind = "source", reference = "firmware/Platforms/Lenovo/baldurPkg/baldur.dsc", result = "Defines the board-specific UEFI modules." },
+  { kind = "source", reference = "scripts/sync-uefi-baldur.py", result = "Stages the overlay in the Mu-Silicium checkout." },
+  { kind = "source", reference = "scripts/inject-baldur-firmware.py", result = "Names the additional local touchscreen and audio firmware inputs." },
 ]
 
 [[area]]
 id = "cpu"
-status = "planned"
+status = "implemented"
 components = ["ArmDTPlatform", "ArmCpu"]
-paths = ["soc/sm8850/dts/sm8850.dtsi", "soc/sm8850/include/sm8850_hw.h", "soc/sm8850/patches/xnu-12377/**", "soc/sm8850/configs/sm8850.config", "dts/baldur.dts", "configs/baldur_ipados27_defconfig"]
+paths = ["soc/sm8850/dts/sm8850.dtsi", "soc/sm8850/include/sm8850_hw.h", "soc/sm8850/patches/xnu-12377/**", "soc/sm8850/configs/sm8850.config", "dts/baldur.dts", "configs/baldur_ipados27_defconfig", "package/BaldurArmCpu/**", "scripts/build-baldur-armcpu.py"]
 inputs = [
-  "8 Oryon cores: cluster 0 MPIDR 0x0, 0x100, 0x200, 0x300, 0x400, 0x500 (6 cores); cluster 1 MPIDR 0x10000, 0x10100 (2 cores, Aff2 = 1).",
+  "The eight Oryon cores use cluster 0 MPIDRs 0x0, 0x100, 0x200, 0x300, 0x400, 0x500 (6 cores) and cluster 1 MPIDR 0x10000, 0x10100 (2 cores, Aff2 = 1).",
   "PSCI method smc, GICv3 distributor 0x17000000 (0x10000), redistributors 0x17080000 (0x200000, stride 0x40000), arch timer 19.2 MHz (scaled macOS timebase 24 MHz), IPI SGI 1.",
 ]
 configuration = [
-  "soc/sm8850/configs/sm8850.config: CONFIG_XNU_ARM_DT_PLATFORM=y, CONFIG_XNU_ARMCPU=y, CONFIG_XNU_NATIVE_ARCH_TIMER=y, CONFIG_XNU_NATIVE_PAN=y, CONFIG_XNU_NATIVE_ADRENO not set; sm8850.dtsi /cpus timebase-frequency 19200000 and the GIC node.",
-  "soc/sm8850/patches/xnu-12377/series: 0003-gunyah-virtual-timer-only.patch, sheng-platform-power.patch (context only; XNU_SHENG_PMGR undefined on baldur). native-smp-secondary.patch and 0004-sm8850-mpidr-aff2-cpu-number.patch were removed in the P1 rebase: upstream patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch applies the same AFF2 mask in ml_get_cpu_number and start.s for BCM2837 and sets MAX_CPUS 16.",
-  'board.toml [payload] kernel_args include smp=1, smp-gic=1, armcpu-self-ipi=1, armcpu-edge=1, cpus=8, timebase-hz=24000000; [adt.defaults.u32] vmm-present = 1 and sleep-disabled = 1 stand in for Apple PMGR.',
+  "soc/sm8850/configs/sm8850.config enables ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER and NATIVE_PAN. sm8850.dtsi defines the 19.2 MHz timer and GIC.",
+  "The default iPadOS series uses the SoC virtual timer and power-context patches. The macOS series supplies its own board patches and uses timebase-hz=24000000.",
 ]
 procedure = [
-  "dtc -I dts -O dtb -i soc/sm8850/dts -o build/baldur.dtb dts/baldur.dts (also run by tools/ci_audit.py when dtc is installed).",
-  "./unixnu status --json -D ../UniXNU-baldur and inspect patch_order to confirm the 4 SoC patches are scheduled after the arch series.",
+  "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
-  "The SoC layer and its 4 xnu-12377 patches come from UniXNU-wuji iPadOS 27, where the SM8850 6+2 topology is described by the same MPIDR map; the vendor DTS uses 3-cell GIC interrupt specifiers.",
-  "sheng-platform-power.patch is required as a context provider for os:patches/xnu/series zzz-boot-progress.patch even though XNU_SHENG_PMGR compiles it out on baldur.",
-  "Patches 0003 and 0004 of the P0 device series patches/xnu/core overlap native-smp-secondary / 0003 / 0004 of the SoC series and must be resolved in P1.",
-  "P1 resolved the SoC duplication: package run 50725724463 failed applying soc/patches/xnu-12377/0004-sm8850-mpidr-aff2-cpu-number.patch because upstream patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch had already changed ml_get_cpu_number. That upstream patch also sets the start.s AFF2|AFF1|AFF0 mask for BCM2837 and MAX_CPUS 16, so both native-smp-secondary.patch and 0004 were dropped; the local soc series is now 0003-gunyah-virtual-timer-only.patch + sheng-platform-power.patch and the 111-patch order replays cleanly on xnu ac9718fb.",
+  "The architecture series already includes the AFF2 mask change. Reapplying the original SoC patch caused a context conflict in machine_routines.c. The two remaining SoC patches are specific to the iPadOS build plan.",
+  "Both board profiles select the local ArmCpu archive. A desktop image alone cannot confirm that every core reached the scheduler.",
 ]
 completion = [
-  "All 8 CPUs reach the scheduler checkpoint and timer/IPI handling works on every enabled core; patch_order applies without conflict.",
+  "All 8 CPUs reach the scheduler checkpoint and timer/IPI handling works on every enabled core. All patches apply in order without conflicts.",
 ]
 limits = [
-  "Not built or booted from this format-2 repository; the SoC patches apply cleanly on the official arch/os series (local replay, 2026-12-21) but no XNU compile has completed yet.",
-  "Whether ArmCpu needs any further SM8850 SoC patch for Oryon cores is unverified; MPIDR AFF2 for cpu6/cpu7 now relies on upstream arm64-aff2-mpidr-and-16cpus.patch instead of the removed wuji patches.",
+  "No complete per-core interrupt and timer log is available for either profile.",
 ]
 next_action = [
-  "Watch package #12 through the XNU compile; on device boot (P2) verify all 8 CPUs enumerate (ml_get_cpu_number for AFF2=1 cores) and the Gunyah virtual-timer patch holds.",
+  "Compare the observed affinity and timer rate for CPUs 6 and 7 with the low cluster, then check IPI delivery on all cores.",
 ]
 evidence = [
-  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "Display/archive follow-ups only touch CONFIG_XNU_NATIVE_LEGACY_DISPLAY and drop the duplicate gop archive from CONFIG_XNU_EXTRA_LD_ARCHIVES; 4 KiB page size, ARM_DT_PLATFORM, ARMCPU and native timer options are unchanged." },
+  { kind = "source", reference = "package/BaldurArmCpu/ArmCpu.cpp", result = "Provides the board CPU implementation." },
+  { kind = "source", reference = "soc/sm8850/patches/xnu-12377/series", result = "Lists the two SoC patches in the iPadOS chain." },
 ]
 
 [[area]]
@@ -149,379 +122,393 @@ status = "planned"
 components = ["ArmSmmu4K"]
 paths = ["dts/baldur.dts", "soc/sm8850/dts/sm8850.dtsi", "device/memory-map-baseline.txt", "hardware.toml"]
 inputs = [
-  "16 GiB LPDDR from the stock /memory ranges: contiguous high bank 0x8c0000000..0xc0000000 (13 GiB); 0xc0000000..0x1000000000 is the TLS/LLCC area (llcc_lpi_region 0xff800000..0x1000000000). Reserved holes below 0x8c0000000 include gunyah, mpss 0x8aa00000, gpu_microcode 0x9959a000, adspslpi 0xa1400000, tz_merged 0xd8000000, lcp_dare 0x880000000.",
-  "splash_region 0xfc800000..0xff300000 (0x2b00000); APPS SMMU 0x15000000 (0x200000); UFS SID 0x60, USB SID 0x40, GMU SID 0x5.",
+  "The 16 GiB model has a contiguous 13 GiB high bank at 0x8c0000000..0xc0000000. The lower banks contain firmware reservations listed in device/memory-map-baseline.txt.",
+  "splash_region 0xfc800000..0xff300000 (0x2b00000), APPS SMMU 0x15000000 (0x200000), UFS SID 0x60, USB SID 0x40, GMU SID 0x5.",
 ]
 configuration = [
-  'board.toml [board.hardware]: dram_base = "0x8c0000000", apps_smmu = "0x15000000", apps_smmu_size = "0x200000", framebuffer_base = "0xfc800000", framebuffer_aperture = "0x2b00000".',
-  '[payload.adt]: owned_memory_size = "0x200000000" (8 GiB inside the 13 GiB high bank), owned_memory_excluded_ranges = 64, owned_memory_outside_ranges = 64.',
-  "Component ArmSmmu4K provides 4 KiB GPU/IOMMU page tables beside the 4 KiB CPU pages; hardware.toml [memory] records high_ddr_base/end/size.",
+  "The board.hardware table sets dram_base = \"0x8c0000000\", apps_smmu = \"0x15000000\", apps_smmu_size = \"0x200000\", framebuffer_base = \"0xfc800000\", framebuffer_aperture = \"0x2b00000\".",
+  "The payload.adt table sets owned_memory_size = \"0x200000000\" (8 GiB inside the 13 GiB high bank), owned_memory_excluded_ranges = 64, owned_memory_outside_ranges = 64.",
+  "Component ArmSmmu4K provides 4 KiB GPU/IOMMU page tables beside the 4 KiB CPU pages. The memory section of hardware.toml describes the high DDR bank.",
 ]
 procedure = [
   "Cross-check dts/baldur.dts memory and reserved-memory nodes against device/memory-map-baseline.txt and hardware.toml.",
   "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
 ]
 findings = [
-  "On y700g5-macos M2 the kernel ran with 13 GiB mapped and owned_memory_size = 0x200000000 (8 GiB); the baseline file confirms the high bank 0x8c0000000..0xc0000000 has no holes.",
-  "lcp_dare_region 0x880000000..0x88600000 sits below the high bank and is not usable; the low /memory ranges are fragmented and are not used for owned memory.",
+  "On y700g5-macos M2 the kernel ran with 13 GiB mapped and owned_memory_size = 0x200000000 (8 GiB). The baseline file confirms the high bank 0x8c0000000..0xc0000000 has no holes.",
+  "The macOS override reserves low DMA windows at 0xb0000000 for Wi-Fi and 0xd0000000 for audio. The 8 GiB owned-memory range remains in the high bank.",
 ]
 completion = [
-  "The DTS compiles; XNU boots with the documented carve-outs preserved and every declared DMA master reaches its buffer through the configured SMMU stream.",
+  "The DTS compiles and XNU boots with the documented carve-outs preserved and every declared DMA master reaches its buffer through the configured SMMU stream.",
 ]
 limits = [
-  "No SMMU context has been exercised from this repository; IPO ownership beyond the recorded SIDs (UFS 0x60, USB 0x40, GMU 0x5) is not described yet.",
-  "Using the low memory bank would need the DarwinBoot outside-range tables and is not planned.",
+  "Per-master DMA translation and isolation have yet to be measured. A successful root mount cannot validate the Wi-Fi, GPU or USB mappings.",
 ]
 next_action = [
-  "After the first format-2 boot, record the UEFI memory map and verify owned_memory_* ranges against it.",
+  "Compare the UEFI map and ADT reservations for the exact image, then check each stream ID against observed DMA addresses.",
 ]
 evidence = []
 
 [[area]]
 id = "storage"
-status = "planned"
+status = "implemented"
 components = ["VerifiedRoot"]
 paths = ["package/BaldurUfs/**", "package/BaldurSourceStorage/**", "scripts/build-baldur-source-storage.py", "scripts/win-edl-setup-lun0-unixnu.py", "configs/baldur_macos_defconfig"]
 inputs = [
   "UFS host ufshc@1d84000, PHY 0x1d80000, IRQ SPI 265, APPS SMMU SID 0x60, LUN 0 with 4 KiB logical blocks.",
-  "TB323FU LUN 0 GPT: dedicated unixnu partition (target_partition = unixnu) first_lba 39216128 .. last_lba 123871226 (~322.93 GiB) beside a 128 GiB Android slot; Android data/root untouched.",
-  "Root strategy inherited from y700g5-macos M3: BaldurUfs (legacy UTRL polling takeover) + BaldurSourceStorage (VerifiedRoot) wired by xnu core patches 0013/0014; iPadOS 27 wants VerifiedRoot with AppSync and Cryptex1.",
+  "Compare the device GPT to the selected profile before using the generated image. The two profiles use incompatible layouts.",
 ]
 configuration = [
-  'board.toml [userdata]: target_partition = "unixnu", first_lba = 39216128, last_lba = 123871226, lba_bytes = 4096, data_gib = 64.',
-  '[payload.runtime]: tool = "scripts/build-boot-runtime.py", target = "ios27", build = "24A446", data_gib = 64, skip_setup = true, trust_components = [StaticTrustCache, Cryptex1,SystemTrustCache, Cryptex1,AppTrustCache], appsync = true.',
-  "configs/baldur_ipados27_defconfig: CONFIG_XNU_SOURCE_STORAGE=y, CONFIG_XNU_NATIVE_RAM_BLOCK=y, CONFIG_XNU_NATIVE_UFS not set, CONFIG_XNU_VERIFIED_ROOT_PROBE not set, plus the single CONFIG_XNU_OWNER_DATA_VOLUME_UUID placeholder line that unixnu runtime.prepare rewrites in .config to the installation Data seed UUID (without it bind_seed aborts: runtime Data requires exactly one CONFIG_XNU_OWNER_DATA_VOLUME_UUID); macOS override keeps the owner-model switches in core 0013/0014.",
+  "The default iPadOS profile targets unixnu at LBAs 39216128 through 123871226 with 64 GiB of Data.",
+  "The macOS 27.3 (26C5035r) override targets userdata at LBAs 5661480 through 123346687 with 128 GiB of Data. The kernel argument baldur-root-partition=userdata matches that target. Both layouts use 4096-byte LBAs.",
 ]
 procedure = [
-  "Stage-1/Stage-2 only: scripts/win-edl-setup-lun0-unixnu.py prepares the unixnu GPT entry from the EDL backup; never touch recovery/vbmeta/dtbo/vendor_boot/super.",
-  "Build the payload with --init-data for a first installation, or pass the preserved Data seed via --data-ramdisk / runtime inputs.",
+  "Compare the resolved partition, block size and bounds to the test device. Check UFS link and read results before examining APFS mount messages and launchd.",
 ]
 findings = [
-  "Detailed M0-M3 findings live in docs/M2-CONTRACT.md, docs/M3-CONTRACT.md and docs/ROADMAP.md: BaldurUfs/BaldurSourceStorage reached macOS 27.3 userland launchd on y700g5-macos, with the 322.93 GiB unixnu partition carved beside the stock layout.",
-  "The official iPadOS 27 profile expects OS and Cryptex1,SystemOS windows inside the userdata partition; the 64 GiB Data seed is sized for first bring-up, not daily use.",
-  "runtime.py treats apple_auth_compat as true by default for any target other than macos27, so the iPadOS 27 runtime step will also need the apple-auth-compat inputs.",
+  "The local macOS image 4be16839ccac55da showed APFS mounting and launchd before the platform abort. This confirms progress past the mount stage for that image only.",
 ]
 completion = [
-  "Host: UFS register, clock, link and SMMU facts match the board inventory; Reads: SCSI capacity, GPT and known blocks are correct; Root: the configured iPadOS 27 volume mounts, launchd starts and persistent Data survives a reboot.",
+  "The intended root mounts, the expected userland starts and a Data file persists over a clean reboot.",
 ]
 limits = [
-  "Not exercised from this format-2 repository; the macOS override path was verified on y700g5-macos only.",
-  "The iPadOS 27 trust_components list (including Cryptex1,AppTrustCache) has not been checked against the real 24A446 IPSW yet.",
-  "64 GiB Data seed requires an IPSW OS image and root/--init-data on macOS.",
+  "The standalone macOS layout overlaps Android user data. Neither Data persistence nor the default iPadOS root has a matching full test log.",
 ]
 next_action = [
-  "Run scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data on macOS, then check the generated runtime.json / inputs.json for the trust components and data seed.",
+  "Capture the root volume selection and mount result with the image hash on a clean build. Check Data persistence separately.",
 ]
 evidence = [
-  { kind = "source", reference = "configs/baldur_macos_defconfig", result = "Gop display archive follow-up only changes the force-loaded display archive path/name; UFS/SourceStorage, Data size and trust options are unchanged." },
+  { kind = "source", reference = "board.toml", result = "Defines separate target partitions for the default and override profiles." },
+  { kind = "source", reference = "package/BaldurUfs/NativeUfs.cpp", result = "Implements UFS access." },
+  { kind = "source", reference = "package/BaldurSourceStorage/SourceStorage.cpp", result = "Provides the macOS storage startup path." },
 ]
 
 [[area]]
 id = "display"
-status = "planned"
+status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["package/BaldurGopDisplay/**", "scripts/build-baldur-gop-display.py", "scripts/baldur_archive_util.py", "scripts/legacy-display-26C5035r.json", "package/BaldurSoftMetal/**", "dts/baldur.dts"]
+paths = ["package/BaldurGopDisplay/**", "scripts/build-baldur-gop-display.py", "scripts/baldur_archive_util.py", "scripts/legacy-display-26C5035r.json", "package/BaldurSoftMetal/**", "dts/baldur.dts", "package/BaldurDpuDisplay/**", "scripts/build-baldur-dpu-display.py"]
 inputs = [
-  "CSOT 8.8-inch 1904x3040 120 Hz dual-DSI LCD; UEFI GOP framebuffer at 0xFC800000 + 0x2B00000, stride 7616, pixel format a8r8g8b8, must be mapped write-combine.",
-  "No mainline DPU/MDSS driver in this repository's P0 scope: GOP scanout is the bring-up path, mirroring y700g5-macos M1-M3.",
+  "CSOT 1904 x 3040 dual-DSI panel. The GOP framebuffer uses 7616 bytes per row in a8r8g8b8 format at 0xfc800000 with a 0x2b00000 aperture.",
 ]
 configuration = [
-  'board.toml [bootimg] dtb_node splash_region -> cont_splash_region reg <0x0 0xfc800000 0x0 0x2b00000>; [board.hardware] framebuffer_width = 1904, framebuffer_height = 3040, framebuffer_stride = 7616, framebuffer_format = "a8r8g8b8".',
-  'board.toml [payload] kernel_args: baldur-gop=1, fb-half=2, fb-bgra=1, fb-gpu=1, dpu-scanout=2, dpu-vsync-irq=1, vsync=120, vsync-fixed=1, backlight=1, offline-legacy-* GOP path.',
-  '[adt.product.string]: artwork-display-gamut = "sRGB", ideal-screen-colorspace = "sRGB"; [adt.product.u32]: thin-bezel = 1, partially-occluded-display = 0, oled-display = 0; [adt.chosen.u32]: display-scale = 2.',
-  "configs/baldur_ipados27_defconfig: CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y, CONFIG_XNU_NATIVE_MOBILE_DISPLAY=n; archives include build-baldur-gop-display.py.",
+  "The macOS 27.3 (26C5035r) profile includes GOP and DPU archives. Both published profiles request dpu-scanout=2. Refresh-rate arguments describe requests only.",
 ]
 procedure = [
-  "On device M1: confirm the UniXNU menu on the 1904x3040 panel from firmware GOP; M2-M3: macOS kernel writes the boot progress bar and console through the write-combine framebuffer.",
-  "Verify static display parameters by comparing device/host-probe-20261220.txt (1904x3040, splash_region 0xfc800000..0xff300000).",
+  "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
-  "y700g5-macos M1 lit the UniXNU Phase 1 menu at 1904x3040 and M2 ran the macOS boot progress bar via BaldurGopDisplay; the framebuffer must be write-combine or the scanout shows a white screen.",
-  "DPU direct scanout, touch-panel panel init and 120 Hz TE work from wuji's legacy display stack are P3 work and not carried into P0.",
-  "Package run 50728866939 (run #7) reached the kernel archive stage for the first time: archive-11-build-baldur-gop-display died in resolve_context() reading device/upstream.lock.json (FileNotFoundError) before compiling anything. The script was still written for the y700g5-macos checkout, which carried that pin file; Format 2 pins its sources in unixnu.lock and has no upstream.lock.json. resolve_context() now returns an empty mapping when the file is absent, main() checks drivers/GopFramebuffer against the framework gitlink (HEAD:drivers/GopFramebuffer) instead of lock[unixnu][commit], and the 26C5035r legacy-display fixture is verified against the pinned kernelcache SHA-256 constant instead of lock[ipsw][kernelcache_sha256].",
-  "The same run's bootstrap XNU link listed _native_legacy_display_probe (bsd_init.o, IOUserClient.cpo) and _native_legacy_display_late_probe (bsd_init.o) as undefined. Those are the contract of the upstream offline patches (os:patches/xnu offline-component-load-probes.patch and offline-legacy-start.patch) whenever CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y, which the iPadOS 27 defconfig sets; on the macOS override the start runs from BaldurMacos27Services, but the iPadOS archive had no provider. package/BaldurGopDisplay/GopDisplayProbe.cpp now defines both entries and schedules the single idempotent native_baldur_gop_display_start() on a kernel thread after a 3 s settle delay (same cadence as the macOS services thread), so bsd_init/bsd_autoconf do not block on IOSurfaceRoot and baldur-gop=1 still gates the whole path.",
-  "The transform_display() anchors were re-checked against the pinned GopFramebuffer revision 53f49cd506aa8e07adcfda22a620a2c70671e5b6; the generated translation unit compiles the 26C5035r ABI fixture shape (483 slots, 272 base slots, 0x23a0 instance extent) and the missing helper symbols (native_legacy_copy_pixels, native_legacy_fill_pixels, native_legacy_is_full_rect, native_legacy_blit_scaled, native_legacy_blank_state, native_legacy_single_layer_state, native_legacy_copy_diff) are static inline definitions in the pinned driver's NativeLegacyRequest.h, not external hooks.",
-  "Package run 50732124588 (run #8) got past the upstream.lock.json failure: archive-11 compiled NativeLegacyDisplay.cpp and then failed its own vtable audit with 'Owned vtable is not an exact authenticated-pointer array of 483 entries'. The device fixture legacy-display-26C5035r.json was an older 25-method snapshot while pinned GopFramebuffer 53f49cd implements 27 owned methods (protectionBits slot 367, finfoSupportIOSharedQueue slot 461); the old script also stripped the override from finfoSupportIOSharedQueue to make it compile against the stale fixture. The fixture is replaced by the current upstream 26C5035r revision (same kernelcache SHA-256 d1003b51...db9fe9, same 483 slots / 272 base slots, 27 methods), generate_abi_header() now emits NATIVE_LEGACY_PROTECTION_BITS=1 so the driver's protectionBits override is compiled, the finfoSupportIOSharedQueue override is kept, and a failing audit now reports the missing slot indices, vtable address and containing section/relocation count.",
-  "Package run 50734578667 (run #9) stopped again in archive-11: the target iPadOS 27.0.1 xnu-12377 headers compile a 379-entry NativeLegacyDisplay vtable (168 IOService base slots + 211 family slots), not the fixture's 483 (macOS 26C5035r IOService prefix 272), so the exact-483 audit failed at slot 379. The family layout is consistent relative to base_slots (24A446 and 26C5035r legacy slots match, with only rebound diversity differences), so build-baldur-gop-display.py now derives compiled_base from the contiguous authenticated prefix, audits the 211 legacy slots relative to it, emits GopDisplayTraits in compiled slot space (base, owned slots, diversity), and GopDisplayStart.cpp's legacyEntry remaps fixture slot numbers through BALDUR_GOP_LEGACY_SLOT.",
-  "Package run 50737854134 (run #10) passed archive-11 with the derived 168+211 vtable layout and the archive step, then archive-12's real XNU link failed before linking: build-xnu-4k-baseline.sh requires build/native-legacy-display/libNativeLegacyDisplay.late.a with a build-report.json (archive_sha256 and source_sha256) whenever CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y, while the board archive was still at build/baldur-gop-display/libBaldurGopDisplay.a and also listed in CONFIG_XNU_EXTRA_LD_ARCHIVES. The script now emits the framework archive path/name and report source hashes; the iPadOS defconfig removes the duplicate EXTRA_LD_ARCHIVES entry and the macOS defconfig references the renamed archive.",
-  "Package run 50741985981 (run #11) executed on attempt 3 after attempts 1-2 were cancelled before job start because GitHub hosted macos-26 arm64 runners were not acquired within 15 minutes. archive-11 compiled the 379-slot audit and emitted build/native-legacy-display/libNativeLegacyDisplay.late.a (sha256 a5da2e9a67e89577...), then failed writing build-report.json: the new source_sha256 collection listed tree/package/BaldurGopDisplay, but the device package lives outside the assembled framework tree at device/package/BaldurGopDisplay, raising FileNotFoundError at line 1294 before archive-12. record_source() now keeps tree-relative names for files inside the tree and records absolute paths for device-package and framework driver sources outside it, matching upstream sheng-gop27.py's source_name() fallback and build-xnu-4k-baseline.sh's (root / name) hash check.",
+  "Local boot image b1051d1ff14ed438 displayed the macOS desktop with dpu-scanout=1. The screen responded to the power button. An earlier dpu-scanout=2 attempt left the screen black.",
+  "The previous iPadOS archive audit found 168 IOService slots and 211 legacy slots. The macOS fixture uses a different base prefix, so the build script checks relative slots.",
 ]
 completion = [
   "A known frame appears with correct geometry and colors through GOP, then the OS console/boot UI renders and backlight/brightness control works.",
 ]
 limits = [
-  "Only static GOP scanout is wired; no native MDSS/DPU driver, no command-mode panel init, no hardware video decode.",
-  "lcd brightness/backlight path is unverified on iPadOS 27.",
+  "A clean build has yet to reproduce the local result. Hardware composition, refresh rate, brightness levels and external output need separate measurements.",
 ]
 next_action = [
-  "Watch package #12: archive-11 must emit the framework-owned build/native-legacy-display/libNativeLegacyDisplay.late.a and hash-qualified build-report.json, archive-12's real XNU link must accept the report check and resolve all force-loaded GopDisplay symbols (including native_legacy_display_probe/late_probe), then pack and verify; at P2 boot confirm the iPadOS 27 offline probe path reaches BALDUR GopDisplay start on the GOP framebuffer, then evaluate the wuji legacy-display patches for P3.",
+  "Compare scanout modes with the same kernel and capture the last visible frame and vblank counters. Keep MDSS reads gated on active display clocks.",
 ]
 evidence = [
-  { kind = "source", reference = "scripts/legacy-display-26C5035r.json", result = "Replaced with the current upstream 26C5035r revision: 483 slots, 272 base slots, 0x23a0 instance, 27 owned methods (adds protectionBits slot 367 and finfoSupportIOSharedQueue slot 461), kernelcache SHA-256 d1003b51...db9fe9 unchanged." },
-  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Framework pin now comes from git rev-parse HEAD:drivers/GopFramebuffer and the 26C5035r fixture kernelcache field is checked against FIXTURE_KERNELCACHE_SHA256 d1003b51...db9fe9; no upstream.lock.json dependency; generated ABI header defines NATIVE_LEGACY_PROTECTION_BITS=1 when the fixture classifies protectionBits; the finfoSupportIOSharedQueue override is kept; vtable audit failure prints missing slots, vtable VA and section/nreloc; GopDisplayProbe.cpp added to the stage object list." },
-  { kind = "source", reference = "package/BaldurGopDisplay/GopDisplayProbe.cpp", result = "Defines native_legacy_display_probe and native_legacy_display_late_probe as single-schedule wrappers that run native_baldur_gop_display_start on a kernel thread after 3 s." },
-  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Archive output is now build/native-legacy-display/libNativeLegacyDisplay.late.a with build-report.json archive_sha256 and source_sha256 (tree files use tree-relative names; device-package and framework driver sources outside the assembled tree use absolute paths, as upstream source_name() does), matching build-xnu-4k-baseline.sh's NATIVE_LEGACY_DISPLAY=1 contract; configs/baldur_ipados27_defconfig no longer duplicates the force-load in CONFIG_XNU_EXTRA_LD_ARCHIVES and baldur_macos_defconfig points at the renamed archive." },
+  { kind = "source", reference = "package/BaldurDpuDisplay/BaldurDpu13.cpp", result = "Implements the board DPU path." },
+  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Builds the GOP archive and validates the display interface against the OS fixture." },
+  { kind = "source", reference = "package/BaldurGopDisplay/GopDisplayProbe.cpp", result = "Provides the early and late legacy display probes." },
 ]
 
 [[area]]
 id = "input"
-status = "planned"
+status = "implemented"
 components = ["QcomGeniSpi"]
-paths = ["dts/baldur.dts", "docs/ROADMAP.md"]
+paths = ["dts/baldur.dts", "docs/ROADMAP.md", "package/BaldurTouch/**", "scripts/build-baldur-touch.py", "scripts/hid-device-26C5035r.json"]
 inputs = [
-  "Volume Up: TLMM GPIO 101 at 0x0F100000 (active low); Volume Down / Power: PMK8850 PON (pon_pwrkey / pon_resin), SPMI 0x0C426000.",
-  "Touch controller target for M4: NT36536 (with stylus support) on the SM8850 QUP/SPI bus; not yet inventoried in P0.",
+  "NT36536 on QUP4 SE0 (SPI19) with GPIOs 48 through 51 for SPI, GPIO 158 for IRQ and GPIO 66 for reset. The controller uses novatek_ts_fw.bin.",
+  "Volume up uses TLMM GPIO 101. Power and volume down use PMK8850 PON. Use TLMM at 0x0f100000 on TB323FU. Reads at 0x0f000000 can reset the board.",
 ]
 configuration = [
-  'board.toml [board.hardware]: tlmm = "0xf100000", vol_up_gpio = 101; [adt.buttons.strings]: button-names = ["hold", "voldown", "volup"]; [adt.buttons.u32]: home-button-type = 2.',
-  "Components: QcomGeniSpi selected for the SPI touch path; no HID/touch driver is selected yet.",
+  "The macOS override includes build-baldur-touch.py and touch=1. The default iPadOS configuration selects QcomGeniSpi separately.",
 ]
 procedure = [
-  "Before enabling any input driver, confirm TLMM at 0x0F100000 and never read the vendor-DT base 0x0F000000 (hangs and resets the device).",
-  "After storage/display bring-up, attach a touch HID driver for NT36536.",
+  "Capture the SPI clock state, firmware transfer, controller ID and first contact frame. Trace one contact through HID to pointer movement. Test the physical keys separately.",
 ]
 findings = [
-  "y700g5-macos M2 verified pure-software Volume Up handling on TLMM GPIO 101 and PMK8850 PON keys without any closed DXE.",
-  "The stock vendor DT names TLMM at 0x0F000000, which is wrong for TB323FU; 0x0F100000 is the verified base.",
+  "The local macOS 27.3 (26C5035r) desktop build b1051d1ff14ed438 responded to volume and display buttons but did not respond to touch.",
+  "A later local build 4be16839ccac55da logged SPI19 DMA startup and NT36536 probe rc=0 before a panic. No valid contact report was confirmed.",
 ]
 completion = [
   "All three buttons produce the expected HID/PMU events and touches map to the 1904x3040 panel with stable contact IDs.",
 ]
 limits = [
-  "No touch input yet: NT36536 driver does not exist in the catalog and no bus/DTS node is described in P0.",
-  "QcomGeniSpi compatibility with the SM8850 QUP generation is unverified.",
+  "The two images included local changes. No verified touch gestures, pen events or iPadOS input reports are available.",
 ]
 next_action = [
-  "Inventory NT36536 reset/IRQ GPIOs and SPI bus from the stock TB323FU DTBO, then scope a HID driver in P2/P4.",
+  "With the USB host worker disabled, check raw tap, drag and lift reports and compare their coordinates with the 1904 x 3040 panel.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "package/BaldurTouch/BaldurTouch.cpp", result = "Configures SPI19 and starts touch and button processing." },
+  { kind = "source", reference = "package/BaldurTouch/BaldurHidInput.cpp", result = "Publishes board input to HID." },
+]
 
 [[area]]
 id = "gpu"
-status = "planned"
-components = ["ArmSmmu4K", "AdrenoPM4"]
-paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig"]
+status = "implemented"
+components = ["ArmSmmu4K", "AdrenoPM4", "AdrenoMetal", "Adreno740", "AdrenoFirmware", "Sm8550Platform"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py"]
 inputs = [
-  "Adreno 840v2 (gen80200), base chip_id 0x44050a01, runtime 3-slice chip_id 0x44050a31, gmu_chipid 0x08020100, GMU region 0x3D37000, GPU SMMU 0x3DA0000, microcode carve-out gpu_microcode_region 0x9959a000.",
-  "Firmware inputs: gen80200_gmu.bin, gen80200_sqe.fw, gen80200_aqe.fw, gen80200_zap.mbn; SHA-256 recorded in proprietary-files.txt since 2026-12-22 (extracted from TB323FU ZUXOS 2.0.12.088 vendor_a; local copies in Git-ignored .cache/firmware/).",
-  "Mesa/Turnip and AdrenoMetal patches now come from the upstream UniXNU base module patches/mesa (pinned by scripts/data/adreno-compiler-inputs.json; the device-local wuji copies that shadowed it were removed). BaldurA840/BaldurSoftMetal board packages remain for the macOS M4 path.",
+  "SM8850P with Adreno 840v2 (gen80200). The four board-specific GMU, SQE, AQE and ZAP firmware inputs are identified by SHA-256 in proprietary-files.txt.",
 ]
 configuration = [
-  'board.toml [payload] kernel_args: gpu-metal=1, gpu-addon=1, baldur-a840=2, tu-debug=sysmem, tu-cb=0; [board.hardware] apps_smmu = "0x15000000".',
-  "configs/baldur_ipados27_defconfig: CONFIG_XNU_NATIVE_ADRENO not set; no GPU archive in the iPadOS 27 [kernel] archives list yet (macOS override keeps build-baldur-a840.py + BaldurSoftMetal).",
-  'macOS runtime override: target = "macos27", build = "26C5035r", gpu_addon = true, apple_auth_compat = true; iPadOS runtime: gpu_addon = false (no catalog Adreno 840v2 component; the A740 catalog driver is not a substitute).',
+  "AdrenoMetal depends on Adreno740 and AdrenoPM4. Adreno740 also pulls in Sm8550Platform, AdrenoFirmware and ArmSmmu4K. feeds.toml pins the platform kit path.",
+  "Both profiles map the Adreno740 archive requirement to build-baldur-a840.py. The macOS 27.3 (26C5035r) runtime selects m2v with gpu_addon=true. The default iPadOS profile keeps gpu_addon and appsync disabled.",
 ]
 procedure = [
-  "Stage the 4 gen80200 files in the Git-ignored .cache/firmware/ and record their SHA-256 in proprietary-files.txt: DONE 2026-12-22 by scripts/extract-gen80200-firmware.py --backup <ArmadaOS 9008 zip> (reads super liblp metadata -> vendor_a ext4 -> firmware/gen80200_*, checks each hash against proprietary-files.txt); next build the GPU addon through the runtime builder on macOS.",
-  "P3 for iPadOS 27: build a separate Adreno 840 (gen80200) NGPUADD2 gpu-addon the way UniXNU-wuji does (separate build-gpu-addon workflow: upstream Mesa Turnip + A840 chip-id patch, metal2vulkan bridge, NativeAdrenoMetal.bundle) and pass it with --gpu-addon/--owner-trust-cache, or wire the board's own BaldurA840 archive (package/BaldurA840 + build-baldur-a840.py, currently only in the macOS override) into the iPadOS kernel. Do not select Adreno740/NativeMetal: they are the A740/SM8550 kernel driver and frontend.",
+  "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
-  "y700g5-macos M3 reached launchd with BaldurSoftMetal software rendering; hardware GPU (M4) was not yet validated when this repository was created.",
-  "The catalog only carries Adreno740/Adreno650 drivers; gen8 Adreno 840v2 needs new work, so AdrenoPM4 remains selected but unused on iPadOS 27 in P0.",
-  "wuji's device-local patches/mesa (7 patches) shadowed the upstream patches/mesa module: feeds resolution checks the device repository before the UniXNU base, so tree/patches/mesa lost all 39 upstream Turnip/A840 patches. Package run 50717997756 therefore stopped in build-native-metal-plugin.py on the missing freedreno-tools-nir.patch. The device-local patches/mesa and patches/adreno-metal directories were removed so the upstream base module is used again.",
-  "Package run 50720013727 then passed the Mesa patch apply but failed in build-turnip-darwin.py --configure-only: src/freedreno/vulkan/meson.build wants tree/drivers/Adreno740, which was not linked because the board selected only AdrenoPM4. Selecting Adreno740 + NativeMetal to satisfy that was a mistake: the catalog has no Adreno 840v2 entry; Adreno740 is the A740/SM8550 kernel driver (build_stage = kernel, dependencies Sm8550Platform/AdrenoFirmware) and NativeMetal is the A740 AIR->NIR->IR3+PM4 frontend. Package run 50722748342 failed at the kernel archive plan with '[kernel] archives needs component entries for: Adreno740', and even with that archive it would link the wrong (SM8550) GPU driver into XNU. Both components are reverted; P3 builds a separate A840 NGPUADD2 addon (wuji-style) or uses BaldurA840.",
-  "UniXNU-wuji (same SM8850 / Adreno 840v2) does not select Adreno740/NativeMetal on iPadOS 27: its board.toml keeps 12 components (AdrenoPM4 last), its defconfig leaves CONFIG_XNU_NATIVE_ADRENO unset, and its build-gpu-addon.yml builds a standalone NGPUADD2 addon from upstream Mesa Turnip (39 patches) + wuji-a840-kgsl-chipid.patch (44 patches total, targets GPU 840 0x44050A01), metal2vulkan and NativeAdrenoMetal.bundle. Wuji's drivers/Adreno740 checkout is used only as the NativeAdrenoABI.h/PM4 header source, not as a kernel component.",
+  "The dependency graph includes Adreno740 for the shared interface. The device archive supplies the A840 implementation. An on-screen desktop does not establish Metal acceleration.",
+  "A device-local patches/mesa directory previously shadowed the framework patch module. The staging script uses the framework checkout.",
 ]
 completion = [
   "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
 ]
 limits = [
-  "No working hardware GPU path for iPadOS 27 in P0/P1; the firmware inputs and their vendor extraction path are confirmed on this device since 2026-12-22, but no A840 addon has been built from them yet. The iPadOS 27 gpu addon is disabled (gpu_addon = false) and AppSync is off with it (appsync = false; upstream stages AppSync into the owner addon) until the A840 NGPUADD2 addon path is built.",
-  "macOS M4 contract (docs/M4-CONTRACT.md) is unverified on hardware and depends on the GpuAddon NGPUADD2 layout; scripts/build-baldur-adreno-metal.py references patches/mesa/baldur-turnip-a840.patch, which is not present in this repository (legacy y700g5 helper; wuji A840 patches were removed with the shadowing fix).",
+  "GPU initialization, clock votes, command completion and hardware presentation are unverified on the public revision.",
 ]
 next_action = [
-  "P3 (extraction done): build the A840 NGPUADD2 addon on macOS from the staged .cache/firmware/ gen80200_* inputs, either porting the wuji A840 NGPUADD2 addon workflow or extending the board's BaldurA840 archive to iPadOS 27; keep the GPU out of the first bring-up build.",
+  "Capture a known GPU submission, its fence completion and the displayed result on the same boot.",
 ]
 evidence = [
-  { kind = "source", reference = "https://github.com/UniXNU/UniXNU/tree/main/patches/mesa", result = "Upstream UniXNU main carries the complete patches/mesa module (39 Turnip/A840 patches listed in scripts/data/adreno-compiler-inputs.json, Mesa commit 85fda3b3); the device repository no longer shadows it." },
-  { kind = "source", reference = "configs/baldur_macos_defconfig", result = "Archive follow-up only repoints the force-loaded display archive to build/native-legacy-display/libNativeLegacyDisplay.late.a plus the iPadOS gop display archive; Adreno840/A840 GPU selection and CONFIG_XNU_NATIVE_ADRENO stay unchanged." },
-  { kind = "host", reference = "scripts/extract-gen80200-firmware.py", command = "python scripts/extract-gen80200-firmware.py --backup D:/联想/ArmadaOS-9008-Backup-TB323FU-20261210-043850-de85dda1.zip --out D:/tmp_fw_out", revision = "5c18f79ebeaf976aad1ac896fe554cb180ed1f71", result = "2026-12-22 read-only extraction from the 12-10 9008 backup (super -> vendor_a ext4 /firmware): gen80200_gmu.bin 112030 B sha256 06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d; gen80200_sqe.fw 119156 B e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932; gen80200_aqe.fw 25880 B ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68; gen80200_zap.mbn 12088 B 19309d420db552f2d55087f1a048a57a010c42c549652286451cb5fc6c557e16 (ELF). Staged in .cache/firmware/; hashes written to proprietary-files.txt; re-run of the script reproduced identical bytes." },
+  { kind = "source", reference = "package/BaldurA840/BaldurA840Core.c", result = "Provides A840 hardware setup and GPU clock requests." },
+  { kind = "source", reference = "board.toml", result = "Maps the catalog archive to the A840 builder." },
+  { kind = "source", reference = "proprietary-files.txt", result = "Records the TB323FU firmware source and four SHA-256 digests." },
+  { kind = "source", reference = "scripts/stage-baldur-a840-mesa.py", result = "Stages Turnip inputs for m2v." },
 ]
 
 [[area]]
 id = "network"
-status = "planned"
+status = "implemented"
 components = ["QcaBluetooth"]
-paths = ["dts/baldur.dts", "patches/xnu/core/0001-baldur-bootstrap-tables-16g.patch"]
+paths = ["dts/baldur.dts", "patches/xnu/core/0001-baldur-bootstrap-tables-16g.patch", "package/BaldurWireless/**", "scripts/build-baldur-ath12k.py", "scripts/build-baldur-qca-bluetooth.py", "scripts/build-baldur-wireless.py", "scripts/build-baldur-wifi-userspace.py", "scripts/build-baldur-bluetooth-userspace.py"]
 inputs = [
-  "WCN7860-family Wi-Fi (Peach derivative on SM8850) on PCIe and Bluetooth on UART/USB; firmware lives in the modem image (TB323FU ZUXOS 2.0.12.088) and is not yet inventoried.",
-  "Component QcaBluetooth is selected from the wuji iPadOS 27 selection; no Wi-Fi component is available in the catalog.",
+  "WCN7860 Wi-Fi on PCIe0 with a 128 MiB DMA pool at 0xb0000000. Bluetooth uses QUP3 SE5 HSUART (SPI 587, SID 0x04c3).",
 ]
 configuration = [
-  "board.toml components.include contains QcaBluetooth; [payload.runtime] has no bluetooth_tool / wifi_tool yet (P4 TODO comments only).",
-  "dts/baldur.dts keeps the SoC PCIe/UART nodes disabled in P0; no network DTS node is enabled.",
+  "macOS 27.3 (26C5035r) sets wifi=3 and bluetooth=1 and includes both userspace builders. iPadOS 27 selects QcaBluetooth but leaves the runtime hooks unset.",
 ]
 procedure = [
-  "Defer until storage, display and input work; then inventory Peach/WCN7860 firmware files and bus wiring from the TB323FU vendor DTBO.",
+  "Check PCIe link, firmware reads, DMA and interrupt counts before testing Wi-Fi traffic.",
+  "Check UART initialization and HCI responses before pairing.",
 ]
 findings = [
-  "wuji (same SM8850 platform family) carries wifi_tool, bluetooth_tool and app-scoped userspace builders in its scripts; those builders target TB324ZC hardware and were not copied into P0.",
-  "The iPadOS 27 runtime accepts bluetooth_tool only when the QcaBluetooth driver module is resolved, so the tool hook must land together with the driver.",
+  "The Wi-Fi loader searches modem_a then modem_b on UFS LUN 4 through the read-only board adapter.",
 ]
 completion = [
-  "Wi-Fi scans, associates and passes traffic; Bluetooth controllers enumerate and pair with the selected firmware.",
+  "Wi-Fi associates and passes traffic in both directions. A Bluetooth peripheral pairs and reconnects.",
 ]
 limits = [
-  "No Wi-Fi driver selected, no Bluetooth firmware/tool wired; network is entirely out of P0 scope.",
+  "Firmware loading, interface registration, packet transfer and pairing remain unverified on TB323FU.",
 ]
 next_action = [
-  "In P4, port wuji's Wi-Fi/Bluetooth runtime builders to TB323FU firmware paths and hardware.",
+  "Capture the PCIe endpoint ID, selected firmware files and first HCI response on the same boot.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "package/BaldurWireless/BaldurWirelessGlue.cpp", result = "Connects the Wi-Fi and Bluetooth startup calls to the board and exports LUN 4 reads." },
+  { kind = "source", reference = "package/BaldurWireless/wuji_wifi_stage2.cpp", result = "Selects the modem slot and reads the firmware store." },
+]
 
 [[area]]
 id = "audio"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["docs/ROADMAP.md"]
+paths = ["docs/ROADMAP.md", "package/BaldurAudio/**", "hal/**", "scripts/build-baldur-audio.py", "scripts/build-baldur-audio-hal.py"]
 inputs = [
-  "Audio target for M5: AW882xx speaker amplifiers + ADSP (LPASS) as recorded in docs/ROADMAP.md; codec/DSP firmware not yet inventoried for TB323FU.",
+  "ADSP AudioReach, primary MI2S clocks, two AW882xx speaker amplifiers and the WCD9395 microphone codec.",
 ]
 configuration = [
-  "No audio component selected; no audio DTS nodes enabled.",
-  'board.toml [payload.runtime] documents reserved hooks: audio_tool = "scripts/build-baldur-audio-hal.py" (TODO).',
+  "macOS 27.3 (26C5035r) requests adsp=2 and audio=2 and packages BaldurAudio.driver for CoreAudio. The iPadOS 27 runtime omits the HAL builder.",
 ]
 procedure = [
-  "Defer until the DSP firmware layout for TB323FU is extracted and understood.",
+  "Check ADSP firmware startup and GLINK registration, then verify MI2S clocks and amplifier IDs.",
+  "Test stereo playback and microphone capture separately.",
 ]
 findings = [
-  "wuji's audio stack is TB324ZC-specific (different codec/amp routing) and must not be copied blindly; only its architecture is a reference.",
+  "The board releases the codec reset on GPIO 161 and starts the audio worker before ADSP startup to register the adsp_apps channel in time.",
 ]
 completion = [
-  "Each declared route carries the selected format through playback or capture and handles start/stop cleanly.",
+  "Both speaker channels reproduce the 48 kHz test signal, the microphone records a sample, and streams restart cleanly.",
 ]
 limits = [
-  "No ADSP/codec driver or audio runtime builder exists for this board in P0.",
+  "No confirmed DSP handshake, audible playback or microphone recording on this device.",
 ]
 next_action = [
-  "Inventory TB323FU ADSP firmware and codec/amp topology from the stock DTBO before selecting components.",
+  "Record the GLINK handshake and AudioReach graph result, then compare speaker output with CoreAudio stream activity.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "package/BaldurAudio/BaldurAudioGlue.cpp", result = "Orders codec reset, audio worker startup and ADSP startup." },
+  { kind = "source", reference = "scripts/build-baldur-audio-hal.py", result = "Builds the CoreAudio plug-in from hal/." },
+]
 
 [[area]]
 id = "power"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["soc/sm8850/patches/xnu-12377/sheng-platform-power.patch", "patches/pre-os/baldur-platform-power-context.patch"]
+paths = ["soc/sm8850/patches/xnu-12377/sheng-platform-power.patch", "patches/pre-os/baldur-platform-power-context.patch", "package/BaldurHardware.h", "package/BaldurPlatformIpc/**", "scripts/build-baldur-platform-ipc.py"]
 inputs = [
-  "PMIC PMK8850 / PMH0110 family on SPMI (0xC426000), battery/charger managed by SoCCP; no standalone fuel-gauge IC is expected (matches wuji SM8850 findings).",
-  "No Apple PMGR and no SEP on SM8850P; ADT reports vmm-present = 1 and sleep-disabled = 1.",
+  "RPMh regulator votes, SPMI v8 PMIC access, TLMM, and SCMI performance domains for the two Oryon clusters.",
 ]
 configuration = [
-  'board.toml [adt.defaults.u32]: vmm-present = 1, sleep-disabled = 1; [adt.chosen.u32]: kernel-ctrr-to-be-enabled = 0 (SM8850P has no Apple CTRR).',
-  "soc:patches/xnu-12377/sheng-platform-power.patch and device patches/pre-os/baldur-platform-power-context.patch compile to nothing because XNU_SHENG_PMGR is undefined; they only supply bsd_init context for zzz-boot-progress.patch.",
+  "The board sets vmm-present=1 and sleep-disabled=1. macOS 27.3 (26C5035r) includes BaldurPlatformIpc. The iPadOS 27 archive list omits it.",
 ]
 procedure = [
-  "Defer; early bring-up relies on firmware-configured rails.",
+  "Check platform IPC initialization, then compare requested and reported performance levels for each cluster. Track display blanking separately from system sleep.",
 ]
 findings = [
-  "y700g5-macos M2/M3 booted with sleep disabled and virtual-platform reporting; no sleep/wake path exists.",
-  "Device power keys/buttons are handled in firmware and via the generic button mapping (see input).",
+  "board.toml supplies cpufreq=1. The board governor reads baldur-cpufreq and initializes its mode to 2 before parsing that argument.",
 ]
 completion = [
-  "Battery level/charging state are reported and every claimed sleep/resume transition restores dependent peripherals.",
+  "Confirm regulator requests and CPU frequency changes, validate battery units and charger state, and record each supported sleep transition.",
 ]
 limits = [
-  "No power/battery components selected; deep sleep, charging reporting and thermal control are M5 work.",
+  "A local macOS build responded to the screen button. Battery reporting, thermal control and system suspend remain unverified.",
 ]
 next_action = [
-  "None before storage/display/GPU are stable; then evaluate a PMIC battery or SPMI client path.",
+  "Log the parsed governor mode and SCMI domain readings under idle and load. Identify the firmware source and units for battery readings.",
 ]
-evidence = []
+evidence = [
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurPowerMgr.cpp", result = "Starts platform IPC and schedules CPU frequency control." },
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurScmiCpufreq.cpp", result = "Parses the board governor mode and accesses SCMI performance domains." },
+]
+
+[[area]]
+id = "usb"
+status = "implemented"
+components = []
+paths = ["package/BaldurUsbDp/**", "package/BaldurUsbCdc/**", "scripts/build-baldur-usb-dp.py", "scripts/build-baldur-usb-cdc.py", "scripts/usb-xdci-26C5035r.json", "scripts/usb-xhci-26C5035r.json"]
+inputs = [
+  "DWC3 at 0x0a600000, SPI 133, SMMU SID 0x40, GPIO 30 USB 2.0 port mux, dual FSA4480 switches and PMIC UCSI.",
+]
+configuration = [
+  "Both profiles include early USB CDC. macOS 27.3 (26C5035r) also selects BaldurUsbDp with usb=1 and dp=3.",
+]
+procedure = [
+  "Check UCSI role and mux state on each connector, then trace PHY startup, xHCI enumeration and pointer events. Test DisplayPort separately on the bottom port.",
+]
+findings = [
+  "A docked mouse produced no pointer response on either USB-C port in local image b1051d1ff14ed438. Image 4be16839ccac55da logged DWC3 ready before a panic. Both identifiers are boot image SHA-256 prefixes.",
+  "The usb argument controls the USB worker independently of early CDC and DisplayPort startup.",
+]
+completion = [
+  "A mouse enumerates and generates pointer events on each port. A bottom-port DisplayPort sink produces an image after reconnect.",
+]
+limits = [
+  "The local images include uncommitted changes. The panic cause, host enumeration and external display output remain unconfirmed.",
+]
+next_action = [
+  "Compare boots with the USB worker enabled and disabled while keeping touch and DisplayPort settings fixed. Capture the fault PC and LR if the panic recurs.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurUsb.cpp", result = "Controls DWC3 role selection and starts the USB worker separately from DisplayPort." },
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurDp.cpp", result = "Implements DisplayPort startup and link handling." },
+]
+
+[[area]]
+id = "camera"
+status = "implemented"
+components = []
+paths = ["package/BaldurCamera/**", "scripts/build-baldur-camera.py", "scripts/usb-uvc-26C5035r.json"]
+inputs = [
+  "Rear S5KJNS on CCI0 and CSIPHY3, front GC08A8 on CCI2 and CSIPHY2, sensor reset lines and 19.2 MHz master clocks.",
+]
+configuration = [
+  "macOS 27.3 (26C5035r) sets cam=1 and includes BaldurCamera. The default iPadOS 27 profile omits this archive.",
+]
+procedure = [
+  "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
+]
+findings = [
+  "The RAW10 conversion selects GRBG for the rear sensor and RGGB for the front sensor. Each stream needs its own color check.",
+]
+completion = [
+  "Both cameras deliver changing frames with correct colors and can restart after closing the capture application.",
+]
+limits = [
+  "Sensor detection, frame DMA and macOS camera capture remain unverified.",
+]
+next_action = [
+  "Record CCI reads for the expected rear ID 0x38ee and front ID 0x08a8 before testing streaming.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurCamera/BaldurCamss.cpp", result = "Handles sensor startup and RAW10 to YUY2 conversion." },
+  { kind = "source", reference = "package/BaldurCamera/BaldurVirtualUvc.cpp", result = "Defines the virtual UVC interface for macOS." },
+]
 
 [[area]]
 id = "packaging"
 status = "implemented"
 components = []
-paths = ["configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**"]
+paths = ["configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**", "package/BaldurMacos27Services/**", "scripts/build-baldur-macos27-services.py"]
 inputs = [
-  "UniXNU release flow (deps, preflight, patches, build, pack, verify) driven by scripts/package.sh from the official examples/device template.",
-  "Platform seed UNIXNU_UNIQUE_CHIP_ID (this Qualcomm board uses the 16-hex-digit 64-bit chip serial; the workflow accepts 1-16 nonzero hex digits and falls back to the public default 00000001) and the Mu-Silicium checkout passed with --uefi; neither is stored in the repository.",
-  "iPadOS 27.0.1 IPSW 24A446 (iPad17,3) downloaded by unixnu via the official profile; macOS override IPSW 26C5035r (Mac17,11) as before.",
+  "A recursive UniXNU checkout, Mu-Silicium, matching OS inputs and a local platform seed. The firmware preflight copies this device overlay.",
 ]
 configuration = [
-  'board.toml [payload]: volume = "BALDUR", size_mib = 176, loader = "firmware", timeout = 3, tools = true, 51 kernel_args including aks=1, appsync=1, disable-watchdogd=1, data-persist=2.',
-  '[payload.runtime]: tool = "scripts/build-boot-runtime.py", target = "ios27", build = "24A446", data_gib = 64, skip_setup = true, trust_components = [StaticTrustCache, Cryptex1,SystemTrustCache, Cryptex1,AppTrustCache], gpu_addon = false, appsync = false; audio_tool / wifi_tool / bluetooth_tool left as P4 comments.',
-  '[payload.adt]: chip_id = "8142", owned_memory_size = "0x200000000", owned_memory_excluded_ranges = 64, owned_memory_outside_ranges = 64, loader_inputs = true, packed_data_ramdisk = true, persistent_data = true, unique_chip_id = "required".',
-  '[adt.*]: root model = J820AP; chosen kernel-ctrr-to-be-enabled = 0, display-scale = 2; defaults vmm-present = 1, sleep-disabled = 1, kern.maxvnodes = 65536; product Lenovo Legion Tab Y700 Gen 5 / Snapdragon 8 Elite Gen 5 / sRGB.',
-  '[bootimg.image]: kernel_compression = "none"; macOS override sets ramdisk_compression = "uefi-chunks", ramdisk_max_bytes = 100000000 and payload size_mib = 80.',
+  "scripts/package.sh maps --os macos to macos-27.3-26C5035r and --os 27 to ipados-27.0.1-24A446. The workflow passes the selected GPU backend explicitly.",
+  "The macOS image uses a 256 MiB payload budget and UEFI chunks for the ramdisk. The board boot image limit is 100663296 bytes. The iPadOS payload budget is 176 MiB.",
 ]
 procedure = [
-  "On macOS/Linux: scripts/package.sh --dry-run --os 27 (prints resolved device, unixnu, os, page size, defconfig and unixnu release command).",
-  "scripts/package.sh --check --os 27 --uefi ../uefi-baldur (fetch, preflight, patch plan; stops before building).",
-  "UNIXNU_UNIQUE_CHIP_ID=<16-hex chip serial> scripts/package.sh --os 27 --uefi ../uefi-baldur --init-data (first iPadOS 27 install).",
-  "UNIXNU_UNIQUE_CHIP_ID=<16-hex chip serial> scripts/package.sh --os macos --uefi ../uefi-baldur (macOS 27.3 override).",
+  "Run the command previews in records/2026-12-23-host.md. For the macOS m2v target, stage the Mesa inputs as shown in README.md.",
+  "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
-  "scripts/package.sh is the official examples/device version: it defaults the platform seed to the public 00000001 when UNIXNU_UNIQUE_CHIP_ID is unset and exports UNIXNU_PAGE_SIZE from its --page-size label; unixnu itself derives the real 4 KiB page size from the defconfig (CONFIG_XNU_ARM64_16K_PAGES=n) and board.toml [arch] page_size = 4096.",
-  "Because the base defconfigs are already 4 KiB, passing --page-size 4k makes package.sh look for baldur_ipados27_4k_defconfig / baldur_macos_4k_defconfig and abort; call it with --os 27 / --os macos and no --page-size.",
-  "Ubuntu-style CI cannot run hdiutil: the official package.yml targets a macos-26 runner and caches UniXNU/.cache/apple-auth-deps for the apple-auth-compat step that both profiles request (apple_auth_compat defaults to true for ios27 and is explicitly true in the macOS override).",
-  "Output layout is out/baldur/ipados-27.0.1-24A446/baldur_ipados27/ and out/baldur/macos-27.3-26C5035r/baldur_macos/ (board name / OS profile / defconfig stem).",
-  "The package.yml seed guard was relaxed from exactly 8 hex digits to 1-16 nonzero hex digits because this board's platform seed is the Qualcomm SoC serial (/sys/devices/soc0/serial_number, 8 hex digits as set in the UNIXNU_UNIQUE_CHIP_ID Actions secret on 2026-12-21); the public default 00000001 remains the fallback when no secret is configured.",
-  "scripts/package.sh was first pushed as mode 100644 (copied on Windows), so package run 50717087479 failed at the package step with Permission denied before any build started; the shell scripts are now stored as 100755 in the git index so macOS checkouts can execute scripts/package.sh directly.",
-  "Package run 50717997756 (run #2) passed permissions, resolved refs, fetched feeds, preflighted all 114 patch entries and extracted the iPadOS 27 IPSW, then failed in build-boot-runtime.py -> build-native-metal-plugin.py because tree/patches/mesa/freedreno-tools-nir.patch was missing: the device repository's patches/mesa directory shadowed the upstream UniXNU base patches/mesa module. Both device-local patch directories (patches/mesa, patches/adreno-metal) were removed so the upstream 39-patch Mesa series is linked into the tree again.",
-  "Package run 50720013727 (run #3) applied all 39 upstream Mesa patches, created the meson venv and ran build-turnip-darwin.py --configure-only, then failed on the missing include dir tree/drivers/Adreno740 (and a non-fatal curses.h probe warning). Selecting the Adreno740 + NativeMetal components to fix that was wrong (A740/SM8550 driver, not A840): package run 50722748342 (run #4) passed all 114 patch preflights and then failed at the archive plan with 'unixnu: [kernel] archives needs component entries for: Adreno740'. Both components and gpu_backend = native were reverted; [payload.runtime] now sets gpu_addon = false for the first iPadOS 27 build, so no GPU addon or ABI-header directory is required at build time.",
-  "Package run 50724107171 (run #5) passed permissions, UEFI overlay, feeds, the 114-patch preflight, IPSW extraction, the Data seed and the AppSync build, then failed in build-boot-runtime.py: addon-add-dir.py received 'None' because the upstream appsync branch runs even when no owner addon exists (gpu_addon = false leaves addon = None). board.toml now also sets appsync = false so the first iPadOS 27 pipeline run can finish the runtime stage; both flags are re-enabled together once a prebuilt A840 NGPUADD2 addon is injected in P3.",
-  "Package run 50725724463 (run #6) finished the runtime stage (Data seed, owner trust bundle) and started the kernel patch apply; 93 of 114 entries applied before soc/patches/xnu-12377/0004-sm8850-mpidr-aff2-cpu-number.patch failed on osfmk/arm64/machine_routines.c:1414 (already changed by upstream arm64-aff2-mpidr-and-16cpus.patch). The P1 rebase following it (drop soc 0004 + native-smp-secondary, regenerate 0009 serial_console.c hunk, drop 0011 zalloc.c patch) leaves 111 patches that all apply with git apply on a clean xnu ac9718fb checkout (local replay, 0 failures).",
-  "Package run 50728866939 (run #7, P1 commit) is the first run that applied all 111 patches, completed the runtime stage and compiled XNU. After the compile the bootstrap pass ended at its expected archive-less link (XNU_BOOTSTRAP), then archive-01..10 built corecrypto, ArmDTPlatform, ArmCpu, libpthread, SoftwareAES, AppleKeyStoreState, BaldurArmCpu, BaldurEarlyConsole and BaldurUsbCdc, and archive-11-build-baldur-gop-display failed on the missing device/upstream.lock.json. Fixing that (plus the probe symbols the archive must define) is the only change between run #7 and package #8; the kernel link with force-loaded archives, archive-12, pack and verify are still unverified in CI.",
-  "Package run 50732124588 (run #8) is the first run whose kernel archive stage compiled the pinned GopFramebuffer NativeLegacyDisplay.cpp; archive-11 then failed its vtable audit because scripts/legacy-display-26C5035r.json was a stale 25-method fixture (pinned driver 53f49cd owns 27 methods). The fixture is synced and the ABI header enables NATIVE_LEGACY_PROTECTION_BITS; the audit error now reports missing slots/section details for the next run.",
-  "Package run 50734578667 (run #9) passed archive-01..10 and reached archive-11, where the vtable audit failed because the target iPadOS 27 IOService prefix is 168 slots (379 total) versus the 483-slot macOS 26C5035r fixture; the build script now derives the compiled prefix and audits/emits traits relative to it (package #10).",
-  "Package run 50737854134 (run #10) passed archive-11 with that derived layout and archive-12 started the real XNU link via build-fileset-release-reference.py, then failed at build-xnu-4k-baseline.sh's NATIVE_LEGACY_DISPLAY=1 check: build/native-legacy-display/libNativeLegacyDisplay.late.a (and its build-report.json archive_sha256/source_sha256) was missing because board scripting still wrote build/baldur-gop-display/libBaldurGopDisplay.a. The archive builder now emits the framework contract path/report and the defconfigs were aligned.",
-  "Package run 50741985981 (run #11) ran on attempt 3 after two runner-acquisition cancellations; archive-11 compiled and packed the 379-slot NativeLegacyDisplay archive but died writing build-report.json because source_sha256 listed tree/package/BaldurGopDisplay while the device package is staged outside the assembled tree at device/package/BaldurGopDisplay. The script now records tree-relative names for tree files and absolute paths for out-of-tree device-package and framework driver sources, mirroring upstream source_name(); archive-12's real link, pack and verify remain unverified.",
+  "The dry runs selected the expected profiles. The wrapper prints 16k for both OS aliases unless explicitly overridden, while both base defconfigs disable CONFIG_XNU_ARM64_16K_PAGES. The parsed board page size is 4096.",
 ]
 completion = [
-  "package.sh produces payload.img and boot.img from a clean checkout within the 96 MiB boot_a limit, and shell CI workflows (package.yml, checks.yml, porting-record.yml) parse and run.",
+  "A clean build produces the payload and a boot image within the partition limit. Verify the generated kernel page size and archive set.",
 ]
 limits = [
-  "On GitHub, package runs #1-#6 stopped before the XNU compile (permissions, device patches/mesa shadowing, missing tree/drivers/Adreno740, wrong Adreno740 archive plan, appsync without an owner addon, kernel patch 0004 conflict) and runs #7-#11 stopped in the archive stage after the bootstrap XNU compile (gop-display upstream.lock.json; 25-vs-27-method fixture audit; 483-vs-379 IOService prefix audit; archive-12 requiring the framework native-legacy-display archive path and hash-qualified report; archive-11 source_sha256 listing tree/package/BaldurGopDisplay outside the assembled tree); no run has completed the real kernel link, pack and verify yet. Both gpu_addon and appsync are off until the P3 A840 addon is injected.",
-  "CI package.yml checks out Project-Silicium/Mu-Silicium at the pinned commit and overlays firmware/ via sync-uefi-baldur.py; the UEFI overlay step succeeded in runs #2-#6, but the full firmware build and XNU compile are unverified in CI.",
-  "The macOS override pack path is inherited from y700g5-macos and not re-validated against the format-2 payload/bootimg steps; the same P1 base has not been re-checked through the macOS override order (pre-os series + core/series).",
+  "The 2026-12-23 host checks covered command selection. The local desktop and panic images cannot be reproduced from these checks alone.",
 ]
 next_action = [
-  "Trigger package #12 (os 27, init_data on, gpu_addon = false, appsync = false) with the source_sha256 outside-tree path fix and watch archive-11's report, archive-12's real XNU link, pack and verify; a prebuilt A840 GPU addon (with appsync) can be injected later via --gpu-addon/--owner-trust-cache.",
+  "Build the macOS override on a supported host from a clean revision. Keep the build log, final kernel config and image hashes together.",
 ]
 evidence = [
-  { kind = "host", reference = "records/p0/verification.txt", command = "bash scripts/package.sh --dry-run --os 27 --unixnu ../UniXNU && bash scripts/package.sh --dry-run --os macos --unixnu ../UniXNU && python3 tools/ci_audit.py", revision = "5ccdec49286626525bd7a23c6e9bd941ae8a103b", result = "Both dry-runs exit 0 and print the unixnu release command (os 27 -> ipados-27.0.1-24A446; os macos -> macos-27.3-26C5035r); --page-size 4k exits 2 with the missing *4k_defconfig error as documented; ci_audit OK (197 files checked)." },
-  { kind = "source", reference = "scripts/package.sh", result = "Official examples/device packaging entry copied unchanged; board.toml supplies all inputs (package, os_overrides, firmware preflight, payload/runtime/ADT)." },
-  { kind = "source", reference = "board.toml", result = "Payload, runtime, ADT and boot image sections complete for both profiles; verified parseable by unixnu status/defconfig." },
-  { kind = "source", reference = ".github/workflows/package.yml", result = "Workflow accepts a 1-16 hex platform seed from the optional workflow input or the UNIXNU_UNIQUE_CHIP_ID secret and passes it to both profile builds; the seed value itself is never committed." },
-  { kind = "host", reference = "scripts/package.sh", command = "git ls-files -s scripts/package.sh", revision = "a4a2a2abbe1a7db4ab42f6612b6e3f3d37f86e52", result = "Mode confirmed 100644 in the tree at the failed run; updated to 100755 so the workflow package step can execute it." },
-  { kind = "source", reference = "configs/baldur_ipados27_defconfig", result = "CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y lets build-xnu-4k-baseline.sh force-load build/native-legacy-display/libNativeLegacyDisplay.late.a; the duplicate libBaldurGopDisplay.a entry was removed from CONFIG_XNU_EXTRA_LD_ARCHIVES and the macOS defconfig now references the renamed archive path." },
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Preview selected macos-27 and m2v. No image was built." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Specifies the firmware checkout, staging and package arguments." },
+  { kind = "source", reference = "scripts/package.sh", result = "Resolves the profile and invokes unixnu release." },
 ]
 
 [[area]]
 id = "diagnostics"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["scripts/probe-device.sh", "scripts/win-edl-readonly.py", "scripts/win-edl-flash-verified.py", "scripts/unpack-xbl.py", "scripts/pack-m3-stage2-boot.py", "tools/ci_audit.py", "docs/**", "device/**"]
+paths = ["scripts/probe-device.sh", "scripts/win-edl-readonly.py", "scripts/win-edl-flash-verified.py", "scripts/unpack-xbl.py", "scripts/pack-m3-stage2-boot.py", "tools/ci_audit.py", "docs/**", "device/**", "package/BaldurEarlyConsole/**", "scripts/build-baldur-early-console.py"]
 inputs = [
-  "Stock serial console disabled; diagnostics rely on the UniXNU/DarwinBoot/BaldurEarlyConsole paths (USB CDC console via DWC3 0x0a600000, qscratch 0x0a6f8800, GCC page 0x139000, IRQ 133, SMMU SID 0x40).",
-  "EDL 9008 read-only tooling (scripts/win-edl-readonly.py, win-edl-setup-lun0-unixnu.py) and device probe baseline device/host-probe-20261220.txt.",
+  "Stock serial console disabled. Diagnostics rely on the UniXNU/DarwinBoot/BaldurEarlyConsole paths (USB CDC console via DWC3 0x0a600000, qscratch 0x0a6f8800, GCC page 0x139000, IRQ 133, SMMU SID 0x40).",
+  "The stock device baseline is in device/host-probe-20261220.txt. scripts/win-edl-readonly.py is the read-only helper.",
 ]
 configuration = [
   "board.toml [payload] kernel_args carry baldur-early-console=1, baldur-usb-cdc=1, stderr-log=1, debug=0x14e.",
-  "tools/ci_audit.py performs offline repo checks; docs/M2-CONTRACT.md, docs/M3-CONTRACT.md, docs/M4-CONTRACT.md describe log/handoff contracts.",
+  "tools/ci_audit.py performs offline repo checks. The M2, M3 and M4 documents under docs/ describe logging and handoff.",
 ]
 procedure = [
   "python3 tools/ci_audit.py (offline).",
-  "On the device: scripts/probe-device.sh (read-only ADB facts) and EDL read-only backup before any write.",
+  "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
-  "M1/M2 on y700g5-macos validated the early-console fragments on hardware; the format-2 payload carries the same kernel_args names.",
-  "USB CDC early console needs the DWC3/XDCI setup that depends on SMMU SID 0x40 handling; the actual console output on iPadOS 27 is unverified.",
+  "Local macOS 27.3 (26C5035r) boot image 4be16839ccac55da logged APFS, launchd, NT36536 probe rc=0 and DWC3 ready before ESR 0x96000010. The visible caller identifies the panic path. The offending instruction remains unknown.",
+  "The local panic image had early CDC disabled while the USB host worker remained enabled. These are separate controls.",
 ]
 completion = [
-  "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result; firmware and kernel logs are captured from first boot.",
+  "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result. Firmware and kernel logs are captured from first boot.",
 ]
 limits = [
-  "No device boot from this repository yet; no serial/early-console capture has been taken with the format-2 images.",
-  "tools/ci_cache.py, tools/ci_kernel.py, tools/ci_m3_release.py and tools/baldur_bootargs.py still carry y700g5-macos path assumptions and are not wired into format-2 CI.",
+  "These observations refer to local images by SHA-256 prefix. They lack a clean matching source commit and a full public capture, so no device-verified status is assigned.",
 ]
 next_action = [
-  "First boot: capture the early-console output and the UniXNU firmware log, then record the confirmation stage in porting.toml.",
+  "Record the exception PC, LR, ESR and FAR alongside the kernel revision. Change one input path at a time to isolate the regression.",
 ]
 evidence = [
-  { kind = "source", reference = "scripts/probe-device.sh", result = "Read-only device probe helper stored as 100755 in git for direct execution on a Unix host." },
+  { kind = "source", reference = "package/BaldurEarlyConsole/baldur_early_console.c", result = "Provides the board early console." },
+  { kind = "source", reference = "scripts/probe-device.sh", result = "Collects baseline Android device information." },
 ]
 
 [[area]]
@@ -530,24 +517,24 @@ status = "not-applicable"
 components = []
 paths = ["docs/ROADMAP.md"]
 inputs = [
-  "TB323FU is the Wi-Fi tablet variant (no cellular modem/SIM in the hardware baseline): 512 GB UFS + Wi-Fi; docs/ROADMAP.md lists WCN7860 Wi-Fi/Bluetooth as the M4 network target.",
+  "TB323FU is a Wi-Fi tablet with no SIM in the test configuration.",
 ]
 configuration = [
-  "No baseband component is selected in board.toml components.include; the modem region 0x8aa00000 seen in the stock /memory map belongs to the SoC firmware layout and is not used by this port.",
+  "No baseband component is selected in board.toml components.include. The modem region 0x8aa00000 seen in the stock /memory map belongs to the SoC firmware layout and is not used by this port.",
 ]
 procedure = [
-  "None; cellular is outside this board's scope.",
+  "Check the model before selecting radio components.",
 ]
 findings = [
-  "The stock firmware still reserves modem-related carve-outs (mpss_region 0x8aa00000, q6_mpss_dtb); they must be treated as no-map firmware regions and never touched.",
+  "The stock firmware still reserves modem-related carve-outs (mpss_region 0x8aa00000, q6_mpss_dtb). Keep these firmware regions reserved.",
 ]
 completion = [
-  "Not applicable: no cellular function is claimed for this board.",
+  "The Wi-Fi variant needs no cellular service.",
 ]
 limits = [
   "No modem firmware extraction, QRTR/QMI, SIM or data session work is planned for TB323FU.",
 ]
 next_action = [
-  "None.",
+  "No cellular bring-up is planned for this model.",
 ]
 evidence = []
