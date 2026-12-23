@@ -748,7 +748,7 @@ void pmicOnState(void *, int up)
 {
 	if (!up) return;
 	uint8_t out[QCOM_UCSI_MAX_MESSAGE];
-	uint32_t n = qcom_ucsi_start(&gUcsi, out, sizeof(out));
+	uint32_t n = ucsi_start(&gUcsi, out);
 	if (n && gPmicCh && wuji_adsp_send) (void)wuji_adsp_send(gPmicCh, out, n);
 	sendAltmodePanEn();
 }
@@ -760,7 +760,7 @@ void pmicOnRx(void *, const uint8_t *data, uint32_t len)
 	uint32_t op    = ucsi_get32(data + 8);
 	if (owner == QCOM_UCSI_OWNER) {
 		uint8_t out[QCOM_UCSI_MAX_MESSAGE];
-		uint32_t n = qcom_ucsi_receive(&gUcsi, data, len, out, sizeof(out));
+		uint32_t n = ucsi_receive(&gUcsi, data, len, out);
 		if (n && gPmicCh && wuji_adsp_send) (void)wuji_adsp_send(gPmicCh, out, n);
 		native_usb_stats[40] = (uint32_t)gUcsi.state | (gUcsi.version << 16);
 		native_usb_stats[41] = gUcsi.status;
@@ -890,7 +890,7 @@ void usbWorkerThread(void *, wait_result_t)
 		}
 		if (gPmicCh && wuji_adsp_channel_is_up && wuji_adsp_channel_is_up(gPmicCh)) {
 			uint8_t out[QCOM_UCSI_MAX_MESSAGE];
-			uint32_t n = qcom_ucsi_tick(&gUcsi, out, sizeof(out));
+			uint32_t n = ucsi_tick(&gUcsi, out);
 			if (n && wuji_adsp_send) (void)wuji_adsp_send(gPmicCh, out, n);
 		}
 	}

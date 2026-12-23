@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "BaldurHidSlots.h"
+#include "BaldurNt36536.h"
 #include "BaldurTouch.h"
 
 extern kmod_info_t g_kernel_kmod_info;

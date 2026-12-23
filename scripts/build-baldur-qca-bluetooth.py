@@ -92,12 +92,12 @@ def apply_brahma_patches(component: Path) -> None:
     )
     patch_once(
         btqca,
-        "\tret = qca_tlv_check_data(hdev, config, (u8 *)fw->data, fw->size, soc_type);\n",
+        "\tret = qca_tlv_check_data(hdev, config, data, size, soc_type);\n",
         "\t/* baldur-brahma-elf-magic: auto-detect ELF .mbn rampatch served from UFS LUN 4 */\n"
-        "\tif (config->type == TLV_TYPE_PATCH && fw->size >= 4 &&\n"
-        "\t    fw->data[0] == 0x7f && fw->data[1] == 'E' && fw->data[2] == 'L' && fw->data[3] == 'F')\n"
+        "\tif (config->type == TLV_TYPE_PATCH && size >= 4 &&\n"
+        "\t    data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F')\n"
         "\t\tconfig->type = ELF_TYPE_PATCH;\n"
-        "\tret = qca_tlv_check_data(hdev, config, (u8 *)fw->data, fw->size, soc_type);\n",
+        "\tret = qca_tlv_check_data(hdev, config, data, size, soc_type);\n",
         marker="baldur-brahma-elf-magic",
         label="btqca-elf-magic",
     )

@@ -188,6 +188,7 @@
 #define BALDUR_MI2S_GPIO_D0              123U  /* i2s0_data0 (TX) */
 #define BALDUR_MI2S_GPIO_D1              124U  /* i2s0_data1 (RX speakers) */
 #define BALDUR_MI2S_GPIO_WS              125U  /* i2s0_ws */
+#define BALDUR_AUDIO_WCD_RST_GPIO        161U  /* WCD9395 mic codec reset (active-low) */
 
 /* =========================================================================
  * 7. Dual Type-C USB (DWC3 + UCSI Dual Port + GPIO30 Mux + Dual FSA4480) & DP0

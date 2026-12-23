@@ -816,9 +816,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(baldur_dpu_faulted()){directOn=false;directBoot=true;shownSlot=-1;}\n'),
         ('        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;\n',
          '        flip(baldur_dpu_panel_iova(),baldur_dpu_panel_stride());directBoot=true;shownSlot=-1;\n'),
-        ('        if(directOn && !half && !gpuBypass && !latchRequest) {\n',
+        ('        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {\n',
          '        baldur_backlight_note_frame();\n'
-         '        if(directOn && !half && !gpuBypass && !latchRequest) {\n'),
+         '        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {\n'),
     )
     for before, after in direct_patches:
         if text.count(before) != 1:
