@@ -204,13 +204,13 @@ inputs = [
   "CSOT 1904 x 3040 dual-DSI panel. The GOP framebuffer uses 7616 bytes per row in a8r8g8b8 format at 0xfc800000 with a 0x2b00000 aperture.",
 ]
 configuration = [
-  "The macOS 27.3 (26C5035r) profile includes GOP and DPU archives. Both board.toml profiles request dpu-scanout=2. The tested R71 menu and R73 candidate specify dpu-scanout=1 in all four entries. Refresh-rate arguments describe requests only.",
+  "The macOS 27.3 (26C5035r) profile includes GOP and DPU archives. Both board.toml profiles request dpu-scanout=2. The tested R71 and R75 menus and R73 candidate specify dpu-scanout=1 in all four entries. Refresh-rate arguments describe requests only.",
 ]
 procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
-  "R73 built and signed, host replay only. Reject incompatible secondary requests without withdrawing pending planes. Skip untouched primary identifiers in validation, tracing and direct lookahead. The daily menu keeps the external display path. See records/2026-12-25-r73.md.",
+  "R73 secondary path included in R75, host replay only. Reject incompatible secondary requests without withdrawing pending planes. Skip untouched primary identifiers in validation, tracing and direct lookahead. The daily menu keeps the external display path. See records/2026-12-25-r73.md.",
   "R57 and later macOS images run touch and external hotplug together. Keep the separate DPU overlay entry for manual tests. Query the active display mode, point scale and monitor independently.",
   "R61 compares external-window with and without a window shadow. Correlate each run with complete DP latch batches and the WindowServer submission profile. Use metrics for unattended sampling. The visible HUD has its own compositor cost.",
   "R47 normal profile. Dual DSI manual overlay latched the first slot plus nine alternating updates on both halves with zero rejects. Removal cleared both addresses in 8269 us. Display link callbacks at 164.82 per second do not prove a physical 165 Hz scan rate.",
@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R75 booted on TB323FU with the R69 NativeMetal session and R72 rotation. Added opt-in Adreno 840 fence interrupts on INTID 332 and HUD counters. Polling remains the default. Shared desktop motion averaged 49.94 vs 50.39 internal swaps/s. Visible background composition is still expensive. See records/2026-12-25-r75.md.",
   "R74 installed the window workload tool on R71 with R69 NativeMetal and R72 rotation. Visible desktop vs opaque background averaged 102.86 vs 119.75 internal swaps/s. The isolated rotating buffer passed 48 alternating CPU/GPU writer frames. Managed imports are test-only. Cross-process dirty tracking and dual-display performance remain open.",
   "R72 deployed a user-space adaptive rotation thread policy for Adreno 840 NativeMetal V2 and 120-request host latency telemetry. Four 36-second window tests averaged 90.33 and 92.61 panel swaps/s with inherited and adaptive QoS. Retained the R71 kernel and R69 system plugin. See records/2026-12-25-r72.md.",
   "R71b user-space trials under launchd. Four 36-second tests averaged 93.39 internal swaps/s with inherited QoS and 96.54 with interactive QoS. Added 600-interval summary and selectable window benchmark duration. Boot image and installed policy unchanged. See records/2026-12-24-r71.md.",

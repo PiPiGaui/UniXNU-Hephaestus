@@ -1395,6 +1395,7 @@ gpu_level9(void)
 #define RBBM_GBIF_HALT            0x00au
 #define RBBM_INT_0_STATUS         0x06au
 #define RBBM_INT_CLEAR_CMD        0x061u
+#define RBBM_INT_0_MASK           0x062u
 #define RBBM_INT_CP_CACHE_FLUSH_TS (1u << 20)
 #define CP_RB_BASE                0x800u
 #define CP_RB_CNTL                0x802u
@@ -2599,66 +2600,184 @@ gpu_fence_done(uint32_t seq)
 	return (int32_t)(mem[1] - seq) >= 0;
 }
 
-static int gpu_fence_chan;
-static bool gpu_irq_on;
-static int gpu_irq_state;
-static void (*gpu_irq_enable)(void);
-static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_wait_sleeps, gpu_wait_missed;
-static uint32_t gpu_irq_other, gpu_irq_empty_run;
+/* TB323FU kgsl_3d0_irq: GIC_SPI 300, level high. The CX host and
+ * SMMU lines are separate. ArmCpu routes a registered SPI to the boot CPU. */
+#define GPU_FENCE_INTID (32u + 300u)
+extern kern_return_t armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern kern_return_t armcpu_spi_mask(uint32_t, bool);
 
-int baldur_a840_irq(void);
-int
-baldur_a840_irq(void)
+static int gpu_fence_chan;
+enum { GPU_POLL, GPU_OBSERVE, GPU_SLEEP };
+static unsigned gpu_irq_mode, gpu_irq_stop, gpu_irq_mask, gpu_irq_route;
+static bool gpu_irq_attached;
+static uint32_t gpu_irq_saved, gpu_irq_other;
+static uint64_t gpu_irq_seen, gpu_irq_fallbacks;
+static unsigned gpu_irq_quiet;
+static uint64_t gpu_irq_count, gpu_irq_fences, gpu_irq_empty, gpu_irq_at;
+static uint64_t gpu_wait_sleeps, gpu_wait_missed, gpu_wait_early, gpu_wait_pending_timer;
+static uint64_t gpu_wait_signal, gpu_wait_signal_ns, gpu_wait_signal_slow;
+static uint64_t gpu_poll_waits, gpu_irq_waits, gpu_irq_probes;
+static uint64_t gpu_switches, gpu_switch_pending, gpu_switch_depth;
+#define IRQ_READ(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define IRQ_INC(x) ((void)__atomic_fetch_add(&(x), 1, __ATOMIC_RELAXED))
+
+static unsigned
+gpu_irq_current(void)
 {
-	const uint32_t st = gr(RBBM_INT_0_STATUS);
-	gpu_irq_count++;
-	if (st == 0) {
-		gpu_irq_empty++;
-		if (++gpu_irq_empty_run >= 64) {
-			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
-			gpu_irq_state = 3;
-			thread_wakeup((event_t)&gpu_fence_chan);
-			return 1;
-		}
-		return 0;
+	return __atomic_load_n(&gpu_irq_mode, __ATOMIC_ACQUIRE);
+}
+
+/* Mask the source before disabling the route. The ISR may call this
+ * only for a latched fault, after which new enables are rejected. */
+static int
+gpu_irq_restore(void)
+{
+	gw(RBBM_INT_0_MASK, 0);
+	const bool off = armcpu_spi_mask(GPU_FENCE_INTID, true) == 0;
+	const uint32_t saved = IRQ_READ(gpu_irq_saved);
+	if (off) gw(RBBM_INT_0_MASK, saved);
+	const uint32_t mask = gr(RBBM_INT_0_MASK);
+	__atomic_store_n(&gpu_irq_mask, mask, __ATOMIC_RELAXED);
+	if (!off || mask != saved) {
+		__atomic_store_n(&gpu_irq_stop, 3, __ATOMIC_RELEASE);
+		return EIO;
 	}
-	gpu_irq_empty_run = 0;
-	gw(RBBM_INT_CLEAR_CMD, st);
-	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
-		gpu_irq_fences++;
-		thread_wakeup((event_t)&gpu_fence_chan);
-	}
-	gpu_irq_other |= st & ~RBBM_INT_CP_CACHE_FLUSH_TS;
 	return 0;
 }
 
+/* No locks, console output, cache flushes or allocation in the SPI handler.
+ * Only the fence bit is enabled. Never acknowledge unrelated GPU errors. */
 static void
-gpu_irq_start(void)
+gpu_irq_line(void *context)
 {
-	int on = 1;
-	(void)PE_parse_boot_argn("baldur-a840-irq", &on, sizeof(on));
-	if (!gpu_ready || !gpu_irq_enable || !on) {
-		return;
+	(void)context;
+	const uint64_t at = mach_absolute_time();
+	const uint32_t st = gr(RBBM_INT_0_STATUS);
+	const uint32_t issued = __atomic_load_n(&gpu_submitted_seqno, __ATOMIC_ACQUIRE);
+	static uint32_t last, repeats, empty;
+	IRQ_INC(gpu_irq_count);
+	__atomic_fetch_or(&gpu_irq_other, st & ~RBBM_INT_CP_CACHE_FLUSH_TS, __ATOMIC_RELAXED);
+	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
+		gw(RBBM_INT_CLEAR_CMD, RBBM_INT_CP_CACHE_FLUSH_TS);
+		__atomic_store_n(&gpu_irq_at, at, __ATOMIC_RELEASE);
+		IRQ_INC(gpu_irq_fences);
+		__atomic_store_n(&gpu_irq_quiet, 0, __ATOMIC_RELAXED);
+		empty = 0;
+		repeats = last == issued ? repeats + 1 : 0;
+		last = issued;
+	} else {
+		IRQ_INC(gpu_irq_empty);
+		++empty;
 	}
-	int expect = 0;
-	if (!__atomic_compare_exchange_n(&gpu_irq_state, &expect, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return;
+	/* No progress despite repeated level delivery. Do not leave CPU0
+	 * spinning, or any old waiter dependent on another interrupt. */
+	/* 8192 ring dwords hold fewer than 256 complete one-IB jobs,
+	 * even if submissions stop while a busy queue drains. */
+	if (empty >= 64 || repeats >= 256) {
+		__atomic_store_n(&gpu_irq_stop, empty >= 64 ? 1u : 2u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_irq_mode, GPU_POLL, __ATOMIC_RELEASE);
+		(void)gpu_irq_restore();
+		thread_wakeup((event_t)&gpu_fence_chan);
+	} else if ((st & RBBM_INT_CP_CACHE_FLUSH_TS) && gpu_irq_current() == GPU_SLEEP) {
+		thread_wakeup((event_t)&gpu_fence_chan);
 	}
-	const uint32_t stale = gr(RBBM_INT_0_STATUS);
-	gw(RBBM_INT_CLEAR_CMD, stale);
-	gpu_irq_enable();
-	__atomic_store_n(&gpu_irq_on, true, __ATOMIC_RELEASE);
-	gpu_irq_state = 2;
-	printf("[BALDUR-A840]: interrupt on (stale status %08x cleared)\n", stale);
 }
 
-void baldur_a840_irq_attach(void (*enable)(void));
-void
-baldur_a840_irq_attach(void (*enable)(void))
+/* Serialized with submissions. Mode 1 routes the hardware interrupt but
+ * keeps polling. Require actual fence edges before trying mode 2. */
+static int
+gpu_irq_change(unsigned mode)
 {
-	gpu_irq_enable = enable;
-	gpu_irq_start();
+	if (!baldur_a840_ready()) return ENXIO;
+	if (mode > GPU_SLEEP) return EINVAL;
+	const unsigned old = gpu_irq_current();
+	if (mode && IRQ_READ(gpu_irq_stop)) return EIO;
+	if (mode == GPU_SLEEP && (old == GPU_POLL || IRQ_READ(gpu_irq_fences) - IRQ_READ(gpu_irq_seen) < 8)) return EAGAIN;
+	if (old == mode && !(mode == GPU_POLL && IRQ_READ(gpu_irq_stop))) return 0;
+	if (mode == GPU_OBSERVE && old == GPU_POLL) {
+		/* The boot-time mask contains other sources. Quiesce the GPU
+		 * output while programming the level route, then select bit 20. */
+		const uint32_t saved = gr(RBBM_INT_0_MASK);
+		__atomic_store_n(&gpu_irq_saved, saved, __ATOMIC_RELEASE);
+		gw(RBBM_INT_0_MASK, 0);
+		if (gr(RBBM_INT_0_MASK)) {
+			gw(RBBM_INT_0_MASK, saved);
+			return EIO;
+		}
+		gw(RBBM_INT_CLEAR_CMD, RBBM_INT_CP_CACHE_FLUSH_TS);
+		if (!gpu_irq_attached) {
+			uint32_t route = 0;
+			if (armcpu_spi_attach(GPU_FENCE_INTID, false, gpu_irq_line, NULL, &route, NULL)) {
+				gw(RBBM_INT_0_MASK, saved);
+				return EBUSY;
+			}
+			gpu_irq_attached = true;
+			__atomic_store_n(&gpu_irq_route, route, __ATOMIC_RELAXED);
+		}
+		__atomic_store_n(&gpu_irq_seen, IRQ_READ(gpu_irq_fences), __ATOMIC_RELEASE);
+		/* IGROUPR can read as zero in the non-secure view. */
+		if ((IRQ_READ(gpu_irq_route) & 6u) != 2u || armcpu_spi_mask(GPU_FENCE_INTID, false)) {
+			(void)gpu_irq_restore();
+			return EIO;
+		}
+		gw(RBBM_INT_0_MASK, RBBM_INT_CP_CACHE_FLUSH_TS);
+		const uint32_t mask = gr(RBBM_INT_0_MASK);
+		__atomic_store_n(&gpu_irq_mask, mask, __ATOMIC_RELAXED);
+		if (mask != RBBM_INT_CP_CACHE_FLUSH_TS || IRQ_READ(gpu_irq_stop)) {
+			(void)gpu_irq_restore();
+			return EIO;
+		}
+	}
+	__atomic_store_n(&gpu_irq_quiet, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&gpu_irq_mode, mode, __ATOMIC_RELEASE);
+	int result = 0;
+	if (mode == GPU_POLL && gpu_irq_attached) result = gpu_irq_restore();
+	if (mode && __atomic_load_n(&gpu_irq_stop, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&gpu_irq_mode, GPU_POLL, __ATOMIC_RELEASE);
+		(void)gpu_irq_restore();
+		result = EIO;
+	}
+	if (old == GPU_SLEEP) thread_wakeup((event_t)&gpu_fence_chan);
+	return result;
 }
+
+static int
+gpu_irq_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)gpu_irq_current(), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !req->newptr) return err;
+	lck_mtx_lock(&gpu_lock);
+	err = gpu_irq_change((unsigned)value);
+	lck_mtx_unlock(&gpu_lock);
+	return err;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_irq_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_irq_control, "I", "This boot only: 0 poll, 1 observe, 2 wait for GPU fences");
+
+static int
+gpu_irq_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[768];
+	int n = snprintf(text, sizeof(text),
+	    "mode=%u stop=%u route=%x mask=%x calls=%llu fences=%llu empty=%llu other=%x "
+	    "poll=%llu wait=%llu probe=%llu sleeps=%llu early=%llu timer_pending=%llu timer_done=%llu fallbacks=%llu "
+	    "wake_n=%llu wake_ns=%llu wake_ge200us=%llu switches=%llu switch_pending=%llu switch_depth=%llu",
+	    gpu_irq_current(), IRQ_READ(gpu_irq_stop), IRQ_READ(gpu_irq_route), IRQ_READ(gpu_irq_mask),
+	    IRQ_READ(gpu_irq_count), IRQ_READ(gpu_irq_fences), IRQ_READ(gpu_irq_empty), IRQ_READ(gpu_irq_other),
+	    IRQ_READ(gpu_poll_waits), IRQ_READ(gpu_irq_waits), IRQ_READ(gpu_irq_probes), IRQ_READ(gpu_wait_sleeps),
+	    IRQ_READ(gpu_wait_early), IRQ_READ(gpu_wait_pending_timer), IRQ_READ(gpu_wait_missed), IRQ_READ(gpu_irq_fallbacks),
+	    IRQ_READ(gpu_wait_signal), IRQ_READ(gpu_wait_signal_ns), IRQ_READ(gpu_wait_signal_slow),
+	    IRQ_READ(gpu_switches), IRQ_READ(gpu_switch_pending), IRQ_READ(gpu_switch_depth));
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_irq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, gpu_irq_read, "A", "Baldur GPU cumulative IRQ, wait and queue counters");
 
 /* Waiters do not hold gpu_lock. Count completed waiting intervals, excluding
  * already-retired fences and zero-timeout probes. */
@@ -2667,44 +2786,74 @@ static uint64_t gpu_stat_waits, gpu_stat_wait_ns, gpu_stat_wait_max_ns, gpu_stat
 static int
 gpu_wait_pending(uint32_t seq, uint64_t timeout_ns, uint64_t start)
 {
-	if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {
-		uint64_t ns = 0;
-		do {
-			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-			if (ns >= timeout_ns) {
-				return ETIMEDOUT;
-			}
-			delay(100);
-		} while (!gpu_fence_done(seq));
-		return 0;
-	}
-	uint64_t now, span, slice;
+	uint64_t span, slice;
 	nanoseconds_to_absolutetime(MIN(timeout_ns, 60ull * NSEC_PER_SEC), &span);
 	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &slice);
-	const uint64_t end = start + span;
-	do {
-		now = mach_absolute_time();
+	uint64_t end = start + span;
+	if (gpu_irq_current() == GPU_SLEEP) IRQ_INC(gpu_irq_waits);
+	else IRQ_INC(gpu_poll_waits);
+	for (;;) {
+		const uint64_t now = mach_absolute_time();
 		if (now >= end) {
-			return ETIMEDOUT;
+			if (gpu_fence_done(seq)) return 0;
+			/* Keep long user deadlines without overflowing tick conversion. */
+			uint64_t elapsed = 0;
+			absolutetime_to_nanoseconds(now - start, &elapsed);
+			if (elapsed >= timeout_ns) return ETIMEDOUT;
+			nanoseconds_to_absolutetime(MIN(timeout_ns - elapsed, 60ull * NSEC_PER_SEC), &span);
+			end = now + span;
 		}
+		if (gpu_irq_current() != GPU_SLEEP) {
+			delay(100);
+			if (gpu_fence_done(seq)) return 0;
+			continue;
+		}
+		const uint64_t before = IRQ_READ(gpu_irq_fences);
 		(void)assert_wait_deadline((event_t)&gpu_fence_chan, THREAD_UNINT, MIN(end, now + slice));
-		if (gpu_fence_done(seq)) {
+		/* Recheck after arming. A concurrent disable must not strand us. */
+		const bool done = gpu_fence_done(seq);
+		if (done || gpu_irq_current() != GPU_SLEEP) {
 			(void)clear_wait(current_thread(), THREAD_AWAKENED);
-			break;
+			if (done) return 0;
+			continue;
 		}
-		gpu_wait_sleeps++;
-		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && gpu_fence_done(seq)) {
-			gpu_wait_missed++;
+		IRQ_INC(gpu_wait_sleeps);
+		const wait_result_t result = thread_block(THREAD_CONTINUE_NULL);
+		const uint64_t woke = mach_absolute_time();
+		const uint64_t irq = __atomic_load_n(&gpu_irq_at, __ATOMIC_ACQUIRE);
+		const bool complete = gpu_fence_done(seq);
+		const uint64_t after = IRQ_READ(gpu_irq_fences);
+		if (after != before) {
+			__atomic_store_n(&gpu_irq_quiet, 0, __ATOMIC_RELAXED);
+		} else if (complete && result == THREAD_TIMED_OUT && woke - now >= slice &&
+		    __atomic_add_fetch(&gpu_irq_quiet, 1, __ATOMIC_RELAXED) == 8) {
+			/* The line went silent. Keep observing, but do not make every
+			 * frame pay the watchdog interval. Require fresh events to retry. */
+			unsigned expected = GPU_SLEEP;
+			if (__atomic_compare_exchange_n(&gpu_irq_mode, &expected, GPU_OBSERVE, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				__atomic_store_n(&gpu_irq_seen, after, __ATOMIC_RELEASE);
+				IRQ_INC(gpu_irq_fallbacks);
+				thread_wakeup((event_t)&gpu_fence_chan);
+			}
 		}
-		if (!__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE)) {
-			uint64_t left = 0;
-			now = mach_absolute_time();
-			absolutetime_to_nanoseconds(end > now ? end - now : 0, &left);
-			/* Account the IRQ and polling portions as one wait. */
-			return gpu_fence_done(seq) ? 0 : gpu_wait_pending(seq, left, now);
+		if (result == THREAD_TIMED_OUT) {
+			if (complete) IRQ_INC(gpu_wait_missed);
+			else IRQ_INC(gpu_wait_pending_timer);
+		} else if (!complete) {
+			IRQ_INC(gpu_wait_early);
+		} else if (result == THREAD_AWAKENED && irq >= now && irq <= woke &&
+		    after == before + 1 && gpu_irq_current() == GPU_SLEEP) {
+			/* Shared IRQ to return, sampled only for one observed edge.
+			 * An IRQ is never itself sufficient evidence of completion. */
+			uint64_t ns;
+			absolutetime_to_nanoseconds(woke - irq, &ns);
+			IRQ_INC(gpu_wait_signal);
+			__atomic_fetch_add(&gpu_wait_signal_ns, ns, __ATOMIC_RELAXED);
+			if (ns >= 200000) IRQ_INC(gpu_wait_signal_slow);
 		}
-	} while (!gpu_fence_done(seq));
-	return 0;
+		if (complete) return 0;
+	}
 }
 
 int
@@ -2719,6 +2868,7 @@ baldur_a840_wait(uint64_t fence, uint64_t timeout_ns)
 		return 0;
 	}
 	if (!timeout_ns) {
+		IRQ_INC(gpu_irq_probes);
 		return ETIMEDOUT;
 	}
 	const int err = gpu_wait_pending(seq, timeout_ns, start);
@@ -3142,14 +3292,14 @@ baldur_a840_kick_touch(void)
 	if (__atomic_load_n(&gpu_touch_enabled, __ATOMIC_ACQUIRE)) gpu_dcvs_wake(GPU_KICK_TOUCH);
 }
 
-static void
+static uint32_t
 gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
 {
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
 	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
 	const uint32_t retired = mem[1];
 	if (retired == gpu_seqno) {
-		return;
+		return retired;
 	}
 	for (uint32_t k = 0; k < GPU_HIST; k++) {
 		const struct gpu_hist *h = &gpu_hist[k];
@@ -3179,6 +3329,7 @@ gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
 			}
 		}
 	}
+	return retired;
 }
 
 static const struct gpu_bo *gpu_bo_at(uint64_t va, uint64_t len);
@@ -3549,7 +3700,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		}
 	}
 	if (!err) {
-		gpu_reuse_check(client, ib, dw, n);
+		const uint32_t before = gpu_reuse_check(client, ib, dw, n);
 		uint32_t thread = first == 0x70970001u ? 3 : 1;
 		static int ctxsw = -1, last = -1;
 		if (ctxsw < 0) {
@@ -3557,6 +3708,14 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			(void)PE_parse_boot_argn("baldur-a840-ctxsw", &ctxsw, sizeof(ctxsw));
 		}
 		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
+		if (reset && last >= 0 && client != last) {
+			IRQ_INC(gpu_switches);
+			const uint32_t depth = gpu_seqno - before;
+			if (depth && depth < 0x80000000u) {
+				IRQ_INC(gpu_switch_pending);
+				__atomic_fetch_add(&gpu_switch_depth, depth, __ATOMIC_RELAXED);
+			}
+		}
 		last = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
 		const int writers = gpu_writer_mode();
@@ -3816,7 +3975,7 @@ gpu_level15(void)
 	}
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	gw(0x8b6, 0x7f007f);
-	gw(0x62, 0x33d283c2);
+	gw(RBBM_INT_0_MASK, 0x33d283c2);
 
 	if (gpu_zap_ok) {
 		gw_pipe(PIPE_BR, 0x8e09, 0x12000000);
@@ -3832,7 +3991,7 @@ gpu_level15(void)
 	    gr(0xf09), gr(0xf08), gr(0xe09), gr(0xe08), br_gras, br_ccu, br_cmp, gr(0xae02), gr(0xb604));
 	printf("[BALDUR-A840]: hw_init rest: protect cntl br %08x bv %08x global[0] %08x [%u] %08x gmem_protect %08x "
 	    "int masks %08x %08x uche_mode %08x gbif_cx %08x\n", br_prot, bv_prot, gr(0x850), n - 1, gr(0x850 + n - 1),
-	    br_gmemp, gr(0x62), gr(0x8b6), gr(0xe01), gr(0x3c00));
+	    br_gmemp, gr(RBBM_INT_0_MASK), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
 static bool
@@ -3859,7 +4018,6 @@ gpu_level14(bool rest)
 	gpu_reap_call = thread_call_allocate_with_options(gpu_reap_closed, NULL,
 	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 	__atomic_store_n(&gpu_ready, true, __ATOMIC_RELEASE);
-	gpu_irq_start();
 	gpu_step("user interface: kernel self-test through it");
 	int c = baldur_a840_open();
 	uint64_t h = 0, ws = 0, wsz = 0, fence = 0;
@@ -4788,7 +4946,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				char name[sizeof(gpu_clients[0].name)];
 				strlcpy(name, known && gpu_clients[owner].used ? gpu_clients[owner].name : "?", sizeof(name));
 				lck_mtx_unlock(&gpu_lock);
-				const bool irq = __atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE);
+				const bool irq = gpu_irq_current() == GPU_SLEEP;
 				const uint32_t cpu_tier = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0xffu;
 				if (!observe) {
 					report_retire = true;
