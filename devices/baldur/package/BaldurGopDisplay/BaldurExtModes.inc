@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NativeLegacyDisplay members, macOS 26C5035r. The DP worker supplies a
 // generation-consistent EDID and the ordered subset it can actually scan.
+bool tbExtRelbuf = false;
 bool tbExtBaseline()
 {
     if (tbExtBaselineReady) return true;
@@ -23,7 +24,15 @@ bool tbExtBaseline()
                          setProperty("IOMFBNumLayers", limits) &&
                          setProperty("IOMFBUUID", uuid) && setProperty("external", kOSBooleanTrue);
     OSSafeReleaseNULL(limits);
-    if (tbExtBaselineReady) native_legacy_hotplug_notify(this, 0);
+    if (tbExtBaselineReady) {
+        // Publish a stable capability before the first client opens. Never
+        // promise a callback if the family's real release sender is absent.
+        unsigned enable = 1;
+        PE_parse_boot_argn("tb-rel", &enable, sizeof(enable));
+        tbExtRelbuf = enable == 1 && legacyRelbufInfoEnabled() && baldur_gop_relbuf_available() &&
+                      setProperty("SupportRelbufInfoCb", 1ULL, 32);
+        native_legacy_hotplug_notify(this, 0);
+    }
     return tbExtBaselineReady;
 }
 

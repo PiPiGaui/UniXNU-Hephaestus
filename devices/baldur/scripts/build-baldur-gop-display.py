@@ -1312,6 +1312,9 @@ def add_external_display(hook):
     hook(anchor, anchor + """#include "../BaldurUsbDp/BaldurDpVideo.h"
 extern "C" {
 void baldur_gop_external_notify(void *, uint64_t);
+bool baldur_gop_send_vsync(void *, uint64_t, uint64_t, uint64_t);
+bool baldur_gop_relbuf_available(void);
+bool baldur_gop_relbuf_client(const void *);
 bool baldur_dp_is_ready(void) __attribute__((weak_import));
 bool baldur_dp_set_mode(const BaldurDpTiming *, bool) __attribute__((weak_import));
 unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *, unsigned *, uint8_t *, unsigned *) __attribute__((weak_import));
@@ -1351,7 +1354,11 @@ extern "C" IOService *baldur_gop_external_allocate(void) {
             }""")
     hook('    void tbClearSources() {\n        tbMirrorBlank();',
          '    void tbClearSources() {\n        if(!tbExternal)tbMirrorBlank();')
-    hook('if(swapID && legacyRelbufInfoEnabled())', 'if(!tbExternal && swapID && legacyRelbufInfoEnabled())')
+    # The family's null/drop checks precede this hook. External releases
+    # require a successful source copy. Leave the primary branch intact.
+    hook('if(swapID && legacyRelbufInfoEnabled())',
+         'if(tbExternal)tbExtRelease(swap,swapID);\n'
+         '        else if(swapID && legacyRelbufInfoEnabled())')
     for i in range(8):
         field = 'native_legacy_c2_stats[' + str(i) + ']='
         hook(field, 'if(!tbExternal)' + field)

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <time.h>
+#include <sys/sysctl.h>
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -480,6 +481,123 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
     return complete && !errors && !escaped ? 0 : 3;
 }
 
+
+// Use the ordinary AppKit window geometry path. Only our window moves, the
+// pointer and user windows stay put. This isolates compositing from HID input.
+static void distribution(const char *kind, std::vector<double> &v, double period) {
+    if (v.empty()) return;
+    std::sort(v.begin(),v.end());
+    const size_t n = v.size(), tail = (n+99)/100;
+    double sum = 0, worst = 0;
+    unsigned late = 0, over48 = 0;
+    for (size_t i=0; i<n; ++i) {
+        sum += v[i];
+        if (i >= n-tail) worst += v[i];
+        late += v[i] > period*1.5;
+        over48 += v[i] >= 48.;
+    }
+    printf("%s n=%zu mean_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f late=%u over48ms=%u",
+           kind,n,sum/n,v[(n-1)/2],v[(n*95-1)/100],v[(n*99-1)/100],v.back(),late,over48);
+    if (!strcmp(kind,"window-loop") && worst>0)
+        printf(" rate=%.2f low1=%.2f",n*1000./sum,tail*1000./worst);
+    puts("");
+}
+
+static int moveWindow(bool external, bool shadow) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,18*NSEC_PER_SEC),
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    NSScreen *target = nil;
+    double hz = 0;
+    CGDirectDisplayID display = 0;
+    for (NSScreen *s in NSScreen.screens) {
+        const CGDirectDisplayID did = [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (!did || bool(CGDisplayIsBuiltin(did)) == external) continue;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+        if (!mode) continue;
+        hz = CGDisplayModeGetRefreshRate(mode);
+        const bool nominal = !std::isfinite(hz) || hz<=0;
+        if (nominal) hz = s.maximumFramesPerSecond;
+        printf("window id=%u builtin=%d pixels=%zux%zu hz=%.3f source=%s shadow=%d scale=%.1f\n",
+               did,int(!external),CGDisplayModeGetPixelWidth(mode),CGDisplayModeGetPixelHeight(mode),
+               hz,nominal?"screen-maximum":"active-mode",int(shadow),s.backingScaleFactor);
+        CGDisplayModeRelease(mode);
+        target = s;
+        display = did;
+        break;
+    }
+    if (!target || !std::isfinite(hz) || hz<=0 || hz>1000) return 2;
+    const NSRect area = target.visibleFrame;
+    const double width = std::min(840.,area.size.width*.55);
+    const double height = std::min(500.,area.size.height*.55);
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO screen:target];
+    w.releasedWhenClosed = NO;
+    w.animationBehavior = NSWindowAnimationBehaviorNone;
+    w.ignoresMouseEvents = YES;
+    w.hasShadow = shadow;
+    w.title = @"Y700   ·   WindowServer";
+    w.level = NSFloatingWindowLevel;
+    w.backgroundColor = [NSColor colorWithSRGBRed:.07 green:.17 blue:.24 alpha:1.];
+    NSTextField *label = [NSTextField labelWithString:external ? @"External display" : @"Built-in display"];
+    label.font = [NSFont systemFontOfSize:34 weight:NSFontWeightMedium];
+    label.textColor = NSColor.whiteColor;
+    label.alignment = NSTextAlignmentCenter;
+    label.frame = NSMakeRect(0,height*.5-22,width,48);
+    [w.contentView addSubview:label];
+    const double dx = (area.size.width-w.frame.size.width)*.48;
+    const double dy = (area.size.height-w.frame.size.height)*.44;
+    const double cx = NSMidX(area)-w.frame.size.width*.5;
+    const double cy = NSMidY(area)-w.frame.size.height*.5;
+    const double period = 1000./hz;
+    [w setFrameOrigin:NSMakePoint(round(cx),round(cy+dy))];
+    [w orderFrontRegardless];
+    [w displayIfNeeded];
+    [CATransaction flush];
+    std::vector<double> ticks,moves,flushes;
+    for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t(13*hz)+1);
+    const double begin=ms(),end=begin+13000.;
+    double next=begin,last=0;
+    unsigned moved=0,skips=0;
+    bool valid=true;
+    while (ms()<end) @autoreleasepool {
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:std::max(0.,next-ms())/1000.]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (e) [NSApp sendEvent:e];
+        const double now = ms();
+        if (now<next || now>=end) continue;
+        if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
+        const double t=(now-begin)/1000.;
+        const double following=begin+(std::floor((now-begin)/period)+1)*period;
+        const double a=ms();
+        [w setFrameOrigin:NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)))];
+        const double b=ms();
+        [CATransaction flush];
+        const double c=ms();
+        if (t>=1) {
+            if (last>0) {
+                ticks.push_back(now-last);
+                skips+=unsigned(std::max(0.,round((following-next)/period)-1.));
+            }
+            last=now;
+            moves.push_back(b-a);
+            flushes.push_back(c-b);
+        }
+        next=following;
+        ++moved;
+    }
+    [w orderOut:nil];
+    [w close];
+    printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
+    distribution("window-loop",ticks,period);
+    distribution("setFrameOrigin",moves,period);
+    distribution("CATransaction",flushes,period);
+    return valid && !ticks.empty() ? 0 : 3;
+}
+
 // BaldurAw99706Backlight exposes the Apple class when impersonation succeeds.
 // Send one numeric request. A successful registry write alone does not prove
 // the DPU latched an overlay. Compare with the unmodified "layers" run.
@@ -495,7 +613,8 @@ static int requestDisplay(CFStringRef key, unsigned mode) {
                                                          (__bridge CFNumberRef)@(mode));
         IOObjectRelease(service);
         fprintf(stderr, "%s service=%s action=%u IOReturn=0x%08x\n",
-                CFEqual(key,CFSTR("BaldurDpPattern")) ? dpOps[mode] : "plane", name, mode, unsigned(rc));
+                CFEqual(key,CFSTR("BaldurDpPattern")) ? dpOps[mode] :
+                    CFEqual(key,CFSTR("BaldurExtFlush")) ? "ext-flush" : "plane", name, mode, unsigned(rc));
         return rc != kIOReturnSuccess;
     }
     fprintf(stderr, "display control unavailable IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
@@ -644,9 +763,174 @@ static bool probe(id<MTLDevice> gpu, bool expand) {
     return !mismatches && c.status == MTLCommandBufferStatusCompleted;
 }
 
+
+// Display rates come from the framebuffer and DP worker, never from this
+// window's own refresh callback. The text path works over SSH without AppKit.
+static NSDictionary *readPerf() {
+    char text[2048] = {};
+    size_t n = sizeof(text);
+    if (sysctlbyname("hw.baldur_dvfs",text,&n,nullptr,0) || !n || n>sizeof(text) || text[n-1]) return nil;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (NSString *field in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@" "]) {
+        NSArray *pair = [field componentsSeparatedByString:@"="];
+        if (pair.count==2) d[pair[0]] = pair[1];
+    }
+    return [d[@"ready"] intValue]==1 && d[@"display_us"] && d[@"panel_swaps"] && d[@"dp_latches"] ? d : nil;
+}
+
+static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
+    auto delta = [&](NSString *key) { return [now[key] doubleValue]-[prev[key] doubleValue]; };
+    double dt=delta(@"display_us")*1e-6;
+    if (!prev || !now || dt<=0) return @"Waiting for display counters";
+    double elapsed=delta(@"elapsed_us");
+    const bool fresh=elapsed>0 && [now[@"gpu_age_us"] doubleValue]<500000;
+    NSString *busy = fresh ? [NSString stringWithFormat:@"%.1f%%",100.*delta(@"busy_us")/elapsed] : @"--";
+    NSString *vote = fresh ? now[@"gpu_vote_mhz"] : @"--";
+    NSString *q = fresh ? now[@"depth"] : @"--";
+    NSString *temp = fresh && ![now[@"gpu_src"] isEqual:@"none"] ?
+        [NSString stringWithFormat:@"%@ %.1f °C",now[@"gpu_src"],[now[@"gpu_dC"] doubleValue]/10.] : @"--";
+    auto cpu = [&](unsigned domain) -> NSString * {
+        auto change = [&](NSString *key) -> double {
+            NSArray *a=[prev[key] componentsSeparatedByString:@"/"], *b=[now[key] componentsSeparatedByString:@"/"];
+            return a.count==2 && b.count==2 ? [b[domain] doubleValue]-[a[domain] doubleValue] : 0;
+        };
+        const double read=change(@"cpu_read_us"), age=[now[@"cpu_age_us"] doubleValue];
+        return read>0 && age>=0 && age<500000 ?
+            [NSString stringWithFormat:@"%.0f",change(@"cpu_mhz_us")/read] : @"--";
+    };
+    return [NSString stringWithFormat:
+        @"Panel swaps/s %5.1f    DP latches/s %5.1f\n"
+         "GPU busy %@    vote %@ MHz    Q %@\n"
+         "CPU avg %@ / %@ MHz     %@\n"
+         "DP under +%.0f    GPU head ≥48 ms +%.0f",
+        delta(@"panel_swaps")/dt,delta(@"dp_latches")/dt,busy,vote,q,cpu(0),cpu(1),temp,
+        delta(@"dp_under"),delta(@"head48")];
+}
+
+static int monitor(bool show, unsigned seconds) {
+    NSDictionary *prev=readPerf();
+    if (!prev) { fputs("hw.baldur_dvfs unavailable or not ready (requires R61)\n",stderr); return 2; }
+    NSPanel *hud=nil;
+    NSTextField *label=nil;
+    if (show) {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+        NSScreen *screen=NSScreen.mainScreen;
+        if (!screen) return 2;
+        const NSRect f=screen.visibleFrame;
+        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-424,NSMaxY(f)-124,408,108)
+            styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        hud.releasedWhenClosed=NO;
+        hud.ignoresMouseEvents=YES;
+        hud.hidesOnDeactivate=NO;
+        hud.hasShadow=NO;
+        hud.backgroundColor=[NSColor colorWithSRGBRed:.04 green:.10 blue:.14 alpha:1.];
+        hud.level=NSFloatingWindowLevel;
+        hud.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
+        label=[NSTextField wrappingLabelWithString:@"Y700    Sampling…"];
+        label.frame=NSMakeRect(14,8,384,88);
+        label.font=[NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightMedium];
+        label.textColor=NSColor.whiteColor;
+        [hud.contentView addSubview:label];
+        [hud orderFrontRegardless];
+    }
+    for (unsigned i=0;i<seconds;++i) @autoreleasepool {
+        if (show) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.]];
+        else [NSThread sleepForTimeInterval:1.];
+        NSDictionary *now=readPerf();
+        if (!now) { [hud close]; return 3; }
+        NSString *info=perfText(prev,now);
+        label.stringValue=info;
+        if (show) [hud displayIfNeeded];
+        printf("%u  %s\n",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);
+        prev=now;
+    }
+    [hud close];
+    return 0;
+}
+
+
+// Exercise a non-uniform premultiplied BGRA input with a padded row stride.
+// Disable colour conversion so a channel permutation has an exact reference.
+static int ciPattern(id<MTLDevice> gpu, const char *output) {
+    const size_t w=641, h=359, stride=((w*4+63)/64)*64;
+    CIContext *ctx=[CIContext contextWithMTLDevice:gpu options:@{kCIContextWorkingColorSpace:NSNull.null}];
+    if (!ctx) return 2;
+    std::vector<uint8_t> dst(h*stride,0);
+    size_t bad=0,alpha=0;
+    unsigned maxDiff=0;
+    for (int round=0;round<3;++round) @autoreleasepool {
+        NSMutableData *source=[NSMutableData dataWithLength:h*stride];
+        auto *src=static_cast<uint8_t *>(source.mutableBytes);
+        memset(src,0xA5,h*stride);
+        for (size_t y=0;y<h;++y) for (size_t x=0;x<w;++x) {
+            uint8_t *p=src+y*stride+x*4;
+            p[3]=((x/80+y/45+round)%3==0) ? 128 : 255;
+            p[0]=(((x+round*173)%w)*255/(w-1))*p[3]/255;
+            p[1]=(y*255/(h-1))*p[3]/255;
+            p[2]=(((x/32)^(y/32)^round)&1 ? 192 : 36)*p[3]/255;
+        }
+        CIImage *input=[CIImage imageWithBitmapData:source bytesPerRow:stride size:CGSizeMake(w,h)
+            format:kCIFormatBGRA8 colorSpace:nil];
+        CIImage *im=[input imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
+            @"inputRVector":[CIVector vectorWithX:0 Y:0 Z:1 W:0],
+            @"inputBVector":[CIVector vectorWithX:1 Y:0 Z:0 W:0]}];
+        if (!input || !im) return 2;
+        std::fill(dst.begin(),dst.end(),0);
+        double start=ms();
+        [ctx render:im toBitmap:dst.data() rowBytes:stride bounds:im.extent format:kCIFormatBGRA8 colorSpace:nil];
+        double elapsed=ms()-start;
+        bad=alpha=0;
+        maxDiff=0;
+        for (size_t y=0;y<h;++y) for (size_t x=0;x<w;++x) {
+            size_t off=y*stride+x*4;
+            unsigned diff=0;
+            for (int c=0;c<3;++c)
+                diff=std::max(diff,unsigned(abs(int(src[off+2-c])-int(dst[off+c]))));
+            maxDiff=std::max(maxDiff,diff);
+            alpha+=src[off+3]!=dst[off+3];
+            bad+=diff>1 || src[off+3]!=dst[off+3];
+        }
+        printf("CI-pattern round=%d pixels=%zu stride=%zu bad=%zu alpha_bad=%zu max_rgb_diff=%u render_ms=%.2f\n",
+               round,w*h,stride,bad,alpha,maxDiff,elapsed);
+        if (bad) return 3;
+    }
+    if (output) {
+        NSURL *file=[NSURL fileURLWithPath:[NSString stringWithUTF8String:output]];
+        if ([NSFileManager.defaultManager fileExistsAtPath:file.path]) return 4;
+        CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef bitmap=CGBitmapContextCreate(dst.data(),w,h,8,stride,cs,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(cs);
+        if (!bitmap) return 5;
+        CGImageRef image=CGBitmapContextCreateImage(bitmap);
+        CGContextRelease(bitmap);
+        if (!image) return 6;
+        NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithCGImage:image];
+        CGImageRelease(image);
+        NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (![png writeToURL:file options:NSDataWritingWithoutOverwriting error:nil]) return 7;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc>1) {
+        if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics")) {
+            char *end=nullptr;
+            const long seconds=argc>2 ? strtol(argv[2],&end,10) : 30;
+            if (argc>3 || (end && *end) || seconds<1 || seconds>3600) return 2;
+            return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
+        }
+        if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
+            if (argc>3 || (argc==3 && strcmp(argv[2],"no-shadow"))) return 2;
+            return moveWindow(!strcmp(argv[1],"external-window"),argc==2);
+        }
+        if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
+            return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
         for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)
             if (!strcmp(argv[1],dpOps[i])) return requestDisplay(CFSTR("BaldurDpPattern"), i);
         const char *ops[]={"desktop","plane","detach","compose","poll","irq","cursor","plane-flip"};
@@ -670,7 +954,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc>1 && !strcmp(argv[1],"panel-rate")) return fullscreen(gpu,true,true);
     if (argc>1 && !strcmp(argv[1],"external-rate")) return fullscreen(gpu,true,true,true);
 
+    if (argc>1 && !strcmp(argv[1],"ci-pattern"))
+        return argc<=3 ? ciPattern(gpu,argc>2?argv[2]:nullptr) : 2;
     if (argc>1 && !strcmp(argv[1],"pipelines")) return pipelines(gpu);
+    if (argc>1) { fprintf(stderr,"Unknown or invalid diagnostic command\n"); return 2; }
     bool pass = probe(gpu,false);
     probe(gpu,true);
     double t = ms();

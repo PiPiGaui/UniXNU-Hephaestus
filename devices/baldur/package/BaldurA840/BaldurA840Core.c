@@ -18,6 +18,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <pexpert/device_tree.h>
 
 #include "BaldurA840.h"
@@ -4189,6 +4190,8 @@ uint32_t baldur_a840_body_top;
 extern uint32_t baldur_thermal_settings(void) __attribute__((weak_import));
 extern int32_t baldur_cpu_temp_dc(void) __attribute__((weak_import));
 extern uint32_t baldur_cpu_thermal_tier(void) __attribute__((weak_import));
+extern uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t read_us[2],
+    uint64_t mhz_us[2], uint64_t top_us[2]) __attribute__((weak_import));
 
 /* A single DCVS writer. Readers never touch MMIO or call into the governor.
  * Low to high: signed deci-C (32), source (8), tier (8), effective MHz (16). */
@@ -4437,6 +4440,107 @@ gpu_head_sample(uint32_t level)
 	return (struct gpu_head_sample){ m[0], m[2], m[3], gpu_opps[level - 1].hz / 1000000 };
 }
 
+/* Difference two snapshots over the workload of interest. Only the GMU XO
+ * busy counter measures GPU activity. GX and DDR votes are HFI requests,
+ * not measured clocks or throughput. Queue depth is sampled, not timed. */
+struct baldur_dvfs_stats {
+	uint64_t stamp_ns, elapsed_ns, busy_ns, vote_ns[NGPU], extra_bw_ns;
+	uint64_t cpu_limit_ns, gpu_limit_ns, clip_ns;
+	uint64_t samples, pending, backlog, head16, head48, failures;
+	uint32_t issued, retired, depth, vote, demand, bw, cap, thermal_cap;
+	uint32_t cpu_tier, gpu_tier, source;
+	int32_t cpu_dc, gpu_dc;
+};
+
+/* One DCVS writer with its own totals. A concurrent reader can defer
+ * publication by one tick without blocking the governor or losing counts. */
+LCK_MTX_DECLARE(baldur_dvfs_lock, &gpu_lck_grp);
+static struct baldur_dvfs_stats baldur_dvfs_last;
+
+static void
+baldur_dvfs_account(struct baldur_dvfs_stats *s, uint64_t ns, uint64_t busy_ns)
+{
+	/* Charge the elapsed time to the previous decision, including on a
+	 * thermal transition. Index 0 denotes an unconfirmed initial vote. */
+	s->elapsed_ns += ns;
+	s->busy_ns += busy_ns;
+	s->vote_ns[s->vote] += ns;
+	if (s->vote && s->bw > gpu_opp_bw[s->vote - 1]) s->extra_bw_ns += ns;
+	if (s->cpu_tier > 0 && s->cpu_tier <= 3) s->cpu_limit_ns += ns;
+	if (s->gpu_tier) s->gpu_limit_ns += ns;
+	if (s->demand > s->cap) s->clip_ns += ns;
+}
+
+static uint32_t
+baldur_vote_mhz(uint32_t level)
+{
+	return level ? gpu_opps[level - 1].hz / 1000000u : 0;
+}
+
+extern uint64_t baldur_panel_swaps(void) __attribute__((weak_import));
+extern uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
+
+static int
+baldur_dvfs_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	struct baldur_dvfs_stats s;
+	lck_mtx_lock(&baldur_dvfs_lock);
+	s = baldur_dvfs_last;
+	lck_mtx_unlock(&baldur_dvfs_lock);
+	if (!s.samples) return SYSCTL_OUT(req, "ready=0", sizeof("ready=0"));
+
+	/* CPU and GPU run on different cadences. Report both ages, including
+	 * a stopped sampler. No register access or governor wake on a read. */
+	uint64_t at = 0, reads = 0, mhz = 0, now_ns, cpu_ns = 0;
+	uint64_t read_us[2] = { 0 }, mhz_us[2] = { 0 }, top_us[2] = { 0 };
+	if (baldur_cpu_freq_snapshot) {
+		for (unsigned i = 0; !at && i < 2; ++i)
+			mhz = baldur_cpu_freq_snapshot(&at, &reads, read_us, mhz_us, top_us);
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	if (at) absolutetime_to_nanoseconds(at, &cpu_ns);
+	uint64_t under = 0;
+	const uint64_t panel = baldur_panel_swaps ? baldur_panel_swaps() : 0;
+	const uint64_t dp = baldur_dp_latches ? baldur_dp_latches(&under) : 0;
+	char text[1792];
+	int used = snprintf(text, sizeof(text),
+	    "ready=1 stamp_us=%llu gpu_age_us=%llu elapsed_us=%llu busy_us=%llu samples=%llu pending=%llu backlog=%llu "
+	    "issued=%u retired=%u depth=%u head16=%llu head48=%llu "
+	    "cpu_req_mhz=%u/%u cpu_get_mhz=%u/%u cpu_get_count=%u/%u cpu_age_us=%lld "
+	    "cpu_read_us=%llu/%llu cpu_mhz_us=%llu/%llu cpu_top_us=%llu/%llu "
+	    "cpu_dC=%d cpu_tier=%u cpu_limit_us=%llu gpu_dC=%d gpu_src=%s gpu_tier=%u gpu_limit_us=%llu "
+	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
+	    "gpu_vote_mhz=%u bw_vote=%u bw_vote_kBps=%u extra_bw_us=%llu vote_errors=%llu "
+	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu gpu_vote_us=",
+	    s.stamp_ns / 1000ull, (now_ns - s.stamp_ns) / 1000ull, s.elapsed_ns / 1000ull, s.busy_ns / 1000ull,
+	    (unsigned long long)s.samples, (unsigned long long)s.pending, (unsigned long long)s.backlog,
+	    s.issued, s.retired, s.depth, (unsigned long long)s.head16, (unsigned long long)s.head48,
+	    (unsigned)mhz & 65535u, (unsigned)(mhz >> 16) & 65535u,
+	    (unsigned)(mhz >> 32) & 65535u, (unsigned)(mhz >> 48),
+	    (unsigned)reads, (unsigned)(reads >> 32), at ? (long long)((now_ns - cpu_ns) / 1000ull) : -1ll,
+	    (unsigned long long)read_us[0], (unsigned long long)read_us[1],
+	    (unsigned long long)mhz_us[0], (unsigned long long)mhz_us[1],
+	    (unsigned long long)top_us[0], (unsigned long long)top_us[1],
+	    s.cpu_dc, s.cpu_tier, s.cpu_limit_ns / 1000ull, s.gpu_dc,
+	    s.source == 1 ? "gpuss" : s.source == 2 ? "cpu" : "none", s.gpu_tier, s.gpu_limit_ns / 1000ull,
+	    baldur_vote_mhz(s.demand), baldur_vote_mhz(s.thermal_cap), baldur_vote_mhz(s.cap), s.clip_ns / 1000ull,
+	    baldur_vote_mhz(s.vote), s.bw, gpu_ddr_kbps[s.bw], s.extra_bw_ns / 1000ull, (unsigned long long)s.failures,
+	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under);
+	for (uint32_t i = 0; i < NGPU; i++) {
+		if (used < 0 || (size_t)used >= sizeof(text)) return EOVERFLOW;
+		int len = snprintf(text + used, sizeof(text) - (size_t)used, "%s%u:%llu",
+		    i ? "," : "", baldur_vote_mhz(i), s.vote_ns[i] / 1000ull);
+		if (len < 0 || (size_t)len >= sizeof(text) - (size_t)used) return EOVERFLOW;
+		used += len;
+	}
+	return SYSCTL_OUT(req, text, (size_t)used + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dvfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, baldur_dvfs_read, "A", "Baldur CPU and GPU governor samples and cumulative residency");
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
@@ -4462,11 +4566,17 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
 	const uint32_t start_level = MIN(initial, start_cap);
+	struct baldur_dvfs_stats stats = {
+		.cpu_tier = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0xffu,
+		.gpu_tier = thermal.tier, .cap = start_cap, .demand = initial,
+	};
 	uint32_t cur_bw = gpu_opp_bw[0];
 	if (gpu_vote(start_level, gpu_opp_bw[start_level - 1])) {
 		cur = start_level;
 		cur_bw = gpu_opp_bw[cur - 1];
-	}
+		stats.vote = cur;
+		stats.bw = cur_bw;
+	} else stats.failures++;
 	const bool interactive = performance == 1u;
 	uint32_t tick_ms = interactive ? DCVS_ACTIVE_MS : DCVS_TICK_MS;
 	const bool observe = gpu_writer_mode() == 1;
@@ -4514,6 +4624,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		win_busy += busy_ns;
 		win_ns += ns;
 		at_level[cur] += ns;
+		baldur_dvfs_account(&stats, ns, busy_ns);
 		const uint32_t kicks = __atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_ACQUIRE);
 		const uint32_t retired_now = gpu_retired();
 		const uint32_t issued_now = baldur_a840_issued();
@@ -4540,7 +4651,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			head_ns = head_busy_ns = max_step = 0;
 			if (observe && queued) first = gpu_head_sample(cur);
 		} else {
-			if (head_ns < 48ull * NSEC_PER_MSEC && head_ns + ns >= 48ull * NSEC_PER_MSEC) long_heads++;
+			if (head_ns < 16ull * NSEC_PER_MSEC && head_ns + ns >= 16ull * NSEC_PER_MSEC) stats.head16++;
+			if (head_ns < 48ull * NSEC_PER_MSEC && head_ns + ns >= 48ull * NSEC_PER_MSEC) {
+				long_heads++;
+				stats.head48++;
+			}
 			head_ns += ns;
 			head_busy_ns += busy_ns;
 			max_step = MAX(max_step, ns);
@@ -4644,6 +4759,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC) gpu_thermal_sample(&thermal, top);
 		const uint32_t cap = gpu_thermal_limit(&thermal);
 		want = MAX(want, floor);
+		stats.demand = want;
 		if (want > cap) clipped_ns += ns;
 		want = MIN(want, cap);
 		/* Keep the normal paired DDR vote as the minimum. During a UI
@@ -4655,6 +4771,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		if (want != cur || bw != cur_bw) {
 			const bool freq_change = want != cur;
 			if (gpu_vote(want, bw)) {
+				stats.vote = want;
+				stats.bw = bw;
 				cur_bw = bw;
 				if (freq_change) {
 					hold = want > cur ? 1 : 0;
@@ -4664,8 +4782,27 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				} else bw_only++;
 			} else {
 				failed++;
+				stats.failures++;
 			}
 			if (freq_change) down = 0;
+		}
+		stats.stamp_ns = since;
+		stats.samples++;
+		stats.pending += queued;
+		stats.backlog += depth > 1u;
+		stats.issued = issued_now;
+		stats.retired = retired_now;
+		stats.depth = depth;
+		stats.cpu_dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
+		stats.cpu_tier = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0xffu;
+		stats.gpu_dc = thermal.dc;
+		stats.gpu_tier = thermal.tier;
+		stats.source = thermal.source;
+		stats.cap = cap;
+		stats.thermal_cap = thermal.ceiling;
+		if (lck_mtx_try_lock(&baldur_dvfs_lock)) {
+			baldur_dvfs_last = stats;
+			lck_mtx_unlock(&baldur_dvfs_lock);
 		}
 		if (win_ns >= 10ull * NSEC_PER_SEC) {
 			char used[200];

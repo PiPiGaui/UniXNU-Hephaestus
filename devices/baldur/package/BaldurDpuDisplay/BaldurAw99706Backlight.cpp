@@ -39,6 +39,7 @@
 extern "C" int32_t baldur_a840_temp_dc(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_temp_source(void) __attribute__((weak_import));
 extern "C" bool baldur_dp_repeat_pattern(unsigned action) __attribute__((weak_import));
+extern "C" bool baldur_dp_set_external_flush(bool enabled) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
 
@@ -179,6 +180,7 @@ class BaldurBacklight : public IOService {
 	IOWorkLoop *loop = nullptr;
 	IOTimerEventSource *wakeGuardTimer = nullptr;
 	thread_call_t applyCall = nullptr;
+	bool settingExtFlush = false;
 	uint32_t curLevel = kInitLevel;
 
 	static inline const OSMetaClass *gAppleClass = nullptr;
@@ -399,6 +401,7 @@ public:
 		publishCalibration();
 		publishParameters(curLevel);
 		setProperty("HephaestusThermalVersion", 1ULL, 32);
+		setProperty("BaldurExtFlush", 0ULL, 32);
 		registerService();
 		__atomic_store_n(&gStage, imp ? 4 : 3, __ATOMIC_RELEASE);
 		baldur_boot_log("baldur-bl: AW99706A@0x76 registered imp=%d init=%u/4095 nits=%u..%u\r\n",
@@ -411,6 +414,18 @@ public:
 		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 		if (!dict) {
 			return kIOReturnBadArgument;
+		}
+		if (OSObject *request = dict->getObject("BaldurExtFlush")) {
+			OSNumber *value = OSDynamicCast(OSNumber, request);
+			if (!value || value->unsigned64BitValue() > 1U) return kIOReturnBadArgument;
+			if (!&baldur_dp_set_external_flush) return kIOReturnUnsupported;
+			// Serialize the policy and its registry readback, without
+			// waiting for the current frame or touching panel power.
+			if (__atomic_exchange_n(&settingExtFlush, true, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
+			const bool ok = baldur_dp_set_external_flush(value->unsigned32BitValue() != 0);
+			if (ok) setProperty("BaldurExtFlush", value);
+			__atomic_store_n(&settingExtFlush, false, __ATOMIC_RELEASE);
+			return ok ? kIOReturnSuccess : kIOReturnNotReady;
 		}
 		if (OSObject *request = dict->getObject("BaldurDpPattern")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);

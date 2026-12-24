@@ -19,6 +19,8 @@ extern "C" {
 uint32_t baldur_a840_issued(void) __attribute__((weak_import));
 void baldur_a840_kick_touch(void) __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
+uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
+                                 uint64_t mhzUs[2], uint64_t topUs[2]);
 }
 
 namespace {
@@ -80,6 +82,12 @@ static constexpr uint32_t kThermalDefaultC = WUJI_THERM_TIER1_ENTER_DC / 10U;
 static uint32_t gThermalSettings = kThermalDefaultC | (kThermalDefaultC << 8);
 /* Low 16 bits hold signed decidegrees, high 16 bits the resulting CPU tier. */
 static uint32_t gCpuThermalSample = (uint16_t)WUJI_TSENS_INVALID_DC;
+
+/* Single writer (govCallback). Pair requested MHz with the existing
+ * FC_GET readback from BEFORE applying this tick's requested level.
+ * An unavailable or unrecognised readback stays zero, even after FC_SET. */
+static uint64_t gCpuFreqAt, gCpuFreqMHz, gCpuFreqReads;
+static uint64_t gCpuReadUs[2], gCpuMHzUs[2], gCpuTopUs[2];
 
 bool mapFcReg(uint64_t pa, FcMap *out)
 {
@@ -350,6 +358,12 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		if (elapsedUs > w.maxGapUs) w.maxGapUs = (uint32_t)elapsedUs;
 	}
 
+	static_assert(WUJI_SCMI_MAX_DOMAINS == 2, "Baldur has two CPU domains");
+	uint64_t freqMHz = 0;
+	static uint32_t getCount[WUJI_SCMI_MAX_DOMAINS];
+	/* The same accepted intervals as the existing six-second report, but
+	 * without resetting its history at report and sleep boundaries. */
+	static uint64_t readUs[2], mhzUs[2], topUs[2];
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
 		if (gCf.domains[d].opp_count == 0U) continue;
 		// Only report observed firmware levels. A successful write is a request.
@@ -359,11 +373,16 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 			dom.hw_get_raw = raw;
 			for (uint32_t i = 0; i < dom.opp_count; ++i) {
 				if (wuji_scmi_domain_set_arg(&dom, i) != raw) continue;
+				freqMHz |= (uint64_t)(uint16_t)dom.opp_mhz[i] << (32U + 16U * d);
+				++getCount[d];
 				if (dom.opp_mhz[i] > gCf.peak[d]) gCf.peak[d] = dom.opp_mhz[i];
 				if (collect) {
 					w.readUs[d] += elapsedUs;
 					w.mhzUs[d] += dom.opp_mhz[i] * elapsedUs;
 					if (i == gCf.gov.max_idx[d]) w.topUs[d] += elapsedUs;
+					readUs[d] += elapsedUs;
+					mhzUs[d] += dom.opp_mhz[i] * elapsedUs;
+					if (i == gCf.gov.max_idx[d]) topUs[d] += elapsedUs;
 				}
 				break;
 			}
@@ -382,7 +401,19 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 				gCf.gov.set_err++;
 			}
 		}
+		freqMHz |= (uint64_t)(uint16_t)dom.cur_mhz << (16U * d);
 	}
+	/* Use the monotonic sample time as a generation. A reader which sees
+	 * any new data word must also see the invalidation or the new time. */
+	__atomic_store_n(&gCpuFreqAt, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpuFreqMHz, freqMHz, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpuFreqReads, getCount[0] | ((uint64_t)getCount[1] << 32), __ATOMIC_RELEASE);
+	for (unsigned d = 0; d < 2; ++d) {
+		__atomic_store_n(&gCpuReadUs[d], readUs[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuMHzUs[d], mhzUs[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuTopUs[d], topUs[d], __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&gCpuFreqAt, sample, __ATOMIC_RELEASE);
 
 	if (gCf.gov.mode == 3U && now - gCf.reportAt >= 6000ULL && !(tflags & WUJI_THERM_SCREEN_OFF)) {
 		// Sampled firmware levels, not cycle counts. gap and kick measure governor dispatch.
@@ -412,6 +443,30 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 }
 
 } /* namespace */
+
+/* Bits 0..31: requested MHz (two uint16_t), 32..63: firmware readback
+ * MHz. Reads are matching samples per domain (two uint32_t, wrapping). */
+extern "C" uint64_t
+baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
+                         uint64_t mhzUs[2], uint64_t topUs[2])
+{
+	const uint64_t stamp = __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE);
+	const uint64_t mhz = __atomic_load_n(&gCpuFreqMHz, __ATOMIC_ACQUIRE);
+	const uint64_t count = __atomic_load_n(&gCpuFreqReads, __ATOMIC_ACQUIRE);
+	for (unsigned d = 0; d < 2; ++d) {
+		readUs[d] = __atomic_load_n(&gCpuReadUs[d], __ATOMIC_ACQUIRE);
+		mhzUs[d] = __atomic_load_n(&gCpuMHzUs[d], __ATOMIC_ACQUIRE);
+		topUs[d] = __atomic_load_n(&gCpuTopUs[d], __ATOMIC_ACQUIRE);
+	}
+	if (!stamp || stamp != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) {
+		*at = *reads = 0;
+		for (unsigned d = 0; d < 2; ++d) readUs[d] = mhzUs[d] = topUs[d] = 0;
+		return 0;
+	}
+	*at = stamp;
+	*reads = count;
+	return mhz;
+}
 
 extern "C" int
 baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c)

@@ -13,6 +13,7 @@ bool tbExtFirstRetry;
 uint32_t tbExtTarget;
 struct TbExtPerf {
     uint64_t flushUs, copyUs, headUs;
+    unsigned flushJobs, flushShared, flushCanceled, flushHelperKiB, flushMax;
     unsigned layer, fence, busy, activate, missed, wakes, phased;
     unsigned gpuFrames, gpuUs, gpuMax, depthMax, unavailable;
     unsigned slotFrames, slotUs, slotMax;
@@ -20,6 +21,13 @@ struct TbExtPerf {
     unsigned unknown, writer, clear, trimmed;
 };
 TbExtPerf tbExtPerf;
+// Completion counters close after the family's report for frame 120,
+// including when activation is deferred past the CPU copy.
+struct TbExtSignals {
+    unsigned wanted, vsync, vsyncFailed, reports, clients, released, failed, error;
+};
+TbExtSignals tbExtSignals={};
+const void *tbExtReleaseFor=nullptr;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
 TbExtStage tbExtStage;
 
@@ -294,8 +302,17 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     // invalidating another full frame just because the DP slot was busy.
     if(tbExtStage!=TbExtStage::Flushed) {
         const uint64_t startUs=nowUs();
-        flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
-        tbExtPerf.flushUs+=nowUs()-startUs;
+        unsigned helper=0;
+        bool canceled=false;
+        if(&baldur_dp_external_flush && baldur_dp_external_flush(pixels,unsigned(f.bytes),&helper,&canceled)) {
+            ++tbExtPerf.flushJobs;
+            if(helper && helper<f.bytes)++tbExtPerf.flushShared;
+            if(canceled)++tbExtPerf.flushCanceled;
+            tbExtPerf.flushHelperKiB+=helper>>10;
+        } else flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+        const unsigned elapsed=unsigned(nowUs()-startUs);
+        tbExtPerf.flushUs+=elapsed;
+        if(elapsed>tbExtPerf.flushMax)tbExtPerf.flushMax=elapsed;
         tbExtStage=TbExtStage::Flushed;
     }
     const uint64_t startUs=nowUs();
@@ -316,6 +333,21 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     }
     return ok;
 }
+// collectCompletionReports has already checked the current swap and its
+// drop mask. Consume the token before dispatch in case the family reenters.
+void tbExtRelease(const void *swap,uint32_t swapID) {
+    if(!swap || swap!=tbExtReleaseFor || !swapID || !pendingSwapAbsTime)return;
+    tbExtReleaseFor=nullptr;
+    auto &s=tbExtSignals;
+    ++s.reports;
+    if(!baldur_gop_relbuf_client(this))return;
+    ++s.clients;
+    if(!tbExtRelbuf)return;
+    const uint64_t stamp=pendingSwapAbsTime;
+    const IOReturn rc=native_legacy_relbufinfo_notify_dispatch(this,swapID,stamp,stamp);
+    if(rc==kIOReturnSuccess)++s.released;
+    else {++s.failed;s.error=unsigned(rc);}
+}
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     if(!activateOnlyPendingSwap(request))return false;
     const bool copied=request==tbExtHead && tbExtStage==TbExtStage::Copied;
@@ -325,8 +357,19 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     // confirms the physical latch separately before recycling the old slot.
     pendingSwapAbsTime=copied?mach_absolute_time():0;
     pendingSwapTime=copied?mach_continuous_time():0;
+    const bool report=copied && tbExtConnected && !tbExtDraining;
+    if(report && vsyncWanted())++tbExtSignals.wanted;
+    tbExtReleaseFor=report?request:nullptr;
     native_legacy_parent_complete_current_swap(this);
+    tbExtReleaseFor=nullptr;
     pendingSwapTime=pendingSwapAbsTime=0;
+    if(report && tbExtFrames && !(tbExtFrames%120U)) {
+        const auto &s=tbExtSignals;
+        IOLog("BALDUR-EXTDISP: notify=%u wanted=%u vsync=%u vsync_fail=%u relbuf=%u reports=%u clients=%u released=%u failed=%u rc=%x\n",
+              tbExtFrames,s.wanted,s.vsync,s.vsyncFailed,unsigned(tbExtRelbuf),s.reports,
+              s.clients,s.released,s.failed,s.error);
+        tbExtSignals={};
+    }
     return true;
 }
 void tbExtSubmit() {
@@ -367,6 +410,9 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u total_us=%u max_us=%u depth=%u unavailable=%u slot_frames=%u total_us=%u max_us=%u\n",
                       tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
                       p.slotFrames,p.slotUs,p.slotMax);
+                IOLog("BALDUR-EXTDISP: flush=%u jobs=%u shared=%u canceled=%u helper_avg_kib=%u max_us=%u\n",
+                      tbExtFrames,p.flushJobs,p.flushShared,p.flushCanceled,
+                      p.flushJobs?p.flushHelperKiB/p.flushJobs:0U,p.flushMax);
                 if(p.samples)
                     IOLog("BALDUR-EXTDISP: fences=%u samples=%u trim=%u writer=%u clear=%u unknown=%u busy=%u hit=%u miss=%u fail=%u avg_us=%u max_us=%u\n",
                           tbExtFrames,p.samples,p.trimmed,p.writer,p.clear,p.unknown,p.contended,
@@ -398,6 +444,8 @@ void tbExtDrain() {
     tbExtHead=nullptr;tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
     tbExtPerf={};
+    tbExtSignals={};
+    tbExtReleaseFor=nullptr;
     tbExtClearPages();
     tbClearSources();
     tbExtDraining=false;
@@ -466,7 +514,9 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
                 const uint64_t stamp=tbExtNext+skipped*tbExtInterval;
                 tbExtNext=stamp+tbExtInterval;
                 tbExtAdjusted=false;
-                native_legacy_vsync_notify(this,stamp,mach_continuous_time()-(now-stamp),tbExtInterval);
+                if(baldur_gop_send_vsync(this,stamp,mach_continuous_time()-(now-stamp),tbExtInterval))
+                    ++tbExtSignals.vsync;
+                else ++tbExtSignals.vsyncFailed;
             }
         } else tbExtNext=tbExtAnchor=0;
         // One bounded attempt per wake. The worker still owns both scanout

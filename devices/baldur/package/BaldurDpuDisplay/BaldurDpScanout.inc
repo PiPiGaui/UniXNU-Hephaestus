@@ -12,6 +12,10 @@
 #include "../BaldurUsbDp/BaldurDpVideo.h"
 namespace {
 namespace dpTrial {
+// Monotonic across hotplug. Count only successfully checked hardware latches,
+// never clock ticks or queued frames. Includes diagnostic DP scanout.
+static uint64_t confirmed, underAtLatch;
+
 constexpr uint32_t dma = BALDUR_DPU_DMA0 + 2U * BALDUR_DPU_DMA_STEP;
 constexpr uint32_t rec = dma + BALDUR_DPU_DMA_REC0;
 constexpr uint32_t lm = BALDUR_DPU_LM0 + 4U * BALDUR_DPU_LM_STEP;
@@ -261,8 +265,14 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 		why = "address";
 	}
 	const bool under = ok && sampleUnderrun(b);
-	if (ok) ++state.latches;
-	if (under) ++state.underruns;
+	if (ok) {
+		++state.latches;
+		__atomic_fetch_add(&confirmed, 1ULL, __ATOMIC_RELAXED);
+	}
+	if (under) {
+		++state.underruns;
+		__atomic_fetch_add(&underAtLatch, 1ULL, __ATOMIC_RELAXED);
+	}
 	if (state.split && (!ok || state.latches <= 2U) && !__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE))
 		baldur_boot_log("BALDUR-DP: DPU gen=%u split target=%x dma2/3=%x/%x merge=%x/%x cfg2=%x\n",
 		                state.generation, target, addr, right, rd(b, ctl + mergeActive),
@@ -422,6 +432,13 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	if (latched(b, 0, first)) return true;
 	baldur_dpu_dp_end();
 	return false;
+}
+
+extern "C" uint64_t
+baldur_dp_latches(uint64_t *underruns)
+{
+	*underruns = __atomic_load_n(&dpTrial::underAtLatch, __ATOMIC_RELAXED);
+	return __atomic_load_n(&dpTrial::confirmed, __ATOMIC_RELAXED);
 }
 
 extern "C" bool
