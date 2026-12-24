@@ -2,8 +2,9 @@
 /*
  * TB323FU: DP Alt Mode on the long edge (SoCCP port 0).
  * dp=1 logs PAN/HPD only. dp=2 (default on the USB2-only host) probes
- * after a valid HPD. Only the isolated usb=0 dp=2 tb-tpg=1 test drives
- * a 1080p pattern. The independent DPU test additionally requires
+ * after a valid HPD. tb-tpg=1 is isolated. tb-tpg=2 requires the HS
+ * host on UTMI, a shared PHY lease and HBR2 x2. Either test drives a
+ * 1080p pattern. The independent DPU test additionally requires
  * an explicit request during a stable two-lane test stream.
  *
  * Register sources: baldur-dp.dtsi, gcc-/dispcc-kaanapali.c, dp_reg.h,
@@ -198,6 +199,29 @@ struct AuxProbe {
 	}
 
 	DpRxCaps receiver;
+	void readFec(bool awake)
+	{
+		// Keep AUX errors distinct from a receiver returning all ones.
+		// The base capability is the first byte at 0x090 in both reads.
+		uint8_t ignored = 0, one = 0xff, pair[2] = {0xff, 0xff};
+		(void)transfer(false, true, 0x102, &ignored, 1);
+		const bool a = dpcd(true, 0x90, &one, 1);
+		const bool b = dpcd(true, 0x90, pair, sizeof(pair));
+		receiver.fec = a ? one : pair[0];
+		receiver.fecValid = a && b && one == pair[0] && one != 0xff;
+		baldur_boot_log("BALDUR-DP: FEC D0=%u one=%02x/%u pair=%02x,%02x/%u valid=%u\n",
+		                (unsigned)awake, one, (unsigned)a, pair[0], pair[1], (unsigned)b, receiver.fecValid);
+		if (awake && receiver.fecValid) {
+			IOLockLock(st->lock);
+			if (current() && st->edidLen) {
+				st->receiver = receiver;
+				if (auto *r = IOService::getResourceService())
+					r->setProperty("BaldurDPReceiver", &st->receiver, sizeof(st->receiver));
+			}
+			IOLockUnlock(st->lock);
+		}
+	}
+
 	void readReceiver()
 	{
 		uint8_t ext[16] = {};
@@ -211,8 +235,8 @@ struct AuxProbe {
 		receiver.lanes = rx[2] & 31U;
 		receiver.extended = hasExt;
 		if (rx[0] >= 0x14 || (caps[14] & 0x80U)) {
-			receiver.dscValid = !transfer(false, true, 0x60, receiver.dsc, 16) && receiver.dsc[0] != 0xff;
-			receiver.fecValid = !transfer(false, true, 0x90, &receiver.fec, 1) && receiver.fec != 0xff;
+			receiver.dscValid = dpcd(true, 0x60, receiver.dsc, 16) && receiver.dsc[0] != 0xff;
+			readFec(false);
 		}
 		baldur_boot_log("BALDUR-DP: receiver ext=%u rev=%02x rate=%02x lanes=%u dsc=%02x/%u fec=%02x/%u\n",
 		                receiver.extended, receiver.revision, receiver.rate, receiver.lanes,
@@ -303,6 +327,11 @@ struct AuxProbe {
 		baldur_boot_log("BALDUR-DP: reading FSA4480 I2C5 @%x\n", (unsigned)addr);
 		if (baldur_i2c_reg_read8(bus, addr, 4U, &fsaEn) ||
 		    baldur_i2c_reg_read8(bus, addr, 5U, &fsaSel)) return false;
+		if (st->shared && st->testPattern) {
+			const bool usb = (fsaEn & 0x98U) == 0x98U && (fsaSel & 0x18U) == 0x18U;
+			baldur_boot_log("BALDUR-DP: FSA saved en=%02x sel=%02x usb=%u\n",
+			                fsaEn, fsaSel, (unsigned)usb);
+		}
 		savedSwitch = true;
 		uint8_t en = 0, sel = 0;
 		if ((fsaEn & 0x60U) && baldur_i2c_reg_write8(bus, addr, 4U, fsaEn & ~0x60U)) return false;
@@ -560,7 +589,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 			step = "FSA4480";
 			if (probe.routeSbu(ev.reverse) && probe.current()) {
 				step = "PHY";
-				if (probe.init(ev.reverse, st->testPattern && ev.mux_mode == 3U) && probe.current()) {
+				if (probe.init(ev.reverse, !st->shared && st->testPattern && ev.mux_mode == 3U) && probe.current()) {
 					step = "DPCD/EDID";
 					triedSink = true;
 					ok = probe.sink(edid);
@@ -603,7 +632,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 			 * borrow the USB lanes, even if its receiver advertises four. */
 			IOLockLock(st->lock);
 			if (probe.current()) {
-				const bool full = ev.mux_mode == 2U && (probe.caps[2] & 31U) >= 4U &&
+				const bool full = !st->shared && ev.mux_mode == 2U && (probe.caps[2] & 31U) >= 4U &&
 				                  probe.caps[1] >= 0x14U;
 				const bool next = full ? profile < 2U : !retry;
 				if (next) {
@@ -690,7 +719,7 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || !st->testPattern || st->shared) return false;
+	if (!st || !st->testPattern) return false;
 	IOLockLock(st->lock);
 	const bool idle = action == 1U && !st->running;
 	const bool change = (action == 2U || action == 3U) && st->running && st->canSwitch && !st->switchRequested;
@@ -718,7 +747,8 @@ baldur_dp_start(bool shared_usb2)
 	}
 	uint32_t tpg = 0U;
 	st->shared = shared_usb2;
-	st->testPattern = !st->shared && PE_parse_boot_argn("tb-tpg", &tpg, sizeof(tpg)) && tpg == 1U;
+	st->testPattern = PE_parse_boot_argn("tb-tpg", &tpg, sizeof(tpg)) &&
+	                  tpg == (st->shared ? 2U : 1U);
 	st->lock = IOLockAlloc();
 	thread_t th = nullptr;
 	if (st->lock && kernel_thread_start(dpWorkerThread, st, &th) == KERN_SUCCESS) {
@@ -726,7 +756,7 @@ baldur_dp_start(bool shared_usb2)
 		__atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
 		thread_deallocate(th);
 		baldur_boot_log("BALDUR-DP: AUX worker ready dp=2 tb-tpg=%u shared=%u, waiting for port0 HPD\n",
-		                (unsigned)st->testPattern, (unsigned)st->shared);
+		                st->testPattern ? tpg : 0U, (unsigned)st->shared);
 		return;
 	}
 	if (st->lock) IOLockFree(st->lock);
