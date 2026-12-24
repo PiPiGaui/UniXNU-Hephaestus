@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **窗口移动**　[R92](devices/baldur/records/2026-12-25-r92.md) 重新分析 4,004 次内屏交换。系统设置在前台时，下次排队前的间隔显著延长。新增分配测量工具尚未部署。
 - **着色器编译**　[R91](devices/baldur/records/2026-12-25-r91.md) A840 减少满占用时无法获选的重试。循环与间接参数组编译加快，界面与旋转组没有稳定收益。未部署。
 - **GPU 内存分配**　[R90](devices/baldur/records/2026-12-25-r90.md) 常驻池大块清零与其他队列可并行。并发分配与异常回收回放通过，尚未部署。
 - **光标分层**　[R89](devices/baldur/records/2026-12-25-r89.md) 修正光标探测后部分副层请求误触主屏状态的问题。离线回放通过，未部署。
@@ -141,6 +142,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R92](devices/baldur/records/2026-12-25-r92.md) separates display queue timing in recorded traces and adds GPU allocation counters to the HUD. Device tests are pending.
 - [R91](devices/baldur/records/2026-12-25-r91.md) cuts A840 shader retries in selected host workloads. UI and rotation showed no consistent gain. Device testing is pending.
 - [R90](devices/baldur/records/2026-12-25-r90.md) allows concurrent submissions during large wired buffer clears. Host tests passed. Hardware timing is pending.
 - [R89](devices/baldur/records/2026-12-25-r89.md) fixes primary blank and wake handling for cursor-only updates in host replay. Hardware tests are pending.

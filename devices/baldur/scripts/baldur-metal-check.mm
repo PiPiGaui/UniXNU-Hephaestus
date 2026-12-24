@@ -12,6 +12,8 @@
 #include <array>
 #include <vector>
 #include <cstdio>
+#include <climits>
+#include <cerrno>
 #include <cstdlib>
 #include <time.h>
 #include <sys/sysctl.h>
@@ -268,7 +270,60 @@ static int layers(id<MTLDevice> gpu) {
 static NSDictionary *readPerf();
 // R75 IRQ counters span all GPU clients. Samples can straddle an ISR or
 // another command, so report monotonic deltas without implying a frame ID.
-static NSDictionary *readCounters(const char *name);
+static NSDictionary *readCounters(const char *name, bool keepBusy=false);
+
+// R90 whole-device pool allocations. The measured commands may also run
+// alongside unrelated clients. Never infer a per-frame cache hit from these.
+static NSDictionary *readPool() {
+    return readCounters("hw.baldur_gpu_pool",true);
+}
+static NSString *poolSummary(NSDictionary *a, NSDictionary *b, bool detail) {
+    if (!a && !b) return nil;
+    NSString *invalid = detail ? @"valid=0" : @"BO pool --";
+    if (!a || !b || ![a[@"carved"] isEqual:b[@"carved"]] ||
+        ![a[@"pool_bytes"] isEqual:b[@"pool_bytes"]]) return invalid;
+    auto value = [](NSString *s) -> long long {
+        if (!s.length || s.length > 19) return -1;
+        const char *p = s.UTF8String;
+        long long v = 0;
+        for (NSUInteger i=0; i<s.length; ++i) {
+            const int digit = p[i]-'0';
+            if (digit<0 || digit>9 || v>(LLONG_MAX-digit)/10) return -1;
+            v = v*10+digit;
+        }
+        return v;
+    };
+    const long long carved = value(a[@"carved"]), capacity = value(a[@"pool_bytes"]);
+    if (carved<0 || carved>1 || capacity<=0) return invalid;
+    NSMutableString *line = detail ? [NSMutableString stringWithFormat:
+        @"valid=1 carved=%lld pool_bytes=%lld",carved,capacity] : nil;
+    auto delta = [&](NSString *key) {
+        const long long x=value(a[key]), y=value(b[key]);
+        if (x<0 || y<x) return -1LL;
+        if (detail) [line appendFormat:@" %@=%lld",key,y-x];
+        return y-x;
+    };
+    const long long failed=delta(@"failed"), cancelled=delta(@"cancelled");
+    if (failed<0 || cancelled<0) return invalid;
+    double bytes=0, zero=0, relock=0;
+    for (unsigned i=0; i<4; ++i) {
+        const long long n=delta([NSString stringWithFormat:@"n%u",i]);
+        const long long size=delta([NSString stringWithFormat:@"bytes%u",i]);
+        const long long ns=delta([NSString stringWithFormat:@"zero_ns%u",i]);
+        const long long wait=delta([NSString stringWithFormat:@"relock_ns%u",i]);
+        const long long overlap=delta([NSString stringWithFormat:@"overlap%u",i]);
+        if (n<0 || size<0 || ns<0 || wait<0 || overlap<0 || overlap>n ||
+            (!n && (size || ns || wait)) || (n && !size) ||
+            ((!i || carved) && (wait || overlap))) return invalid;
+        bytes+=size; zero+=ns; relock+=wait;
+    }
+    if (detail) return line;
+    if (failed || cancelled) return [NSString stringWithFormat:
+        @"BO failed +%lld  cancelled +%lld", failed,cancelled];
+    return [NSString stringWithFormat:@"BO +%.1f MiB  zero %.2f  relock %.2f ms",
+        bytes/(1024.*1024.),zero/1e6,relock/1e6];
+}
+
 static NSString *fenceSummary(NSDictionary *first, NSDictionary *last, bool detail) {
     if (!first && !last) return nil;
     NSString *invalid = detail ? @"window-fence valid=0" : @"Fence --";
@@ -859,7 +914,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     [w orderFrontRegardless];
     [w displayIfNeeded];
     [CATransaction flush];
-    NSDictionary *first = nil, *firstFence = nil;
+    NSDictionary *first = nil, *firstFence = nil, *firstPool = nil;
     // Retain only timestamps, and print after collecting counters. The
     // next loop includes event delivery and pacing outside both API calls.
     struct Step {
@@ -906,6 +961,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
         const double t=(now-begin)/1000.;
         if (t>=1 && !last) {
+            firstPool = readPool();
             firstFence = readCounters("hw.baldur_gpu_irq");
             first = readPerf();
         }
@@ -937,6 +993,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     NSDictionary *finalCounts = readPerf();
     const WindowClock stopClock = steps ? windowClock() : WindowClock{};
     NSDictionary *lastFence = readCounters("hw.baldur_gpu_irq");
+    NSDictionary *lastPool = readPool();
     const pid_t after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     printf("window focus_same=%d\n",front>0 && after>0 ? int(front==after) : -1);
     [w orderOut:nil];
@@ -953,6 +1010,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         if (steps) reportWindowClocks(startClock,stopClock);
         NSString *line = fenceSummary(firstFence,lastFence,true);
         if (line) puts(line.UTF8String);
+        NSString *pool = poolSummary(firstPool,lastPool,true);
+        if (pool) printf("window-pool %s\n",pool.UTF8String);
     }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
@@ -1308,10 +1367,11 @@ static bool probe(id<MTLDevice> gpu, bool expand) {
 
 // Display rates come from the framebuffer and DP worker, never from this
 // window's own refresh callback. The text path works over SSH without AppKit.
-static NSDictionary *readCounters(const char *name) {
+static NSDictionary *readCounters(const char *name, bool keepBusy) {
     char text[2048] = {};
     size_t n = sizeof(text);
-    if (sysctlbyname(name,text,&n,nullptr,0) || !n || n>sizeof(text) || text[n-1]) return nil;
+    if (sysctlbyname(name,text,&n,nullptr,0)) return keepBusy && errno==EBUSY ? @{} : nil;
+    if (!n || n>sizeof(text) || text[n-1]) return nil;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     for (NSString *field in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@" "]) {
         NSArray *pair = [field componentsSeparatedByString:@"="];
@@ -1428,6 +1488,8 @@ static int monitor(bool show, unsigned seconds) {
     NSDictionary *prev=readPerf();
     if (!prev) { fputs("hw.baldur_dvfs unavailable or not ready (requires R61)\n",stderr); return 2; }
     NSDictionary *prevFence=readCounters("hw.baldur_gpu_irq");
+    NSDictionary *prevPool=readPool();
+    const bool showPool=prevPool!=nil;
     BaldurRotationStats rotation(false);
     NSPanel *hud=nil;
     NSTextField *label=nil;
@@ -1438,7 +1500,7 @@ static int monitor(bool show, unsigned seconds) {
         NSScreen *screen=NSScreen.mainScreen;
         if (!screen) return 2;
         const NSRect f=screen.visibleFrame;
-        const CGFloat height=prevFence ? 235 : 213;
+        const CGFloat height=(prevFence ? 235 : 213) + (showPool ? 22 : 0);
         hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-height-16,420,height)
             styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
@@ -1475,10 +1537,18 @@ static int monitor(bool show, unsigned seconds) {
         NSString *irq=fenceSummary(prevFence,nowFence,false);
         if (irq) info=[info stringByAppendingFormat:@"\n%@",irq];
         prevFence=nowFence;
+        NSString *pool=nil;
+        if (showPool || !show) {
+            NSDictionary *nowPool=readPool();
+            pool=poolSummary(prevPool,nowPool,!show);
+            if (show) info=[info stringByAppendingFormat:@"\n%@",pool ?: @"BO pool --"];
+            prevPool=nowPool;
+        }
         label.stringValue=info;
         if (show) [hud displayIfNeeded];
         printf("%u  %s",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);
         if (!show) {
+            if (pool) printf("  pool %s",pool.UTF8String);
             auto cores=readCpuTicks();
             printCpuLoads(prevCores,cores);
             prevCores.swap(cores);
@@ -1551,6 +1621,52 @@ static int ciPattern(id<MTLDevice> gpu, const char *output) {
         CGImageRelease(image);
         NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         if (![png writeToURL:file options:NSDataWritingWithoutOverwriting error:nil]) return 7;
+    }
+    return 0;
+}
+
+// Three simultaneously live buffers per batch. Repeated batches give
+// the driver a chance to reuse them without assuming a particular policy.
+static int poolBatches(id<MTLDevice> gpu) {
+    for (unsigned kib : {128u, 256u, 1024u, 4096u}) {
+        const NSUInteger bytes = kib*1024u;
+        for (unsigned pass=0; pass<4; ++pass) @autoreleasepool {
+            NSMutableArray<id<MTLBuffer>> *batch = [NSMutableArray arrayWithCapacity:3];
+            NSDictionary *before = readPool();
+            uint64_t total=0, peak=0;
+            for (int i=0; i<3; ++i) {
+                const uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                id<MTLBuffer> buf = [gpu newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                const uint64_t elapsed=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-t;
+                if (!buf || buf.length<bytes || !buf.contents) return 3;
+                total+=elapsed;
+                peak=std::max(peak,elapsed);
+                [batch addObject:buf];
+            }
+            NSString *line = poolSummary(before,readPool(),true);
+            // Check both ends of every 4 KiB page outside the timed region.
+            // Leave different marks to catch stale or aliased storage.
+            unsigned bad=0, tag=1+3*pass;
+            for (id<MTLBuffer> buf in batch) {
+                uint8_t *p = static_cast<uint8_t *>(buf.contents);
+                for (NSUInteger off=0; off<bytes; off+=4096) {
+                    bad += p[off]!=0 || p[off+4095]!=0;
+                    p[off]=p[off+4095]=tag;
+                }
+                ++tag;
+            }
+            tag=1+3*pass;
+            for (id<MTLBuffer> buf in batch) {
+                const uint8_t *p = static_cast<const uint8_t *>(buf.contents);
+                for (NSUInteger off=0; off<bytes; off+=4096)
+                    bad += p[off]!=tag || p[off+4095]!=tag;
+                ++tag;
+            }
+            printf("pool-batch kib=%u pass=%u buffers=3 alloc_ns=%llu peak_ns=%llu page_errors=%u %s\n",
+                kib,pass,(unsigned long long)total,(unsigned long long)peak,bad,
+                line ? line.UTF8String : "valid=0");
+            if (bad) return 4;
+        }
     }
     return 0;
 }
@@ -1634,6 +1750,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> gpu=MTLCreateSystemDefaultDevice();
     if (!gpu) return 2;
     printf("gpu=%s\n",gpu.name.UTF8String);
+    if (argc>1 && !strcmp(argv[1],"pool")) return argc==2 ? poolBatches(gpu) : 2;
     if (argc>1 && !strcmp(argv[1],"layers")) return layers(gpu);
     if (argc>1 && !strcmp(argv[1],"fullscreen")) return fullscreen(gpu,false);
     if (argc>1 && !strcmp(argv[1],"panel")) return fullscreen(gpu,true);
