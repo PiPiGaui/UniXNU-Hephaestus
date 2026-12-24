@@ -25,7 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-- **原生图形性能**　[R76](devices/baldur/records/2026-12-25-r76.md) 的候选插件在两项离屏测试中将总耗时中位数缩短 5.0% 和 9.6%。另一次分段测试期间设备意外重启，原因待查。桌面继续使用 R69 原生插件。
+- **原生图形性能**　[R77](devices/baldur/records/2026-12-25-r77.md) 已在 WindowServer 和旋转服务启用。对比 R69，两项离屏测试的总耗时中位数缩短 6.3% 和 11.4%。屏幕共享时，系统设置在前台仍会出现移窗长帧。R76 的一次意外重启原因待查。
 - **GPU 完成中断**　[R75](devices/baldur/records/2026-12-25-r75.md) 已在 Adreno 840 上验证中断唤醒和切回轮询。离屏旋转耗时下降，复杂桌面移窗仍有长帧。默认保留轮询。
 - **桌面合成**　[R74](devices/baldur/records/2026-12-25-r74.md) 用相同轨迹比较不同背景下的内屏移窗。原桌面平均每秒交换 102.86 次，遮住背景窗口后为 119.75 次。复杂桌面仍有掉帧。
 - **内屏移窗**　[R72](devices/baldur/records/2026-12-25-r72.md) 在 Adreno 840 原生 Metal 会话中按画面更新节奏调整旋转线程优先级。四轮各 36 秒，内屏平均交换率由 90.33 提高至 92.61 次/秒。HUD 新增旋转耗时均值和 P95。
@@ -127,7 +127,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-- [R76](devices/baldur/records/2026-12-25-r76.md) reduced median wall time by 5.0% and 9.6% in two offscreen workloads. An unexpected reboot during a separate render pass experiment remains under investigation. The desktop still uses R69.
+- [R77](devices/baldur/records/2026-12-25-r77.md) is running in WindowServer and the rotation service. Median wall time fell 6.3% and 11.4% versus R69 in two offscreen tests. Long intervals persist during window movement over active Settings with screen sharing. An unexpected R76 reboot remains under investigation.
 - [R75](devices/baldur/records/2026-12-25-r75.md) verified opt-in Adreno 840 fence interrupts and a return to polling. Offscreen rotation took less time, but moving windows on a busy desktop still showed long frames. Polling remains the default.
 - [R74](devices/baldur/records/2026-12-25-r74.md) measured 102.86 internal swaps/s with the desktop visible and 119.75 with the same window moving over an opaque background. Frame pacing on a busy desktop remains open.
 - [R72](devices/baldur/records/2026-12-25-r72.md) adjusts rotation thread QoS during sustained motion on Adreno 840 NativeMetal V2. Four 36-second window movement runs averaged 90.33 internal swaps/s with inherited QoS and 92.61 with adaptive QoS. The HUD now shows mean and P95 host rotation latency.

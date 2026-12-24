@@ -5,6 +5,7 @@
 // ./baldur-native-probe /absolute/staging/NativeAdrenoMetal.bundle
 #import "BaldurNativeDevice.h"
 
+#import <objc/runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <time.h>
@@ -107,7 +108,10 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     std::vector<uint32_t> pixels(w*h);
     std::vector<uint64_t> times, encode, commit, wait;
-    for (auto samples : {&times, &encode, &commit, &wait}) samples->reserve(frames);
+    std::vector<uint64_t> dispatch, worker, completion, wake;
+    for (auto samples : {&times, &encode, &commit, &wait, &dispatch, &worker, &completion, &wake})
+        samples->reserve(frames);
+    Class nativeBuffer = NSClassFromString(@"NMV2CommandBuffer");
     printf("stage=draw device=%s width=%u height=%u frames=%u\n", gpu.name.UTF8String,w,h,frames);
     const unsigned warmup = frames > 1 ? 6 : 0;
     for (unsigned i = 0; i < warmup + frames; i++) @autoreleasepool {
@@ -154,6 +158,26 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
             encode.push_back(encoded - start);
             commit.push_back(submitted - encoded);
             wait.push_back(finished - submitted);
+            // This NativeMetal backend records CLOCK_UPTIME_RAW at worker
+            // entry, scheduling and completion. Its worker can run before
+            // commit returns, so partition from the end of encoding instead.
+            // Read only after the timed region, before pixel readback.
+            if (nativeBuffer && object_getClass(cb) == nativeBuffer) {
+                const double k0 = cb.kernelStartTime, k1 = cb.kernelEndTime;
+                const double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
+                if (k0 > 0 && k0 <= k1 && k1 == g0 && g0 <= g1 &&
+                    k0 >= double(encoded) * 1e-9 && g1 <= double(finished) * 1e-9) {
+                    const uint64_t a = std::llround(k0 * 1e9);
+                    const uint64_t b = std::llround(k1 * 1e9);
+                    const uint64_t c = std::llround(g1 * 1e9);
+                    if (encoded <= a && a <= b && b <= c && c <= finished) {
+                        dispatch.push_back(a - encoded);
+                        worker.push_back(b - a);
+                        completion.push_back(c - b);
+                        wake.push_back(finished - c);
+                    }
+                }
+            }
         }
         if (strips || i < 2 || i+1 == frames+warmup) {
             [target getBytes:pixels.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
@@ -197,6 +221,15 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     describe("commit", commit);
     describe("wait", wait);
     describe("total", times);
+    // Scheduling to completion includes queue and fence latency. These
+    // software timestamps do not measure on-chip execution in isolation.
+    printf("timeline valid=%zu frames=%zu\n", dispatch.size(), times.size());
+    if (!dispatch.empty() && dispatch.size() == times.size()) {
+        describe("encodeEndToWorker", dispatch);
+        describe("workerToSchedule", worker);
+        describe("scheduleToComplete", completion);
+        describe("completeToReturn", wake);
+    }
     printf("draw %ux%u n=%u p50_us=%.1f p95_us=%.1f\n",w,h,frames,
            times[(frames-1)/2]/1000.,times[(frames*95+99)/100-1]/1000.);
     return 0;
