@@ -1,0 +1,256 @@
+Baldur resource lookup and read tracking, adapted from NativeMetal PR #100
+by breezeczz, 1328ceaf2095e8eb6b78bd2a3021e637f9a56e92
+https://github.com/UniXNU/NativeMetal/pull/100
+
+Only the metal-plan changes apply. Keep the existing A840 render layout,
+SSBO thresholds, shader compiler and cache maintenance policy.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 4ece9d9..6153e0a 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3802,8 +3802,8 @@ impl CommandPlan {
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
+
+-        // R16-2 / v412: Packed 16-byte 2-slot MRU cache + `#[cold]` miss path so `ensure_res`
+-        // stays small and avoids out-of-line `pacibsp`/8-reg-spill prologues on hot draws.
++        // Adapted from breezeczz, NativeMetal PR 100 (1328cea). Retain both
++        // halves of the token. A collision takes the normal lookup path.
+         #[cold]
+         #[inline(never)]
+         fn ensure_res_miss(
+@@ -3820,8 +3820,18 @@ impl CommandPlan {
+             map.insert(key, idx);
+             Ok(idx)
+         }
+-        let mut last_res0: (u64, u32, u32) = (0, 0, 0);
+-        let mut last_res1: (u64, u32, u32) = (0, 0, 0);
++        if scratch.ensure_res_dm.len() != 256 {
++            scratch.ensure_res_dm.clear();
++            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
++            scratch.ensure_res_gen = 0;
++        }
++        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
++        if scratch.ensure_res_gen == 0 {
++            scratch.ensure_res_dm.fill((0, 0, 0, 0));
++            scratch.ensure_res_gen = 1;
++        }
++        let ensure_res_dm = &mut scratch.ensure_res_dm;
++        let ensure_res_cur_gen = scratch.ensure_res_gen;
+         let snap_index_opt = match registry {
+             RegistryView::Snap(meta) => Some(&meta.index_by_tok),
+             RegistryView::Live(_) => None,
+@@ -3831,14 +3841,10 @@ impl CommandPlan {
+                               map: &mut crate::FxHashMap<(u64, u32), u32>|
+          -> Result<u32, PlanError> {
+             let key = (tok.id, tok.generation);
+-            if key.0 != 0 {
+-                if last_res0.0 == key.0 && last_res0.1 == key.1 {
+-                    return Ok(last_res0.2);
+-                }
+-                if last_res1.0 == key.0 && last_res1.1 == key.1 {
+-                    core::mem::swap(&mut last_res0, &mut last_res1);
+-                    return Ok(last_res0.2);
+-                }
++            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
++            let ent = &mut ensure_res_dm[slot];
++            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
++                return Ok(ent.2);
+             }
+             let lookup_map: &crate::FxHashMap<(u64, u32), u32> = snap_index_opt.unwrap_or(map);
+             let idx = if let Some(&i) = lookup_map.get(&key) {
+@@ -3846,8 +3852,9 @@ impl CommandPlan {
+             } else {
+                 ensure_res_miss(registry_opt, tok, key, resources, map)?
+             };
+-            last_res1 = last_res0;
+-            last_res0 = (key.0, key.1, idx);
++            if key.0 != 0 {
++                *ent = (key.0, key.1, idx, ensure_res_cur_gen);
++            }
+             Ok(idx)
+         };
+
+@@ -4527,10 +4534,31 @@ impl CommandPlan {
+         let hoist_att_domains = &mut scratch.hoist_att_domains;
+         let hoist_seen = &mut scratch.hoist_seen;
+         let hoist_targets = &mut scratch.hoist_targets;
+-        let pass_read_synced = &mut scratch.pass_read_synced;
+-        if !pass_read_synced.is_empty() {
+-            pass_read_synced.clear();
+-        }
++        // NativeMetal PR 100 (1328cea): each live or pre-resolved resource
++        // has a unique dense index in this preparation. Invalidate the read
++        // set at the same pass, write and barrier boundaries as the token set.
++        let pass_read_synced_gen = &mut scratch.pass_read_synced_gen;
++        let pass_read_synced_cur_gen = &mut scratch.pass_read_synced_cur_gen;
++        let bump_pass_read_synced = |v: &mut Vec<u32>, cur: &mut u32| {
++            *cur = cur.wrapping_add(1);
++            if *cur == 0 {
++                v.fill(0);
++                *cur = 1;
++            }
++        };
++        let mark_pass_read_synced = |v: &mut Vec<u32>, cur: u32, ridx: u32| -> bool {
++            let i = ridx as usize;
++            if i >= v.len() {
++                v.resize(i + 1, 0);
++            }
++            if v[i] == cur {
++                false
++            } else {
++                v[i] = cur;
++                true
++            }
++        };
++        bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+         let mut in_concurrent_compute = false;
+         let pending_concurrent_compute = &mut scratch.pending_concurrent_compute;
+         pending_concurrent_compute.clear();
+@@ -4766,9 +4794,7 @@ impl CommandPlan {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                     let mut pay_off = 0u32;
+@@ -6407,9 +6433,7 @@ impl CommandPlan {
+                     cur_pass_id = 0;
+                     cur_pass_unsplittable = false;
+                     cur_pass_vis_buf_size = 0;
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+                     let (
+@@ -7016,7 +7040,9 @@ impl CommandPlan {
+                     } else {
+                         stage_mask::VERTEX | stage_mask::FRAGMENT
+                     };
+-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
++                    if cur_pass_id == 0
++                        || mark_pass_read_synced(pass_read_synced_gen, *pass_read_synced_cur_gen, ridx)
++                    {
+                         emit_barrier_if_needed(
+                             hazards,
+                             &mut commands,
+@@ -7032,9 +7058,7 @@ impl CommandPlan {
+                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                         ref_indices.push((idx, access));
+                         if (access & ACCESS_WRITE) != 0 {
+-                            if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                            bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -7044,7 +7068,13 @@ impl CommandPlan {
+                                 bl_stage,
+                                 access,
+                             );
+-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
++                        } else if cur_pass_id == 0
++                            || mark_pass_read_synced(
++                                pass_read_synced_gen,
++                                *pass_read_synced_cur_gen,
++                                idx,
++                            )
++                        {
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -9090,9 +9120,7 @@ impl CommandPlan {
+                     dst_stages,
+                     res_hints,
+                 } => {
+-                    if !pass_read_synced.is_empty() {
+-                        pass_read_synced.clear();
+-                    }
++                    bump_pass_read_synced(pass_read_synced_gen, pass_read_synced_cur_gen);
+                     let mut bflags = base_flags;
+                     if flush_cache {
+                         bflags |= command_flags::REQUIRES_CACHE_FLUSH;
+@@ -9495,7 +9523,10 @@ pub struct PrepareScratch {
+     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
+     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
+     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
++    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
++    ensure_res_gen: u32,
++    pass_read_synced_gen: Vec<u32>,
++    pass_read_synced_cur_gen: u32,
+     ext2_relocs: Vec<(u32, u64)>,
+     vb_relocs: Vec<(u32, u64, u64)>,
+     ref_indices: Vec<(u32, u32)>,
+@@ -9541,8 +9572,9 @@ impl PrepareScratch {
+             self.hoist_seen.clear();
+         }
+         clear_and_cap(&mut self.hoist_targets);
+-        if !self.pass_read_synced.is_empty() {
+-            self.pass_read_synced.clear();
++        if self.pass_read_synced_gen.capacity() > 4096 {
++            self.pass_read_synced_gen = Vec::new();
++            self.pass_read_synced_cur_gen = 0;
+         }
+         clear_and_cap(&mut self.ext2_relocs);
+         clear_and_cap(&mut self.vb_relocs);

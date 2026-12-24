@@ -183,6 +183,10 @@ def main():
         parser.add_argument("--"+key, type=lambda p: Path(p).resolve(), required=key != "r54")
     parser.add_argument("--dual", action="store_true", help="keep R54 and add a NativeMetal boot entry")
     parser.add_argument("--edge", action="store_true", help="enable ArmCpu completion on an Edge kernel (R65+)")
+    parser.add_argument("--planner-cache", action="store_true",
+                        help="test generation-stamped resource and read caches from NativeMetal PR 100")
+    parser.add_argument("--texture-key-cache", action="store_true",
+                        help="test reuse of the private texture shape in the render descriptor key")
     args = parser.parse_args()
     if (args.dual or args.edge) and not args.r54:
         parser.error("--dual and --edge require --r54")
@@ -199,6 +203,10 @@ def main():
     test = src / "cpp/pm4-a740/tests/pm4_a8xx_test.cpp"
     test.write_bytes(test.read_bytes().replace(b"\r\n", b"\n"))
     run("git", "apply", DEVICE / "patches/native-metal/baldur-a840.patch", cwd=src)
+    if args.planner_cache:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-planner.patch", cwd=src)
+    if args.texture_key_cache:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-texture.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
         "run_pm4_a8xx_tests; run_pm4_a8xx_tests(Path.cwd())", cwd=src)
     bundle = out / "NativeAdrenoMetal.bundle"
