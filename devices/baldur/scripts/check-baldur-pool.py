@@ -23,6 +23,12 @@ HOST = r"""
 #define proc_selfname(buf,n) ((buf)[0]=0)
 #define kalloc_data(n,flags) malloc(n)
 #define kfree_data(p,n) free(p)
+static unsigned transferred, disposed;
+static void baldur_a840_io_free_data(void *p, uint32_t n) {
+    assert(n==sizeof(uint64_t) && *(uint64_t*)p==4096);
+    ++disposed;
+    free(p);
+}
 #define baldur_a840_release_ref(r,s) ((void)0)
 #define smmu_unmap(ctx,iova,n) abort()
 static struct { struct { int input_bits; } tcfg; } gpu_smmu = {{36}};
@@ -65,7 +71,20 @@ static void gpu_pool_sync(uint64_t off, uint64_t n, bool inv) {
 }
 """
 TEST = r"""
+static int import_page(uint64_t *h) {
+    uint64_t *page=malloc(sizeof(*page));
+    assert(page);
+    *page=4096;
+    int err=baldur_a840_bo_import(1,page,1,NULL,false,false,h);
+    if(err) free(page);
+    else {
+        ++transferred;
+        assert(gpu_bo_get(1,*h)->pages==page);
+    }
+    return err;
+}
 static void empty(void) {
+    assert(transferred==disposed);
     assert(gpu_next==1 && !gpu_ext_off[0] && gpu_ext_len[0]==POOL);
     for (unsigned i=0; i<GPU_MAX_BOS; i++) assert(!gpu_bos[i].used && !gpu_bos[i].preparing);
 }
@@ -126,8 +145,8 @@ static void race(int action) {
         gpu_seqno++; /* a completed submission while zero is in progress */
         gpu_bo_cursor=i; /* force import to try the reserved slot */
         pthread_mutex_unlock(&gpu_lock);
-        uint64_t page=1, h=0, other=0;
-        assert(!baldur_a840_bo_import(1,&page,1,NULL,false,false,&h) && (uint32_t)h!=i+1);
+        uint64_t h=0, other=0;
+        assert(!import_page(&h) && (uint32_t)h!=i+1);
         gpu_bo_cursor=i;
         assert(!baldur_a840_bo_alloc(1,PAGE,12,&other) && (uint32_t)other!=i+1);
         assert(gpu_bo_get(1,other)->off>=r.bytes);
@@ -156,9 +175,9 @@ static void race(int action) {
     empty();
 }
 static void saturation(void) {
-    uint64_t page=1,h;
+    uint64_t h;
     for (unsigned i=1;i<GPU_MAX_BOS;i++)
-        assert(!baldur_a840_bo_import(1,&page,1,NULL,false,false,&h));
+        assert(!import_page(&h));
     struct request r={WINDOW,123,-1};
     pthread_t th;
     stage=0;
@@ -166,7 +185,7 @@ static void saturation(void) {
     pthread_mutex_lock(&control);
     while (!stage) pthread_cond_wait(&notify,&control);
     pthread_mutex_unlock(&control);
-    assert(baldur_a840_bo_import(1,&page,1,NULL,false,false,&h)==ENOMEM);
+    assert(import_page(&h)==ENOMEM);
     assert(baldur_a840_bo_alloc(1,PAGE,12,&h)==ENOMEM);
     assert(!gpu_client_release_locked(0) && baldur_a840_open()==0);
     assert(gpu_client_release_locked(1)==GPU_MAX_BOS-1 && baldur_a840_open()==1);
@@ -247,6 +266,96 @@ int main(void) {
 """
 
 
+IMPORT = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <vector>
+using IOByteCount = uint64_t;
+constexpr int kIOMemoryMapperNone=1;
+constexpr uint64_t BALDUR_SPLASH_FB_PA=64ULL<<20;
+constexpr uint64_t kPanelBytes=7616ULL*3040, kPanelSpan=(kPanelBytes+4095)&~4095ULL;
+
+struct IOMemoryDescriptor {
+    std::vector<uint64_t> addr;
+    uint64_t limit, base;
+    unsigned calls=0, maxRun=65536;
+    uint64_t getPhysicalSegment(uint64_t offset, uint64_t *length, int options) {
+        assert(options==kIOMemoryMapperNone && offset>=base && !((offset-base)&4095));
+        uint64_t pos=offset-base;
+        unsigned i=pos>>12;
+        ++calls;
+        if(pos>=limit || i>=addr.size())return 0;
+        unsigned j=i+1;
+        while(j<addr.size() && j-i<maxRun && addr[j]==addr[j-1]+4096)++j;
+        uint64_t span=uint64_t(j-i)<<12;
+        *length=span<limit-pos ? span : limit-pos;
+        return addr[i];
+    }
+};
+// IMPORT_BODY
+int main() {
+    std::mt19937 rng(96);
+    unsigned tests=0;
+    auto check=[&](IOMemoryDescriptor &m, bool panel, bool want){
+        std::vector<uint64_t> pages(m.addr.size());
+        m.calls=0;
+        bool ok=baldur_import_pages(&m,m.base,panel,pages.data(),(uint32_t)pages.size());
+        assert(ok==want && (!ok || pages==m.addr));
+        ++tests;
+    };
+    for(unsigned n:{1u,64u,5653u,8100u,65536u}) {
+        IOMemoryDescriptor m{std::vector<uint64_t>(n),uint64_t(n)<<12,3*4096};
+        for(unsigned i=0;i<n;++i)m.addr[i]=0x100000000ULL+4096ULL*i;
+        for(unsigned span:{1u,3u,32u,512u,65536u}) {
+            m.maxRun=span;
+            check(m,false,true);
+            assert(m.calls==(n+span-1)/span);
+        }
+        ++m.limit;
+        check(m,false,true);
+        m.limit-=2;
+        check(m,false,false);
+    }
+    for(unsigned i=0;i<4096;++i) {
+        unsigned n=2+rng()%511;
+        IOMemoryDescriptor m{std::vector<uint64_t>(n),uint64_t(n)<<12,uint64_t(rng()%96)<<12};
+        for(unsigned k=0;k<n;++k)m.addr[k]=k && rng()%8 ? m.addr[k-1]+4096 : (1+rng()%32)*4096ULL;
+        check(m,false,true);
+        m.addr[rng()%n]=i&1?0:0x1001;
+        check(m,false,false);
+    }
+    IOMemoryDescriptor p{std::vector<uint64_t>(kPanelSpan>>12),kPanelBytes,0};
+    for(unsigned i=0;i<p.addr.size();++i)p.addr[i]=BALDUR_SPLASH_FB_PA+4096ULL*i;
+    for(unsigned span:{1u,2u,512u,65536u}) {
+        p.maxRun=span;
+        check(p,true,true);
+        assert(p.calls==(p.addr.size()+span-1)/span);
+        check(p,false,false);
+        --p.limit;
+        check(p,true,false);
+        ++p.limit;
+        for(unsigned i:{0u,37u,(unsigned)p.addr.size()-1}){
+            p.addr[i]+=4096;
+            check(p,true,false);
+            p.addr[i]-=4096;
+        }
+    }
+    p.base=4096;
+    check(p,true,false);
+    printf("contiguous and fragmented imports %u, panel tail %llu bytes OK\n",tests,
+           (unsigned long long)(kPanelSpan-kPanelBytes));
+}
+"""
+
+
+def import_source():
+    s = CORE.with_name("BaldurA840Uc.cpp").read_text(encoding="utf-8")
+    a = s.index("static bool\nbaldur_import_pages(")
+    return IMPORT.replace("// IMPORT_BODY", s[a:s.index("\n}\n",a)+3])
+
+
 def source():
     s = CORE.read_text(encoding="utf-8")
 
@@ -280,6 +389,10 @@ def main():
         binary = Path(d) / "pool"
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-pthread", *flags,
                         "-x", "c", "-", "-o", binary], input=source(), text=True, check=True)
+        subprocess.run([binary], check=True)
+        binary = Path(d) / "imports"
+        subprocess.run(["c++", "-std=c++17", "-O1", "-g", *flags,
+                        "-x", "c++", "-", "-o", binary], input=import_source(), text=True, check=True)
         subprocess.run([binary], check=True)
 
 

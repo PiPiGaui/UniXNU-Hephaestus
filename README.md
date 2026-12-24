@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **图形缓冲区导入**　[R96](devices/baldur/records/2026-12-25-r96.md) 合并连续物理页查询，减少一次页数组分配和复制。内屏末页和碎片化内存已回放，尚未上机。
 - **CPU 热点采样**　[R95](devices/baldur/records/2026-12-25-r95.md) 修正热点通道漏读时提前解除限温的问题。两个簇的正常读数决策对照通过，内核尚未部署。
 - **主线程与内屏排队**　[R94](devices/baldur/records/2026-12-25-r94.md) 可选诊断能区分捕获等待、提交和合成收尾的重叠时间。仅通过离线验证。
 - **内屏等待**　[R93](devices/baldur/records/2026-12-25-r93.md) 日常双屏配置可独立测试中断等待。默认仍轮询，已通过主机回放，未部署。
@@ -145,6 +146,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R96](devices/baldur/records/2026-12-25-r96.md) A840 import runs and page array ownership, compiled and tested on the build host.
 - [R95](devices/baldur/records/2026-12-25-r95.md) CPU thermal release on missing hotspot data, compiled and replayed offline.
 - [R94](devices/baldur/records/2026-12-25-r94.md) aligns optional WindowServer CPU samples with display queue gaps. Tested offline only.
 - [R93](devices/baldur/records/2026-12-25-r93.md) decouples panel IRQ wait tests from the overlay. Polling remains the default. Hardware tests are pending.

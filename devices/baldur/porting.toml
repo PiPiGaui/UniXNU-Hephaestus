@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R96 A840 expands contiguous import segments and takes ownership of the original page array. Kernel compiled, host coverage only. See records/2026-12-25-r96.md.",
   "R95 CPU thermal release waits one observation on loss of the last hottest sensor and holds on absent data. Kernel compiled, only offline traces replayed. See records/2026-12-25-r95.md.",
   "R94 adds optional WindowServer CPU timeline alignment with display queue gaps. Tested offline, no new device measurements. See records/2026-12-25-r94.md.",
   "R93 decouples internal scanout waiting tests from overlay availability. Polling remains the default. Host replay passed, hardware pending. See records/2026-12-25-r93.md.",

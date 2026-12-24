@@ -95,6 +95,36 @@ baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, 
 }
 #endif
 
+/* getPhysicalSegment already walks adjacent physical pages. Expand the
+ * reported run once, in descriptor order (including any aliases). An
+ * incomplete page is never combined with the next segment. Only the
+ * previously verified whole panel mapping may end in the splash padding. */
+static bool
+baldur_import_pages(IOMemoryDescriptor *md, IOByteCount offset, bool panelTail, uint64_t *pages, uint32_t n)
+{
+	if (!n || !pages || (panelTail && (offset || ((uint64_t)n << 12) != kPanelSpan))) return false;
+	for (uint32_t i = 0; i < n;) {
+		const IOByteCount pos = (IOByteCount)i << 12;
+		if (offset > UINT64_MAX - pos) return false;
+		IOByteCount len = 0;
+		const uint64_t pa = md->getPhysicalSegment(offset + pos, &len, kIOMemoryMapperNone);
+		if (!pa || (pa & 0xfff) || (panelTail && pa != BALDUR_SPLASH_FB_PA + pos)) return false;
+		if (len == 4096) {
+			pages[i++] = pa;
+			continue;
+		}
+		const uint64_t left = (uint64_t)(n - i) << 12;
+		uint64_t bytes = len < left ? len : left;
+		if (panelTail && bytes >= kPanelBytes - pos) bytes = left;
+		const uint32_t run = (uint32_t)(bytes >> 12);
+		if (!run || pa > UINT64_MAX - (((uint64_t)run << 12) - 1)) return false;
+		for (uint32_t j = 0; j < run; ++j)
+			pages[i + j] = pa + ((uint64_t)j << 12);
+		i += run;
+	}
+	return true;
+}
+
 #define BALDUR_GPU_OPEN_TYPE      0x4147u
 #define BALDUR_GPU_TUNNEL         0x4e544e4cu  /* 'NTNL' */
 #define BALDUR_GPU_PROBE          0xffffffffu
@@ -440,23 +470,11 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		}
 		const uint32_t n = (uint32_t)(a.bytes >> 12);
 		uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
-		bool whole = pages != nullptr;
-		for (uint32_t i = 0; whole && i < n; i++) {
-			IOByteCount len = 0;
-			pages[i] = md->getPhysicalSegment(offset + ((IOByteCount)i << 12), &len, kIOMemoryMapperNone);
-			if (panelTail) {
-				const uint64_t pos = (uint64_t)i << 12;
-				const uint64_t needed = i + 1 == n ? kPanelBytes - pos : 4096;
-				whole = pages[i] == BALDUR_SPLASH_FB_PA + pos && len >= needed;
-			} else {
-				whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
-			}
-		}
-		int err = whole ? baldur_a840_bo_import(client_, pages, n, md, readonly, scanout, &r.handle) : EINVAL;
-		if (pages != nullptr) {
-			IOFreeData(pages, n * sizeof(uint64_t));
-		}
+		int err = !pages ? ENOMEM :
+		    !baldur_import_pages(md, offset, panelTail, pages, n) ? EINVAL :
+		    baldur_a840_bo_import(client_, pages, n, md, readonly, scanout, &r.handle);
 		if (err) {
+			if (pages) IOFreeData(pages, n * sizeof(uint64_t));
 			baldur_a840_release_ref(md, scanout);
 		}
 		if (scanout) {
