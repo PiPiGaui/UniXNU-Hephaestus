@@ -11,8 +11,8 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 <key>CFBundleIdentifier</key><string>io.github.pipigaui.hephaestus.thermal</string>
 <key>CFBundleExecutable</key><string>HephaestusThermal</string>
 <key>CFBundleName</key><string>Hephaestus Thermal</string>
-<key>CFBundleShortVersionString</key><string>1.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>

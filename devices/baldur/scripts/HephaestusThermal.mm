@@ -5,20 +5,25 @@
 #include <initializer_list>
 #include <unistd.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 // Fetch the published caches only. Opening the app never switches the
 // thermal source, starts MMIO sampling or changes the saved thresholds.
-static NSDictionary *snapshot(const char *name) {
-    char buf[2048] = {};
-    size_t size = sizeof(buf);
-    if (sysctlbyname(name, buf, &size, nullptr, 0) || !size || size>sizeof(buf) || buf[size-1]) return nil;
+static NSDictionary *parseCounters(NSString *text) {
     NSMutableDictionary *fields = [NSMutableDictionary dictionary];
-    for (NSString *token in [[NSString stringWithUTF8String:buf] componentsSeparatedByString:@" "]) {
+    for (NSString *token in [text componentsSeparatedByString:@" "]) {
         NSRange split = [token rangeOfString:@"="];
         if (split.location != NSNotFound && NSMaxRange(split) < token.length)
             fields[[token substringToIndex:split.location]] = [token substringFromIndex:NSMaxRange(split)];
     }
     return fields;
+}
+
+static NSDictionary *snapshot(const char *name) {
+    char buf[2048] = {};
+    size_t size = sizeof(buf);
+    if (sysctlbyname(name, buf, &size, nullptr, 0) || !size || size>sizeof(buf) || buf[size-1]) return nil;
+    return parseCounters([NSString stringWithUTF8String:buf]);
 }
 
 static NSString *gpuProbe(NSDictionary *d) {
@@ -94,6 +99,74 @@ static NSString * const jobLabel = @"io.github.pipigaui.hephaestus.thermal";
 static NSString * const jobPath = @"/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist";
 static NSString * const installed = @"/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal";
 
+// Saved separately from the thermal thresholds. The daemon runs once
+// per boot. Only the kernel can select the battery current or restore it.
+static NSString * const pdLabel = @"io.github.pipigaui.hephaestus.pd";
+static NSString * const pdPath = @"/Library/LaunchDaemons/io.github.pipigaui.hephaestus.pd.plist";
+
+static int pdMode() {
+    int mode = -1;
+    size_t n = sizeof(mode);
+    return sysctlbyname("hw.baldur_pd_auto",&mode,&n,nullptr,0) || n != sizeof(mode) ? -1 : mode;
+}
+
+static BOOL savePd(int value) {
+    if (geteuid() != 0) {
+        NSString *script = [NSString stringWithFormat:@"do shell script \"'%@' %@\" with administrator privileges",
+                            installed, value ? @"pd-on" : @"pd-off"];
+        NSDictionary *error = nil;
+        if (![[[NSAppleScript alloc] initWithSource:script] executeAndReturnError:&error]) {
+            lastError = [error[NSAppleScriptErrorNumber] intValue] == -128 ?
+                @"已取消" : (error[NSAppleScriptErrorMessage] ?: @"未能保存");
+            return NO;
+        }
+        return pdMode() == value;
+    }
+    int old = pdMode();
+    if (old < 0 || sysctlbyname("hw.baldur_pd_auto",nullptr,nullptr,&value,sizeof(value)) || pdMode() != value) {
+        lastError = @"需要 R68b 或更新的内核";
+        return NO;
+    }
+    NSError *err = nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!value) {
+        if (![fm fileExistsAtPath:pdPath] || [fm removeItemAtPath:pdPath error:&err]) return YES;
+    } else {
+        NSDictionary *job = @{@"Label":pdLabel, @"RunAtLoad":@YES,
+            @"ProgramArguments":@[@"/usr/sbin/sysctl", @"-w", @"hw.baldur_pd_auto=1"]};
+        NSData *xml = [NSPropertyListSerialization dataWithPropertyList:job
+            format:NSPropertyListXMLFormat_v1_0 options:0 error:&err];
+        if ([xml writeToFile:pdPath options:NSDataWritingAtomic error:&err]) return YES;
+    }
+    lastError = err.localizedDescription ?: @"无法保存供电策略";
+    if (sysctlbyname("hw.baldur_pd_auto",nullptr,nullptr,&old,sizeof(old)))
+        lastError = @"保存失败，请核实当前供电模式";
+    return NO;
+}
+
+static NSString *pdSummary(int mode) {
+    if (mode < 0) return @"需要支持 PD 监控的系统版本";
+    io_service_t dev = IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("BaldurBattery"));
+    if (!dev) return @"正在连接电池服务…";
+    NSString *s = CFBridgingRelease(IORegistryEntryCreateCFProperty(dev,CFSTR("BaldurPower"),kCFAllocatorDefault,0));
+    IOObjectRelease(dev);
+    if (![s isKindOfClass:NSString.class]) return @"等待读取电池状态…";
+    NSDictionary *d = parseCounters(s);
+    long long age = (long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000) - [d[@"stamp_us"] longLongValue];
+    if (!d[@"stamp_us"] || age < 0 || age > 15000000) return @"电池数据已过期，等待下一次采样";
+    NSString *state = d[@"state"];
+    NSString *title = @{@"monitor":@"监测中", @"holding":@"小电流维持", @"limited":@"已限流",
+        @"applying":@"正在限流", @"qualifying":@"核实快充", @"restoring":@"恢复中", @"restored":@"已恢复",
+        @"restore-wait":@"等待恢复", @"restore-backoff":@"稍后重试恢复", @"external-change":@"固件已调整",
+        @"no-fast-pd":@"等待 PD 快充", @"waiting":@"等待起充", @"backoff":@"稍后重试", @"not-applied":@"未生效"}[state ?: @""] ?: @"检查中";
+    int uv = [d[@"input_uv"] intValue], ma = [d[@"ma"] intValue], temp = [d[@"temp_raw"] intValue];
+    NSString *input = [d[@"online"] intValue] == 0 ? @"电池供电" : (uv > 0 ?
+        [NSString stringWithFormat:@"%@ %.2f V", [d[@"pd_sinks"] intValue] ? @"PD 输入" : @"输入", uv/1.e6] : @"输入未知");
+    NSString *cell = d[@"ma"] && ma != INT32_MIN ? [NSString stringWithFormat:@"电池 %+d mA",ma] : @"电流未知";
+    NSString *therm = d[@"temp_raw"] && temp != INT32_MIN ? [NSString stringWithFormat:@"%.1f °C",temp/100.] : @"温度未知";
+    return [NSString stringWithFormat:@"%@   ·   %@   ·   %@   ·   %@",title,input,cell,therm];
+}
+
 static BOOL persist(unsigned op) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSError *err = nil;
@@ -162,7 +235,8 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
     NSSlider *sliders[2];
     NSTextField *values[2], *readings[2], *message, *probe, *load;
     NSDictionary *baseline;
-    NSButton *apply, *reset;
+    NSButton *apply, *reset, *pd;
+    NSTextField *power;
     BOOL loaded;
 }
 @end
@@ -179,6 +253,10 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
     probe.stringValue = gpuProbe(snapshot("hw.baldur_gpuss"));
     load.stringValue = pressure(baseline, now);
     baseline = now;
+    int mode = pdMode();
+    pd.enabled = mode >= 0;
+    pd.state = mode == 1 ? NSControlStateValueOn : NSControlStateValueOff;
+    power.stringValue = pdSummary(mode);
     BOOL ok = d != nil;
     apply.enabled = reset.enabled = ok;
     for (int i=0;i<2;i++) sliders[i].enabled = ok;
@@ -203,24 +281,32 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
     readings[1].stringValue = [NSString stringWithFormat:@"%@ %@   ·   档位 %@   ·   已设 %@ °C%@",
         sensor(d), temperature(d[@"GPUDeciC"]), d[@"GPUTier"], d[@"GPU"], limit];
 }
+- (void)togglePD:(NSButton *)sender {
+    int want = sender.state == NSControlStateValueOn;
+    BOOL ok = savePd(want);
+    [self refresh:Query];
+    message.textColor = ok ? NSColor.secondaryLabelColor : NSColor.systemOrangeColor;
+    message.stringValue = ok ? (want ? @"已开启，接入快充后自动检测" : @"已关闭，等待固件回读")
+                             : (lastError ?: @"请检查系统版本");
+}
 - (void)apply:(id)sender { [self refresh:(unsigned)(sliders[0].intValue | (sliders[1].intValue << 8))]; }
 - (void)reset:(id)sender { [self refresh:0]; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,546,470)
+    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,546,566)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed = NO;
     win.title = @"Hephaestus · Y700 温控";
     NSView *v = win.contentView;
     NSImageView *icon = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"flame.fill" accessibilityDescription:@"温控"]];
-    icon.frame = NSMakeRect(19,412,34,34);
+    icon.frame = NSMakeRect(19,508,34,34);
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightMedium];
     icon.contentTintColor = NSColor.systemOrangeColor;
     [v addSubview:icon];
-    label(v,@"温控与降频起点",NSMakeRect(60,414,350,29),21,NSFontWeightSemibold);
+    label(v,@"温控与降频起点",NSMakeRect(60,510,350,29),21,NSFontWeightSemibold);
     for (int i=0;i<2;i++) {
-        CGFloat y = 360 - 106*i;
+        CGFloat y = 456 - 106*i;
         label(v,i ? @"GPU   Adreno 840" : @"CPU   Oryon",NSMakeRect(26,y,290,24),16,NSFontWeightSemibold);
         values[i] = label(v,@"70 °C",NSMakeRect(430,y,90,24),17,NSFontWeightMedium);
         values[i].alignment = NSTextAlignmentRight;
@@ -233,14 +319,24 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
         readings[i] = label(v,@"读取中…",NSMakeRect(26,y-57,498,20),12,NSFontWeightRegular);
         readings[i].textColor = NSColor.secondaryLabelColor;
     }
-    probe = label(v,@"",NSMakeRect(26,155,502,20),13,NSFontWeightMedium);
-    load = label(v,@"",NSMakeRect(26,131,502,20),13,NSFontWeightMedium);
-    NSBox *rule = [[NSBox alloc] initWithFrame:NSMakeRect(26,119,494,1)];
+    probe = label(v,@"",NSMakeRect(26,251,502,20),13,NSFontWeightMedium);
+    load = label(v,@"",NSMakeRect(26,227,502,20),13,NSFontWeightMedium);
+    NSBox *rule = [[NSBox alloc] initWithFrame:NSMakeRect(26,215,494,1)];
     rule.boxType = NSBoxSeparator;
     [v addSubview:rule];
+    pd = [NSButton checkboxWithTitle:@"PD 快充自动旁路（小电流维持）" target:self action:@selector(togglePD:)];
+    pd.frame = NSMakeRect(24,180,490,26);
+    pd.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    [v addSubview:pd];
+    power = label(v,@"读取中…",NSMakeRect(26,155,498,20),13,NSFontWeightMedium);
+    label(v,@"开关立即保存。快充时将电池充电上限调至 100 mA，正值表示充入。",
+          NSMakeRect(26,132,502,20),12,NSFontWeightRegular).textColor = NSColor.secondaryLabelColor;
+    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(26,119,494,1)];
+    line.boxType = NSBoxSeparator;
+    [v addSubview:line];
     label(v,@"默认 70 °C，降温 3 °C 后退出第一档。后两档固定为 76 °C 和 82 °C。",
           NSMakeRect(26,91,504,20),13,NSFontWeightRegular);
-    label(v,@"应用后自动保存，开机时恢复。恢复默认会删除已保存的策略。",NSMakeRect(26,69,502,20),13,NSFontWeightRegular);
+    label(v,@"温控起点保存后开机恢复。恢复默认只重置温度，不改变供电开关。",NSMakeRect(26,69,502,20),13,NSFontWeightRegular);
     message = label(v,@"",NSMakeRect(26,24,320,22),12,NSFontWeightRegular);
     reset = [NSButton buttonWithTitle:@"恢复默认" target:self action:@selector(reset:)];
     apply = [NSButton buttonWithTitle:@"保存" target:self action:@selector(apply:)];
@@ -258,6 +354,12 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc > 1 && strncmp(argv[1], "-psn_", 5)) {
+        if (argc == 2 && (!strcmp(argv[1],"pd-on") || !strcmp(argv[1],"pd-off"))) {
+            if (geteuid() != 0) { fprintf(stderr,"Administrator access required\n");return 2; }
+            if (!savePd(!strcmp(argv[1],"pd-on"))) {fprintf(stderr,"%s\n",lastError.UTF8String);return 1;}
+            printf("hw.baldur_pd_auto=%d\n",pdMode());
+            return 0;
+        }
         unsigned op = Query;
         const bool restore = argc == 4 && !strcmp(argv[1],"restore");
         if (argc == 4 && (restore || !strcmp(argv[1],"set"))) {
@@ -270,7 +372,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             }
         } else if (argc == 2 && !strcmp(argv[1],"reset")) op = 0;
         else if (argc != 2 || strcmp(argv[1],"status")) {
-            fprintf(stderr,"Usage: HephaestusThermal [status | set CPU GPU | reset]\n");return 2;
+            fprintf(stderr,"Usage: HephaestusThermal [status | set CPU GPU | reset | pd-on | pd-off]\n");return 2;
         }
         NSDictionary *d = nil;
         if (restore) {

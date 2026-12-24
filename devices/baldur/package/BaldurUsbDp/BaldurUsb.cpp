@@ -48,7 +48,7 @@
 #include "BaldurUsbSlots.h"
 
 extern "C" {
-void baldur_battery_soccp_tick(int up);
+void baldur_battery_soccp_tick(int up, unsigned pdSinks);
 void baldur_battery_soccp_receive(const uint8_t *data, uint32_t len);
 int baldur_soccp_send(const void *data, uint32_t len);
 void baldur_usb_cdc_quiesce(void) __attribute__((weak_import));
@@ -1787,7 +1787,7 @@ void soccpThread(void *, wait_result_t)
 				baldur_dp_notify_altmode(&off);
 			}
 			soccpReport(s, poll);
-			if (gSoccpBattery) baldur_battery_soccp_tick(0);
+			if (gSoccpBattery) baldur_battery_soccp_tick(0, 0);
 			thread_terminate(current_thread());
 			return;
 		}
@@ -1795,7 +1795,13 @@ void soccpThread(void *, wait_result_t)
 		if (gSoccpUcsi) soccpUcsiTick(s);
 		if (gSoccpBattery) {
 			gSoccpSender = s;
-			baldur_battery_soccp_tick(c.up);
+			unsigned sinks = 0;
+			for (unsigned port = 0; gSoccpUcsi && s->ucsi.ready && s->ucsi.state != kUcsiFailed && port < 2; ++port) {
+				const auto &conn = s->ucsi.conns[port + 1];
+				if (conn.valid && conn.connected && !conn.power_dir &&
+				    conn.power_op_mode == kUcsiPwrOpModePd) sinks |= 1u << port;
+			}
+			baldur_battery_soccp_tick(c.up, sinks);
 			gSoccpSender = nullptr;
 		}
 		if (wasUp != (bool)c.up || tick == 100U || tick % 1250U == 0U) soccpReport(s, poll);
