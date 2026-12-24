@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **外屏选档**　[R111](devices/baldur/records/2026-12-25-r111.md) 保留实际接通的时序，首档需要四通道时重新初始化。内核已编译，待实测。
 - **远程测试**　[R110](devices/baldur/records/2026-12-25-r110.md) 支持检查亮屏与登录状态，按需临时保持唤醒。平板待测。
 - **本地候选**　[R109](devices/baldur/records/2026-12-25-r109.md) 组合 R105 内核与 R108 原生插件。已完成签名和载荷对照，尚未在平板上启动。
 
@@ -170,6 +171,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R111](devices/baldur/records/2026-12-25-r111.md) keeps the actual trained timing and checks lane and training capabilities. Kernel built, hardware validation pending.
 - [R110](devices/baldur/records/2026-12-25-r110.md) checks desktop availability before remote tests and can prevent idle sleep for a limited time.
 - [R109](devices/baldur/records/2026-12-25-r109.md) combines the R105 kernel and R108 graphics plugin. The signed image passed offline comparison and has not booted on the tablet.
 - [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.

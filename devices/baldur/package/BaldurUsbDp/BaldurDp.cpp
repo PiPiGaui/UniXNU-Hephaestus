@@ -142,6 +142,7 @@ struct DpState {
 	unsigned profile;
 	uint8_t edid[512];
 	DpRxCaps receiver;
+	bool dualHbr2, quadTps4;
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
 	// Only the serial DP worker builds or retires this catalog. A
@@ -212,11 +213,13 @@ static bool desktopSupported(const DpState *st, unsigned index)
 {
 	if (index >= baldurVideo::Count+st->extraCount || st->starved[index]) return false;
 	const auto &v = st->plan(index);
-	if (!v.largeDesktop()) return true;
-	if (!st->desktopSlots || !st->shared || !st->testPattern ||
-	    st->receiver.rate < v.rate() || st->receiver.lanes < v.lanes()) return false;
-	return !v.splitDesktop() || (st->alt.mux_mode == 2U && st->alt.pin_assign == 3U &&
-	                           (v.rate() != 0x1eU || st->receiver.revision >= 0x14U));
+	if (v.largeDesktop() && (!st->desktopSlots || !st->shared || !st->testPattern)) return false;
+	// Match the DPCD block runPattern actually uses for this lane count.
+	if (!v.wide()) return st->dualHbr2;
+	return st->alt.mux_mode == 2U && st->alt.pin_assign == 3U &&
+	       st->receiver.revision >= 0x12U && st->receiver.rate >= v.rate() &&
+	       st->receiver.lanes >= v.lanes() &&
+	       (v.rate() != 0x1eU || (st->receiver.revision >= 0x14U && st->quadTps4));
 }
 
 DpState *volatile gDp = nullptr;
@@ -332,6 +335,7 @@ struct AuxProbe {
 	}
 
 	DpRxCaps receiver;
+	bool dualHbr2, quadTps4;
 	void readFec(bool awake)
 	{
 		// Keep AUX errors distinct from a receiver returning all ones.
@@ -362,7 +366,11 @@ struct AuxProbe {
 		    ext[0] >= caps[0] && ext[0] <= 0x22U &&
 		    (ext[1] == 6 || ext[1] == 10 || ext[1] == 20 || ext[1] == 30) &&
 		    ((ext[2] & 31) == 1 || (ext[2] & 31) == 2 || (ext[2] & 31) == 4);
+		// Capture the base pair before a four-lane probe installs extended
+		// capabilities. Do not change the published receiver structure.
+		dualHbr2 = caps[0] >= 0x12U && caps[1] >= 0x14U && (caps[2] & 31U) >= 2U;
 		const uint8_t *rx = hasExt ? ext : caps;
+		quadTps4 = (rx[3] & 0x80U) != 0;
 		receiver.revision = rx[0];
 		receiver.rate = rx[1];
 		receiver.lanes = rx[2] & 31U;
@@ -751,7 +759,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		                  ev.mux_mode == 2U && ev.pin_assign == 3U;
 		const bool allowed = (!st->shared || held) && (!probe.quad || pinC);
 		const char *step = allowed ? "clocks" : "USB2";
-		bool ok = false, triedSink = false, linkLost = false;
+		bool ok = false, triedSink = false, linkLost = false, reinit = false;
 		if (allowed && probe.current() && probe.clocks() && probe.current()) {
 			step = "FSA4480";
 			if (probe.routeSbu(ev.reverse) && probe.current()) {
@@ -774,6 +782,8 @@ void dpWorkerThread(void *arg, wait_result_t)
 				memcpy(st->edid, edid, bytes);
 				st->edidLen = bytes;
 				st->receiver = probe.receiver;
+				st->dualHbr2 = probe.dualHbr2;
+				st->quadTps4 = probe.quadTps4;
 				parseEdidModes(st);
 				// Some monitors never advertise CTA 1080p60. Start only
 				// with a timing the attached receiver actually supplied.
@@ -796,13 +806,14 @@ void dpWorkerThread(void *arg, wait_result_t)
 					for (unsigned id : baldurVideo::DesktopModes) consider(id);
 					for (unsigned i = 0; i < st->extraCount; ++i) consider(baldurVideo::Count+i);
 					if (best != ~0U) {
-						probe.modeIndex = st->videoMode = best;
-						probe.quad = probe.video().wide();
-						if (probe.quad && probe.receiver.extended) {
-							probe.caps[0] = probe.receiver.revision;
-							probe.caps[1] = probe.receiver.rate;
-							probe.caps[2] = (probe.caps[2] & 0xe0U) | probe.receiver.lanes;
-						}
+						st->videoMode = best;
+						// The initial PHY setup used two lanes. Release it before
+						// acquiring both pairs and reading all extended DPCD bytes.
+						// The next probe starts wide, so it cannot repeat this branch.
+						if (st->plan(best).wide() != probe.quad)
+							st->dirty = reinit = true;
+						else
+							probe.modeIndex = best;
 					}
 				}
 				reportSink(st, "edid-valid");
@@ -814,13 +825,14 @@ void dpWorkerThread(void *arg, wait_result_t)
 				baldur_boot_log("BALDUR-DP: EDID valid extensions=%u modes=%u first=%ux%u@%u pclk=%ukHz gen=%u\n",
 				                (unsigned)edid[126], count, m.width, m.height, m.refresh_hz,
 				                m.pclk_khz, probe.generation);
-			if (st->testPattern && probe.current()) {
+			if (!reinit && st->testPattern && probe.current()) {
 				step = "TPG";
 				linkLost = probe.runPattern(ev, profile);
 			}
 		}
 		probe.restore();
 		if (held) baldur_usb_aux_release();
+		if (reinit) continue;
 		if (probe.external && __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE))
 			probe.nextRequest = 0;
 		if (probe.external && probe.current() && !probe.nextRequest) {
@@ -1145,20 +1157,23 @@ extern "C" unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *modes, unsigned *
 	if (st->desktop && st->online && st->alt.connected && st->edidLen >= 128U && st->edidLen <= 512U) {
 		*active = baldurVideo::DesktopCount;
 		auto add = [&](unsigned id) {
-			if (!desktopSupported(st,id) || count == baldurVideo::DesktopCount) return;
-			// Two timings can have the same active resolution and rate.
-			// Keep the first exact EDID match (CTA 594 MHz before UHD60 RB).
-			const auto &t = st->plan(id).t;
-			bool duplicate = false;
-			for (unsigned k = 0; k < count; ++k)
-				if (modes[k].width == t.width && modes[k].height == t.height &&
-				    modes[k].refresh_hz == t.refresh_hz) duplicate = true;
-			if (duplicate) return;
+			if (!desktopSupported(st,id)) return;
+			const auto &v = st->plan(id);
 			for (unsigned i = 0; i < st->modeCount; ++i) {
-				if (!st->plan(id).matches(st->modes[i])) continue;
-				if (id == st->shownMode) *active = count;
-				modes[count++] = st->modes[i];
-				break;
+				const auto &t = st->modes[i];
+				if (!v.matches(t)) continue;
+				// Keep one slot per nominal resolution/rate. Prefer the
+				// actual trained timing without reordering any other slot.
+				unsigned k = 0;
+				while (k < count && (modes[k].width != t.width || modes[k].height != t.height ||
+				       modes[k].refresh_hz != t.refresh_hz)) ++k;
+				if (k == count) {
+					if (count == baldurVideo::DesktopCount) return;
+					++count;
+				} else if (id != st->shownMode) return;
+				if (id == st->shownMode) *active = k;
+				modes[k] = t;
+				return;
 			}
 		};
 		for (unsigned id : baldurVideo::DesktopModes) add(id);
