@@ -243,27 +243,60 @@
 			wr32(link, 4, 0);
 			IODelay(200);
 		}
-		// Poll more closely only near wrap. At 120 Hz one line is ~7.4 us.
-		// All supported modes have at least 38 lines before active video.
-		uint32_t initial = 0, fc = 0, line = 0;
+		// Use the earlier of the MSA and DPU active starts. Split INTF0
+		// folds the front porch into the back porch, so MSA is earlier.
+		// A fixed 16 lines is only 58 us at 4000 pixels / 1097.75 MHz.
+		const unsigned lead = video().y();
+		if (!lead || !video().ht() || !video().t.refresh_hz) return false;
+		const unsigned early = lead > 32U ? 16U : (lead - 1U) / 2U;
+		unsigned late = early;
+		if (external && !cold && video().splitDesktop() &&
+		    video().t.refresh_hz >= 100U && lead >= 96U) {
+			// Only after missing a frame. Leave at least half the blank
+			// and 200 us for the transition, even on short line periods.
+			const uint64_t scale = uint64_t(video().ht()) * 1000U;
+			const unsigned reserve = unsigned((uint64_t(video().t.pclk_khz) * 200U + scale - 1U) / scale);
+			const unsigned half = lead > 128U ? 64U : (lead - 1U) / 2U;
+			if (reserve < lead && lead - reserve > early)
+				late = lead - reserve < half ? lead - reserve : half;
+		}
+		uint32_t initial = 0, fc = 0, line = 0, before = 0;
 		if (!canScan() || !baldur_dpu_dp_position(&initial, &line)) return false;
 		const uint64_t wait = dpMirror::nowUs();
 		const unsigned vt = video().vt();
 		const unsigned hz = video().t.refresh_hz;
 		const unsigned frameUs = (1000000U + hz - 1U) / hz;
 		const unsigned nearEnd = vt - (vt * hz * 2U / 1000U);
+		uint32_t firstFrame = initial, earliest = ~0U, confirmed = 0;
+		unsigned rejected = 0;
 		for (;;) {
 			if (!canScan() || !baldur_dpu_dp_sample(&fc, &line)) return false;
-			if (fc != initial && line <= 16U) break;
+			if (fc != initial) {
+				if (firstFrame == initial) firstFrame = fc;
+				if (line < earliest) earliest = line;
+				const unsigned limit = fc == firstFrame ? early : late;
+				if (line <= limit) {
+					before = rd32(link, 0x40U);
+					if (!canScan() || (!cold && !(before & 1U))) return false;
+					// Preserve the original fast path on long-blank modes.
+					// A retry or a short porch needs a fresh sample after
+					// the link and clock checks. Never carry it across wrap.
+					if (line <= early && lead > 32U) break;
+					uint32_t check = 0;
+					if (!baldur_dpu_dp_sample(&check, &confirmed) || !current()) return false;
+					if (check == fc && confirmed >= line && confirmed <= limit &&
+					    dpMirror::nowUs() - wait < 50000ULL + frameUs) break;
+					++rejected;
+				}
+			}
 			if (dpMirror::nowUs() - wait >= 50000ULL + (fc != initial ? frameUs : 0U)) {
-				baldur_boot_log("BALDUR-DP: blank timeout gen=%u frame=%u:%u\n", generation, fc, line);
+				baldur_boot_log("BALDUR-DP: blank timeout gen=%u frame=%u:%u min=%u limits=%u/%u rejected=%u\n",
+				                generation, fc, line, earliest, early, late, rejected);
 				return false;
 			}
 			if (line < nearEnd) IOSleep(1);
 			else IODelay(25);
 		}
-		const uint32_t before = rd32(link, 0x40U);
-		if (!canScan() || (!cold && !(before & 1U))) return false;
 		if (!cold) disablePattern();
 		wr32(link, 4, 0x80U);
 		const uint64_t start = dpMirror::nowUs();
@@ -272,8 +305,9 @@
 		    rd32(p0, 0x60U) || rd32(p0, 0U) || (rd32(p0, 0x10U) & 1U) ||
 		    (quad && (!(rd32(p0, 0x10U) & 0x100U) || !(rd32(p0, 0x14U) & 0x10U))))
 			return false;
-		baldur_boot_log("BALDUR-DP: video gen=%u cold=%u frame=%u:%u->%u:%u before=%x\n",
-		                generation, unsigned(cold), fc, line, next, at, before);
+		baldur_boot_log("BALDUR-DP: video gen=%u cold=%u frame=%u:%u->%u:%u before=%x min=%u limits=%u/%u check=%u rejected=%u\n",
+		                generation, unsigned(cold), fc, line, next, at, before, earliest, early, late,
+		                line <= early && lead > 32U ? line : confirmed, rejected);
 
 		// Do not accept a leftover sync bit from the pattern. Wait a full
 		// frame, then require two positive reads on different scan frames.

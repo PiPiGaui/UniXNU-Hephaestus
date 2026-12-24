@@ -96,7 +96,87 @@ static void checksum(uint8_t *p) {
     p[127]=0;
     for(unsigned i=0;i<127;++i) p[127]-=p[i];
 }
+// Simulate the serial worker's polling, stopping before its first write.
+// The supplied samples may cross a frame, miss the deadline, or see HPD low.
+namespace dpMirror {
+static uint64_t now;
+static uint64_t nowUs() { return now; }
+}
+struct Cut {
+    struct Sample { unsigned frame, row, us=0; };
+    baldurVideo::Mode mode = baldurVideo::modes[baldurVideo::UHD120Desktop];
+    bool external=true, connected=true, cancel=false;
+    unsigned generation=1, link=0, ready=1;
+    unsigned chose=~0U, limitUsed=~0U, reads=0;
+    const baldurVideo::Mode &video() const { return mode; }
+    bool current() const { return connected; }
+    bool canScan() const { return current(); }
+    unsigned rd32(unsigned, unsigned) { return ready; }
+    void IOSleep(unsigned ms) { dpMirror::now+=1000U*ms; }
+    void IODelay(unsigned us) { dpMirror::now+=us; }
+    bool baldur_dpu_dp_position(uint32_t *frame, uint32_t *row) {
+        *frame=1; *row=0; return true;
+    }
+    bool run(std::initializer_list<Sample> input, bool cold=false) {
+        auto it=input.begin();
+        dpMirror::now=0;
+        auto baldur_dpu_dp_sample = [&](uint32_t *frame, uint32_t *row) {
+            assert(++reads<3000);
+            if (it==input.end()) {
+                *frame=9; *row=500;
+            } else {
+                *frame=it->frame; *row=it->row; dpMirror::now+=it->us;
+                ++it;
+                if (cancel && it==input.end()) connected=false;
+            }
+            return true;
+        };
+        @window@
+        limitUsed=late;
+        chose=line<=early && lead>32U ? line : confirmed;
+        return true;
+    }
+};
+
+static void checkCut() {
+    for (unsigned row : {2U,3U,16U}) {
+        Cut c;
+        assert(c.run({{1,0},{2,row}}) && c.reads==2 && c.chose==row && c.limitUsed==61);
+    }
+    unsigned cases=0;
+    for (unsigned row=17;row<=127;++row) for (unsigned after=0;after<=127;++after) {
+        if (row>61 && after<row) continue; // No confirmation after an out-of-range sample.
+        Cut c;
+        bool accepted=c.run({{2,18},{3,row},{3,after},{4,400}});
+        assert(accepted==(after>=row && after<=61));
+        ++cases;
+    }
+    Cut retry;
+    assert(retry.run({{2,42},{3,36},{4,38},{5,33},{5,44}}) && retry.chose==44);
+    Cut late;
+    assert(!late.run({{2,42},{3,36},{3,38,60000}}));
+    Cut stopped; stopped.cancel=true;
+    assert(!stopped.run({{2,42},{3,36},{3,38}}));
+    Cut asleep; asleep.ready=0;
+    assert(!asleep.run({{2,5}}));
+    Cut cold;
+    assert(!cold.run({{2,42},{3,36},{3,38}},true));
+    Cut small;
+    small.mode=baldurVideo::modes[baldurVideo::FHD];
+    small.mode.t.v_front_porch=36; small.mode.t.v_back_porch=4;
+    assert(small.mode.y()==9 && small.mode.vt()==1125);
+    assert(small.run({{2,15},{3,3},{3,6},{4,2},{4,4}}) && small.chose==4);
+    for (unsigned id:baldurVideo::DesktopModes) {
+        Cut c;
+        c.mode=baldurVideo::modes[id];
+        assert(c.run({{2,1},{2,2}}));
+        if (id!=baldurVideo::UHD120Desktop) assert(c.limitUsed<=16);
+    }
+    printf("PASS blanking, deadline, cancellation and %u high-rate row pairs\n",cases);
+}
+
 int main(int argc,char **argv) {
+    checkCut();
     using namespace baldurVideo;
     // Reduced blanking DTD and CTA VIC 97, both 3840 x 2160 at nominal 60 Hz.
     uint8_t edid[256]={0,255,255,255,255,255,255,0};
@@ -175,7 +255,10 @@ def main():
         pos = src.index(start)
         return src[pos:src.index(end, pos)]
 
-    text = HOST
+    train = (DP / "BaldurDpTrain.inc").read_text()
+    start = train.index("const unsigned lead = video().y();")
+    end = train.index("if (!cold) disablePattern();", start)
+    text = HOST.replace("@window@", train[start:end])
     for name, snippet in {
         "state": section("struct DpRxCaps {", "// A single call") + section("struct DpState {", "// The lower BootShim"),
         "filter": section("static bool desktopSupported(", "DpState *volatile gDp"),
