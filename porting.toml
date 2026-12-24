@@ -4,7 +4,7 @@ schema_version = 1
 name = "baldur"
 soc = "SM8850P"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. Local macOS 27.3 build R35 reached the interactive 3040x1904 landscape desktop. R34 displayed and removed an independent test layer. Automatic layer assignment remains unconfirmed. R19 reported 12.98 GiB of RAM, a 430 GiB Data volume, battery status and USB keyboard and mouse input on either port, one dock at a time. R18 read the external display's EDID without producing an image. R37 adds isolated external link training diagnostics. R38 detected a 4K60 display with USB 2 hub enumeration but regressed on lock-screen refresh. External desktop output is unavailable."
+summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. The R45 macOS 27.3 test confirmed 3040x1904 landscape, direct multitouch, 8 CPUs, about 13 GiB RAM and a persistent 430 GiB Data volume. PG27UCDM displayed an unlocked 1080p60 desktop once in five handoffs with USB devices attached. R46 adds experimental video modes, Metal scaling and dual-DSI layer checks. The R46 boot image passed full readback. Two 30 s pattern trials stayed locked at 1440p60 and 1080p120. Seven handoffs to scanout timed out across all three modes."
 
 [[area]]
 id = "configuration"
@@ -88,7 +88,7 @@ evidence = [
 id = "cpu"
 status = "implemented"
 components = ["ArmDTPlatform", "ArmCpu"]
-paths = ["soc/sm8850/dts/sm8850.dtsi", "soc/sm8850/include/sm8850_hw.h", "soc/sm8850/patches/xnu-12377/**", "soc/sm8850/configs/sm8850.config", "dts/baldur.dts", "configs/baldur_ipados27_defconfig", "package/BaldurArmCpu/**", "scripts/build-baldur-armcpu.py"]
+paths = ["soc/sm8850/dts/sm8850.dtsi", "soc/sm8850/include/sm8850_hw.h", "soc/sm8850/patches/xnu-12377/**", "soc/sm8850/configs/sm8850.config", "dts/baldur.dts", "configs/baldur_ipados27_defconfig", "package/BaldurArmCpu/**", "scripts/build-baldur-armcpu.py", "package/BaldurPlatformIpc/BaldurScmiCpufreq*"]
 inputs = [
   "The eight Oryon cores use cluster 0 MPIDRs 0x0, 0x100, 0x200, 0x300, 0x400, 0x500 (6 cores) and cluster 1 MPIDR 0x10000, 0x10100 (2 cores, Aff2 = 1).",
   "PSCI method smc, GICv3 distributor 0x17000000 (0x10000), redistributors 0x17080000 (0x200000, stride 0x40000), arch timer 19.2 MHz (scaled macOS timebase 24 MHz), IPI SGI 1.",
@@ -101,6 +101,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R46 counts a cold rendering burst after four submissions within 40 ms in adaptive mode. Test touch-to-vote latency and sustained frequency per cluster under the existing thermal limits.",
   "The architecture series already includes the AFF2 mask change. Reapplying the original SoC patch caused a context conflict in machine_routines.c. The two remaining SoC patches are specific to the iPadOS build plan.",
   "Both board profiles select the local ArmCpu archive. A desktop image alone cannot confirm that every core reached the scheduler.",
 ]
@@ -204,6 +205,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R46 replaces the live P0 cut with acknowledged idle, INTF0 slot latch, a new SEND_VIDEO edge and two consecutive RX sync samples across advancing scanout. The 1080p120 and 1440p60 modes require an exact EDID match on HBR2 x2. Manual plane-flip checks both DSI counters and active DMA addresses. Cursor advertisement expires after 15 seconds. R46 kept internal rotation running. The sink confirmed sync during TPG only.",
   "Local boot image b1051d1ff14ed438 displayed the macOS desktop with dpu-scanout=1. The screen responded to the power button. An earlier dpu-scanout=2 attempt left the screen black.",
   "The previous iPadOS archive audit found 168 IOService slots and 211 legacy slots. The macOS fixture uses a different base prefix, so the build script checks relative slots.",
   "R5 published 1904x3040 and ran WindowServer with NativeAdrenoMetal. The operator reports slow icon loading and low frame rate. The icon-cache generation job exited successfully and its recorded GPU build digest matched the installed bundle.",
@@ -220,6 +222,7 @@ findings = [
   "R33 matched CTL0 and LM0/1 with two 952-pixel VIGs at stage 5. The compositor reported MaxNumLayers=2. An explicit DMA test latched once after wake, followed by a disconnect without a confirmed detach. After reboot into the same profile, all 403 foreground Metal submissions finished and the user saw the moving foreground over a static background. The extra request counter was still zero.",
   "R34 tested an independent 384x256 cyan/orange layer twice. DMA0/1 on stage 6 crossed the dual-DSI boundary above a moving card. Both tests restored the original mixers and passed readback in 7.039 and 7.033 ms. The user confirmed visual stacking and removal. In two 5000 ms samples each link advanced exactly once per swap for 600 swaps.",
   "With MaxNumLayers=2 the fullscreen Space ran 624 base and 368 foreground submissions. An edge-to-edge 3040x1904 borderless case ran 523 and 314. Both completed, but neither produced an additional display surface. The boot default and the final running declaration are one layer.",
+  "R46 on PG27UCDM. Five 1080p60 handoffs plus one each at 1440p60 and 1080p120. All 14 initial and retry samples reported a new source video event. Receiver sync stayed low until timeout. All seven first slots latched and all 67 configuration words were restored each time. No desktop trial followed.",
   "R45 on PG27UCDM, same attachment throughout. Four mirror handoffs saw 0x77 lane lock and alignment without receiver sync. The fifth acquired sync in 740 us and displayed the unlocked desktop. In 60 s there were 1647 flips, 120 successful sink checks, no sampled underrun and 67 restored words. The intervening two-card control passed 18 of 18 checks.",
   "R44 had three good link status reads, yet INTF0 never started because framesPrepare rejected the shared host. R45 admits the shared diagnostic when power votes, HBR2 x2 and overlay mode 1 are present. A simulated transition reproduced R44 and exercised R45 on both isolated and shared paths.",
   "R43 on PG27UCDM first lost receiver sync during handoff while both lanes stayed locked. A second request without unplugging produced a visible lock screen, 934 flips and 120 good checks over 60 s. Both attempts retired CTL1, restored 67 words and left the panel active. R44 bounds initial receiver settling to 300 ms and separates mapping, cache maintenance, copy and flip timings.",
@@ -234,13 +237,14 @@ completion = [
   "A known frame appears with correct geometry and colors through GOP, then the OS console/boot UI renders and backlight/brightness control works.",
 ]
 limits = [
-  "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips and external output remain unverified. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
+  "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips and repeatable external output remain unverified. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
 ]
 next_action = [
-  "Compare mode 2 and mode 3 with a physical USB mouse. Check both DSI counters, the first accepted slot 1 request and DMA latch and restore logs. Check all four edges, the seam, cursor hide, sleep and fallback.",
+  "Keep the mode 2 single-layer boot. Run plane-flip before the timed cursor probe with a physical USB mouse. Check both DSI counters, the first accepted slot 1 request and DMA latch and restore logs. Check all four edges, the seam, cursor hide, sleep and fallback.",
   "Match the pre-rotation samples to the submitted frame and completion on both interfaces. Verify two-sided latch and rollback before reusing a scanout buffer. Keep MDSS reads gated on active display clocks.",
 ]
 evidence = [
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurDpVideo.h", result = "R46 full-rate timings, HBR2 pair TU values and mirror layouts." },
   { kind = "source", reference = "package/BaldurDpuDisplay/BaldurDpu13.cpp", result = "Implements the board DPU path." },
   { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Builds the GOP archive and validates the display interface against the OS fixture." },
   { kind = "source", reference = "package/BaldurGopDisplay/GopDisplayProbe.cpp", result = "Provides the early and late legacy display probes." },
@@ -310,6 +314,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R46 --test-mirror on the R45 Adreno 840 verified 10782720 external pixels across both slots and both layouts in anonymous memory with zero panel or guard errors. The optional extended presenter grants one inactive slot per sequence. Live scanout import and latch are pending. DCVS separates short idle resumes from touch, queue, busy and burst boosts.",
   "R42 normal boot counted 1200 BGRA swaps, 1162 GPU and 38 CPU, direct 0. The R42 Metal probe reported TU_DEBUG=sysmem. Render-mode accounting was disabled. R43 can sample completed full-size BGRA frames before retirement in the isolated mirror test, using a copy to the unscanned external slot.",
   "R45 on a 3040x1904 desktop, 13 groups of 120 mirror offers. The mean source cache flush took 1110 us and offering the scaled frame 1912 us. Waiting on CTL1 averaged 9113 us on a separate worker. Do not add this time to primary swap latency.",
   "R42 adds dp-scanout to the same diagnostic tool. The test uses two CPU-filled BGRA surfaces at 7680 bytes per row. Successful link training alone cannot establish that either GPU-rendered or WindowServer pixels were displayed.",
@@ -441,6 +446,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R46 retains saved thermal settings and adds sampling of time clipped by the GPU limit and both thermal tiers on long fences. Hardware comparisons under equal loads remain pending.",
   "R44 shared USB2 and DP diagnostics read FSA4480 enable/select 0x98/0x18 before switching and 0xf8/0x18 with AUX active. R45 accepts shared scanout only with all four USB rail votes present, keeping USB2 on UTMI.",
   "In R42 log mode 19 of 22 successive policy windows showed at most 1 percent GPU busy alongside at least 80 percent residency at the 1200 MHz target. Separate isolated work from interaction boosts before changing the power policy.",
   "R43 waits for timing idle before retiring CTL1 and disables the diagnostic mirror on primary blank, power down or cancellation. Normal desktop thermal and GPU policy is unchanged.",
@@ -491,6 +497,8 @@ procedure = [
   "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
+  "R46 left an empty long-edge DP connector selected with no USB devices. Attaching the side dock first restored the keyboard and mouse. The same five USB registry IDs and six HID interfaces remained after adding the display.",
+  "R46 keeps USB2 ownership throughout the shared test. A mode request starts a fresh probe, and a new plug selects 1080p60. No USB role swap is required for the R45 short-edge dock.",
   "A docked mouse produced no pointer response on either USB-C port in local image b1051d1ff14ed438. Image 4be16839ccac55da logged DWC3 ready before a panic. Both identifiers are boot image SHA-256 prefixes.",
   "R45 retained the same five short-edge USB device registry IDs and six HID interfaces through an unlocked 1080p60 desktop mirror on the long-edge PG27UCDM. The hub HDMI output remains untested for desktop scanout.",
   "R44 verbose boot enumerated 5 devices and 6 HID interfaces on the short edge before a PG27UCDM plug on the long edge. All USB registry IDs matched before and after the visible pattern. FEC returned 0xff in both read lengths before and after the D0 request.",
@@ -512,7 +520,7 @@ completion = [
   "A mouse enumerates and generates pointer events on each port. A long-edge DisplayPort sink produces an image after reconnect.",
 ]
 limits = [
-  "The local images include uncommitted changes. Simultaneous host operation, SuperSpeed throughput, external video output and the earlier panic cause remain unconfirmed.",
+  "R45 demonstrated one simultaneous USB2 dock and direct DP mirror. HDMI mirror, SuperSpeed throughput, repeatable handoff and the earlier panic cause remain unconfirmed.",
 ]
 next_action = [
   "Verify DisplayPort link training and a test pattern on the long edge before attempting desktop output. Capture the fault PC and LR if the earlier panic recurs.",

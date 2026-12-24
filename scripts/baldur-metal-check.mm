@@ -442,6 +442,8 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
 // BaldurAw99706Backlight exposes the Apple class when impersonation succeeds.
 // Send one numeric request. A successful registry write alone does not prove
 // the DPU latched an overlay. Compare with the unmodified "layers" run.
+static constexpr const char *dpOps[] = {nullptr, "dp-pattern", "dp-scanout", "dp-mirror",
+                                         "dp-pattern-120", "dp-pattern-1440"};
 static int requestDisplay(CFStringRef key, unsigned mode) {
     for (const char *name : {"AppleARMBacklight", "BaldurBacklight"}) {
         io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name));
@@ -450,7 +452,7 @@ static int requestDisplay(CFStringRef key, unsigned mode) {
                                                          (__bridge CFNumberRef)@(mode));
         IOObjectRelease(service);
         fprintf(stderr, "%s service=%s action=%u IOReturn=0x%08x\n",
-                CFEqual(key,CFSTR("BaldurDpPattern")) ? (mode == 3 ? "dp-mirror" : mode == 2 ? "dp-scanout" : "dp-pattern") : "plane", name, mode, unsigned(rc));
+                CFEqual(key,CFSTR("BaldurDpPattern")) ? dpOps[mode] : "plane", name, mode, unsigned(rc));
         return rc != kIOReturnSuccess;
     }
     fprintf(stderr, "display control unavailable IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
@@ -602,10 +604,9 @@ static bool probe(id<MTLDevice> gpu, bool expand) {
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc>1) {
-        if (!strcmp(argv[1],"dp-pattern")) return requestDisplay(CFSTR("BaldurDpPattern"), 1);
-        if (!strcmp(argv[1],"dp-mirror")) return requestDisplay(CFSTR("BaldurDpPattern"), 3);
-        if (!strcmp(argv[1],"dp-scanout")) return requestDisplay(CFSTR("BaldurDpPattern"), 2);
-        const char *ops[]={"desktop","plane","detach","compose","poll","irq"};
+        for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)
+            if (!strcmp(argv[1],dpOps[i])) return requestDisplay(CFSTR("BaldurDpPattern"), i);
+        const char *ops[]={"desktop","plane","detach","compose","poll","irq","cursor","plane-flip"};
         for (unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i) if (!strcmp(argv[1],ops[i])) {
             DesktopProbe *probe=[DesktopProbe new];
             probe.control=i;

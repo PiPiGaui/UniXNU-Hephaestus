@@ -13,14 +13,13 @@
 
 	bool framesPrepare()
 	{
-		constexpr unsigned width = 1920, height = 1080, pitch = 7680;
+		const unsigned width = video().planeWidth, height = video().t.height, pitch = video().pitch();
 		constexpr uint64_t first = BALDUR_DPU_OVERLAY_FIRST;
 		constexpr unsigned slotBytes = BALDUR_DPU_OVERLAY_SLOT_BYTES;
 		constexpr unsigned length = 2U * slotBytes;
-		static_assert(pitch == width * sizeof(uint32_t) && pitch * height <= slotBytes,
-		              "DP frame exceeds slot");
-		static_assert(((first | slotBytes) & 0x3fffU) == 0 && (pitch & 63U) == 0,
-		              "DP slot or stride misaligned");
+		if (!video().valid(slotBytes) || !baldur_dpu_dp_available() ||
+		    __atomic_load_n(&dpMirror::m.phase, __ATOMIC_ACQUIRE) != dpMirror::Off) return false;
+		static_assert(((first | slotBytes) & 0x3fffU) == 0, "DP slot misaligned");
 		static_assert(first >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
 		              first + length <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
 		              "DP slots overlap panel or exceed splash");
@@ -53,8 +52,8 @@
 		static constexpr uint8_t glyphs[3][7] = {
 			{17, 17, 10, 4, 4, 4, 4}, {31, 1, 2, 4, 8, 8, 8}, {14, 17, 17, 17, 17, 17, 14}
 		};
-		constexpr unsigned cell = 64, top = (height - 7 * cell) / 2;
-		constexpr unsigned side = (width - 23 * cell) / 2;
+		const unsigned cell = height == 1440 ? 80 : 64, top = (height - 7 * cell) / 2;
+		const unsigned side = (width - 23 * cell) / 2;
 		for (unsigned slot = 0; slot < 2; ++slot) {
 			/* Little-endian BGRA8. A full-height stripe also identifies the
 			 * active slot if red and blue happen to be swapped downstream. */
@@ -67,7 +66,13 @@
 				}
 				auto *out = reinterpret_cast<volatile uint32_t *>(va + slot * slotBytes + y * pitch);
 				const auto span = [&](unsigned count, uint32_t color) {
-					while (count--) *out++ = color;
+					// The glyph, margin and stripe widths are multiples of four.
+					if (video().bpp == 3U) {
+						for (unsigned j = 0; j < count; j += 4, out += 3)
+							dpMirror::pack(out, color, color, color, color);
+					} else {
+						while (count--) *out++ = color;
+					}
 				};
 				span(cell, slot ? bg : fg);
 				span(side - cell, bg);

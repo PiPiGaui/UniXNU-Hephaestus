@@ -162,7 +162,7 @@ struct OverlayState {
 	uint32_t stage, mask, touched;
 	uint32_t blend[2][3], below[2][3];
 	baldur_dpu_overlay_rect rect[2];
-	uint32_t stride, iova;
+	uint32_t stride, iova, latches;
 	const char *status;
 };
 static OverlayState gOv = {};
@@ -438,12 +438,14 @@ static void setupDma(unsigned i, const baldur_dpu_overlay &p, const baldur_dpu_o
 	}
 }
 
-/* Single shadow commit for both DSI links. No CTL_START in video mode.
- * Require both FLUSH retirement and a frame boundary before freeing a slot. */
-static bool commitOverlay(uint32_t dma, bool route)
+/* One CTL for the split panel. A retired FLUSH and the master counter alone
+ * cannot tell us whether the other link is still fetching the old slot. */
+static bool commitOverlay(uint32_t dma, bool route, uint32_t expected)
 {
 	const uintptr_t b = gDpu.mdss.va;
-	const uint32_t co = gDpu.ctlOff, fc = BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT;
+	const uint32_t co = gDpu.ctlOff;
+	const uint32_t left = BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT;
+	const uint32_t right = BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT;
 	uint32_t bits = dma << BALDUR_DPU_DMA_FLUSH_SHIFT;
 	if (route) {
 		const uint32_t pipes = gRoute.pipes | gOv.mask;
@@ -452,20 +454,36 @@ static bool commitOverlay(uint32_t dma, bool route)
 		bits |= BALDUR_DPU_FLUSH_CTL | BALDUR_DPU_FLUSH_LM01;
 	}
 	wr(b, co + BALDUR_DPU_CTL_FLUSH, bits);
-	const uint32_t start = rd(b, fc);
-	if (!dma) {
-		baldur_boot_log("BALDUR GopDisplay: plane2 unstage f=%u flush=%x\n", start, bits);
-	}
+	const uint32_t f0 = rd(b, left), f1 = rd(b, right);
+	uint32_t d0 = 0, d1 = 0, pending = bits, current[2] = {};
+	bool ok = false;
 	for (unsigned t = 0; t < 45U; ++t) {
 		IOSleep(1);
 		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) {
-			return false;
+			break;
 		}
-		if (!(rd(b, co + BALDUR_DPU_CTL_FLUSH) & bits) && rd(b, fc) != start) {
-			return true;
+		pending = rd(b, co + BALDUR_DPU_CTL_FLUSH) & bits;
+		d0 = rd(b, left) - f0;
+		d1 = rd(b, right) - f1;
+		if (pending || !d0 || !d1) continue;
+		/* Disabled SSPPs may be clock-gated. On detach only check the
+		 * inherited mixers and CTL in restoreOverlay(), never DMA MMIO. */
+		if (dma && (rd(b, co + BALDUR_DPU_CTL_PIPE_ACTIVE) != (gRoute.pipes | dma) ||
+		            rd(b, co + BALDUR_DPU_CTL_FETCH_ACTIVE) != (gRoute.pipes | dma))) break;
+		ok = true;
+		for (unsigned i = 0; i < 2; ++i) {
+			if (!(dma & (1U << i))) continue;
+			current[i] = rd(b, dmaBase(i) + BALDUR_DPU_DMA_REC0 + BALDUR_DPU_REC_CURRENT_ADDR);
+			if (current[i] != expected) ok = false;
 		}
+		if (ok) break;
 	}
-	return false;
+	if (ok && dma) ++gOv.latches;
+	if (!ok || !dma || gOv.latches <= 12U || !(gOv.latches % 120U))
+		baldur_boot_log("BALDUR GopDisplay: plane2 %s mask=%x want=%x current=%x/%x steps=%u/%u pending=%x\n",
+		                ok ? (dma ? "latch" : "unstage") : "incomplete", dma, expected,
+		                current[0], current[1], d0, d1, pending);
+	return ok;
 }
 
 static const char *restoreOverlay()
@@ -489,7 +507,7 @@ static const char *restoreOverlay()
 	/* R33: VIGs remain on stage 5, only stage 6 and the CTL change.
 	 * Wait for the shared flush and check the complete original route.
 	 * Both DMA blocks are now idle. Do not touch either block again. */
-	if (!commitOverlay(0U, true)) {
+	if (!commitOverlay(0U, true, 0U)) {
 		return "wait";
 	}
 	if (const char *why = overlayCheck()) {
@@ -571,7 +589,7 @@ static const char *presentOverlay(const baldur_dpu_overlay *p)
 	}
 	gOv.mask = mask;
 	gOv.touched |= mask;
-	const char *why = commitOverlay(mask, route) ? (route ? overlayCheck() : nullptr) : "wait";
+	const char *why = commitOverlay(mask, route, p->iova) ? (route ? overlayCheck() : nullptr) : "wait";
 	if (why) {
 		gOv.failed = true;
 		baldur_boot_log("BALDUR GopDisplay: plane2 attach %s mask=%x\n", why, mask);

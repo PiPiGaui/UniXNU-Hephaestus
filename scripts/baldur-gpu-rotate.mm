@@ -5,6 +5,8 @@
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_ROTATE=tile4 opts in to vectorized tiling. Explicit CLI choices win.
 // Live scanout always serializes completion against its one physical buffer.
+// --test-mirror verifies both DP layouts on anonymous memory. --mirror opts
+// into the board's per-swap slot grant when the DP mapping is available.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
@@ -21,6 +23,14 @@
 namespace {
 constexpr uint32_t W = 3040, H = 1904;
 constexpr unsigned interval = 120;
+constexpr uint32_t dpMemory = 2, waitMirror = 4;
+constexpr size_t slotBytes = 10u << 20, mirrorBytes = 2 * slotBytes;
+struct MirrorSwap {
+    NGPSwap swap;
+    uint32_t layout, slot;
+};
+static_assert(sizeof(MirrorSwap) == sizeof(NGPSwap) + 8);
+static_assert(1920 * 1080 * 4 <= slotBytes && 2304 * 1440 * 3 <= slotBytes);
 enum class Kernel { Scalar, Tile, Quad, Tile4 };
 constexpr Kernel defaultKernel = Kernel::Tile;
 const char *kernelName(Kernel k) {
@@ -170,6 +180,45 @@ kernel void baldur_rotate(device const uint4 *src [[buffer(0)]],
 }
 )metal";
 
+// Both kernels read the same unrotated desktop as baldur_rotate. The output
+// offset is in words from the start of the two-slot mapping. Sample pixel
+// centres using the integer mapping used by BaldurDpMirror.inc.
+NSString *const mirrorShader = @R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void dp_1080(device const uint *src [[buffer(0)]],
+                    device uint *dst [[buffer(1)]],
+                    constant uint2 &args [[buffer(2)]],
+                    uint2 p [[thread_position_in_grid]]) {
+    uint pixel = 0xff000000u;
+    if (p.x >= 98u && p.x < 1822u) {
+        const uint x = ((p.x - 98u) * 2u + 1u) * 3040u / 3448u;
+        const uint y = (p.y * 2u + 1u) * 1904u / 2160u;
+        pixel = src[y * args.x + x];
+    }
+    dst[args.y + p.y * 1920u + p.x] = pixel;
+}
+inline uint dp_sample(device const uint *src, uint row, uint x) {
+    if (x < 2u || x >= 2302u) return 0u;
+    return src[row + ((x - 2u) * 2u + 1u) * 3040u / 4600u];
+}
+kernel void dp_1440(device const uint *src [[buffer(0)]],
+                    device uint *dst [[buffer(1)]],
+                    constant uint2 &args [[buffer(2)]],
+                    uint2 p [[thread_position_in_grid]]) {
+    const uint x = p.x * 4u;
+    const uint row = ((p.y * 2u + 1u) * 1904u / 2880u) * args.x;
+    const uint a = dp_sample(src, row, x);
+    const uint b = dp_sample(src, row, x + 1u);
+    const uint c = dp_sample(src, row, x + 2u);
+    const uint d = dp_sample(src, row, x + 3u);
+    const uint base = args.y + (p.y * 576u + p.x) * 3u;
+    dst[base] = (a & 0xffffffu) | (b << 24u);
+    dst[base + 1u] = ((b >> 8u) & 0xffffu) | (c << 16u);
+    dst[base + 2u] = ((c >> 16u) & 255u) | (d << 8u);
+}
+)metal";
+
 bool validPlane(uint64_t address, uint64_t bytes, uint64_t pitch, uint32_t w, uint32_t h) {
     return address && !(address % getpagesize()) && pitch >= uint64_t(w) * 4 && !(pitch & 3) &&
            bytes <= UINT32_MAX && pitch <= bytes / h;
@@ -180,6 +229,8 @@ struct Rotator {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> target;
+    id<MTLComputePipelineState> dp[2] = {};
+    id<MTLBuffer> slots;
     uint32_t dstPitch = 0;
     Kernel kernel = defaultKernel;
     // The presenter keeps six task mappings. Retain only the four most recent
@@ -218,6 +269,24 @@ struct Rotator {
         return true;
     }
 
+    bool startMirror(uint64_t address) {
+        if (!address || address % getpagesize()) return false;
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:mirrorShader options:nil error:&error];
+        for (unsigned i = 0; i < 2; ++i) {
+            id<MTLFunction> fn = [library newFunctionWithName:(i ? @"dp_1440" : @"dp_1080")];
+            if (fn) dp[i] = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (!dp[i] || dp[i].maxTotalThreadsPerThreadgroup < 128u) {
+                fprintf(stderr, "rotate: DP pipeline %u failed: %s\n", i + 1,
+                        error ? error.description.UTF8String : "compute unavailable");
+                return false;
+            }
+        }
+        slots = [device newBufferWithBytesNoCopy:(void *)address length:mirrorBytes
+                                         options:MTLResourceStorageModeShared deallocator:nil];
+        return slots != nil;
+    }
+
     id<MTLBuffer> source(const NGPSwap &s) {
         Entry *victim = sources;
         for (auto &e : sources) {
@@ -236,7 +305,7 @@ struct Rotator {
         return buffer;
     }
 
-    id<MTLCommandBuffer> submit(const NGPSwap &s, id<MTLBuffer> output) {
+    id<MTLCommandBuffer> submit(const NGPSwap &s, id<MTLBuffer> output, uint32_t layout = 0, uint32_t slot = 0) {
         if (s.width != W || s.height != H || s.format != NGP_BGRX8888 ||
             !validPlane(s.address, s.bytes, s.stride, W, H) || !output ||
             (vectorPitch(kernel) && (s.stride & 15))) return nil;
@@ -258,6 +327,20 @@ struct Rotator {
                     threadsPerThreadgroup:MTLSizeMake(kernel == Kernel::Quad ? 8 : 32, 4, 1)];
         }
         [encoder endEncoding];
+        if (layout) {
+            if (!slots || layout > 2 || slot > 1 || !dp[layout - 1]) return nil;
+            id<MTLComputeCommandEncoder> scale = [command computeCommandEncoder];
+            if (!scale) return nil;
+            const uint32_t args[] = {pitch[0], uint32_t(slot * slotBytes / 4)};
+            [scale setComputePipelineState:dp[layout - 1]];
+            [scale setBuffer:src offset:0 atIndex:0];
+            [scale setBuffer:slots offset:0 atIndex:1];
+            [scale setBytes:args length:sizeof args atIndex:2];
+            const MTLSize groups = layout == 1 ? MTLSizeMake(1920 / 16, 1080 / 8, 1) :
+                                                 MTLSizeMake(2304 / 4 / 16, 1440 / 8, 1);
+            [scale dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            [scale endEncoding];
+        }
         [command commit];
         return command;
     }
@@ -270,13 +353,16 @@ struct Rotator {
         return false;
     }
 
-    bool run(const NGPSwap &s) { return complete(submit(s, target)); }
+    bool run(const MirrorSwap &frame) {
+        return complete(submit(frame.swap, target, frame.layout, frame.slot));
+    }
 };
 
 // Each in-flight command owns a separate input, output, and import ID.
 // Destroy Metal resources before unmapping even if a validation fails.
 struct TestPages {
     uint32_t *src = nullptr, *dst = nullptr;
+    uint8_t *mirror = nullptr;
     size_t srcBytes = 0, dstBytes = 0;
     NGPSwap swap{};
     static constexpr size_t sp = W + 32;
@@ -284,6 +370,7 @@ struct TestPages {
     ~TestPages() {
         if (src && src != MAP_FAILED) munmap(src, wholePages(srcBytes));
         if (dst && dst != MAP_FAILED) munmap(dst, wholePages(dstBytes));
+        if (mirror && mirror != MAP_FAILED) munmap(mirror, mirrorBytes);
     }
     uint32_t pattern(size_t i) const {
         return uint32_t(i) * 0x9e3779b1u + 0x107f0081u + 0x10007u * (swap.reserved - 1u);
@@ -392,37 +479,117 @@ int test(bool reverse, Kernel kernel, unsigned depth) {
     return testPlane(reverse, kernel, H, interval, depth);
 }
 
+int testMirror(Kernel kernel) {
+    TestPages plane;
+    static_assert(TestPages::sp * 4 == 12288);
+    if (!plane.init(H, 0)) return 1;
+    plane.mirror = (uint8_t *)mmap(nullptr, mirrorBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (plane.mirror == MAP_FAILED) { perror("rotate: DP mmap"); return 1; }
+    @autoreleasepool {
+        Rotator gpu{};
+        if (!gpu.start(uintptr_t(plane.dst), plane.dstBytes, H * 4, true, kernel) ||
+            !gpu.startMirror(uintptr_t(plane.mirror))) return 1;
+        // Include a swap with no grant. Check the complete inactive slot and
+        // all unused bytes after the active image on every iteration.
+        for (unsigned i = 0; i < 5; ++i) @autoreleasepool {
+            const uint32_t layout = (i + 1) / 2, slot = i % 2;
+            const unsigned width = layout == 2 ? 2304 : 1920;
+            const unsigned fitted = layout == 2 ? 2300 : 1724;
+            const unsigned height = layout == 2 ? 1440 : layout == 1 ? 1080 : 0;
+            const unsigned bpp = layout == 2 ? 3 : 4, side = (width - fitted) / 2;
+            const size_t offset = slotBytes * slot, used = width * height * bpp;
+            memset(plane.dst, 0x5a, wholePages(plane.dstBytes));
+            memset(plane.mirror, 0x5a, mirrorBytes);
+            const uint64_t begin = now();
+            if (!gpu.run({plane.swap, layout, slot})) return 1;
+            const uint64_t ns = now() - begin;
+            const size_t panel = plane.check(true, H);
+            size_t pixels = 0, guards = 0;
+            for (unsigned y = 0; y < height; ++y) {
+                const size_t sy = ((2 * y + 1) * H) / (2 * height);
+                for (unsigned x = 0; x < width; ++x) {
+                    uint32_t expected = 0xff000000u;
+                    if (x >= side && x < side + fitted) {
+                        const size_t sx = ((2 * (x - side) + 1) * W) / (2 * fitted);
+                        expected = plane.pattern(sy * TestPages::sp + sx);
+                    }
+                    const uint8_t *actual = plane.mirror + offset + (y * width + x) * bpp;
+                    if (memcmp(actual, &expected, bpp) && ++pixels == 1)
+                        fprintf(stderr, "rotate: DP first mismatch at %u,%u\n", x, y);
+                }
+            }
+            for (size_t j = 0; j < offset; ++j) guards += plane.mirror[j] != 0x5a;
+            for (size_t j = offset + used; j < mirrorBytes; ++j) guards += plane.mirror[j] != 0x5a;
+            fprintf(stderr, "rotate: DP test layout=%u slot=%u stride=%llu pixels=%u panel_errors=%zu "
+                    "dp_errors=%zu guard_errors=%zu submit_wait_us=%llu\n", layout, slot, plane.swap.stride,
+                    width * height, panel, pixels, guards, ns / 1000);
+            if (pixels || guards || panel) return 1;
+        }
+        return gpu.imports != 1;
+    }
+}
+
 int failed(const char *operation, kern_return_t kr) {
     fprintf(stderr, "rotate: %s failed 0x%08x\n", operation, unsigned(kr));
     return 1;
 }
 
-int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t address, Kernel kernel) {
+int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t address, Kernel kernel,
+          mach_vm_address_t dpAddress) {
     Rotator gpu{};
     if (!gpu.start(address, mode.bytes, mode.stride, reverseBoot(), kernel)) return 1;
+    bool mirror = false;
+    if (dpAddress) {
+        @try {
+            mirror = gpu.startMirror(dpAddress);
+        } @catch (NSException *e) {
+            fprintf(stderr, "rotate: DP setup exception: %s\n", e.reason.UTF8String);
+        }
+        fprintf(stderr, "rotate: DP GPU scaling %s\n", mirror ? "available" : "unavailable, using ordinary swaps");
+    }
     uint64_t frames = 0, errors = 0, total = 0, peak = 0, timeouts = 0;
+    uint64_t mirrored = 0;
     uint64_t latency[interval] = {};
     const NGPWait wait = {500};
     fprintf(stderr, "rotate: waiting for %ux%u BGRX frames\n", W, H);
     while (!stopping) @autoreleasepool {
-        NGPSwap swap = {};
-        size_t size = sizeof swap;
-        kern_return_t kr = IOConnectCallStructMethod(connection, NGP_METHOD_WAIT_SWAP, &wait, sizeof wait, &swap, &size);
+        MirrorSwap frame = {};
+        const NGPSwap &swap = frame.swap;
+        const size_t expected = mirror ? sizeof frame : sizeof swap;
+        size_t size = expected;
+        const uint32_t selector = mirror ? waitMirror : uint32_t(NGP_METHOD_WAIT_SWAP);
+        kern_return_t kr = IOConnectCallStructMethod(connection, selector, &wait, sizeof wait, &frame, &size);
         if (kr == kIOReturnTimeout) { ++timeouts; continue; }
+        if (mirror && (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument)) {
+            fprintf(stderr, "rotate: DP wait unavailable (0x%08x), using ordinary swaps\n", unsigned(kr));
+            mirror = false;
+            continue;
+        }
         if (kr) return failed("wait", kr);
-        if (size != sizeof swap) return failed("swap size", kIOReturnBadArgument);
+        if (size != expected) return failed("swap size", kIOReturnBadArgument);
         const uint64_t begin = now();
         bool ok = false;
         @try {
-            ok = gpu.run(swap);
+            ok = gpu.run(frame);
         } @catch (NSException *exception) {
             fprintf(stderr, "rotate: Metal exception: %s\n", exception.reason.UTF8String);
         }
         // Even rejected frames must be completed. Nonzero status requests the
         // display driver's CPU fallback, with no software copy by this client.
-        const NGPComplete done = {swap.sequence, ok ? 0u : uint32_t(kIOReturnError), 0};
+        // The grant is valid for this sequence only. Never resubmit to a slot
+        // after reporting completion, including on a failed command.
+        const bool wroteDP = ok && frame.layout != 0;
+        const NGPComplete done = {swap.sequence, ok ? 0u : uint32_t(kIOReturnError), wroteDP ? 1u : 0u};
         kr = IOConnectCallStructMethod(connection, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, nullptr);
         if (kr) return failed("complete", kr);
+        if (wroteDP) {
+            if (++mirrored == 1 || mirrored % interval == 0)
+                fprintf(stderr, "rotate: DP writes=%llu seq=%llu layout=%u slot=%u\n",
+                        mirrored, swap.sequence, frame.layout, frame.slot);
+        } else if (frame.layout) {
+            mirror = false;
+            fprintf(stderr, "rotate: DP submission failed, using ordinary swaps\n");
+        }
         const uint64_t ns = now() - begin;
         latency[frames % interval] = ns;
         total += ns;
@@ -447,7 +614,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     return 0;
 }
 
-int run(Kernel kernel) {
+int run(Kernel kernel, bool mirror) {
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGOPPresenter"));
     if (!service) return failed("find NativeGOPPresenter", kIOReturnNotFound);
     io_connect_t connection = IO_OBJECT_NULL;
@@ -470,7 +637,22 @@ int run(Kernel kernel) {
         if (kr) failed("map scanout", kr);
         else {
             if (length < mode.bytes) failed("short scanout", kIOReturnBadArgument);
-            else @autoreleasepool { result = serve(connection, mode, address, kernel); }
+            else {
+                mach_vm_address_t dpAddress = 0;
+                mach_vm_size_t dpLength = 0;
+                bool mapped = false;
+                if (mirror) {
+                    kr = IOConnectMapMemory64(connection, dpMemory, mach_task_self(), &dpAddress, &dpLength, kIOMapAnywhere);
+                    mapped = kr == KERN_SUCCESS;
+                    if (!mapped || dpLength != mirrorBytes)
+                        fprintf(stderr, "rotate: DP mapping unavailable (0x%08x, %llu bytes), using ordinary swaps\n",
+                                unsigned(kr), (unsigned long long)dpLength);
+                }
+                @autoreleasepool {
+                    result = serve(connection, mode, address, kernel, mapped && dpLength == mirrorBytes ? dpAddress : 0);
+                }
+                if (mapped) IOConnectUnmapMemory64(connection, dpMemory, mach_task_self(), dpAddress);
+            }
             IOConnectUnmapMemory64(connection, NGP_MEMORY_SCANOUT_RW, mach_task_self(), address);
         }
     }
@@ -479,7 +661,7 @@ int run(Kernel kernel) {
 }
 
 int usage() {
-    fprintf(stderr, "usage: baldur-rotate [--scalar|--tile|--quad]\n"
+    fprintf(stderr, "usage: baldur-rotate [--mirror|--test-mirror] [--scalar|--tile|--quad]\n"
                     "       baldur-rotate (--test|--test-reverse) [--scalar|--tile|--quad|--compare] [--depth=1|--depth=3]\n"
                     "       BALDUR_ROTATE=tile4 selects the vector tile; compare pairs it with tile in tests only.\n");
     return 2;
@@ -489,11 +671,16 @@ int usage() {
 int main(int argc, char **argv) {
     @autoreleasepool {
         bool testing = false, reverse = false, compare = false, selected = false;
+        bool mirror = false, testingMirror = false;
         unsigned depth = 0;
         Kernel kernel = defaultKernel;
         for (int i = 1; i < argc; ++i) {
             const char *arg = argv[i];
-            if (!strcmp(arg, "--test") || !strcmp(arg, "--test-reverse")) {
+            if (!strcmp(arg, "--mirror") || !strcmp(arg, "--test-mirror")) {
+                if (mirror || testingMirror) return usage();
+                mirror = !strcmp(arg, "--mirror");
+                testingMirror = !mirror;
+            } else if (!strcmp(arg, "--test") || !strcmp(arg, "--test-reverse")) {
                 if (testing) return usage();
                 testing = true;
                 reverse = !strcmp(arg, "--test-reverse");
@@ -517,6 +704,15 @@ int main(int argc, char **argv) {
             else if (!strcmp(choice, "compare")) paired = testing;
             else if (strcmp(choice, "tile")) return usage();
         }
+        if ((mirror || testingMirror) && (testing || compare || depth)) return usage();
+        if (testingMirror) {
+            @try {
+                return testMirror(kernel);
+            } @catch (NSException *e) {
+                fprintf(stderr, "rotate: DP test exception: %s\n", e.reason.UTF8String);
+                return 1;
+            }
+        }
         if (testing) {
             const Kernel variants[] = {Kernel::Scalar, Kernel::Tile, Kernel::Quad, Kernel::Tile4};
             int result = 0;
@@ -533,6 +729,6 @@ int main(int argc, char **argv) {
         if (compare || depth) return usage();
         signal(SIGINT, stop);
         signal(SIGTERM, stop);
-        return run(kernel);
+        return run(kernel, mirror);
     }
 }

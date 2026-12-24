@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AuxProbe internals. Only used for the isolated 1080p60 pattern on two or four lanes.
+// AuxProbe internals. Shared and standalone DisplayPort diagnostics.
 // See the TB323FU Linux DP clock-order patches and SM8850 IcelandDp S3.
 
 	uint8_t savedConfig[9], savedPower, savedAssr;
@@ -22,70 +22,18 @@
 
 	bool put(unsigned reg, uint8_t val) { return dpcd(false, reg, &val, 1U); }
 
-	static bool is1080(const uint8_t *d)
+	bool advertised()
 	{
-		// Progressive 148.5 MHz, standard 2200 x 1125 total.
-		return d[0] == 0x02 && d[1] == 0x3a && d[2] == 0x80 && d[3] == 0x18 &&
-		       d[4] == 0x71 && d[5] == 0x38 && d[6] == 0x2d && d[7] == 0x40 &&
-		       !(d[17] & 0x80U);
-	}
-
-	bool supportsPattern(const uint8_t *base)
-	{
-		for (unsigned off = 54; off + 18 <= 127; off += 18) {
-			if (!is1080(base + off)) continue;
-			baldur_boot_log("BALDUR-DP: 1080p60 from base DTD at %u\n", off);
-			return true;
+		// Only the probe worker parses EDID. A cable change invalidates it
+		// under the same lock. Match porches and polarity, not just Hz.
+		bool found = false;
+		IOLockLock(st->lock);
+		if (current()) {
+			for (unsigned i = 0; i < st->modeCount; ++i)
+				if (video().matches(st->modes[i])) { found = true; break; }
 		}
-		if (!base[126]) {
-			baldur_boot_log("BALDUR-DP: no 1080p60 base DTD or extension\n");
-			return false;
-		}
-		uint8_t ext[128] = {};
-		for (unsigned off = 0; off < 128; off += 16) {
-			unsigned tries = 0;
-			uint32_t rc = 0;
-			for (; tries < 4 && current(); ++tries) {
-				uint8_t offset = (uint8_t)(128 + off);
-				rc = transfer(true, false, 0x50, &offset, 1);
-				if (!rc) rc = transfer(true, true, 0x50, ext + off, 16);
-				if (!rc) break;
-				IOSleep(1);
-			}
-			if (tries == 4 || !current()) {
-				baldur_boot_log("BALDUR-DP: EDID ext1 offset=%u rc=%08x tries=%u\n", off, rc, tries);
-				return false;
-			}
-		}
-		uint8_t sum = 0;
-		for (auto b : ext) sum += b;
-		baldur_boot_log("BALDUR-DP: EDID ext1 tag=%02x rev=%u dtd=%u checksum=%02x\n",
-		                (unsigned)ext[0], (unsigned)ext[1], (unsigned)ext[2], (unsigned)sum);
-		if (sum || ext[0] != 2 || ext[2] < 4 || ext[2] > 127) return false;
-		const unsigned end = ext[2];
-		for (unsigned pos = 4; pos < end;) {
-			const uint8_t tag = ext[pos++];
-			const unsigned next = pos + (tag & 31);
-			if (next > end) {
-				baldur_boot_log("BALDUR-DP: invalid CTA block at %u next=%u end=%u\n", pos - 1, next, end);
-				return false;
-			}
-			if ((tag >> 5) == 2) {
-				for (; pos < next; ++pos) {
-					if (ext[pos] != 16 && ext[pos] != 144) continue;
-					baldur_boot_log("BALDUR-DP: 1080p60 from CTA VIC16 native=%u\n", (unsigned)ext[pos] >> 7U);
-					return true;
-				}
-			}
-			pos = next;
-		}
-		for (unsigned i = end; i + 18 <= 127; i += 18) {
-			if (!is1080(ext + i)) continue;
-			baldur_boot_log("BALDUR-DP: 1080p60 from CTA DTD at %u\n", i);
-			return true;
-		}
-		baldur_boot_log("BALDUR-DP: no 1080p60 DTD or VIC16 in base and first CTA\n");
-		return false;
+		IOLockUnlock(st->lock);
+		return found;
 	}
 
 	bool trainingPhase(unsigned tps, unsigned count, unsigned &swing, unsigned &pre)
@@ -198,10 +146,9 @@
 		return current() && linkClocked();
 	}
 
-	/* Keep the tested PLL, pixel clock and stream timing. Once CTL1 has
-	 * started, follow Iceland DP10: replace TPG pixels with INTF0 pixels
-	 * on the existing mainlink. A running SEND_VIDEO need not emit a
-	 * second VIDEO_READY edge, so read back the source and sink as well. */
+	// Keep the trained PHY. As in UniXNU-sheng 7ef6081 ShengDp.cpp,
+	// end the old stream, disable the test source, then start a new video
+	// stream only once the DPU is scanning. R45 wrote 0x80 over 0x80.
 	bool dpuTouched;
 	bool canScan() const
 	{
@@ -213,25 +160,52 @@
 	{
 		if (!canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
 		    !(rd32(link, 0x40) & 1U) || !framesPrepare() || !canScan()) return false;
+		const uint32_t before = rd32(link, 0x40);
+		if (!pushIdle() || !canScan()) return false;
+		wr32(link, 4, 0);
+		disablePattern();
+		if (rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U)) return false;
 		dpuTouched = true;
-		if (!baldur_dpu_dp_begin(generation) || !canScan()) return false;
-		(void)patAck(1U);
-		wr32(p0, 0x60U, 0U);
-		wr32(p0, 0U, 0U);
-		wr32(p0, 0x10U, 0U);
-		wr32(link, 4U, 0x80U);
-		bool event = false;
-		for (unsigned i = 0; i < 100U && canScan(); ++i) {
-			event |= patAck(1U);
-			if (event && (rd32(link, 0x40U) & 1U)) break;
-			IOSleep(1);
+		if (!baldur_dpu_dp_begin(generation, modeIndex) || !canScan()) return false;
+
+		// Hold the same card in slot zero through acquisition. Retry only
+		// missing RX sync, once, while EQ, alignment and generation hold.
+		for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+			uint32_t fc = 0, line = 0;
+			if (!canScan() || !baldur_dpu_dp_position(&fc, &line)) return false;
+			(void)patAck(1U);
+			wr32(link, 4, 0);
+			IODelay(200);
+			if (!canScan()) return false;
+			wr32(link, 4, 0x80U);
+			const uint64_t start = dpMirror::nowUs();
+			bool event = false;
+			unsigned consecutive = 0, samples = 0;
+			uint8_t s[8] = {};
+			while (canScan() && dpMirror::nowUs() - start < 300000ULL) {
+				event |= patAck(1U);
+				const uint32_t ready = rd32(link, 0x40U);
+				if (!(ready & 1U)) { IOSleep(1); continue; }
+				if (!dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
+				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
+					baldur_boot_log("BALDUR-DP: handoff lost lane=%02x align=%02x rx=%02x\n", s[2], s[4], s[5]);
+					return false;
+				}
+				++samples;
+				consecutive = s[5] & 1U ? consecutive + 1U : 0U;
+				uint32_t next = 0, at = 0;
+				if (!baldur_dpu_dp_position(&next, &at)) return false;
+				if (samples == 1 || (consecutive >= 2 && next != fc))
+					baldur_boot_log("BALDUR-DP: handoff gen=%u attempt=%u event=%u main=%x->%x frame=%u:%u->%u:%u rx=%02x n=%u us=%u\n",
+					                generation, attempt, (unsigned)event, before, ready, fc, line, next, at, s[5], samples,
+					                (unsigned)(dpMirror::nowUs()-start));
+				if (consecutive >= 2 && next != fc) return true;
+				IOSleep(5);
+			}
+			baldur_boot_log("BALDUR-DP: handoff timeout attempt=%u samples=%u rx=%02x\n", attempt, samples, s[5]);
+			if (attempt == 2 || !samples || (s[5] & 1U) || !canScan() || !pushIdle()) return false;
 		}
-		if (!canScan()) return false;
-		const uint32_t ready = rd32(link, 0x40U);
-		const uint32_t tpg = rd32(p0, 0x60U) | rd32(p0, 0U) | rd32(p0, 0x10U);
-		baldur_boot_log("BALDUR-DP: INTF0 gen=%u video-event=%u main=%x tpg=%x\n",
-		                generation, (unsigned)event, ready, tpg);
-		return (ready & 1U) && !tpg;
+		return false;
 	}
 
 	/* Explicit 60 s demonstration only. The source hook can drop a frame
@@ -239,14 +213,17 @@
 	 * frame submissions so a still desktop remains visible until unplug. */
 	void runMirror()
 	{
-		unsigned flips = 0, reads = 0, irq = 0, settling = 0;
-		uint64_t latchUs = 0;
+		unsigned flips = 0, reads = 0, irq = 0, misses = 0, slow = 0;
+		uint64_t latchUs = 0, queueUs = 0, lastLatch = 0;
 		unsigned worstLatch = 0;
 		const uint64_t start = dpMirror::nowUs();
 		uint64_t nextCheck = start;
-		dpMirror::start(dpFrames->getVirtualAddress());
-		baldur_boot_log("BALDUR-DP: mirror start gen=%u 3040x1904 -> 1724x1080 RGB8\n", generation);
-		while (current() && !dpMirror::stopping() && canScan()) {
+		dpMirror::start(dpFrames->getVirtualAddress(), modeIndex);
+		const auto &v = video();
+		baldur_boot_log("BALDUR-DP: mirror start gen=%u 3040x1904 -> %ux%u RGB8 output=%ux%u@%u pitch=%u\n",
+		                generation, v.imageWidth, v.t.height, v.t.width, v.t.height, v.t.refresh_hz, v.pitch());
+		while (current() && !dpMirror::stopping() && canScan() &&
+		       !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
 			const uint64_t now = dpMirror::nowUs();
 			if (now - start >= 60000000ULL) break;
 			IOLockLock(st->lock);
@@ -260,34 +237,33 @@
 					                s[2], s[4], s[5]);
 					break;
 				}
-				// PG27UCDM can drop PORT_0_IN_SYNC momentarily when
-				// INTF0 replaces the generator. Keep slot 0 scanning.
-				// Never retry a cable change, lost EQ or a running stream.
+				// A transient service IRQ need not end a healthy stream.
+				// Pause flips and sample again. Never retrain a running mirror.
 				if (!(s[5] & 1U)) {
-					if (reads || dpMirror::nowUs() - start >= 300000ULL) {
-						baldur_boot_log("BALDUR-DP: mirror rx pending=%u checks=%u rx=%02x\n",
-						                settling, reads, s[5]);
+					if (++misses >= 3U) {
+						baldur_boot_log("BALDUR-DP: mirror rx lost checks=%u rx=%02x\n", reads, s[5]);
 						break;
 					}
-					++settling;
 					IOSleep(10);
 					continue;
 				}
-				if (!reads)
-					baldur_boot_log("BALDUR-DP: mirror ready after_us=%u retries=%u\n",
-					                (unsigned)(dpMirror::nowUs()-start), settling);
+				misses = 0;
 				irq = notices;
 				nextCheck = now + 500000ULL;
 				++reads;
 			}
 			if (!dpMirror::claim(dpMirror::Ready, dpMirror::Flipping)) {
-				IOSleep(2);
+				IOSleep(1);
 				continue;
 			}
 			const uint64_t beginFlip = dpMirror::nowUs();
 			if (dpMirror::stopping() || !current() || !canScan() ||
 			    !baldur_dpu_dp_flip(dpMirror::m.slot)) break;
-			const unsigned elapsed = (unsigned)(dpMirror::nowUs() - beginFlip);
+			const uint64_t done = dpMirror::nowUs();
+			const unsigned elapsed = (unsigned)(done - beginFlip);
+			queueUs += beginFlip - dpMirror::m.readyUs;
+			if (lastLatch && done - lastLatch > 1500000U / v.t.refresh_hz) ++slow;
+			lastLatch = done;
 			latchUs += elapsed;
 			if (elapsed > worstLatch) worstLatch = elapsed;
 			dpMirror::m.slot ^= 1U;
@@ -295,8 +271,9 @@
 			__atomic_store_n(&dpMirror::m.phase, dpMirror::Free, __ATOMIC_RELEASE);
 		}
 		dpMirror::stop();
-		baldur_boot_log("BALDUR-DP: mirror wait_flip_us=%u max_us=%u\n",
-		                flips ? (unsigned)(latchUs / flips) : 0U, worstLatch);
+		baldur_boot_log("BALDUR-DP: mirror wait_flip_us=%u max_us=%u ready_to_submit_us=%u latch_gaps=%u\n",
+		                flips ? (unsigned)(latchUs / flips) : 0U, worstLatch,
+		                flips ? (unsigned)(queueUs / flips) : 0U, slow);
 		baldur_boot_log("BALDUR-DP: mirror end gen=%u flips=%u checks=%u elapsed_ms=%u current=%u\n",
 		                generation, flips, reads, (unsigned)((dpMirror::nowUs()-start)/1000U),
 		                (unsigned)current());
@@ -319,6 +296,7 @@
 			if (request) { st->canSwitch = false; st->switchRequested = 0; }
 			IOLockUnlock(st->lock);
 			if (!current() || !patClocked()) break;
+			if (scan && (!canScan() || __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE))) break;
 			const bool flip = scan && tick > switchTick && (tick - switchTick) % 40U == 0U;
 			if (!request && !flip && seen == irq && !lost && tick && tick != 19 &&
 			    (tick + 1) % 100U && tick + 1 != limit && (!scan || tick != switchTick + 1U)) continue;
@@ -383,7 +361,7 @@
 		return retry && current();
 	}
 
-	bool runPattern(const BaldurDpAltEvent &ev, const uint8_t *base, unsigned profile)
+	bool runPattern(const BaldurDpAltEvent &ev, unsigned profile)
 	{
 		const bool direct = ev.mux_mode == 2 && (ev.pin_assign == 3 || ev.pin_assign == 5);
 		const bool dock = ev.mux_mode == 3 && (ev.pin_assign == 4 || ev.pin_assign == 6);
@@ -402,8 +380,10 @@
 			                ev.mux_mode, ev.pin_assign, caps[0], caps[1], caps[2] & 31U);
 			return false;
 		}
-		if (!supportsPattern(base)) {
-			baldur_boot_log("BALDUR-DP: TPG skipped, EDID 1080p60 not confirmed\n");
+		const auto &timing = video().t;
+		if ((modeIndex != baldurVideo::FHD && (rate != 0x14U || lanes != 2U)) || !advertised()) {
+			baldur_boot_log("BALDUR-DP: TPG skipped, no route/EDID match for %ux%u@%u\n",
+			                timing.width, timing.height, timing.refresh_hz);
 			return false;
 		}
 		if (!current()) return false;
@@ -414,7 +394,8 @@
 		link = st->link.va;
 		p0 = st->p0.va;
 		bool retry = false;
-		baldur_boot_log("BALDUR-DP: starting 1080p60 rate=%02x lanes=%u profile=%u\n", rate, lanes, profile);
+		baldur_boot_log("BALDUR-DP: starting %ux%u@%u kHz=%u rate=%02x lanes=%u profile=%u\n",
+		                timing.width, timing.height, timing.refresh_hz, timing.pclk_khz, rate, lanes, profile);
 		const char *stage = "start";
 		if (train(ev.reverse, lanes, rate, stage)) {
 			baldur_boot_log("BALDUR-DP: trained rate=%02x lanes=%u, starting P0\n", rate, lanes);

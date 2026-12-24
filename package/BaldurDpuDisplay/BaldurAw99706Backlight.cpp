@@ -414,7 +414,7 @@ public:
 		}
 		if (OSObject *request = dict->getObject("BaldurDpPattern")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
-			if (!value || value->unsigned64BitValue() < 1U || value->unsigned64BitValue() > 3U)
+			if (!value || value->unsigned64BitValue() < 1U || value->unsigned64BitValue() > 5U)
 				return kIOReturnBadArgument;
 			if (!&baldur_dp_repeat_pattern) return kIOReturnUnsupported;
 			return baldur_dp_repeat_pattern(value->unsigned32BitValue()) ? kIOReturnSuccess : kIOReturnNotReady;
@@ -427,7 +427,7 @@ public:
 			return kIOReturnBadArgument;
 		if (OSNumber *test = OSDynamicCast(OSNumber, dict->getObject("BaldurOverlayTest"))) {
 			const unsigned action = test->unsigned32BitValue();
-			if (action < 1 || action > 5) return kIOReturnBadArgument;
+			if (action < 1 || action > 7) return kIOReturnBadArgument;
 			if (!baldur_dpu_overlay_ready()) return kIOReturnNotReady;
 			uint64_t dt;
 			nanoseconds_to_absolutetime(1500000000ULL, &dt);

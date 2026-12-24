@@ -22,16 +22,16 @@
 
 	bool patPixelClock()
 	{
-		/* HBR and HBR2 VCO_DIV = 1350 MHz. Full-width RGB888 requires 148.5 MHz,
-		 * M/N = 11/100. RCG N encodes ~(N-M) and D encodes ~N. */
+		// HBR/HBR2 use 1350 MHz. RCG N encodes ~(N-M), D encodes ~N.
+		const auto &v = video();
 		const uint32_t cb = rd32(cc, patBranch);
 		if ((cb & 1U) || !waitMask(cc, patRcg, 1U, 0U, 100U, 5U)) return false;
 		patClockOwned = true;
 		for (unsigned i = 0; i < 4; ++i) patOldClock[i] = rd32(cc, patRcg + 4 + i * 4);
 		const uint32_t cfg = (patOldClock[0] & ~0x371fU) | 0x2201U;
-		wr32(cc, patRcg + 8, (patOldClock[1] & 0xffff0000U) | 11U);
-		wr32(cc, patRcg + 12, (patOldClock[2] & 0xffff0000U) | (0xffffU - 89U));
-		wr32(cc, patRcg + 16, (patOldClock[3] & 0xffff0000U) | (0xffffU - 100U));
+		wr32(cc, patRcg + 8, (patOldClock[1] & 0xffff0000U) | v.m);
+		wr32(cc, patRcg + 12, (patOldClock[2] & 0xffff0000U) | (0xffffU - (v.n - v.m)));
+		wr32(cc, patRcg + 16, (patOldClock[3] & 0xffff0000U) | (0xffffU - v.n));
 		wr32(cc, patRcg + 4, cfg);
 		wr32(cc, patRcg, rd32(cc, patRcg) | 1U);
 		/* An idle RCG can defer UPDATE until its branch is requested. */
@@ -43,26 +43,28 @@
 
 	void patTiming(bool restore)
 	{
-		/* CTA VIC 16, positive sync. MVID/NVID = 148500 / link symbol kHz.
-		 * Linux TU rows recorded in IcelandDp.c (tu_fact): HBR2 x4 sends
-		 * 8.25 symbols per TU of 40. HBR2 x2 and HBR x4 both send 13.2 per
-		 * TU of 32 but need different start delays in link clock cycles. */
-		constexpr uint32_t ht = 2200, vt = 1125, x = ht - 1920 - 88, y = vt - 1080 - 4;
-		constexpr uint32_t scale = 0x8000U / 100U;
-		const bool hbr = hbrRate == 0x0aU;
+		const auto &v = video();
+		const auto &t = v.t;
+		const unsigned ht = v.ht(), vt = v.vt(), x = v.x(), y = v.y();
+		const uint32_t sync = (t.v_sync_width << 16) | t.h_sync_width |
+		                      (!t.vsync_pos ? 1U << 31 : 0U) | (!t.hsync_pos ? 1U << 15 : 0U);
+		// Retain the R41 four-lane fallbacks for the isolated FHD test.
+		const bool four = hbrLanes == 4U, hbr = hbrRate == 0x0aU;
 		struct Word { bool pixel; uint8_t offset; uint32_t value; };
-		static const Word words[] = {
+		const Word words[] = {
 			{false, 0x00, 3U << 23}, {false, 0x2c, 0x21},
 			{false, 0x1c, (vt << 16) | ht}, {false, 0x20, (y << 16) | x},
-			{false, 0x24, (5U << 16) | 44U}, {false, 0x28, (1080U << 16) | 1920U},
+			{false, 0x24, sync}, {false, 0x28, (t.height << 16) | t.width},
 			{true, 0x14, 0}, /* single pixel per clock */
-			{false, 0x10, 55U * scale}, {false, 0x18, 200U * scale},
+			{false, 0x10, v.mvid}, {false, 0x18, hbr ? 100U * 327U : v.nvid},
 			{true, 0x7c, 0}, /* no DSC */
-			{false, 0x30, (55U << 16) | 9U}, {false, 0x4c, 39}, {false, 0x34, 0x310011},
-			{true, 0x18, (ht << 16) | 44U}, {true, 0x1c, vt * ht}, {true, 0x24, 5U * ht},
+			{false, 0x30, !four ? v.boundary : hbr ? 0x1f000eU : 0x370009U},
+			{false, 0x4c, four && !hbr ? 39U : v.tuMinusOne},
+			{false, 0x34, four && !hbr ? 0x310011U : v.boundary2},
+			{true, 0x18, (ht << 16) | t.h_sync_width}, {true, 0x1c, vt * ht}, {true, 0x24, t.v_sync_width * ht},
 			{true, 0x20, 0}, {true, 0x28, 0},
-			{true, 0x4c, ((x + 1919U) << 16) | x}, {true, 0x50, 0},
-			{true, 0x2c, y * ht + x}, {true, 0x34, (y + 1080U) * ht - 89U},
+			{true, 0x4c, ((x + t.width - 1U) << 16) | x}, {true, 0x50, 0},
+			{true, 0x2c, y * ht + x}, {true, 0x34, (y + t.height) * ht - t.h_front_porch - 1U},
 			{true, 0x30, 0}, {true, 0x38, 0}, {true, 0x3c, 0}, {true, 0x40, 0},
 			{true, 0x44, 0}, {true, 0x48, 0}, {true, 0x58, 0}, {true, 0x64, 5}
 		};
@@ -76,12 +78,6 @@
 			if (!restore) {
 				const uint32_t old = patSaved[i] = rd32(base, w.offset);
 				value = w.value;
-				if (!w.pixel && (hbr || hbrLanes == 2U)) {
-					if (hbr && w.offset == 0x18U) value = 100U * scale;
-					if (w.offset == 0x30U) value = ((hbr ? 31U : 38U) << 16) | 14U;
-					if (w.offset == 0x4cU) value = 31U;
-					if (w.offset == 0x34U) value = 0x41001bU;
-				}
 				if (i == 0) value |= old;
 				if (i == 1) value |= old & ~0xffU;
 				if (w.pixel && w.offset == 0x14) value = old & ~0x10U;
@@ -120,33 +116,44 @@
 			if (event && (ready & 1U)) break;
 			IOSleep(1);
 		}
-		baldur_boot_log("BALDUR-DP: TPG 1920x1080@60 event=%u mainlink=%x %sx%u\n",
+		baldur_boot_log("BALDUR-DP: TPG %ux%u@%u event=%u mainlink=%x %sx%u\n",
+		                video().t.width, video().t.height, video().t.refresh_hz,
 		                (unsigned)event, ready, rate == 0x0aU ? "HBR" : "HBR2", lanes);
 		return event && (ready & 1U) && current() && patClocked();
+	}
+
+	// PUSH_IDLE finishes the current frame. Keep the old pixel source live
+	// until IDLE_PATTERN_SENT, and acknowledge only our own status bits.
+	bool pushIdle()
+	{
+		if (!patClocked()) return false;
+		const uint32_t ready = rd32(link, 0x40);
+		if (!(ready & 1U)) return false;
+		(void)patAck(8U);
+		wr32(link, 4, 0x100U);
+		bool idle = patAck(8U);
+		for (unsigned i = 0; !idle && i < 35; ++i) {
+			IOSleep(1);
+			if (!patClocked()) return false;
+			idle = patAck(8U);
+		}
+		baldur_boot_log("BALDUR-DP: TPG idle %s mainlink=%x->%x intr2=%x\n",
+		                idle ? "sent" : "timeout", ready, rd32(link, 0x40), rd32(dp, 0x24));
+		return idle;
+	}
+
+	void disablePattern()
+	{
+		wr32(p0, 0x60, 0);
+		wr32(p0, 0, 0);
+		wr32(p0, 0x10, 0);
 	}
 
 	void stopPattern()
 	{
 		if (!patClockOwned || !patConfigured || !patClocked()) return;
-		/* msm_dp_display_disable_helper pushes idle on active streams.
-		 * Keep P0 timing running until the stream can finish a frame.
-		 * The source must still stop if HPD dropped in the meantime. */
-		const uint32_t ready = rd32(link, 0x40);
-		if (ready & 1U) {
-			(void)patAck(8U);
-			wr32(link, 4, 0x100U); /* PUSH_IDLE */
-			bool idle = patAck(8U);
-			for (unsigned i = 0; !idle && i < 30; ++i) {
-				IOSleep(1);
-				idle = patAck(8U);
-			}
-			if (!patClocked()) return;
-			baldur_boot_log("BALDUR-DP: TPG idle %s mainlink=%x->%x intr2=%x\n",
-			                idle ? "sent" : "timeout", ready, rd32(link, 0x40), rd32(dp, 0x24));
-		} else baldur_boot_log("BALDUR-DP: TPG idle skipped mainlink=%x\n", ready);
-		wr32(p0, 0x60, 0);
-		wr32(p0, 0, 0);
-		wr32(p0, 0x10, 0);
+		(void)pushIdle();
+		if (patClocked()) disablePattern();
 	}
 
 	/* Called after the controller reset, with LINK and PIXEL0 still on. */

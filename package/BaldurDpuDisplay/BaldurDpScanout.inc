@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// TB323FU isolated DP0 scanout. 1080p60, RGB888 link, single pixel/clock.
+// TB323FU isolated DP0 scanout. RGB888 link, single pixel/clock.
 // Kaanapali routing and timing based on UniXNU-iceland ed9dc17
 // package/IcelandDpuDirect.cpp (dpoComputeTiming, dpoStart, dpoOff) and
 // Linux msm/dpu1 dpu_hw_{ctl,intf,sspp_v13}.c. Included by BaldurDpu13.cpp.
@@ -8,6 +8,7 @@
 // PIXEL0 and MDSS clocks through rollback. It has already filled both slots.
 // Nothing below votes clocks outside DMA2, switches the SMMU, enables an IRQ,
 // changes the DSI path, or publishes an external framebuffer.
+#include "../BaldurUsbDp/BaldurDpVideo.h"
 namespace {
 namespace dpTrial {
 constexpr uint32_t dma = BALDUR_DPU_DMA0 + 2U * BALDUR_DPU_DMA_STEP;
@@ -21,19 +22,20 @@ constexpr uint32_t routeFlush = dmaFlush | (1U << 10) | BALDUR_DPU_FLUSH_CTL |
                                 BALDUR_DPU_FLUSH_INTF_SUMMARY;
 constexpr uint32_t slotPa[2] = { BALDUR_DPU_OVERLAY_FIRST,
                                  BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES };
-constexpr uint32_t width = 1920, height = 1080, stride = width * 4U;
-constexpr uint32_t size = (height << 16) | width;
+static_assert(baldurVideo::modes[baldurVideo::FHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
+              baldurVideo::modes[baldurVideo::Fast].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
+              baldurVideo::modes[baldurVideo::QHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES),
+              "DP slot, stride, bandwidth or clock");
 static_assert(dma == 0xAA000U && lm == 0x124000U && ctl == 0x21000U && out == 0x18E000U,
               "Kaanapali DMA2/LM4/CTL1/INTF0");
 static_assert(slotPa[0] >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
-              stride * height <= BALDUR_DPU_OVERLAY_SLOT_BYTES &&
-              slotPa[1] + uint64_t(stride) * height <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
+              uint64_t(slotPa[1]) + BALDUR_DPU_OVERLAY_SLOT_BYTES <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
               "DP scanout must fit outside the internal splash image");
 
 struct Word { uint32_t off, saved, value; };
 struct Trial {
 	Word words[72];
-	unsigned count;
+	unsigned count, mode;
 	uint32_t generation, clock, intfFlush, slot, latches, underruns;
 	bool clockHeld, programmed, running, failed;
 };
@@ -56,17 +58,23 @@ bool panelReady()
 bool prepare(uintptr_t b)
 {
 	const uint32_t vig = kVigRec0[0] - BALDUR_DPU_DMA_REC0;
+	const auto &v = baldurVideo::modes[state.mode];
+	const unsigned width = v.t.width, height = v.t.height;
+	const unsigned size = (height << 16) | width, plane = (height << 16) | v.planeWidth;
+	// Linux mdp_format.c and dpu_hw_sspp.c: tightly packed RGB888
+	// (B,G,R in memory), or R45 XRGB8888. No alpha blending or scaling.
+	const bool packed = v.bpp == 3U;
 	const uint32_t values[] = {
 		0U, rd(b, vig + 0x28U), rd(b, vig + 0x2CU), rd(b, vig + 0x30U),
 		rd(b, vig + 0x34U), rd(b, vig + 0x38U),
-		0x236FFU, 0x03020001U, 1U << 31, size, 0U, size, 0U,
-		0U, 0U, 0U, 0U, slotPa[0], 0U, 0U, 0U, stride, 0U, rd(b, kVigRec0[0] + 0x78U)
+		packed ? 0x2243FU : 0x236FFU, packed ? 0x020001U : 0x03020001U,
+		1U << 31, plane, 0U, plane, (width - v.planeWidth) / 2U,
+		0U, 0U, 0U, 0U, slotPa[0], 0U, 0U, 0U, v.pitch(), 0U, rd(b, kVigRec0[0] + 0x78U)
 	};
 	static_assert(sizeof(values) == kDmaWords * sizeof(uint32_t), "DMA2 register count");
-	// CTA VIC 16. DP starts after HSync + HBP and ends before HFP.
-	constexpr uint32_t ht = 2200, vt = 1125, x = 44 + 148, y = 5 + 36;
-	constexpr uint32_t dh = ((x + width - 1U) << 16) | x;
-	constexpr uint32_t vs = y * ht + x, ve = (y + height) * ht - 1U - 88U;
+	const unsigned ht = v.ht(), vt = v.vt(), x = v.x(), y = v.y();
+	const unsigned dh = ((x + width - 1U) << 16) | x;
+	const unsigned vs = y * ht + x, ve = (y + height) * ht - 1U - v.t.h_front_porch;
 	const uint32_t mux = rd(b, out + BALDUR_DPU_INTF_MUX);
 	const uint32_t cfg = rd(b, out + BALDUR_DPU_INTF_CONFIG);
 	const uint32_t op = rd(b, lm);
@@ -76,10 +84,10 @@ bool prepare(uintptr_t b)
 		{lm, op & ~(1U << 31)}, {lm + BALDUR_DPU_LM_SIZE, size},
 		{lm + BALDUR_DPU_LM_BG, BALDUR_DPU_LM_EMPTY}, {lm + 0x1CU, 0}, {lm + 0x20U, 0},
 		{lm + 0x40U, 0x100U}, {lm + 0x44U, 0xC002U}, {lm + 0x48U, 0x03FF0000U},
-		{out + 0x08U, (ht << 16) | 44U}, {out + 0x0CU, vt * ht}, {out + 0x14U, 5U * ht},
+		{out + 0x08U, (ht << 16) | v.t.h_sync_width}, {out + 0x0CU, vt * ht}, {out + 0x14U, v.t.v_sync_width * ht},
 		{out + 0x3CU, dh}, {out + 0x1CU, vs}, {out + 0x24U, ve}, {out + 0x40U, dh},
 		{out + 0x2CU, vs}, {out + 0x34U, vs + height * ht - 1U},
-		{out + 0x44U, 0}, {out + 0x48U, 0xFFU}, {out + 0x4CU, 0}, {out + 0x50U, 0},
+		{out + 0x44U, 0}, {out + 0x48U, 0xFFU}, {out + 0x4CU, 0}, {out + 0x50U, v.polarity()},
 		{out + 0xA8U, 3}, {out + BALDUR_DPU_INTF_CONFIG, (cfg & ~(1U << 31)) | (3U << 29)},
 		{out + 0x90U, 0x213FU}, {out + 0x60U, 0x10U}, {out + 0x64U, dh}, {out + 0x68U, 0},
 		{out + BALDUR_DPU_INTF_MUX, (mux & ~15U) | 4U},
@@ -115,7 +123,7 @@ bool active(uintptr_t b)
 	       rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE) == 16U &&
 	       rd(b, out + BALDUR_DPU_INTF_TIMING_EN) == 1U &&
 	       (rd(b, out + BALDUR_DPU_INTF_MUX) & 15U) == 4U &&
-	       rd(b, rec + BALDUR_DPU_REC_STRIDE) == stride;
+	       rd(b, rec + BALDUR_DPU_REC_STRIDE) == baldurVideo::modes[state.mode].pitch();
 }
 
 bool latched(uintptr_t b, unsigned slot, uint32_t first)
@@ -154,10 +162,27 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 } // namespace
 
 extern "C" bool
-baldur_dpu_dp_begin(uint32_t generation)
+baldur_dpu_dp_available(void)
+{
+	// Called before painting either slot. A failed teardown may own one.
+	return !dpTrial::state.clockHeld && !dpTrial::state.failed && dpTrial::panelReady();
+}
+
+extern "C" bool
+baldur_dpu_dp_position(uint32_t *fc, uint32_t *line)
 {
 	using namespace dpTrial;
-	if (state.clockHeld || state.failed || !dpRouteCandidate(generation) || !panelReady()) {
+	if (!state.running || !panelReady() || !active(gDpu.mdss.va)) return false;
+	*fc = rd(gDpu.mdss.va, frame);
+	*line = rd(gDpu.mdss.va, out + BALDUR_DPU_INTF_LINE_COUNT);
+	return true;
+}
+
+extern "C" bool
+baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
+{
+	using namespace dpTrial;
+	if (mode >= baldurVideo::Count || state.clockHeld || state.failed || !dpRouteCandidate(generation) || !panelReady()) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused route/panel/owner\n", generation);
 		return false;
 	}
@@ -169,6 +194,7 @@ baldur_dpu_dp_begin(uint32_t generation)
 		return false;
 	}
 	state.generation = generation;
+	state.mode = mode;
 	state.intfFlush = rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH);
 	// Linux dpu_hw_sspp_setup_clk_force_ctrl_v13: CMN_CLK_CTRL, bit 0.
 	// Keep DMA2 clocked until the last readback, even after removing its route.
@@ -303,14 +329,20 @@ baldur_dpu_dp_end(void)
 	}
 	wr(b, dma, state.clock);
 	if (rd(b, dma) != state.clock) { if (!bad) firstBad = dma; ++bad; }
+	// On standby the panel check and route census are unavailable.
+	// A stopped INTF0 with verified register/flush restore may be checked
+	// again on wake. Never clear an actual teardown failure on wake.
+	const bool restored = cleaned && !bad && !pending;
 	const bool panel = panelReady();
-	const bool clean = cleaned && !bad && !pending && panel && dpRouteCandidate(state.generation);
+	const bool clean = restored && panel && dpRouteCandidate(state.generation);
+	if (restored && !clean)
+		baldur_boot_log("BALDUR-DP: DPU gen=%u restore verified, panel/route recheck deferred\n", state.generation);
 	baldur_boot_log("BALDUR-DP: DPU gen=%u restore=%u words=%u diff=%u first=%x flush=%x panel=%u\n",
 	                state.generation, (unsigned)clean, state.programmed ? state.count : 0U,
 	                bad, firstBad, pending, (unsigned)panel);
 	baldur_boot_log("BALDUR-DP: DPU gen=%u latched=%u under_samples=%u\n",
 	                state.generation, state.latches, state.underruns);
 	state = {};
-	// Never start another test on top of unverified or unretired state.
-	state.failed = !clean;
+	// begin() always checks the panel and re-scans all CTL owners.
+	state.failed = !restored;
 }
