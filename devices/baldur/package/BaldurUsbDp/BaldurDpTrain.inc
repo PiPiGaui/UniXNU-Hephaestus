@@ -528,7 +528,8 @@
 					baldur_boot_log("BALDUR-DP: INTF0 direct refused gen=%u\n", generation);
 				}
 			} else if (ready) {
-				baldur_boot_log("BALDUR-DP: TPG ready for 30s\n");
+				if (external) baldur_boot_log("BALDUR-DP: TPG ready for desktop handoff\n");
+				else baldur_boot_log("BALDUR-DP: TPG ready for 30s\n");
 				IOLockLock(st->lock);
 				if (current() && patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
 				    !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff))
