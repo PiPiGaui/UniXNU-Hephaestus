@@ -195,6 +195,8 @@ def main():
                         help="skip identical A840 IR3 retries for unchanged uniform load hoists")
     parser.add_argument("--air-occupancy", action="store_true",
                         help="skip A840 occupancy retries at full single-wave occupancy (includes --air-hoist)")
+    parser.add_argument("--ws-timeline", action="store_true",
+                        help="record main-thread spans during the WindowServer CPU sample")
     parser.add_argument("--submission-timing", action="store_true",
                         help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
     args = parser.parse_args()
@@ -226,6 +228,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-air-hoist.patch", cwd=src)
     if args.air_occupancy:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-air-occupancy.patch", cwd=src)
+    if args.ws_timeline:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
