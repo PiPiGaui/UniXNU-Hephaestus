@@ -328,7 +328,7 @@
 		baldur_boot_log("BALDUR-DP: independent gen=%u mode=%u attached=%u\n",
 		                generation, modeIndex, unsigned(attached));
 		unsigned flips = 0, irq = 0, misses = 0, reads = 0;
-		uint64_t nextCheck = 0;
+		uint64_t nextCheck = 0, batchStart = dpMirror::nowUs(), latchUs = 0;
 		while (attached && canScan()) {
 			IOLockLock(st->lock);
 			if (!current() || !st->desktop || st->changing) {
@@ -367,12 +367,20 @@
 				nextCheck = now + 500000ULL;
 			}
 			if (!pending) continue;
+			const uint64_t startUs = dpMirror::nowUs();
 			if (!canScan() || !baldur_dpu_dp_flip(slot)) break;
+			const uint64_t shownUs = dpMirror::nowUs();
+			latchUs += shownUs - startUs;
 			IOLockLock(st->lock);
 			st->backSlot ^= 1U;
 			st->queued = false;
 			IOLockUnlock(st->lock);
-			++flips;
+			if (!(++flips % 120U)) {
+				baldur_boot_log("BALDUR-DP: independent flips=%u last120_ms=%llu latch_us=%u\n",
+				                flips, (unsigned long long)((shownUs - batchStart) / 1000U), unsigned(latchUs / 120U));
+				batchStart = shownUs;
+				latchUs = 0;
+			}
 		}
 		IOLockLock(st->lock);
 		st->online = false;
