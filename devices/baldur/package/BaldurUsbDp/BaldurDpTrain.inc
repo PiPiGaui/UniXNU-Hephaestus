@@ -153,6 +153,7 @@
 	// sequence: configure the pixel path without ever starting the TPG.
 	bool dpuTouched, missedRx;
 	unsigned directRequest, nextRequest;
+	bool wasOnline;
 
 	bool canScan() const
 	{
@@ -451,6 +452,7 @@
 		st->backSlot = 1;
 		st->changing = st->queued = false;
 		st->online = true;
+		wasOnline = true;
 		IOLockWakeup(st->lock, &st->changing, false);
 		IOLockUnlock(st->lock);
 		const bool attached = baldur_external_attach();
@@ -472,6 +474,7 @@
 				st->reconnect = true;
 				const bool restore = st->haveStable && desktopSupported(st,st->stableMode);
 				if (restore) {
+					++st->changeID;
 					st->wantMode = st->stableMode;
 					st->changing = true;
 				} else {

@@ -130,7 +130,7 @@ struct DpState {
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
 	bool followHotplug, resumeOnWake;
-	unsigned shownMode, wantMode, backSlot;
+	unsigned shownMode, wantMode, backSlot, changeID;
 	// A fault is local to this attachment. Release and recreate the
 	// logical display if the active mode fails after WindowServer's ACK.
 	bool reconnect, haveStable;
@@ -720,6 +720,26 @@ void parseEdidModes(DpState *st)
 	}
 }
 
+// Called with the DP lock held and all hardware leases released. The
+// retiring desktop and a failed attempt to restore it have the same
+// mode index. Only the former is allowed to queue another start.
+static void continueModesetLocked(DpState *st, unsigned completed, bool wasOnline, bool mdpReject)
+{
+	if (!wasOnline && mdpReject) st->starved[completed] = true;
+	if (completed == st->wantMode) {
+		if (completed == st->shownMode && !wasOnline) return;
+		if (!desktopSupported(st, st->shownMode)) return;
+		// The old family may never send another swap after a failed
+		// request. Re-enumerate once even if the caller already timed out.
+		st->reconnect = true;
+		st->wantMode = st->shownMode;
+		baldur_boot_log("BALDUR-DP: external rollback mode=%u\n", st->shownMode);
+	}
+	if (!desktopSupported(st, st->wantMode)) return;
+	st->videoMode = st->wantMode;
+	st->dirty = true;
+}
+
 void dpWorkerThread(void *arg, wait_result_t)
 {
 	auto *st = static_cast<DpState *>(arg);
@@ -738,6 +758,11 @@ void dpWorkerThread(void *arg, wait_result_t)
 		const bool retry = st->retry;
 		AuxProbe probe = {};
 		probe.st = st;
+		// A timeout can revoke a queued target, including a cold retry.
+		if (st->desktop && st->changing && st->videoMode != st->wantMode) {
+			st->videoMode = st->wantMode;
+			pending = 0;
+		}
 		probe.modeIndex = st->videoMode;
 		probe.halfBlank = st->halfBlank;
 		probe.external = st->desktop;
@@ -818,6 +843,8 @@ void dpWorkerThread(void *arg, wait_result_t)
 				}
 				reportSink(st, "edid-valid");
 			}
+			const bool requested = !probe.external || (st->desktop &&
+			                       (!st->changing || st->wantMode == probe.modeIndex));
 			const unsigned count = valid ? st->modeCount : 0U;
 			const BaldurDpTiming m = count ? st->modes[0] : BaldurDpTiming{};
 			IOLockUnlock(st->lock);
@@ -825,7 +852,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 				baldur_boot_log("BALDUR-DP: EDID valid extensions=%u modes=%u first=%ux%u@%u pclk=%ukHz gen=%u\n",
 				                (unsigned)edid[126], count, m.width, m.height, m.refresh_hz,
 				                m.pclk_khz, probe.generation);
-			if (!reinit && st->testPattern && probe.current()) {
+			if (requested && !reinit && st->testPattern && probe.current()) {
 				step = "TPG";
 				linkLost = probe.runPattern(ev, profile);
 			}
@@ -853,20 +880,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 					reportSink(st, step);
 				}
 			} else if (probe.current() && st->desktop && st->changing) {
-				if (probe.modeIndex != st->wantMode) {
-					st->videoMode = st->wantMode;
-					st->dirty = true;
-				} else if (probe.modeIndex != st->shownMode && desktopSupported(st,st->shownMode)) {
-					// A failed set-mode leaves the family without a new
-					// swap on this build, even once the old stream is live.
-					// Force one logical detach/re-attach, as in dp-stop /
-					// dp-extend. Only exclude proven supply failures.
-					st->reconnect = true;
-					if (probe.mdpReject) st->starved[probe.modeIndex]=true;
-					st->videoMode = st->wantMode = st->shownMode;
-					st->dirty = true;
-					baldur_boot_log("BALDUR-DP: external rollback mode=%u\n", st->shownMode);
-				}
+				continueModesetLocked(st, probe.modeIndex, probe.wasOnline, probe.mdpReject);
 			}
 			if (probe.current() && !st->dirty) {
 				st->desktop = st->changing = false;
@@ -1208,7 +1222,9 @@ extern "C" bool baldur_dp_is_ready(void)
 	// tbExtHotplug is the sole consumer. A full detach discards the old
 	// mode IDs and pending requests before publishing a fresh snapshot.
 	const bool plugged = !st->reconnect && st->desktop && st->alt.connected && (st->online || st->changing);
-	st->reconnect = false;
+	// A timed-out caller no longer blocks the hotplug timer. Keep it
+	// detached until the worker has a complete snapshot to republish.
+	if (!st->changing) st->reconnect = false;
 	IOLockUnlock(st->lock);
 	return plugged;
 }
@@ -1227,24 +1243,35 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	bool listed = false;
 	for (unsigned i = 0; i < st->modeCount; ++i)
 		if (st->plan(index).matches(st->modes[i])) listed = true;
-	if (!listed || !desktopSupported(st,index) || !st->desktop || !st->online || st->changing) {
+	if (!listed || !desktopSupported(st,index) || !st->desktop || !st->online || st->changing || st->reconnect) {
 		IOLockUnlock(st->lock);
 		return false;
 	}
+	const uint32_t gen = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+	unsigned request = st->changeID;
+	auto ours = [&]() {
+		return request == st->changeID && gen == __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+	};
 	if (index != st->shownMode) {
+		request = ++st->changeID;
 		st->wantMode = index;
 		st->changing = true;
 		IOLockWakeup(st->lock, &st->queued, false);
 		uint64_t dl = 0;
 		clock_interval_to_deadline(st->plan(index).splitDesktop() ? 8500U : 5000U, NSEC_PER_MSEC, &dl);
-		while (st->changing) {
+		while (ours() && st->changing) {
 			if (IOLockSleepDeadline(st->lock, &st->changing, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
-				if (st->changing) st->wantMode = st->shownMode;
+				if (ours() && st->changing) {
+					st->reconnect = true;
+					st->wantMode = st->shownMode;
+					baldur_boot_log("BALDUR-DP: mode timeout gen=%u requested=%u restore=%u\n",
+					                gen, index, st->shownMode);
+				}
 				break;
 			}
 		}
 	}
-	const bool done = st->desktop && st->online && !st->changing && st->shownMode == index;
+	const bool done = ours() && st->desktop && st->online && !st->changing && st->shownMode == index;
 	IOLockUnlock(st->lock);
 	return done;
 }
