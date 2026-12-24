@@ -146,6 +146,8 @@ struct OverlayRoute {
 };
 static OverlayRoute gRoute = {};
 static uint32_t gOverlayMode = 0U;
+static bool gVigEligible;
+static uint64_t gVigDeadline;
 
 /* Offsets from SSPP common for DMA0/1. Program only on activation/update.
  * No access to disabled SSPPs during teardown, no W1C/status registers.
@@ -1064,6 +1066,11 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	if (mode < 2U) {
 		baldur_apps_smmu_unlock();
 		snprintf(gDpu.status, sizeof(gDpu.status), "census-only(hz=%u)", gDpu.liveHz);
+		// Publish only after ruling out the direct scanout and DMA writers.
+		if (mode == 1U && gDpu.ctlIdx == 0 && pair && gDpu.panel == BALDUR_SPLASH_FB_PA &&
+		    __atomic_load_n(&gOverlayMode, __ATOMIC_ACQUIRE) == 1U) {
+			__atomic_store_n(&gVigEligible, true, __ATOMIC_RELEASE);
+		}
 		return false;
 	}
 	if (!pair) {
@@ -1355,6 +1362,7 @@ sheng_display_standby_notify(bool off)
 {
 	const uint32_t slp = off ? 1U : 0U;
 	__atomic_store_n(&gIrq.sleeping, slp, __ATOMIC_RELEASE);
+	if (off) __atomic_store_n(&gVigDeadline, 0ULL, __ATOMIC_RELEASE);
 	const uint32_t prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
 	if (prior != slp)
 		__atomic_fetch_add(&gIrq.panelEpoch, 1U, __ATOMIC_RELEASE);
@@ -1581,6 +1589,74 @@ baldur_dpu_panel_epoch(void)
 {
 	const uint32_t epoch = __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE);
 	return panelAwake() && epoch == __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE) ? epoch + 1U : 0U;
+}
+
+// No MMIO in the request path. A power transition cancels the window.
+extern "C" bool
+baldur_dpu_request_vig(void)
+{
+	const uint32_t epoch = baldur_dpu_panel_epoch();
+	if (!epoch || !__atomic_load_n(&gVigEligible, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE)) return false;
+	uint64_t dt;
+	nanoseconds_to_absolutetime(7000000000ULL, &dt);
+	uint64_t until = mach_absolute_time() + dt;
+	__atomic_store_n(&gVigDeadline, until, __ATOMIC_RELEASE);
+	if (epoch == baldur_dpu_panel_epoch()) return true;
+	__atomic_compare_exchange_n(&gVigDeadline, &until, 0ULL, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+	return false;
+}
+
+extern "C" bool
+baldur_dpu_vig_window(uint64_t start, uint32_t epoch)
+{
+	return epoch && start < __atomic_load_n(&gVigDeadline, __ATOMIC_ACQUIRE);
+}
+
+// Pre-rotation sample only. A stable address does not prove that a new
+// frame latched. Return -1 for unavailable, -2 for a moving boundary,
+// otherwise bits 0/1 = programmed mismatch, 2/3 = current mismatch.
+extern "C" int
+baldur_dpu_sample_vig(uint32_t epoch, uint32_t left, uint32_t right, uint32_t *addr)
+{
+	if (!epoch || !addr || !__atomic_load_n(&gVigEligible, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) ||
+	    !gIrq.lock || !IOLockTryLock(gIrq.lock)) return -1;
+	const uintptr_t b = gDpu.mdss.va;
+	const uint32_t co = BALDUR_DPU_CTL_BASE;
+	const auto route = [&]() {
+		return epoch == baldur_dpu_panel_epoch() &&
+		       rd(b, co + BALDUR_DPU_CTL_PIPE_ACTIVE) == BALDUR_DPU_FETCH_VIG01_MASK &&
+		       rd(b, co + BALDUR_DPU_CTL_FETCH_ACTIVE) == BALDUR_DPU_FETCH_VIG01_MASK &&
+		       rd(b, co + BALDUR_DPU_CTL_LAYER_ACTIVE) == 3U &&
+		       rd(b, co + BALDUR_DPU_CTL_INTF_ACTIVE) == 6U &&
+		       !rd(b, co + BALDUR_DPU_CTL_FLUSH);
+	};
+	int result = -1;
+	if (b && baldur_dpu_vig_window(mach_absolute_time(), epoch) && route() &&
+	    epoch == baldur_dpu_panel_epoch()) {
+		result = -2;
+		uint32_t pair[4];
+		for (unsigned i = 0; i < 2; ++i) {
+			if (epoch != baldur_dpu_panel_epoch()) {
+				IOLockUnlock(gIrq.lock);
+				return -2;
+			}
+			pair[i] = rd(b, kVigRec0[i] + BALDUR_DPU_REC_ADDR);
+			pair[i + 2] = rd(b, kVigRec0[i] + BALDUR_DPU_REC_CURRENT_ADDR);
+		}
+		if (route() && left == rd(b, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT) &&
+		    right == rd(b, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT) &&
+		    epoch == baldur_dpu_panel_epoch()) {
+			result = 0;
+			for (unsigned i = 0; i < 4; ++i) {
+				addr[i] = pair[i];
+				if (pair[i] != gDpu.panel) result |= 1 << i;
+			}
+		}
+	}
+	IOLockUnlock(gIrq.lock);
+	return result;
 }
 
 // Called only by the primary display's periodic report. No extra polls,

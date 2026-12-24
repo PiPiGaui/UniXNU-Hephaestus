@@ -34,6 +34,11 @@ uint32_t baldur_dpu_live_hz(void);
 bool     baldur_dpu_set_refresh_hz(uint32_t target_hz);
 void     baldur_dpu_display_init(void);
 size_t   baldur_dpu_format_diag(char *buf, size_t cap);
+/* Optional, bounded observation of the stock two-pipe panel. Only the
+ * primary display gate calls the sampling function. No register writes. */
+bool     baldur_dpu_request_vig(void);
+bool     baldur_dpu_vig_window(uint64_t start, uint32_t epoch);
+int      baldur_dpu_sample_vig(uint32_t epoch, uint32_t left, uint32_t right, uint32_t *addr);
 /* Primary work loop only. Uses existing scanout and IRQ samples. */
 size_t   baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us,
                                  uint32_t left, uint32_t right, bool fresh);

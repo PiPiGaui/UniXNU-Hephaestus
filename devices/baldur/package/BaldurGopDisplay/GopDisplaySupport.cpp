@@ -830,6 +830,9 @@ struct GopTiming {
     unsigned intfStep[2][4], idleGaps, unsampled;
     unsigned fast, votes, edges, raced, timeout, unavailable, polled, switches;
     unsigned rechecked, rejoined;
+    unsigned vigChecks, vigBlocked, vigAdmits, vigSkip, vigCross, vigMatch, vigMismatch;
+    uint32_t vigMask, vigAddr[4], vigEpoch;
+    GopDuration vigTime;
 } gTiming;
 uint64_t gRotationStart;
 bool gPacingRequested, gPacingActive, gPacingOverride;
@@ -970,7 +973,34 @@ extern "C" uint64_t baldur_panel_counters(uint32_t *left, uint32_t *right, uint3
     return a;
 }
 
-static bool prepareScanout(uint64_t start)
+extern "C" bool baldur_dpu_vig_window(uint64_t, uint32_t);
+extern "C" int baldur_dpu_sample_vig(uint32_t, uint32_t, uint32_t, uint32_t *);
+
+static void observeScanout(uint32_t epoch, uint32_t left, uint32_t right, uint32_t flush)
+{
+    auto &t = gTiming;
+    ++t.vigChecks;
+    if (flush & 3u) { ++t.vigBlocked; return; }
+    if (t.vigAdmits++ % 60u) return;
+    if (flush) { ++t.vigSkip; return; }
+    uint32_t addr[4];
+    const uint64_t start = mach_absolute_time();
+    const int mask = baldur_dpu_sample_vig(epoch, left, right, addr);
+    t.vigTime.add(mach_absolute_time() - start);
+    if (mask < 0) {
+        if (mask == -2) ++t.vigCross; else ++t.vigSkip;
+        return;
+    }
+    // Preserve the latest mismatch even if a later observation agrees.
+    if (mask || !t.vigMismatch) {
+        t.vigEpoch = epoch;
+        t.vigMask = uint32_t(mask);
+        for (unsigned i = 0; i < 4; ++i) t.vigAddr[i] = addr[i];
+    }
+    if (mask) ++t.vigMismatch; else ++t.vigMatch;
+}
+
+static bool prepareScanout(uint64_t start, uint32_t epoch)
 {
     if (gScanoutDisabled) return true;
     volatile uint32_t *ctl = scanoutCtl();
@@ -979,12 +1009,16 @@ static bool prepareScanout(uint64_t start)
     // Only a completed full-resolution landscape GPU rotation enables this path.
     if (gPacingRequested && gTiming.rotation.count) gPacingActive = true;
     const bool canVote = gPacingActive && !gPacingBackoff;
+    const bool observe = baldur_dpu_vig_window(start, epoch);
     if (gPacingBackoff) --gPacingBackoff;
     for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
         uint32_t left, right;
         readScanoutPair(ctl, left, right);
         const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
-        if (gScanoutCounterValid && moved && !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+        const bool check = gScanoutCounterValid && moved;
+        const uint32_t flush = check ? scanoutWord(ctl, kCtlFlushStatus) : 0u;
+        if (observe && check) observeScanout(epoch, left, right, flush);
+        if (check && !(flush & 0x3u)) {
             if (!poll) ++gTiming.fast;
             gScanoutCounter[0] = left;
             gScanoutCounter[1] = right;
@@ -1016,7 +1050,7 @@ extern "C" bool native_legacy_prepare_scanout(void)
 {
     const uint64_t start = mach_absolute_time();
     const uint32_t epoch = baldur_dpu_panel_epoch();
-    const bool ok = prepareScanout(start);
+    const bool ok = prepareScanout(start, epoch);
     const uint64_t stamp = mach_absolute_time();
     gTiming.wait.add(stamp - start);
     gScanoutFresh = gScanoutCounterValid && !gScanoutDisabled;
@@ -1660,6 +1694,13 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
            t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],
            t.intfStep[1][0], t.intfStep[1][1], t.intfStep[1][2], t.intfStep[1][3],
            t.idleGaps, t.unsampled, t.rechecked, t.rejoined);
+    if (t.vigChecks) {
+        printf("BALDUR GopDisplay: vig checks=%u blocked=%u admits=%u skip=%u cross=%u match=%u mismatch=%u "
+               "saved_epoch=%u bad=%x programmed=%x/%x current=%x/%x probe_us=%u:%llu/%llu\n",
+               t.vigChecks, t.vigBlocked, t.vigAdmits, t.vigSkip, t.vigCross, t.vigMatch, t.vigMismatch,
+               t.vigEpoch, t.vigMask, t.vigAddr[0], t.vigAddr[1], t.vigAddr[2], t.vigAddr[3],
+               t.vigTime.count, t.vigTime.avgUs(), t.vigTime.maxUs());
+    }
     printf("BALDUR GopDisplay: tb-vbl active=%u fast=%u votes=%u edges=%u raced=%u "
            "timeouts=%u unavailable=%u polls=%u backoff=%u requested=%u switches=%u prepares=%u\n",
            (unsigned)gPacingActive, t.fast, t.votes, t.edges, t.raced, t.timeout,

@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **内屏双路扫描**　[R105](devices/baldur/records/2026-12-25-r105.md) 可短时核对两侧地址。未切换主层缓冲，待实测。
 - **稀疏任务调频**　[R104](devices/baldur/records/2026-12-25-r104.md) 增加按需复查开关。已编译，尚未实测功耗与帧间隔。
 - **拖窗调频测量**　[R103](devices/baldur/records/2026-12-25-r103.md) 复用运动区间首尾读数，分开统计两簇 CPU 读回与 GPU 请求。
 - **连续裁剪**　[R102](devices/baldur/records/2026-12-25-r102.md) 仅更新变化的裁剪框。已完成主机命令对照，尚未上机。
@@ -154,6 +155,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R105](devices/baldur/records/2026-12-25-r105.md) checks both panel sources on request. No primary buffer switch has been tested.
 - [R104](devices/baldur/records/2026-12-25-r104.md) adds a default-off GPU governor recheck. Kernel built, hardware tests pending.
 - [R103](devices/baldur/records/2026-12-25-r103.md) aligns CPU readback and GPU votes with window motion. Host replay only.
 - [R102](devices/baldur/records/2026-12-25-r102.md) tests scissor-only changes on the build host. The driver option remains off.

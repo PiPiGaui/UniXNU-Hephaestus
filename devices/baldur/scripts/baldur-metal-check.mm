@@ -1809,7 +1809,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
         for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)
             if (!strcmp(argv[1],dpOps[i])) return requestDisplay(CFSTR("BaldurDpPattern"), i);
-        const char *ops[]={"desktop","plane","detach","compose","poll","irq","cursor","plane-flip"};
+        const char *ops[]={"desktop","plane","detach","compose","poll","irq","cursor","plane-flip","panel-vig"};
         for (unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i) if (!strcmp(argv[1],ops[i])) {
             DesktopProbe *probe=[DesktopProbe new];
             probe.control=i;
