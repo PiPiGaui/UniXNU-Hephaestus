@@ -3,6 +3,49 @@
  * SM8850P (TB323FU / baldur) DPU v13.0 + Apps-SMMU v500 + AW99706A pure helpers.
  */
 #include "BaldurDpuProto.h"
+#include "BaldurDpuDisplay.h"
+
+/* Split at the physical link boundary. A source-split LM pair consumes the
+ * same global coordinates on both mixers. Independent LMs use local X. */
+uint32_t
+baldur_dpu_split_overlay(const struct baldur_dpu_overlay *p, bool shared,
+                         struct baldur_dpu_overlay_rect out[2])
+{
+	if (!p || !out ||
+	    (p->iova != BALDUR_DPU_OVERLAY_FIRST &&
+	     p->iova != BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES) ||
+	    !p->width || !p->height || p->width > BALDUR_PANEL_WIDTH || p->height > BALDUR_PANEL_HEIGHT ||
+	    p->dst_x > BALDUR_PANEL_WIDTH - p->width || p->dst_y > BALDUR_PANEL_HEIGHT - p->height ||
+	    !p->stride || p->stride > 0xFFFFU || (p->stride & 3U) ||
+	    (uint64_t)p->src_x + p->width > p->stride / 4U || p->src_y > 0xFFFFU - p->height) {
+		return 0U;
+	}
+	const uint64_t span = (uint64_t)(p->src_y + p->height - 1U) * p->stride +
+	                      (p->src_x + p->width) * 4U;
+	if (span > BALDUR_DPU_OVERLAY_SLOT_BYTES ||
+	    p->iova < BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT ||
+	    p->iova + span > BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE) {
+		return 0U;
+	}
+
+	uint32_t mask = 0U;
+	const uint32_t end = p->dst_x + p->width;
+	for (unsigned i = 0; i < 2U; ++i) {
+		const uint32_t left = i * BALDUR_PANEL_LINK_WIDTH;
+		const uint32_t right = left + BALDUR_PANEL_LINK_WIDTH;
+		const uint32_t x = p->dst_x > left ? p->dst_x : left;
+		const uint32_t x2 = end < right ? end : right;
+		out[i] = (struct baldur_dpu_overlay_rect){0};
+		if (x2 <= x) {
+			continue;
+		}
+		out[i].size = (p->height << 16) | (x2 - x);
+		out[i].src = (p->src_y << 16) | (p->src_x + x - p->dst_x);
+		out[i].dst = (p->dst_y << 16) | (shared ? x : x - left);
+		mask |= 1U << i;
+	}
+	return mask;
+}
 
 uint64_t
 baldur_dpu_smmu_leaf(uint64_t pa)
@@ -157,7 +200,7 @@ baldur_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
 	}
 
 	/* Scan down from ncb - 2 so UEFI's shared bypass bank (ncb - 1) and low CB0..CB2 stay untouched. */
-	for (uint32_t b = ncb - 1U; b-- > 1U;) {
+	for (uint32_t b = ncb - 2U; b >= 3U; --b) {
 		if (((used[b / 64U] >> (b % 64U)) & 1ULL) != 0ULL) {
 			continue;
 		}

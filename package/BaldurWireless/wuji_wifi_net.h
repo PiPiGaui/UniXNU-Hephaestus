@@ -625,7 +625,7 @@ wuji_wifi_pkt_stats_add(struct wuji_wifi_pkt_stats *st, enum wuji_wifi_pkt_kind 
 }
 
 /* ---- Kernel Runtime Entry Points (wuji_wifi_net.cpp, late-init object) ---- */
-void   wuji_wifi_net_start(const uint8_t mac[6]);
+bool   wuji_wifi_net_start(const uint8_t mac[6]);
 void   wuji_wifi_net_stop(void);
 void   wuji_wifi_net_poll(void);
 size_t wuji_wifi_net_format_status(char *buf, size_t len);

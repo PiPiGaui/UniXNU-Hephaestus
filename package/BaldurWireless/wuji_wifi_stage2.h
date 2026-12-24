@@ -234,6 +234,7 @@ struct wuji_wifi_pcie_handoff {
  * publish /chosen/mac-address-wifi0 + /arm-io/wlan/local-mac-address before
  * wifid launches (called at early boot when wuji-wifi >= 3).
  */
+void   wuji_wifi_board_mac(uint8_t out[6]);
 void   wuji_wifi_stage2_publish_mac_early(void);
 
 /*

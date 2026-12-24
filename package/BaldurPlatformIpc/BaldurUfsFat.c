@@ -6,6 +6,17 @@
 #include "BaldurUfsFat.h"
 #include <string.h>
 
+#if defined(KERNEL)
+extern void *IOMallocData(size_t size);
+extern void IOFreeData(void *address, size_t size);
+#define WUJI_FAT_HEAP_ALLOC(sz)    IOMallocData(sz)
+#define WUJI_FAT_HEAP_FREE(p, sz)  IOFreeData((p), (sz))
+#else
+#include <stdlib.h>
+#define WUJI_FAT_HEAP_ALLOC(sz)    malloc(sz)
+#define WUJI_FAT_HEAP_FREE(p, sz)  free(p)
+#endif
+
 static uint16_t
 rd_le16(const uint8_t *p)
 {
@@ -103,9 +114,6 @@ wuji_gpt_find_part(wuji_block_read_fn read_blocks, void *ctx,
                    uint32_t block_bytes, uint64_t disk_blocks,
                    const char *part_name, struct wuji_gpt_part *out)
 {
-	uint8_t hdr[WUJI_FAT16_MAX_SECTOR_BYTES];
-	uint8_t blk[WUJI_FAT16_MAX_SECTOR_BYTES];
-
 	if (!read_blocks || !part_name || !part_name[0] || !out) {
 		return WUJI_FAT16_ERR_ARG;
 	}
@@ -116,51 +124,57 @@ wuji_gpt_find_part(wuji_block_read_fn read_blocks, void *ctx,
 		return WUJI_FAT16_ERR_BAD_GPT;
 	}
 
-	/* Read primary GPT header at LBA 1 */
-	if (read_blocks(ctx, 1ULL, 1U, hdr) != 0) {
+	/* Heap-allocate single 4 KiB sector buffer so 16 KiB XNU 4K kernel stacks never overflow */
+	uint8_t *buf = (uint8_t *)WUJI_FAT_HEAP_ALLOC(WUJI_FAT16_MAX_SECTOR_BYTES);
+	if (!buf) {
 		return WUJI_FAT16_ERR_IO;
 	}
-	if (memcmp(hdr, "EFI PART", 8) != 0) {
-		return WUJI_FAT16_ERR_BAD_GPT;
-	}
-	if (rd_le32(hdr + 8) != 0x00010000U || rd_le32(hdr + 20) != 0U) {
-		return WUJI_FAT16_ERR_BAD_GPT;
-	}
-	uint32_t hdr_size = rd_le32(hdr + 12);
-	if (hdr_size < 92U || hdr_size > block_bytes) {
-		return WUJI_FAT16_ERR_BAD_GPT;
-	}
-	uint32_t expect_hdr_crc = rd_le32(hdr + 16);
-	uint8_t hdr_copy[WUJI_FAT16_MAX_SECTOR_BYTES];
-	memcpy(hdr_copy, hdr, hdr_size);
-	memset(hdr_copy + 16, 0, 4);
-	if (wuji_gpt_crc32(hdr_copy, hdr_size) != expect_hdr_crc) {
-		return WUJI_FAT16_ERR_BAD_GPT;
-	}
+	int rc = WUJI_FAT16_ERR_BAD_GPT;
 
-	uint64_t my_lba       = rd_le64(hdr + 24);
-	uint64_t first_usable = rd_le64(hdr + 40);
-	uint64_t last_usable  = rd_le64(hdr + 48);
-	uint64_t part_lba     = rd_le64(hdr + 72);
-	uint32_t num_parts    = rd_le32(hdr + 80);
-	uint32_t ent_size     = rd_le32(hdr + 84);
-	uint32_t expect_arr_crc = rd_le32(hdr + 88);
+	/* Read primary GPT header at LBA 1 */
+	if (read_blocks(ctx, 1ULL, 1U, buf) != 0) {
+		rc = WUJI_FAT16_ERR_IO;
+		goto done;
+	}
+	if (memcmp(buf, "EFI PART", 8) != 0) {
+		goto done;
+	}
+	if (rd_le32(buf + 8) != 0x00010000U || rd_le32(buf + 20) != 0U) {
+		goto done;
+	}
+	uint32_t hdr_size = rd_le32(buf + 12);
+	if (hdr_size < 92U || hdr_size > block_bytes) {
+		goto done;
+	}
+	uint32_t expect_hdr_crc = rd_le32(buf + 16);
+	uint64_t my_lba         = rd_le64(buf + 24);
+	uint64_t first_usable   = rd_le64(buf + 40);
+	uint64_t last_usable    = rd_le64(buf + 48);
+	uint64_t part_lba       = rd_le64(buf + 72);
+	uint32_t num_parts      = rd_le32(buf + 80);
+	uint32_t ent_size       = rd_le32(buf + 84);
+	uint32_t expect_arr_crc = rd_le32(buf + 88);
+
+	memset(buf + 16, 0, 4);
+	if (wuji_gpt_crc32(buf, hdr_size) != expect_hdr_crc) {
+		goto done;
+	}
 
 	if (my_lba != 1ULL || first_usable > last_usable || part_lba < 2ULL) {
-		return WUJI_FAT16_ERR_BAD_GPT;
+		goto done;
 	}
 	if (num_parts == 0U || num_parts > 256U || ent_size < 128U || ent_size > 512U ||
 	    (ent_size & (ent_size - 1U)) != 0U || (block_bytes % ent_size) != 0U) {
-		return WUJI_FAT16_ERR_BAD_GPT;
+		goto done;
 	}
 
 	uint64_t arr_bytes  = (uint64_t)num_parts * (uint64_t)ent_size;
 	uint64_t arr_blocks = (arr_bytes + block_bytes - 1ULL) / block_bytes;
 	if (part_lba > ~0ULL - arr_blocks) {
-		return WUJI_FAT16_ERR_BAD_GPT;
+		goto done;
 	}
 	if (disk_blocks != 0U && (part_lba + arr_blocks > disk_blocks || last_usable >= disk_blocks)) {
-		return WUJI_FAT16_ERR_BAD_GPT;
+		goto done;
 	}
 
 	/* Stream partition array once: validate CRC32 over all entries AND locate target */
@@ -172,15 +186,16 @@ wuji_gpt_find_part(wuji_block_read_fn read_blocks, void *ctx,
 	memset(&match, 0, sizeof(match));
 
 	for (uint64_t b = 0; b < arr_blocks; ++b) {
-		if (read_blocks(ctx, part_lba + b, 1U, blk) != 0) {
-			return WUJI_FAT16_ERR_IO;
+		if (read_blocks(ctx, part_lba + b, 1U, buf) != 0) {
+			rc = WUJI_FAT16_ERR_IO;
+			goto done;
 		}
 		size_t chunk = rem_bytes < block_bytes ? (size_t)rem_bytes : (size_t)block_bytes;
-		arr_crc = crc32_update(arr_crc, blk, chunk);
+		arr_crc = crc32_update(arr_crc, buf, chunk);
 		rem_bytes -= chunk;
 
 		for (size_t off = 0; off + ent_size <= chunk && ent_idx < num_parts; off += ent_size, ++ent_idx) {
-			const uint8_t *e = blk + off;
+			const uint8_t *e = buf + off;
 			if (!gpt_guid_nonzero(e)) {
 				continue;
 			}
@@ -188,10 +203,10 @@ wuji_gpt_find_part(wuji_block_read_fn read_blocks, void *ctx,
 				uint64_t first = rd_le64(e + 32);
 				uint64_t last  = rd_le64(e + 40);
 				if (first < first_usable || last < first || last > last_usable) {
-					return WUJI_FAT16_ERR_BAD_GPT;
+					goto done;
 				}
 				if (disk_blocks != 0U && last >= disk_blocks) {
-					return WUJI_FAT16_ERR_BAD_GPT;
+					goto done;
 				}
 				match.first_lba = first;
 				match.last_lba  = last;
@@ -203,13 +218,18 @@ wuji_gpt_find_part(wuji_block_read_fn read_blocks, void *ctx,
 	}
 
 	if ((arr_crc ^ 0xFFFFFFFFU) != expect_arr_crc) {
-		return WUJI_FAT16_ERR_BAD_GPT;
+		goto done;
 	}
 	if (!found) {
-		return WUJI_FAT16_ERR_NOT_FOUND;
+		rc = WUJI_FAT16_ERR_NOT_FOUND;
+		goto done;
 	}
 	*out = match;
-	return WUJI_FAT16_OK;
+	rc = WUJI_FAT16_OK;
+
+done:
+	WUJI_FAT_HEAP_FREE(buf, WUJI_FAT16_MAX_SECTOR_BYTES);
+	return rc;
 }
 
 /* ---- Partition Byte Reader (Zero Writes, Block-Aligned Fast Path) ---- */

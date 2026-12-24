@@ -81,7 +81,7 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("NativeSandboxGrantProcess",
                 "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,"
                 "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"
-                "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal");
+                "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal,baldur-rotate");
     registerService();
     printf("BALDUR A840: registered AGXAccelerator on %s (MetalPluginName=NativeAdrenoMetal)\n",
            provider->getName());

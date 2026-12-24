@@ -163,6 +163,17 @@ wuji_geni_i2c_init(struct wuji_geni_i2c *g)
 	if (g->info.protocol != WUJI_GENI_PROTO_I2C) {
 		return WUJI_I2C_ERR_PROTO;
 	}
+	if (g->info.fifo_disabled) {
+		/* QUPv3 SEs provisioned for GSI/DMA in qupfw (e.g. I2C5 @ 0xa94000) may report
+		 * FIFO_IF_DISABLE until DMA/GSI mode is cleared and FORCE_DEFAULT is pulsed. */
+		if (se_rd(g, WUJI_GENI_STATUS) & WUJI_GENI_STATUS_M_ACTIVE) {
+			geni_i2c_cancel_abort(g);
+		}
+		se_wr(g, WUJI_GENI_GSI_EVENT_EN, 0U);
+		se_wr(g, WUJI_GENI_DMA_MODE_EN, se_rd(g, WUJI_GENI_DMA_MODE_EN) & ~WUJI_GENI_DMA_MODE_BIT);
+		se_wr(g, WUJI_GENI_FORCE_DEFAULT_REG, WUJI_GENI_FORCE_DEFAULT);
+		(void)wuji_geni_i2c_read_info(g);
+	}
 	if (g->info.fifo_disabled && !g->allow_fifo_disabled) {
 		return WUJI_I2C_ERR_NOTSUP;
 	}

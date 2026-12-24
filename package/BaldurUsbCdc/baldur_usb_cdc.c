@@ -4,8 +4,8 @@
  *
  * The SM8850P DWC3 controller has already been left clocked and in device
  * role by the bootloader (ABL), so the early XNU kernel can reuse it as a
- * polled USB CDC-ACM serial port for bring-up logs over the short-edge
- * USB-C connector (no interrupts, no IOKit, no allocation).
+ * polled USB CDC-ACM serial port for bring-up logs. With cdc-port=0/1,
+ * buffer from arm_init and wait for board clocks and routing before MMIO.
  *
  * Hardware (docs/M2-CONTRACT.md section 1 + board.toml):
  *   DWC3 core     0x0A600000 .. 0x0A60E000 (core registers at +0xC000)
@@ -15,7 +15,8 @@
  *
  * Boot-args:
  *   baldur-usb-cdc=0       disable (default: enabled when the kernel calls init)
- *   baldur-usb-cdc=1       enable
+ *   baldur-usb-cdc=1       early console until the host worker takes over
+ *   baldur-usb-cdc=2       retain DWC3 for the console, including after launchd
  *
  * Exported (see baldur_usb_cdc.h):
  *   baldur_usb_cdc_init(void)        from arm_init() (XNU_BALDUR_USB_CDC=1)
@@ -32,12 +33,14 @@
 #include <kern/processor.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/misc_protos.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <vm/pmap.h>
 
 #include "Dwc3.h"
 #include "baldur_usb_cdc.h"
+#include "../BaldurEarlyConsole/baldur_early_console.h"
 
 #define BALDUR_USB_GCC_PHYS        0x00139000ULL
 #define BALDUR_USB_GCC_BYTES       0x1000U
@@ -50,7 +53,7 @@
 #define BALDUR_USB_SID             0x40U
 #define BALDUR_USB_QSCRATCH_PHYS   0x0A6F8800ULL
 
-#define BALDUR_USB_RING_BYTES      (256u * 1024u)
+#define BALDUR_USB_RING_BYTES      (1024u * 1024u)
 
 #define BALDUR_USB_VID             0x1209
 #define BALDUR_USB_PID             0x323F
@@ -59,6 +62,11 @@ static uint8_t ring[BALDUR_USB_RING_BYTES];
 static uint64_t ring_end, tx_cursor, ring_lost;
 static volatile uint32_t ring_lock, dev_lock, panic_once;
 static volatile uint32_t capture, active, thread_running;
+static uint32_t dedicated;
+static uint32_t port_pending;
+static uint32_t worker_started;
+static uint32_t cdc_port = ~0u;
+static int poll_error;
 static uint64_t freq;
 
 static uintptr_t gcc, regs, smmu, qs;
@@ -191,7 +199,7 @@ ring_take (uint8_t *out, size_t cap)
     return 0;
   }
   if (ring_end - tx_cursor > BALDUR_USB_RING_BYTES) {
-    ring_lost += ring_end - tx_cursor - BALDUR_USB_RING_BYTES;
+    __atomic_fetch_add (&ring_lost, ring_end - tx_cursor - BALDUR_USB_RING_BYTES, __ATOMIC_RELAXED);
     tx_cursor = ring_end - BALDUR_USB_RING_BYTES;
   }
   while (tx_cursor < ring_end && n < cap) {
@@ -304,10 +312,11 @@ smmu_claim (uint64_t dma, uint64_t bytes)
   uint8_t used[128];
 
   if ((cr0 & 9u) != 0u || (id0 & 0x48000000u) != 0x48000000u || (id2 & 0x1000u) == 0u ||
-      (id1 & 0x80000000u) != 0u || streams == 0u || banks == 0u || banks > pages ||
+      (id1 & 0x80000000u) != 0u || streams == 0u || banks == 0u || banks > sizeof (used) || banks > pages ||
       stage2 > banks || pages * 8192u > BALDUR_USB_SMMU_BYTES) {
     return "smmu-id";
   }
+  if (streams > 128u) streams = 128u;
   for (shift = 0u; shift <= 8u; shift += 4u) {
     uint32_t bits = smmu_addr_bits ((id2 >> shift) & 15u);
     if (bits == 0u || dma >= (1ULL << bits) || bytes > (1ULL << bits) - dma) {
@@ -415,6 +424,12 @@ smmu_claim (uint64_t dma, uint64_t bytes)
 
   smmu_slot = slot;
   smmu_bank = bank;
+  if (rd (smmu, BALDUR_SMMU_SMR (slot)) != (0x80000000u | BALDUR_USB_SID) ||
+      (rd (smmu, BALDUR_SMMU_S2CR (slot)) & 0x300ffu) != bank ||
+      ((rd (smmu, BALDUR_SMMU_CBAR (bank)) >> 16) & 3u) != 1u ||
+      !(rd (smmu, BALDUR_SMMU_CBA2R (bank)) & 1u)) {
+    return "smmu-readback";
+  }
   smmu_claim_state = matches == 1u ? 2u : 1u;
   return NULL;
 }
@@ -450,8 +465,11 @@ hw_init (void)
   diag_smmu_cr0 = rd (smmu, 0);
   diag_smmu_id0 = rd (smmu, 0x20);
   diag_smmu_id1 = rd (smmu, 0x24);
-  qs = ml_io_map (BALDUR_USB_QSCRATCH_PHYS & ~0xfffULL, 0x1000) +
-       (BALDUR_USB_QSCRATCH_PHYS & 0xfff);
+  qs = ml_io_map (BALDUR_USB_QSCRATCH_PHYS & ~0xfffULL, 0x1000);
+  if (qs == 0) {
+    return "qscratch-map";
+  }
+  qs += BALDUR_USB_QSCRATCH_PHYS & 0xfff;
 
   /* DWC3 core registers sit at +0xC000 (the same Qualcomm wrapper as the
    * previous generation; core register offsets are unchanged). */
@@ -507,7 +525,12 @@ pump (unsigned budget)
 {
   uint8_t buf[512];
 
-  if (!active || dwc3_poll (dev (), budget) < 0) {
+  if (!active || poll_error) {
+    return;
+  }
+  int result = dwc3_poll (dev (), budget);
+  if (result < 0) {
+    poll_error = result;
     return;
   }
   if (dwc3_ready (dev ())) {
@@ -526,9 +549,14 @@ drain (uint64_t us)
 {
   uint64_t end = ticks () + us * freq / 1000000u;
 
-  while (active && dwc3_ready (dev ()) && ticks () < end) {
+  while (active && !poll_error && ticks () < end) {
     struct dwc3_snapshot s;
     pump (16);
+    if (!dwc3_ready (dev ())) {
+      if (!panic_once) return;
+      spin_us (200);
+      continue;
+    }
     dwc3_snapshot (dev (), &s);
     if (!s.queued && !(s.active_endpoints & (1u << 5)) && ring_end == tx_cursor) {
       return;
@@ -593,11 +621,25 @@ baldur_usb_cdc_write (const char *s, unsigned long len)
 
 /* ---- init ---------------------------------------------------------------- */
 
+static void
+start_console (const char *error)
+{
+  hw_err = error ? error : hw_init ();
+  diag_log ();
+  if (hw_err != NULL) {
+    ring_puts ("BALDUR_USB: unavailable: ");
+    ring_puts (hw_err);
+    ring_puts ("\r\n");
+    return;
+  }
+  __atomic_store_n (&active, 1u, __ATOMIC_RELEASE);
+  ring_puts ("BALDUR_USB: SM8850P DWC3 CDC-ACM 1209:323f active (polled)\r\n");
+}
+
 void
 baldur_usb_cdc_init (void)
 {
   uint32_t on = 1u;
-  const char *err;
 
   if (__atomic_load_n (&capture, __ATOMIC_ACQUIRE) != 0u) {
     return;
@@ -609,20 +651,25 @@ baldur_usb_cdc_init (void)
   if (freq == 0) {
     return;
   }
+  dedicated = (on == 2u);
   capture = 1u;
   ring_puts ("BALDUR_USB: early CDC console from arm_init\r\n");
 
-  err = hw_init ();
-  hw_err = err;
-  diag_log ();
-  if (err != NULL) {
-    ring_puts ("BALDUR_USB: unavailable: ");
-    ring_puts (err);
-    ring_puts ("\r\n");
+#if defined(XNU_BALDUR_MACOS27_SERVICES) && XNU_BALDUR_MACOS27_SERVICES
+  if (dedicated && PE_parse_boot_argn ("cdc-port", &cdc_port, sizeof (cdc_port)) && cdc_port <= 1u) {
+    __atomic_store_n (&port_pending, 1u, __ATOMIC_RELEASE);
     return;
   }
-  active = 1u;
-  ring_puts ("BALDUR_USB: SM8850P DWC3 CDC-ACM 1209:323f active (polled)\r\n");
+#endif
+  start_console (NULL);
+}
+
+void
+baldur_usb_cdc_port_ready (const char *error)
+{
+  if (!__atomic_exchange_n (&port_pending, 0u, __ATOMIC_ACQ_REL)) return;
+  start_console (error);
+  baldur_usb_cdc_thread_start ();
 }
 
 static void __attribute__((noreturn))
@@ -633,6 +680,18 @@ poll_worker (void *arg, wait_result_t wr_)
   thread_bind (master_processor);
   thread_block (THREAD_CONTINUE_NULL);   /* migrate to the boot CPU */
   thread_running = 1u;
+  uint64_t next_report = 0;
+  uint32_t last_state = ~0u;
+  unsigned reports = 0;
+  char label[96];
+  const char *port = cdc_port == 1u ? "side" : cdc_port == 0u ? "bottom" : "auto";
+  if (dedicated) {
+    snprintf (label, sizeof (label), "USB %s: %s  power=%x id=%x  trace=%u/%x", port,
+              hw_err ? hw_err : "init ok", diag_gcc_gdscr, diag_dwc3_id, trace_ev, trace_a);
+    baldur_early_console_progress (active ? 1u : 0u, 4u, label);
+    printf ("BALDUR CDC: init=%s power=%x dwc3=%x smmu=%x/%x\n",
+            hw_err ? hw_err : "ok", diag_gcc_gdscr, diag_dwc3_id, diag_smmu_id0, diag_smmu_id1);
+  }
   for (;;) {
     if (!__atomic_load_n (&capture, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n (&active, __ATOMIC_ACQUIRE)) {
@@ -640,7 +699,32 @@ poll_worker (void *arg, wait_result_t wr_)
     }
     if (trylock (&dev_lock)) {
       pump (64);
-      unlock (&dev_lock);
+      if (dedicated && active && (poll_error || ticks () >= next_report)) {
+        struct dwc3_snapshot s;
+        dwc3_snapshot (dev (), &s);
+        uint32_t state = s.configured | (s.dtr << 1) | (s.events ? 4u : 0u);
+        uint32_t ev = trace_ev, a = trace_a, b = trace_b;
+        int error = poll_error;
+        next_report = ticks () + freq / 2u;
+        unlock (&dev_lock);
+        snprintf (label, sizeof (label), "USB %s: events=%u cfg=%u dtr=%u err=%d sts=%x trace=%u/%x",
+                  port, s.events, s.configured, s.dtr, error, s.dsts, ev, a);
+        baldur_early_console_progress (s.dtr ? 4u : s.configured ? 3u : s.events ? 2u : 1u, 4u, label);
+        /* Never call printf from the DWC3 callbacks or while holding dev_lock. */
+        if (state != last_state || error || reports < 3u) {
+          last_state = state;
+          reports++;
+          printf ("BALDUR CDC: events=%u cfg=%u dtr=%u dsts=%x err=%d lost=%llu\n",
+                  s.events, s.configured, s.dtr, s.dsts, error,
+                  (unsigned long long)__atomic_load_n (&ring_lost, __ATOMIC_RELAXED));
+        }
+        if (error) {
+          printf ("BALDUR CDC: poll stopped trace=%u a=%x b=%x last=%x\n", ev, a, b, s.last_event);
+          break;
+        }
+      } else {
+        unlock (&dev_lock);
+      }
     }
     assert_wait_timeout ((event_t)(uintptr_t)&thread_running, THREAD_UNINT, 1, NSEC_PER_MSEC);
     thread_block (THREAD_CONTINUE_NULL);
@@ -657,12 +741,14 @@ baldur_usb_cdc_thread_start (void)
 {
   thread_t t = THREAD_NULL;
 
-  if (!capture) {
+  if (!capture || __atomic_load_n (&port_pending, __ATOMIC_ACQUIRE) ||
+      __atomic_exchange_n (&worker_started, 1u, __ATOMIC_ACQ_REL)) {
     return;
   }
   if (kernel_thread_start (poll_worker, NULL, &t) == KERN_SUCCESS) {
     thread_deallocate (t);
   } else {
+    __atomic_store_n (&worker_started, 0u, __ATOMIC_RELEASE);
     ring_puts ("BALDUR_USB: poll thread not started\r\n");
   }
 }
@@ -676,33 +762,26 @@ baldur_usb_cdc_panic (void)
   static const char begin[] = "\r\nBALDUR PANIC BEGIN\r\n";
   static const char end[] = "\r\nBALDUR PANIC END\r\n";
 
-  if (__atomic_exchange_n (&panic_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
+  if (!capture || !active || __atomic_exchange_n (&panic_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
     return;
   }
   (void)ml_set_interrupts_enabled (FALSE);
-  if (!capture) {
-    return;
+  for (unsigned i = 0; !trylock (&dev_lock); i++) {
+    if (i >= 1000u) return;
+    spin_us (100);
   }
-  for (unsigned i = 0; i < 1000 && !trylock (&dev_lock); i++) {
-    spin_us (100);                /* a halted CPU may hold it; take over after 100 ms */
+  /* The PC may still be binding usbser when XNU panics. Keep servicing EP0
+   * and send buffered text once DTR arrives, without re-locking dev_lock. */
+  ring_puts (begin);
+  ring_puts ("CDC lost bytes (low 32 bits): ");
+  ring_hex ((uint32_t)__atomic_load_n (&ring_lost, __ATOMIC_RELAXED));
+  ring_puts (end);
+  drain (8000000u);
+  for (unsigned i = 0; active && !poll_error && i < 500u; i++) {
+    pump (16);
+    spin_us (1000);
   }
-  if (!active) {
-    return;
-  }
-  drain (3000000u);
-  (void)dwc3_queue (dev (), begin, sizeof (begin) - 1);
-  drain (1000000u);
-  (void)dwc3_queue (dev (), end, sizeof (end) - 1);
-  drain (1000000u);
-
-  /* Give the host time to read the framed panic before the watchdog bites. */
-  for (unsigned i = 0; i < 5000u; i++) {
-    if (trylock (&dev_lock)) {
-      pump (16);
-      unlock (&dev_lock);
-    }
-    spin_us (1000u);
-  }
+  unlock (&dev_lock);
 }
 
 /* ---- status for the bring-up report -------------------------------------- */

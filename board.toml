@@ -430,6 +430,7 @@ kernel_args = [
   "tu-debug=sysmem",
   "tu-cb=0",
   "touch=1",
+  "touch-panel=1",
   "wifi=3",
   "bluetooth=1",
   "adsp=2",
@@ -438,7 +439,10 @@ kernel_args = [
   "dp=3",
   "cam=1",
   "stderr-log=1",
+  # Software scheduling ceiling. At 120 this build only supplied 85-88 callbacks/s.
+  # The measured panel rate is 120 Hz, independently paced by the INTF counters.
   "vsync=165",
+  "ca-triple-buffer=1",
   "ml-timeout-sched-preemption=0",
   "sched_preemption_disable_debug_mode=0",
   "ml-timeout-interrupt-masked=0",
@@ -454,6 +458,9 @@ text_fixups = [
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 # Mac17,11 / T6050 identity for macos-27.3-26C5035r.
 chip_id = "6050"
+# Keep an 8 GiB bootstrap window, with space for the kernel's link offset
+# at the top of the 13 GiB bank. XNU adopts only usable runs below it.
+owned_memory_floor = "0x9fe000000"
 # Reserve fixed <4 GiB DMA pools outside XNU VM allocator:
 #   0xb0000000..0xb7ffffff (128 MiB): WCN7860 PCIe0 Wi-Fi 7 MHI/CE/DP DMA pool
 #   0xd0000000..0xd007ffff (512 KiB): ADSP AudioReach period + IPC scratch buffers

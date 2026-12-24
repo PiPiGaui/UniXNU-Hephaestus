@@ -238,40 +238,21 @@ ec_clear_row (uint32_t row)
 }
 
 static void
-ec_redraw_rows (uint32_t first, uint32_t last)
-{
-  uint32_t r, c;
-
-  if (last > g_rows) {
-    last = g_rows;
-  }
-  for (r = first; r < last; r++) {
-    for (c = 0; c < g_cols; c++) {
-      unsigned char ch = (unsigned char)g_grid[r][c];
-      if (ch < 32u || ch > 126u) {
-        ch = ' ';
-      }
-      ec_glyph (BALDUR_EC_MARGIN_X + c * BALDUR_EC_CELL_W,
-                BALDUR_EC_HEADER_H + r * BALDUR_EC_CELL_H,
-                ch, BALDUR_EC_FG, BALDUR_EC_BG);
-    }
-  }
-}
-
-static void
 ec_scroll_locked (void)
 {
-  /* Shift the cached text grid and redraw the text area from it.  Never
-   * reads the write-combined framebuffer: WC reads are not combined. */
+  /* Instant wrap-around instead of redrawing 5.45M WC pixels on every newline:
+   * ~100x faster so verbose/kprintf logs never stall the boot CPU. */
+  g_row = 0u;
+  ec_clear_row (0u);
   if (g_rows > 1u) {
-    memmove (g_grid[0], g_grid[1], (size_t)(g_rows - 1u) * BALDUR_EC_MAX_COLS);
+    ec_fill_rect (BALDUR_EC_MARGIN_X,
+                  BALDUR_EC_HEADER_H + BALDUR_EC_CELL_H,
+                  g_cols * BALDUR_EC_CELL_W, 4u, 0x0022D3EEu);
   }
-  memset (g_grid[g_rows - 1u], ' ', g_cols);
-  ec_redraw_rows (0, g_rows);
   ec_dsb ();
 }
 
-/* Newline: advance, and scroll the text area when the cursor leaves it. */
+/* Newline: advance, and wrap the text area when the cursor leaves it. */
 static void
 ec_newline_locked (void)
 {
@@ -279,9 +260,14 @@ ec_newline_locked (void)
   g_row++;
   if (g_row >= g_rows) {
     ec_scroll_locked ();
-    g_row = g_rows - 1u;
+  } else {
+    ec_clear_row (g_row);
+    if (g_row + 1u < g_rows) {
+      ec_fill_rect (BALDUR_EC_MARGIN_X,
+                    BALDUR_EC_HEADER_H + (g_row + 1u) * BALDUR_EC_CELL_H,
+                    g_cols * BALDUR_EC_CELL_W, 4u, 0x0022D3EEu);
+    }
   }
-  ec_clear_row (g_row);
 }
 
 static void

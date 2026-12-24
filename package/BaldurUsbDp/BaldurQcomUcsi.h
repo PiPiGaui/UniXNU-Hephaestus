@@ -95,13 +95,23 @@ enum QcomUcsiState {
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPwrOpModePd = 3};
 enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiBusyGracePolls = 150, kUcsiMaxRecoveries = 3};
+struct QcomUcsiConn {
+    uint32_t status;
+    uint8_t  valid;
+    uint8_t  connected;
+    uint8_t  usb;
+    uint8_t  partner;
+    uint8_t  power_op_mode;
+    uint8_t  power_dir;
+};
 struct QcomUcsi {
     int state;
     uint32_t buffer_bytes, version, cci, status, polls, polling, changes, errors, connection_generation;
     int change_pending, change_read;   /* connector change latched; status read and awaiting ACK_CI */
     int connected, partner, usb, status_valid;   /* latest GET_CONNECTOR_STATUS */
     int data_host_requested, data_host_error, connect_change_latched;
-    /* UCSI 1.2/2.0 metadata & recovery tracking */
+    /* UCSI 1.2/2.0 metadata & multi-connector tracking (conn 1=bottom, conn 2=side) */
+    struct QcomUcsiConn conns[4];
     uint8_t num_connectors, init_conn_idx, active_conn, pending_conn_change;
     uint16_t features;
     uint32_t last_conn_cap;
@@ -169,11 +179,21 @@ static inline uint32_t ucsi_read_error_status(struct QcomUcsi *u, int resume_sta
     u->err_resume_state = resume_state;
     return ucsi_command(u, kUcsiGetErrStatus, out, kUcsiGetErrorStatus);
 }
-static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
+static inline void ucsi_apply_conn_status_for(struct QcomUcsi *u, uint8_t conn_idx, uint32_t status) {
     /* UCSI_CONSTAT: change_connect bit 14, opmode bits 18:16, connected bit 19,
      * power_dir bit 20, partner flag USB bit 21, partner type bits 31:29. */
     const int connected = (int)((status >> 19) & 1u);
     const int connect_change = (int)((status >> 14) & 1u);
+    if (conn_idx >= 1u && conn_idx <= 3u) {
+        struct QcomUcsiConn *c = &u->conns[conn_idx];
+        c->status        = status;
+        c->valid         = 1u;
+        c->connected     = (uint8_t)connected;
+        c->power_op_mode = (uint8_t)((status >> 16) & 7u);
+        c->power_dir     = (uint8_t)((status >> 20) & 1u);
+        c->usb           = (uint8_t)((status >> 21) & 1u);
+        c->partner       = (uint8_t)(status >> 29);
+    }
     if (!u->status_valid || connected != u->connected || (connect_change && !u->connect_change_latched)) {
         u->connection_generation++;
         u->data_host_requested = u->data_host_error = 0;
@@ -354,7 +374,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     case kUcsiGetInitStatus:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
-            else if (u->init_conn_idx == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
+            else ucsi_apply_conn_status_for(u, u->init_conn_idx, ucsi_get32(mi));
             return ucsi_ack_after_cmd(u, kUcsiAckInitStatus, cci, out);
         }
         break;
@@ -420,7 +440,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         if (cci & kUcsiCciCommandComplete) {
-            if (u->active_conn == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
+            ucsi_apply_conn_status_for(u, u->active_conn ? u->active_conn : 1u, ucsi_get32(mi));
             return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         break;
@@ -482,7 +502,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         }
         if (cci & kUcsiCciCommandComplete) {
             const uint32_t st = ucsi_get32(mi);
-            if (u->active_conn == 1u) ucsi_apply_conn_status(u, st);
+            ucsi_apply_conn_status_for(u, u->active_conn ? u->active_conn : 1u, st);
             u->post_change_pending = ((st & 0xffffu) != 0u) ? 1u : 0u;
             return ucsi_ack_after_cmd(u, kUcsiAckPostStatus, cci, out);
         }

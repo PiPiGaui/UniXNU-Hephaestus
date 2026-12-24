@@ -18,6 +18,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -28,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "NativeGOPWire.h"
 
 namespace {
 /* IOMobileFramebufferLegacy instance +0x2380 (26C5035r): the word
@@ -665,24 +668,59 @@ extern "C" void native_legacy_frame_colors_observed(const uint32_t *colors, cons
     (void)other;
 }
 
+/* The pinned framebuffer exports offsets for this kernel build. Capture the
+ * first accepted image and the first extra-layer request, never retain a
+ * surface or follow a pointer the single-layer validator has rejected. */
+extern "C" const unsigned native_legacy_request_layout[6];
+static unsigned gExtraLayerRequests;
+static bool gLayerShapeLogged;
+static void observeLayerShape(bool accepted, unsigned reason, const void *request, const void *surface)
+{
+    if (!request || reason == 1 || reason == 5) return;
+    const auto *bytes = static_cast<const unsigned char *>(request);
+    const auto *layout = native_legacy_request_layout;
+    uint32_t masks[2];
+    memcpy(masks, bytes + layout[2], sizeof(masks));
+    uintptr_t slots[4];
+    memcpy(slots, bytes + layout[5], sizeof(slots));
+    unsigned present = 0;
+    for (unsigned i = 0; i != 4; ++i) if (slots[i]) present |= 1U << i;
+    const unsigned extra = masks[0] & present & 0xeU;
+    if (extra) {
+        if (__atomic_fetch_add(&gExtraLayerRequests, 1U, __ATOMIC_RELAXED)) return;
+    } else {
+        if (!accepted || !surface || gLayerShapeLogged) return;
+        gLayerShapeLogged = true;
+    }
+    const unsigned i = extra ? (unsigned)__builtin_ctz(extra) : 0U;
+    uint32_t src[4], dst[4];
+    memcpy(src, bytes + layout[0] + i * sizeof(src), sizeof(src));
+    memcpy(dst, bytes + layout[1] + i * sizeof(dst), sizeof(dst));
+    printf("BALDUR GopDisplay: layer=%u reason=%u update=%x completed=%x present=%x "
+           "src=%u,%u,%u,%u dst=%u,%u,%u,%u\n", i, reason, masks[0], masks[1], present,
+           src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3]);
+}
+
 extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned reason,
                                                        const void *request, const void *surface)
 {
     /* Reasons: 1 gate off or no request, 2 no single surface, 3 layers/rects/
      * options/dimensions refused, 4 surface format/geometry/backing refused,
      * 5 accepted blank swap, 0 accepted. */
+    observeLayerShape(accepted, reason, request, surface);
     if (accepted) {
         if (!gAcceptLogged) {
             gAcceptLogged = true;
             OSObject *object = (OSObject *)const_cast<void *>(surface);
             printf("BALDUR GopDisplay: first swap accepted reason=%u request=%p surface=%p "
-                   "%llux%llu fmt=%08x planes=%u stride=%llu alloc=%llu\n",
+                   "%llux%llu fmt=%08x planes=%u stride=%llu offset=%llu alloc=%llu\n",
                    reason, request, surface,
                    (unsigned long long)native_legacy_surface_width(object),
                    (unsigned long long)native_legacy_surface_height(object),
                    (unsigned)native_legacy_surface_format(object),
                    (unsigned)native_legacy_surface_planes(object),
                    (unsigned long long)native_legacy_surface_stride(object),
+                   (unsigned long long)native_legacy_surface_base_offset(object),
                    (unsigned long long)native_legacy_surface_allocation(object));
         }
     } else if (!gRejectLogged) {
@@ -707,26 +745,10 @@ extern "C" void native_legacy_surface_rejected(uint64_t width, uint64_t height, 
     }
 }
 
-/* The scanout copy writes the same framebuffer the DPU reads, and the copy takes about 10 ms
- * at 3200x2000 - most of a 60 Hz frame. Starting it at an arbitrary point means the panel
- * fetches a surface that is part written, which is what the occasional flat-green tile in the
- * corner of the lock screen is: the composer's pixels never reached that region.
- *
- * Hardware direct scanout would remove the copy entirely, but on this board it is gated behind
- * native_ufs_dpu_state bit 31, and the driver that sets that bit (ShengUfs) refuses to start at
- * all when the Sheng-only SMMU boot arguments are present. Measured: sheng-dpu or
- * sheng-dpu-scanout makes NativeUfs::start() return false, which takes the root volume with it
- * and kills the kernel before the console exists. So the copy has to be scheduled instead.
- *
- * caihong's padLatch() solves the same problem the same way and is the reference here: read the
- * two INTF frame counters, and only commit when they have moved since the previous look. An
- * unchanged counter means the display is still fetching the frame that is already up, and a
- * changed one means a frame boundary has just gone by.
- *
- * Registers are read only. The MDP window is the same one startDirect() maps, but this does not
- * depend on startDirect() succeeding: it takes its own mapping so the wait still works while
- * direct scanout is unavailable. Offsets are relative to 0xae01000, i.e. caihong's (measured
- * from 0xae00000) minus 0x1000; the CTL flush word agrees at 0x15018 == 0x16018 - 0x1000. */
+/* The landscape presenter rotates into the live GOP. Use the two DSI frame
+ * counters for admission even when the compositor has no VBlank subscriber.
+ * A pacing vote is independent of both the compositor and external DP. */
+extern "C" bool baldur_dpu_pacing_vote(void (*cb)(void));
 namespace {
 /* SM8850P (Kaanapali / TB323FU) MDSS + DPU v13.0 offsets relative to MDSS (0x09800000):
  *   INTF_1 (DSI0 master) = 0x0018F000, INTF_FRAME_COUNT = +0x0AC -> 0x0018F0AC
@@ -737,7 +759,7 @@ constexpr uint32_t kScanoutCtlBytes = 0x1c9000u;
 constexpr uint32_t kIntfFrameCounter[2] = {0x18f0acu, 0x1900acu};
 constexpr uint32_t kCtlFlushStatus = 0x20018u;
 
-/* One frame of polling. A wait longer than this cannot help a copy that takes 10 ms anyway. */
+/* Share the existing 16 ms poll budget with the optional interrupt wait. */
 constexpr unsigned kScanoutWaitPolls = 64;
 constexpr unsigned kScanoutWaitPollUs = 250;
 
@@ -750,14 +772,52 @@ constexpr unsigned kScanoutGiveUpAfter = 8;
 volatile uint32_t *gScanoutCtl;
 uint32_t gScanoutCounter[2];
 bool gScanoutCounterValid;
+bool gScanoutFresh;
 bool gScanoutMapTried;
 bool gScanoutDisabled;
 unsigned gScanoutMisses;
+
+// Timings are in absolute ticks on the primary display work loop. The
+// pre-copy wait and the asynchronous rotation are both part of swap latency.
+struct GopDuration {
+    uint64_t sum, peak;
+    unsigned count;
+    void add(uint64_t ticks) {
+        ++count;
+        sum += ticks;
+        if (ticks > peak) peak = ticks;
+    }
+    static uint64_t us(uint64_t ticks) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(ticks, &ns);
+        return ns / 1000;
+    }
+    uint64_t avgUs() const { return count ? us(sum) / count : 0; }
+    uint64_t maxUs() const { return us(peak); }
+};
+struct GopTiming {
+    GopDuration swap, wait, rotation;
+    unsigned retired, gaps[6];
+    unsigned intfStep[2][4], idleGaps, unsampled;
+    unsigned fast, votes, edges, raced, timeout, unavailable, polled;
+} gTiming;
+uint64_t gRotationStart;
+bool gPacingRequested, gPacingActive;
+unsigned gPacingBackoff;
+uint32_t gPacingSeq;
+uint64_t gPacingWaitTicks, gScanoutBudgetTicks;
 
 volatile uint32_t *scanoutCtl(void)
 {
     if (gScanoutMapTried) return gScanoutCtl;
     gScanoutMapTried = true;
+    unsigned mode = 0;
+    if (PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 1) {
+        gPacingRequested = true;
+        // The boot panel runs at 120 Hz independently of the advertised rate.
+        nanoseconds_to_absolutetime(9000000ull, &gPacingWaitTicks);
+        nanoseconds_to_absolutetime(kScanoutWaitPolls * kScanoutWaitPollUs * 1000ull, &gScanoutBudgetTicks);
+    }
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
         kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
     if (!desc) return nullptr;
@@ -774,22 +834,68 @@ uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
 {
     return base[offset / 4u];
 }
+
+// ISR context. The display gate can be held by prepareScanout, so wake the
+// waiter directly without dispatching through that same work loop.
+void scanoutVblank()
+{
+    __atomic_fetch_add(&gPacingSeq, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gPacingSeq));
+}
+
+void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start)
+{
+    const uint32_t seq = __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE);
+    if (!baldur_dpu_pacing_vote(&scanoutVblank)) {
+        ++gTiming.unavailable;
+        gPacingBackoff = 120;
+        return;
+    }
+    ++gTiming.votes;
+    // Close both races: hardware can advance while unmasking the interrupt,
+    // or the ISR can run before this thread is registered on the wait queue.
+    if (assert_wait_deadline(reinterpret_cast<event_t>(&gPacingSeq), THREAD_UNINT,
+                             start + gPacingWaitTicks) == THREAD_WAITING) {
+        if (__atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != seq ||
+            scanoutWord(ctl, kIntfFrameCounter[0]) != gScanoutCounter[0] ||
+            scanoutWord(ctl, kIntfFrameCounter[1]) != gScanoutCounter[1]) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            ++gTiming.raced;
+        } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+            ++gTiming.timeout;
+            gPacingBackoff = 600;
+        }
+    }
+    baldur_dpu_pacing_vote(nullptr);
+    if (__atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != seq) ++gTiming.edges;
+}
 } // namespace
 
-extern "C" bool native_legacy_prepare_scanout(void)
+// Called from the display work loop between swaps. R34 can measure both
+// wait strategies against the same panel, clocks and WindowServer instance.
+extern "C" void baldur_pacing_set_irq(bool enabled)
+{
+    if (!gPacingWaitTicks) return;
+    gPacingActive = gPacingRequested = enabled;
+    gPacingBackoff = 0;
+    printf("BALDUR GopDisplay: tb-vbl requested=%u\n", unsigned(enabled));
+}
+static bool prepareScanout(uint64_t start)
 {
     if (gScanoutDisabled) return true;
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return true;   /* no window: keep the previous behaviour rather than fail a swap */
 
-    /* Wait for the frame boundary that follows a look at both counters, so the copy starts as
-     * soon as the display has moved on instead of anywhere inside the frame it is scanning. */
+    // Only a completed full-resolution landscape GPU rotation enables this path.
+    if (gPacingRequested && gTiming.rotation.count) gPacingActive = true;
+    const bool canVote = gPacingActive && !gPacingBackoff;
+    if (gPacingBackoff) --gPacingBackoff;
     for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
         const uint32_t left = scanoutWord(ctl, kIntfFrameCounter[0]);
         const uint32_t right = scanoutWord(ctl, kIntfFrameCounter[1]);
-        if (gScanoutCounterValid &&
-            (left != gScanoutCounter[0] || right != gScanoutCounter[1]) &&
-            !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+        const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
+        if (gScanoutCounterValid && moved && !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
+            if (!poll && gPacingActive) ++gTiming.fast;
             gScanoutCounter[0] = left;
             gScanoutCounter[1] = right;
             gScanoutMisses = 0;
@@ -799,6 +905,13 @@ extern "C" bool native_legacy_prepare_scanout(void)
             gScanoutCounter[0] = left;
             gScanoutCounter[1] = right;
             gScanoutCounterValid = true;
+        } else if (!poll && canVote && !moved) {
+            waitScanoutVblank(ctl, start);
+            continue; // Always verify both counters and CTL after the wake.
+        }
+        if (gPacingActive) {
+            if (mach_absolute_time() - start >= gScanoutBudgetTicks) break;
+            ++gTiming.polled;
         }
         IODelay(kScanoutWaitPollUs);
     }
@@ -809,6 +922,15 @@ extern "C" bool native_legacy_prepare_scanout(void)
     gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
     if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
     return true;
+}
+
+extern "C" bool native_legacy_prepare_scanout(void)
+{
+    const uint64_t start = mach_absolute_time();
+    const bool ok = prepareScanout(start);
+    gTiming.wait.add(mach_absolute_time() - start);
+    gScanoutFresh = gScanoutCounterValid && !gScanoutDisabled;
+    return ok;
 }
 
 extern "C" void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
@@ -841,6 +963,34 @@ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t byte
     gCopyBytesLast = bytes;
     if (ticks > gCopyTicksMax) {
         gCopyTicksMax = ticks;
+    }
+
+    // The internal GOP copy runs on the presentation worker. Include idle
+    // time in the interval, but only count time spent copying in avg/max.
+    static uint64_t start, count, total, peak, written;
+    uint64_t now;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+    if (!start) start = now - ticks;
+    ++count;
+    total += ticks;
+    written += bytes;
+    if (ticks > peak) peak = ticks;
+    uint64_t elapsedNs;
+    absolutetime_to_nanoseconds(now - start, &elapsedNs);
+    if (elapsedNs >= 5000000000ull) {
+        uint64_t ns, maxNs;
+        absolutetime_to_nanoseconds(total, &ns);
+        absolutetime_to_nanoseconds(peak, &maxNs);
+        // Average completed copies per wall-clock second, including idle
+        // intervals. This is independent of the panel's refresh rate.
+        const uint64_t fps100 = count * 100000000000ull / elapsedNs;
+        printf("BALDUR GopDisplay: copies=%llu window_ms=%llu avg_us=%llu max_us=%llu wait_off=%u desktop_KiB=%llu copy_fps=%llu.%02u\n",
+               (unsigned long long)count, (unsigned long long)(elapsedNs / 1000000),
+               (unsigned long long)(ns / count / 1000), (unsigned long long)(maxNs / 1000),
+               (unsigned)gScanoutDisabled, (unsigned long long)(written / count / 1024),
+               (unsigned long long)(fps100 / 100), (unsigned)(fps100 % 100));
+        start = now;
+        count = total = peak = written = 0;
     }
 }
 
@@ -1108,23 +1258,179 @@ extern "C" void baldur_gop_display_report(void)
     }
 }
 
+// The panel scans 1904 x 3040. A full-size desktop pixel (x,y) maps to
+// (y,3039-x), or (1903-y,x) with tb-land=3. Keep the full physical stride.
+// Compare raw source bytes, including alpha, before conversion. An input
+// tile always covers 16x16 output pixels (one KiB), even in the smaller mode.
+template <unsigned Scale, bool Half>
+static bool copyLandscapeTiles(volatile void *dst, uint64_t dstBytes, uint32_t dstStride,
+                               const void *src, uint64_t srcBytes, uint32_t srcStride,
+                               const uint8_t *table, uint32_t visibleRows,
+                               uint8_t *previous, uint64_t previousBytes, bool compare,
+                               uint32_t *changed, bool flipped)
+{
+    constexpr uint32_t width = 3040 / Scale, height = 1904 / Scale, edge = 16 / Scale;
+    constexpr unsigned bpp = Half ? 8u : 4u;
+    constexpr unsigned rowBytes = edge * bpp;
+    static_assert((Scale == 1 || Scale == 2) && width % edge == 0 && height % edge == 0,
+                  "incomplete landscape tiles");
+    if (!dst || !src || (Half && !table) || ((uintptr_t)dst & 3u) || (dstStride & 3u) ||
+        dstStride < 1904u * 4u || srcStride < width * bpp ||
+        dstBytes < uint64_t(3040u - 1u) * dstStride + 1904u * 4u ||
+        srcBytes < (uint64_t)(height - 1u) * srcStride + width * bpp) return false;
+    if (!visibleRows || visibleRows > height || visibleRows % edge) return false;
+    if (previousBytes < uint64_t(width) * visibleRows * bpp) previous = nullptr;
+    auto *base = static_cast<volatile uint8_t *>(dst);
+    const auto *source = static_cast<const uint8_t *>(src);
+    alignas(16) uint32_t tile[edge][edge];
+    uint32_t updated = 0;
+    // Keep the same band of source lines hot. Never read back the WC panel.
+    for (uint32_t col = 0; col < visibleRows; col += edge) {
+        for (uint32_t x0 = 0; x0 < width; x0 += edge) {
+            const uint32_t row = (flipped ? x0 : width - x0 - edge) * Scale;
+            const uint32_t dstCol = (flipped ? height - col - edge : col) * Scale;
+            const uint8_t *block = source + uint64_t(col) * srcStride + x0 * bpp;
+            if (previous && compare) {
+                const uint8_t *old = previous + (col * width + x0) * bpp;
+                unsigned y = 0;
+                for (; y < edge; ++y) {
+                    // Fixed 32/64/128-byte rows. XOR/OR gives exact equality
+                    // without a libc call per row or assuming source alignment.
+                    const uint8_t *a = block + uint64_t(y) * srcStride;
+                    const uint8_t *b = old + y * width * bpp;
+                    uint64_t different = 0;
+                    for (unsigned j = 0; j < rowBytes; j += 8) {
+                        uint64_t left, right;
+                        __builtin_memcpy(&left, a + j, sizeof(left));
+                        __builtin_memcpy(&right, b + j, sizeof(right));
+                        different |= left ^ right;
+                    }
+                    if (different) break;
+                }
+                if (y == edge) continue;
+            }
+            ++updated;
+            for (unsigned y = 0; y < edge; ++y) {
+                const unsigned dstY = flipped ? edge - 1u - y : y;
+                const uint8_t *in = block + uint64_t(y) * srcStride;
+                if (previous) {
+                    uint8_t *saved = previous + ((col + y) * width + x0) * bpp;
+                    __builtin_memcpy(saved, in, rowBytes);
+                    in = saved;
+                }
+                if (Half) {
+                    for (unsigned x = 0; x < edge; ++x) {
+                        uint64_t p;
+                        __builtin_memcpy(&p, in + 8u * x, 8u);
+                        uint16_t r = (uint16_t)p, g = (uint16_t)(p >> 16), b = (uint16_t)(p >> 32);
+                        tile[x][dstY] = 0xff000000u | (r < 32768 ? uint32_t(table[r]) << 16 : 0u) |
+                            (g < 32768 ? uint32_t(table[g]) << 8 : 0u) | (b < 32768 ? table[b] : 0u);
+                    }
+                } else {
+                    for (unsigned x = 0; x < edge; ++x) {
+                        uint32_t p;
+                        __builtin_memcpy(&p, in + 4u * x, 4u);
+                        if (table) p = (p & 0xff000000u) | (uint32_t(table[(p >> 16) & 255]) << 16) |
+                                        (uint32_t(table[(p >> 8) & 255]) << 8) | table[p & 255];
+                        tile[x][dstY] = p;
+                    }
+                }
+            }
+            // Emit contiguous 64-byte runs. At scale 2, each 64-bit store
+            // duplicates one pixel and each pair of scanlines uses one row.
+            for (unsigned i = 0; i < 16; ++i) {
+                auto *line = base + (uint64_t)(row + i) * dstStride + 4u * dstCol;
+                const uint32_t *pixels = tile[flipped ? i / Scale : edge - 1u - i / Scale];
+                if (!((uintptr_t)line & 7u)) {
+                    auto *wide = reinterpret_cast<volatile uint64_t *>(line);
+                    for (unsigned j = 0; j < 16; j += 2) {
+                        wide[j / 2] = pixels[j / Scale] | ((uint64_t)pixels[(j + 1) / Scale] << 32);
+                    }
+                } else {
+                    auto *narrow = reinterpret_cast<volatile uint32_t *>(line);
+                    for (unsigned j = 0; j < 16; ++j) narrow[j] = pixels[j / Scale];
+                }
+            }
+        }
+    }
+    if (changed) *changed = updated;
+    return true;
+}
+
+// visibleRows is measured in source coordinates. 'half' describes the
+// source pixel format (RGhA), independently of the halfSize desktop mode.
+extern "C" bool baldur_copy_landscape(volatile void *dst, uint64_t dstBytes, uint32_t dstStride,
+                                      const void *src, uint64_t srcBytes, uint32_t srcStride,
+                                      bool half, const uint8_t *table, uint32_t visibleRows,
+                                      uint8_t *previous, uint64_t previousBytes, bool compare,
+                                      uint32_t *changed, bool halfSize, bool flipped)
+{
+    const auto copy = halfSize ? (half ? copyLandscapeTiles<2, true> : copyLandscapeTiles<2, false>)
+                               : (half ? copyLandscapeTiles<1, true> : copyLandscapeTiles<1, false>);
+    return copy(dst, dstBytes, dstStride, src, srcBytes, srcStride, table, visibleRows,
+                previous, previousBytes, compare, changed, flipped);
+}
+
+extern "C" bool native_gop_gpu_offer(IOService *, void *, IOMemoryDescriptor *, uint64_t,
+                                      uint32_t, uint32_t, uint32_t);
+extern "C" volatile uint64_t native_gop_gpu_completions, native_gop_gpu_failures, native_gop_gpu_abandoned;
+static IOService *gBaldurPresenter;
+
+extern "C" void baldur_publish_presenter(IOService *presenter)
+{
+    // IOResources and the built-in display stay attached for this boot.
+    presenter->retain();
+    __atomic_store_n(&gBaldurPresenter, presenter, __ATOMIC_RELEASE);
+}
+
+/* Sample before waking the rotation helper, otherwise its own submission
+ * can appear in the pending jobs. Only sample no-offset BGRA offers.
+ * No raw addresses go to the log and the ordinary offer is never blocked. */
+extern "C" bool baldur_a840_writers_enabled(void) __attribute__((weak_import));
+extern "C" void baldur_a840_observe_source(uint64_t, uint64_t, uint64_t) __attribute__((weak_import));
+static void sampleRotationSource(IOMemoryDescriptor *memory)
+{
+    if (!memory || !&baldur_a840_writers_enabled || !&baldur_a840_observe_source ||
+        !baldur_a840_writers_enabled()) return;
+    const uint64_t bytes = memory->getLength();
+    const uint64_t pages = (bytes + 4095u) >> 12;
+    if (!pages || pages > 65536) return;
+    auto key = [memory](uint64_t page) -> uint64_t {
+        IOByteCount len = 0;
+        addr64_t pa = memory->getPhysicalSegment(page << 12, &len, kIOMemoryMapperNone);
+        return len && !(pa & 4095u) ? pa : 0;
+    };
+    baldur_a840_observe_source(key(0), key(pages / 2), key(pages - 1));
+}
+
 extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,
                                         uint32_t width, uint32_t height, uint32_t format)
 {
-    // The Adreno presenter (NativeGOPPresenter) is not part of this archive: the
-    // backend keeps the CPU copy path and never claims a GPU fence.
-    (void)display;
-    (void)memory;
-    (void)stride;
-    (void)width;
-    (void)height;
-    (void)format;
-    return false;
+    IOService *presenter = __atomic_load_n(&gBaldurPresenter, __ATOMIC_ACQUIRE);
+    if (!presenter || format != NGP_BGRX8888 || width != 3040 || height != 1904) return false;
+    sampleRotationSource(memory);
+    const uint64_t start = mach_absolute_time();
+    if (!native_gop_gpu_offer(presenter, display, memory, stride, width, height, format)) return false;
+    gRotationStart = start;
+    static uint64_t offers;
+    if ((++offers % 120) == 1)
+        printf("BALDUR GopDisplay: GPU rotate offers=%llu completed=%llu failed=%llu abandoned=%llu\n",
+               (unsigned long long)offers, (unsigned long long)native_gop_gpu_completions,
+               (unsigned long long)native_gop_gpu_failures, (unsigned long long)native_gop_gpu_abandoned);
+    return true;
+}
+
+extern "C" void baldur_gop_rotation_done(void)
+{
+    // Only one offer can be outstanding. This includes presenter scheduling
+    // and the return to the display gate, not just shader execution.
+    if (gRotationStart) gTiming.rotation.add(mach_absolute_time() - gRotationStart);
+    gRotationStart = 0;
 }
 
 extern "C" void native_legacy_gpu_fallback_observed(int status)
 {
-    (void)status;
+    printf("BALDUR GopDisplay: GPU rotate fallback status=%x\n", status);
 }
 
 extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
@@ -1175,10 +1481,88 @@ extern "C" bool native_legacy_set_refresh_properties(void *display)
     return ok;
 }
 
-extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz)
+extern "C" size_t baldur_dpu_format_diag(char *, size_t);
+extern "C" size_t baldur_dpu_format_route(char *, size_t);
+extern "C" size_t baldur_dpu_format_overlay(char *, size_t);
+static unsigned gVsyncEvents[7];
+extern "C" void native_legacy_vsync_observed(unsigned event, unsigned)
 {
-    (void)event;
-    (void)hz;
+    // Refresh attribute queries may also arrive outside the display gate.
+    if (event < 7) __atomic_fetch_add(&gVsyncEvents[event], 1u, __ATOMIC_RELAXED);
+}
+
+extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool client, bool armed, bool irq)
+{
+    static uint64_t window, last;
+    static uint32_t prevIntf[2];
+    static bool prevFresh;
+    const uint64_t now = mach_absolute_time();
+    if (validated && validated <= now) gTiming.swap.add(now - validated);
+    if (last) {
+        const uint64_t gap = GopDuration::us(now - last);
+        ++gTiming.gaps[gap <= 7000 ? 0 : gap <= 11000 ? 1 : gap <= 18000 ? 2 :
+                       gap <= 34000 ? 3 : gap <= 100000 ? 4 : 5];
+        // Exclude only long gaps before the next request was validated.
+        // A slow GPU completion for an already queued frame stays visible.
+        if (gap > 100000 && validated > last && GopDuration::us(validated - last) > 100000) {
+            ++gTiming.idleGaps;
+        } else if (!prevFresh || !gScanoutFresh) {
+            ++gTiming.unsampled;
+        } else {
+            for (unsigned i = 0; i < 2; ++i) {
+                const uint32_t step = gScanoutCounter[i] - prevIntf[i];
+                ++gTiming.intfStep[i][step < 3u ? step : 3u];
+            }
+        }
+    }
+    prevIntf[0] = gScanoutCounter[0];
+    prevIntf[1] = gScanoutCounter[1];
+    prevFresh = gScanoutFresh;
+    gScanoutFresh = false;
+    last = now;
+    ++gTiming.retired;
+    if (window && gTiming.retired < 600) return;
+
+    // Never read MDSS here. Use the existing wait's last INTF samples even
+    // when no client requested interrupts. Window time includes idle gaps.
+    const auto &t = gTiming;
+    printf("BALDUR GopDisplay: swaps=%u window_ms=%llu avg/max_us swap=%llu/%llu wait=%u:%llu/%llu "
+           "rotate=%u:%llu/%llu gap_ms_le_7_11_18_34_100_over=%u/%u/%u/%u/%u/%u\n",
+           t.retired, window ? GopDuration::us(now - window) / 1000 : 0ULL,
+           t.swap.avgUs(), t.swap.maxUs(), t.wait.count, t.wait.avgUs(), t.wait.maxUs(),
+           t.rotation.count, t.rotation.avgUs(), t.rotation.maxUs(),
+           t.gaps[0], t.gaps[1], t.gaps[2], t.gaps[3], t.gaps[4], t.gaps[5]);
+    printf("BALDUR GopDisplay: intf_steps_0_1_2_3plus left=%u/%u/%u/%u right=%u/%u/%u/%u "
+           "submit_idle_gt100ms=%u unsampled=%u\n",
+           t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],
+           t.intfStep[1][0], t.intfStep[1][1], t.intfStep[1][2], t.intfStep[1][3],
+           t.idleGaps, t.unsampled);
+    if (gPacingRequested)
+        printf("BALDUR GopDisplay: tb-vbl active=%u fast=%u votes=%u edges=%u raced=%u "
+               "timeouts=%u unavailable=%u polls=%u backoff=%u\n",
+               (unsigned)gPacingActive, t.fast, t.votes, t.edges, t.raced, t.timeout,
+               t.unavailable, t.polled, gPacingBackoff);
+    unsigned v[7];
+    for (unsigned i = 0; i < 7; ++i) v[i] = __atomic_load_n(&gVsyncEvents[i], __ATOMIC_RELAXED);
+    const char *state = !hz ? "no-timer" : !client ? "no-client" : !armed ? "not-armed" :
+                        irq ? "irq+watchdog" : "timer-only";
+    printf("BALDUR GopDisplay: pacing hz=%u state=%s irq=%u arm=%u hw=%u timer=%u idle=%u "
+           "late=%u start=%u refresh=%u sent=%llu intf=%u/%u valid=%u off=%u\n",
+           hz, state, (unsigned)irq, v[0], v[6], v[1], v[2], v[3], v[4], v[5],
+           (unsigned long long)gVsyncDelivered, gScanoutCounter[0], gScanoutCounter[1],
+           (unsigned)gScanoutCounterValid, (unsigned)gScanoutDisabled);
+    char status[256] = {};
+    baldur_dpu_format_diag(status, sizeof(status));
+    printf("BALDUR GopDisplay: %s BGRA=%u &BGA=%u RGhA=%u direct=%u gpu8=%u cpu8=%u\n",
+           status, native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
+           native_legacy_formats[5], native_legacy_formats[6], native_legacy_formats[8]);
+    if (baldur_dpu_format_route(status, sizeof(status)))
+        printf("BALDUR GopDisplay: %s extra_requests=%u\n", status,
+               __atomic_load_n(&gExtraLayerRequests, __ATOMIC_RELAXED));
+    if (baldur_dpu_format_overlay(status, sizeof(status)))
+        printf("BALDUR GopDisplay: %s\n", status);
+    gTiming = {};
+    window = now;
 }
 
 extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)

@@ -22,7 +22,64 @@
 #include "BaldurA840.h"
 #include "NativeAdrenoABI.h"
 
+static_assert(sizeof(baldur_a840_ib) == sizeof(NativeAdrenoAbiSubmitBuffer) &&
+    offsetof(baldur_a840_ib, handle) == offsetof(NativeAdrenoAbiSubmitBuffer, handle) &&
+    offsetof(baldur_a840_ib, iova) == offsetof(NativeAdrenoAbiSubmitBuffer, iova) &&
+    offsetof(baldur_a840_ib, bytes) == offsetof(NativeAdrenoAbiSubmitBuffer, bytes),
+    "A840 IB wire layout mismatch");
+
+static_assert(sizeof(baldur_a840_access) == sizeof(NativeAdrenoAbiSubmitAccessLegacy) &&
+    offsetof(baldur_a840_access, offset_pages) == offsetof(NativeAdrenoAbiSubmitAccessLegacy, offset_pages) &&
+    offsetof(baldur_a840_access, pages_and_flags) == offsetof(NativeAdrenoAbiSubmitAccessLegacy, pages_and_flags) &&
+    NativeAdrenoAccessFlagWrite == 0x80000000u && NativeAdrenoAccessPageCountMask == 0x3fffffffu &&
+    NativeAdrenoAbiMaxManifestLegacyAccesses == 60 && offsetof(NativeAdrenoAbiSubmitManifest, base) == 0 &&
+    offsetof(NativeAdrenoAbiSubmitManifest, accesses) + sizeof(baldur_a840_access) * 60 == sizeof(NativeAdrenoAbiSubmitManifest),
+    "A840 legacy access manifest layout mismatch");
+
 extern "C" void proc_selfname(char *, int);
+
+#ifndef BALDUR_A840_GOP_PRESENTER
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define BALDUR_A840_GOP_PRESENTER 1
+#else
+#define BALDUR_A840_GOP_PRESENTER 0
+#endif
+#endif
+
+#if BALDUR_A840_GOP_PRESENTER
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+
+/* Look up an existing whole-descriptor mapping only. Never create a mapping
+ * here, or let a partially overlapping range reach the VM wiring path. */
+static IOReturn
+baldur_find_scanout(task_t owner, uint64_t address, uint64_t bytes,
+    IOMemoryDescriptor **out, IOByteCount *offset)
+{
+	IOMemoryDescriptor *memory = native_gop_handoff_memory();
+	if (!memory) {
+		return kIOReturnSuccess;
+	}
+	IOMemoryMap *map = memory->createMappingInTask(owner, 0, kIOMapAnywhere | kIOMapReference, 0, 0);
+	if (!map) {
+		memory->release();
+		return kIOReturnSuccess;
+	}
+	const uint64_t base = map->getAddress(), length = map->getLength();
+	map->release();
+	if (address < base ? base - address >= bytes : address - base >= length) {
+		memory->release();
+		return kIOReturnSuccess;
+	}
+	if (owner != current_task() || address < base || (base & 0xfff) ||
+	    length > memory->getLength() || bytes > length - (address - base)) {
+		memory->release();
+		return kIOReturnBadArgument;
+	}
+	*offset = address - base;
+	*out = memory; /* Transfer the presenter's retained reference to the BO. */
+	return kIOReturnSuccess;
+}
+#endif
 
 #define BALDUR_GPU_OPEN_TYPE      0x4147u
 #define BALDUR_GPU_TUNNEL         0x4e544e4cu  /* 'NTNL' */
@@ -138,7 +195,7 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 }
 
 /* Exact input and output sizes per method (NativeAdrenoABI.h v2); 0xffff = not supported. */
-static const uint16_t baldur_gpu_sizes[19][2] = {
+static const uint16_t baldur_gpu_sizes[NativeAdrenoMethodSubmitManifest + 1][2] = {
 	{ 0xffff, 0xffff },
 	{ 0, sizeof(NativeAdrenoAbiParams) },
 	{ sizeof(NativeAdrenoAbiBoAlloc), sizeof(NativeAdrenoAbiBoAllocReply) },
@@ -158,12 +215,13 @@ static const uint16_t baldur_gpu_sizes[19][2] = {
 	{ sizeof(NativeAdrenoAbiBoImport), sizeof(NativeAdrenoAbiBoAllocReply) },
 	{ sizeof(NativeAdrenoAbiPriority), 0 },
 	{ sizeof(NativeAdrenoAbiNote), 0 },
+	{ sizeof(NativeAdrenoAbiSubmitManifest), sizeof(NativeAdrenoAbiSubmitReply) },
 };
 
 IOReturn
 AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len)
 {
-	if (m > 18 || baldur_gpu_sizes[m][0] == 0xffff) {
+	if (m > NativeAdrenoMethodSubmitManifest || baldur_gpu_sizes[m][0] == 0xffff) {
 		return kIOReturnUnsupported;
 	}
 	const bool submitAlt = (m == NativeAdrenoMethodSubmit) &&
@@ -177,7 +235,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			NativeAdrenoAbiVersion,
 			baldur_a840_input_bits(),
 			36u,
-			NativeAdrenoParamsHostImport,
+			(uint32_t)NativeAdrenoParamsHostImport | (baldur_a840_writers_enabled() ? (uint32_t)NativeAdrenoParamsSubmitManifest : 0u),
 			BALDUR_MAX_BO_BYTES
 		};
 		memcpy(out, &p, sizeof(p));
@@ -209,7 +267,25 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		memcpy(&a, in, sizeof(a));
 		return baldur_gpu_ret(baldur_a840_bo_free(client_, a.handle));
 	}
+	case NativeAdrenoMethodSubmitManifest:
 	case NativeAdrenoMethodSubmit: {
+		const void *accesses = nullptr;
+		uint32_t count = 0;
+		bool complete = false;
+		if (m == NativeAdrenoMethodSubmitManifest) {
+			if (!baldur_a840_writers_enabled()) return kIOReturnUnsupported;
+			uint32_t flags;
+			memcpy(&flags, in + offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags), sizeof(flags));
+			memcpy(&count, in + offsetof(NativeAdrenoAbiSubmitManifest, access_count), sizeof(count));
+			if (!(flags & NativeAdrenoManifestFlagHasManifest) ||
+			    (flags & (NativeAdrenoManifestFlagHasCpuTags | ~NativeAdrenoManifestFlagKnownMask)) ||
+			    count > NativeAdrenoAbiMaxManifestLegacyAccesses) return kIOReturnBadArgument;
+			accesses = in + offsetof(NativeAdrenoAbiSubmitManifest, accesses);
+			complete = (flags & NativeAdrenoManifestFlagComplete) &&
+			    !(flags >> NativeAdrenoManifestReasonShift);
+			/* The tail is not an array of indirect buffers. */
+			in_len = sizeof(NativeAdrenoAbiSubmit);
+		}
 		NativeAdrenoAbiSubmit a;
 		const size_t head = offsetof(NativeAdrenoAbiSubmit, buffers);
 		memcpy(&a, in, head);
@@ -218,7 +294,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			return kIOReturnBadArgument;
 		}
 		if (a.reserved != 0) {
-			if ((a.reserved & NativeAdrenoSubmitScopedImports) == 0 ||
+			if (accesses || (a.reserved & NativeAdrenoSubmitScopedImports) == 0 ||
 			    (a.reserved & ~(NativeAdrenoSubmitScopedImports | NativeAdrenoSubmitScopedImportMask)) != 0) {
 				return kIOReturnBadArgument;
 			}
@@ -230,32 +306,10 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		if (a.wait_fence && baldur_a840_wait(a.wait_fence, a.wait_timeout_ns)) {
 			return kIOReturnTimeout;
 		}
-		const vm_size_t list = a.buffer_count * sizeof(uint64_t);
-		uint64_t *iova = (uint64_t *)IOMallocData(list);
-		uint64_t *bytes = (uint64_t *)IOMallocData(list);
-		uint64_t *handle = (uint64_t *)IOMallocData(list);
-		int err = ENOMEM;
+		/* externalMethod accepts inline inputs only. Consume just the IBs, not trailing imports. */
 		NativeAdrenoAbiSubmitReply r = { 0 };
-		if (iova != nullptr && bytes != nullptr && handle != nullptr) {
-			for (unsigned i = 0; i < a.buffer_count; i++) {
-				NativeAdrenoAbiSubmitBuffer b;
-				memcpy(&b, in + head + i * sizeof(b), sizeof(b));
-				iova[i] = b.iova;
-				bytes[i] = b.bytes;
-				handle[i] = b.handle;
-			}
-			baldur_a840_check_handles(client_, handle, iova, bytes, a.buffer_count);
-			err = baldur_a840_submit(client_, iova, bytes, a.buffer_count, &r.fence);
-		}
-		if (iova != nullptr) {
-			IOFreeData(iova, list);
-		}
-		if (bytes != nullptr) {
-			IOFreeData(bytes, list);
-		}
-		if (handle != nullptr) {
-			IOFreeData(handle, list);
-		}
+		const int err = baldur_a840_submit_traced(client_, in + head, a.buffer_count, &r.fence,
+		    accesses, count, complete);
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
 	}
@@ -330,45 +384,59 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		NativeAdrenoAbiBoImport a;
 		NativeAdrenoAbiBoAllocReply r = { 0 };
 		memcpy(&a, in, sizeof(a));
-		if (!a.bytes || ((a.address | a.bytes) & 0xfff) || a.bytes > BALDUR_MAX_BO_BYTES) {
+		if (!a.bytes || ((a.address | a.bytes) & 0xfff) || a.bytes > BALDUR_MAX_BO_BYTES ||
+		    a.address > UINT64_MAX - a.bytes) {
 			return kIOReturnBadArgument;
 		}
-		IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)a.address,
-		    (mach_vm_size_t)a.bytes, kIODirectionInOut, task_);
-		if (md == nullptr) {
-			return kIOReturnNoMemory;
+		IOByteCount offset = 0;
+		IOMemoryDescriptor *md = nullptr;
+#if BALDUR_A840_GOP_PRESENTER
+		IOReturn lookup = baldur_find_scanout(task_, a.address, a.bytes, &md, &offset);
+		if (lookup != kIOReturnSuccess) {
+			return lookup;
 		}
-		IOReturn ret = md->prepare();
+#endif
+		const bool scanout = md != nullptr;
 		bool readonly = false;
-		if (ret == KERN_PROTECTION_FAILURE) {
-			md->release();
+		if (!scanout) {
 			md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)a.address,
-			    (mach_vm_size_t)a.bytes, kIODirectionOut, task_);
+			    (mach_vm_size_t)a.bytes, kIODirectionInOut, task_);
 			if (md == nullptr) {
 				return kIOReturnNoMemory;
 			}
-			ret = md->prepare();
-			readonly = true;
-		}
-		if (ret != kIOReturnSuccess) {
-			md->release();
-			return ret;
+			IOReturn ret = md->prepare();
+			if (ret == KERN_PROTECTION_FAILURE) {
+				md->release();
+				md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)a.address,
+				    (mach_vm_size_t)a.bytes, kIODirectionOut, task_);
+				if (md == nullptr) {
+					return kIOReturnNoMemory;
+				}
+				ret = md->prepare();
+				readonly = true;
+			}
+			if (ret != kIOReturnSuccess) {
+				md->release();
+				return ret;
+			}
 		}
 		const uint32_t n = (uint32_t)(a.bytes >> 12);
 		uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
 		bool whole = pages != nullptr;
 		for (uint32_t i = 0; whole && i < n; i++) {
 			IOByteCount len = 0;
-			pages[i] = md->getPhysicalSegment((IOByteCount)i << 12, &len, kIOMemoryMapperNone);
+			pages[i] = md->getPhysicalSegment(offset + ((IOByteCount)i << 12), &len, kIOMemoryMapperNone);
 			whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
 		}
-		int err = whole ? baldur_a840_bo_import(client_, pages, n, md, readonly, &r.handle) : EINVAL;
+		int err = whole ? baldur_a840_bo_import(client_, pages, n, md, readonly, scanout, &r.handle) : EINVAL;
 		if (pages != nullptr) {
 			IOFreeData(pages, n * sizeof(uint64_t));
 		}
 		if (err) {
-			md->complete();
-			md->release();
+			baldur_a840_release_ref(md, scanout);
+		}
+		if (scanout) {
+			uc_log("[BALDUR-A840-UC] client %d scanout import pages=%u err=%d\n", client_, n, err);
 		}
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
@@ -468,6 +536,9 @@ BaldurAdrenoGpu::start(IOService *provider)
 		return false;
 	}
 	setName("NativeAdrenoGpu");
+#if BALDUR_A840_GOP_PRESENTER
+	setProperty("NativeSandboxGrantProcess", "baldur-rotate");
+#endif
 	setProperty("NativeAdrenoCoherentImports", 0ULL, 32);
 	setProperty("NativeAdrenoImportClean", 1ULL, 32);
 	registerService();
@@ -564,11 +635,13 @@ baldur_a840_uc_publish(void)
 }
 
 extern "C" void
-baldur_a840_release_ref(void *ref)
+baldur_a840_release_ref(void *ref, bool scanout)
 {
 	IOMemoryDescriptor *md = (IOMemoryDescriptor *)ref;
 	if (md != nullptr) {
-		md->complete();
+		if (!scanout) {
+			md->complete();
+		}
 		md->release();
 	}
 }

@@ -30,6 +30,9 @@ void baldur_usb_cdc_panic (void);
 /* Optional 1 ms poll thread (call from kernel_bootstrap_thread). */
 void baldur_usb_cdc_thread_start (void);
 
+/* Finish a cdc-port boot once platform power and port routing are ready. */
+void baldur_usb_cdc_port_ready (const char *error);
+
 int baldur_usb_cdc_ready (void);
 const char *baldur_usb_cdc_error (void);
 

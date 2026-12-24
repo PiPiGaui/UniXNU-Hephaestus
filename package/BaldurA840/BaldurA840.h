@@ -23,6 +23,14 @@ uint32_t baldur_a840_issued(void);
 uint32_t baldur_a840_retired(void);
 uint32_t baldur_a840_prop_reads(void);
 
+/* Last DCVS policy sample. The temperature is in tenths of a degree Celsius,
+ * -1000 if unavailable. Source 1 is GPUSS, 2 is the CPU fallback, 0 is none.
+ * Cap is the effective requested ceiling, not a measured GPU clock. */
+int32_t baldur_a840_temp_dc(void);
+uint32_t baldur_a840_temp_source(void);
+uint32_t baldur_a840_thermal_tier(void);
+uint32_t baldur_a840_cap_mhz(void);
+
 /* Fence synchronization hooks for BaldurGopDisplay (M4-CONTRACT.md section 2.3) */
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *ring_retired);
@@ -41,14 +49,28 @@ int baldur_a840_bo_free(int client, uint64_t handle);
 int baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes, uint32_t *leases);
 int baldur_a840_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
 int baldur_a840_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
-int baldur_a840_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
-void baldur_a840_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes, unsigned n);
+/* Inline wire records, possibly unaligned. The UserClient verifies the ABI layout. */
+struct baldur_a840_ib {
+	uint64_t handle, iova, bytes;
+};
+int baldur_a840_submit(int client, const void *records, unsigned n, uint64_t *fence);
+/* tb-wr=1 observes complete legacy method-19 manifests. This never
+ * authorizes retirement, changes mappings or skips an existing fence. */
+struct baldur_a840_access {
+	uint64_t handle;
+	uint32_t offset_pages, pages_and_flags;
+};
+bool baldur_a840_writers_enabled(void);
+void baldur_a840_observe_source(uint64_t first, uint64_t mid, uint64_t last);
+int baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t *fence,
+    const void *accesses, unsigned count, bool complete);
 int baldur_a840_wait(uint64_t fence, uint64_t timeout_ns);
 uint64_t baldur_a840_timestamp(void);
-int baldur_a840_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly, uint64_t *handle);
+int baldur_a840_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly, bool scanout,
+                          uint64_t *handle);
 
 /* Helpers implemented in BaldurA840Uc.cpp for BaldurA840Core.c */
-void baldur_a840_release_ref(void *ref);
+void baldur_a840_release_ref(void *ref, bool scanout);
 void baldur_a840_io_free_data(void *ptr, uint32_t len);
 uint64_t baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa);
 

@@ -47,10 +47,12 @@ def main() -> None:
     src_dir = device / "package/BaldurTouch"
     pkg_dir = device / "package"
     ipc_dir = device / "package/BaldurPlatformIpc"
-    includes = [output, src_dir, pkg_dir, ipc_dir,
+    geni_spi_dir = framework / "drivers/QcomGeniSpi"
+    includes = [output, src_dir, pkg_dir, ipc_dir, geni_spi_dir,
                 tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
 
     sources = [
+        (geni_spi_dir / "GeniSpi.c", True, ["-Oz"]),
         (src_dir / "BaldurNt36536.c", True, ["-Oz"]),
         (src_dir / "BaldurHidInput.cpp", False, ["-Oz"]),
         (src_dir / "BaldurTouch.cpp", False, ["-Oz"]),

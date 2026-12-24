@@ -1,0 +1,127 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -725,6 +725,28 @@
+ // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
+ // again, SpringBoard with it, and the screen comes back at the lock screen. Other clients get AccessRevoked and decide.
+ static bool isRenderServer() {return nativeIsRenderServer();}
++// Only explicit completion-handler APIs may move off the caller's thread. Keep
++// the synchronous path (including finish_pipeline and error reporting) intact.
++static NSOperationQueue *nbPipelineQueue() {
++ static NSOperationQueue *queue=[]() -> NSOperationQueue * {
++  const char *flag=getenv("NATIVE_METAL_ASYNC_PIPELINES");
++  if(!flag || strcmp(flag,"1") || diagOn() || isRenderServer() || getenv("NATIVE_METAL_PRIMER"))return nil;
++  NSOperationQueue *q=[NSOperationQueue new];
++  q.name=@"org.unixnu.metal.pipelines";
++  q.qualityOfService=NSQualityOfServiceUserInitiated;
++  q.maxConcurrentOperationCount=2;
++  GLOG(@"native-metal: async pipeline callbacks enabled for %s (2 workers)",getprogname());
++  return q;
++ }();
++ // Nested requests from a completion may themselves wait for a completion.
++ // Keep them inline, and avoid growing a long backlog of retained descriptors.
++ if(!queue || NSOperationQueue.currentQueue==queue || queue.operationCount>=16)return nil;
++ return queue;
++}
++static void nbRunPipeline(NSOperationQueue *queue,void (^compile)(void)) {
++ if(!queue){compile();return;}
++ [queue addOperationWithBlock:^{@autoreleasepool {compile();}}];
++}
+ static void endRenderServerAfterGpuLoss() {
+  static std::atomic<bool> ending{false};
+  if(!isRenderServer() || ending.exchange(true))return;
+@@ -6565,18 +6587,28 @@
+ // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
+ // render server got nil and aborted with "Metal failed to build compute pipeline" on the first backdrop (a respring).
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))handler {
+- NSError *error=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+- if(handler)handler(state,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ if(queue && d.binaryArchives.count)queue=nil;
++ if(queue)d=[d copy];
++ nbRunPipeline(queue,^{
++  NSError *error=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
++  if(handler)handler(state,error);
++ });
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ }
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ if(queue && d.binaryArchives.count)queue=nil;
++ if(queue)d=[d copy];
++ nbRunPipeline(queue,^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
++  handler(state,reflection,error);
++ });
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
+  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+@@ -6641,8 +6673,6 @@
+  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
+  return (id<MTLRenderPipelineState>)state;
+ }
+-// The asynchronous forms make the pipeline on the caller's thread and call the handler before returning, as the library's
+-// newFunctionWithName:constantValues:completionHandler: does (RenderBox's pipeline loader, Core Image's bilateral solver).
+ // A tile pipeline (MTLTileRenderPipelineDescriptor): the runtime compiles the tile function as a compute kernel under the descriptor's
+ // colour formats; a render encoder dispatches it per tile of its pass.
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+@@ -6688,24 +6718,40 @@
+  handler(state,reflection,error);
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
+- handler(state,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ if(queue && d.binaryArchives.count)queue=nil;
++ if(queue)d=[d copy];
++ nbRunPipeline(queue,^{
++  NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
++  handler(state,error);
++ });
+ }
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ if(queue && d.binaryArchives.count)queue=nil;
++ if(queue)d=[d copy];
++ nbRunPipeline(queue,^{
++  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
++  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
++  handler(state,reflection,error);
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+- handler(state,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ nbRunPipeline(queue,^{
++  NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
++  handler(state,error);
++ });
+ }
+ - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
+                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
+- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+- handler(state,reflection,error);
++ NSOperationQueue *queue=nbPipelineQueue();
++ nbRunPipeline(queue,^{
++  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
++  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
++  handler(state,reflection,error);
++ });
+ }
+ // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
+ // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).

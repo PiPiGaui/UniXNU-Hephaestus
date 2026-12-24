@@ -107,6 +107,7 @@
   #
   baldurPkg/Drivers/BaldurPayloadDxe/BaldurPayloadDxe.inf {
     <LibraryClasses>
+      ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
       NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
   }
 !endif

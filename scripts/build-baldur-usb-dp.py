@@ -73,6 +73,7 @@ def main() -> None:
 
     sources = [
         src_dir / "BaldurUsb.cpp",
+        src_dir / "BaldurBattery.cpp",
         src_dir / "BaldurDp.cpp",
         src_dir / "BaldurExternalDisplay.cpp",
     ]

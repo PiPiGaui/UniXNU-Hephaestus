@@ -1,39 +1,39 @@
-# UniXNU-baldur · 联想拯救者 Y700 五代
+# Hephaestus · 联想拯救者 Y700 五代
 
-[PiPiGaui](https://github.com/PiPiGaui) 在 [buhuisi/UniXNU-baldur](https://github.com/buhuisi/UniXNU-baldur) 的基础上维护这个设备移植分支，当前重点是让 **macOS 27.3（26C5035r）** 在 TB323FU 上通过 UEFI 启动，并支持触控和 USB 鼠标。
+[PiPiGaui](https://github.com/PiPiGaui) 维护的 **macOS 27.3（26C5035r）** 实验移植，面向 Lenovo Legion Tab Y700 Gen 5（TB323FU、SM8850P、Adreno 840）。项目名取自希腊神话中的锻造之神。设备树、驱动和构建配置继续使用板名 `baldur`。
 
-[适配记录](porting.toml) · [主机验证](records/2026-12-23-host.md) · [板级配置](board.toml) · [UniXNU 移植指南](https://unixnu.com/zh/porting/)
-
-> **开发中，暂不适合日常使用。** 早期本地镜像曾显示 macOS 桌面，触控和外接鼠标仍无响应。后续调试版在启动时发生内核崩溃。这些测试使用了本地改动，仍需用公开提交复现桌面。
+[项目首页](https://github.com/PiPiGaui/UniXNU-Hephaestus) · [独立设备分支](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) · [适配记录](porting.toml) · [板级配置](board.toml) · [实测方法](scripts/baldur-metal-check.mm)
 
 ## 实机进度
 
-测试设备为国行 TB323FU（代号 `baldur`），搭载 SM8850P、Adreno 840v2、16 GiB 内存、512 GB UFS 和 1904 × 3040 双 DSI 屏幕。这台设备的 Android 系统版本为 **ZUXOS 2.0.12.043**。上游[硬件记录](device/host-probe-20261220.txt)和 [GPU 固件哈希](proprietary-files.txt)来自 **2.0.12.088**。
+测试机为国行 16 GiB + 512 GB 版本，出厂系统记录为 ZUXOS 2.0.12.043。上游[硬件记录](device/host-probe-20261220.txt)和 [GPU 固件哈希](proprietary-files.txt)来自 2.0.12.088。以下结果来自开发机本地构建，不保证直接使用公开仓库和其他固件版本可以复现。
 
-以下为 2026 年 12 月 23 日的实机观察，按启动镜像的 SHA-256 前缀区分版本。
-
-| 本地镜像 | 已观察到的结果 | 仍需定位 |
+| 部分 | 已经验证 | 仍需处理 |
 | --- | --- | --- |
-| `b1051d1ff14ed438` | `dpu-scanout=1` 下显示 macOS 桌面，亮灭屏和音量键有响应 | 触摸屏不响应，两个 USB-C 口分别经扩展坞接鼠标均无指针响应 |
-| `4be16839ccac55da` | 日志显示 APFS 挂载、`launchd` 启动、SPI19 DMA 初始化、`NT36536 probe rc=0` 和 `DWC3 ready` | 随后发生 panic，`ESR=0x96000010`。当时未记录故障指令地址，无法确定触发源 |
-| `9103401debbc2dad` | 回读校验通过，重启后返回 Fastboot，未出现 UniXNU 菜单 | 本轮未进入 XNU，无法据此评估触控和 USB 修改 |
+| 桌面和输入 | R35 横屏 3040 × 1904，2× 缩放，原生多点触屏，双指缩放、滚动、三指手势 | 继续测更多应用的触控行为 |
+| 图形与显示 | R34 双路 DSI 上的独立 DMA 层跨中线叠加与撤层均成功两次。R35 两段各 600 次交换均用时 5 秒 | 应用自动拆层尚未观测到。横屏仍需 GPU 旋转。压缩直出尚未验证 |
+| GPU 同步 | 13500 次提交收到 13499 份写入清单，其中 13479 份通过完整性检查 | 留有 WindowServer 长帧，写入采样只用于观测 |
+| 接口与电源 | 两个 USB-C 口分别通过扩展坞键鼠及换口测试。Wi-Fi、亮度和电池读数可用 | 长边 DP 曾读取显示器信息，桌面输出未打通。蓝牙仍有通信超时 |
+| 内存与存储 | macOS 报告约 13 GiB，测试机 Data 卷 430 GiB | 固件和设备保留区不能分配给应用。分区边界因设备而异 |
 
-[公开配置](board.toml) 中 macOS 的默认值仍为 `dpu-scanout=2`，该路径的黑屏问题尚未确认修复。桌面画面只能说明显示链路曾经工作。Metal 硬件加速、高刷新率、Wi-Fi、蓝牙、扬声器、麦克风、外接显示和摄像头都需要分别验证。
+### Hephaestus Thermal
 
-## 本分支的改动
+新内核提供独立的 CPU、GPU 第一档温度设置，范围 55–73 °C。没有安装客户端或保存过策略时，内核使用 70、76、82 °C 三档，降温 3 °C 解除对应档位。后两档和硬件保护常驻。GPU 独立测温尚需验证，默认按 CPU 最高温调节 GPU 上限。应用会标明温度来源。
 
-- [板级驱动接入](https://github.com/PiPiGaui/UniXNU-baldur/commit/b71012ebd61c37d659c229a21488b032869128dc) 将显示、输入、USB 和其他外设模块接入 macOS 构建。各模块的实机状态见 [porting.toml](porting.toml)。
-- [XNU 补丁适配](https://github.com/PiPiGaui/UniXNU-baldur/commit/209b400f43464942946276799176976852743a4c) 更新了补丁 0013 在 `kern_exec.c` 中的上下文，以匹配 macOS 补丁顺序。
-- [构建与存储调整](https://github.com/PiPiGaui/UniXNU-baldur/commit/4d5d1c84eede23c2b9b778871a1766c41430d6fb) 将 macOS 的目标分区和内核参数统一到 `userdata`，并让内核符号扫描跳过用户态归档。
+在构建 Mac 上执行下列命令，将生成的应用拷贝到平板 `/Applications/Hephaestus Thermal.app`。需要带温控接口的内核，R35 及更早版本无法使用此控制面板。
 
-## 正在排查
+```sh
+sh scripts/build-hephaestus-thermal.sh "$PWD/out"
+```
 
-| 方向 | 下一步验证 | 代码入口 |
-| --- | --- | --- |
-| 启动回归 | 固定显示参数，单独切换 USB 主机线程。若再次崩溃，记录 PC、LR、ESR 和 FAR，结合对应内核定位 | [早期控制台](package/BaldurEarlyConsole/) · [XNU 补丁顺序](patches/xnu/core/series) |
-| 触控 | 取得 NT36536 原始触点，再跟踪一次点击和拖动是否经 HID 到达桌面 | [SPI19 与触控](package/BaldurTouch/BaldurTouch.cpp) · [HID](package/BaldurTouch/BaldurHidInput.cpp) |
-| USB 主机 | 分别检查两个接口的角色切换、供电、设备枚举及鼠标事件 | [DWC3 与 Type-C](package/BaldurUsbDp/BaldurUsb.cpp) · [电源控制](package/BaldurPlatformIpc/BaldurPowerMgr.cpp) |
-| 显示与 GPU | 对比两种扫描输出路径，分开验证帧缓冲显示、GPU 命令完成和实际画面呈现 | [GOP](package/BaldurGopDisplay/) · [DPU](package/BaldurDpuDisplay/) · [Adreno 840](package/BaldurA840/) |
+在应用中调节两条滑杆并点「保存」。首次或再次保存时 macOS 会要求管理员授权。应用立即回读两项生效值，把启动参数写入 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist`。开机时只运行一次恢复命令。退出窗口不影响控制，移动或删除应用前请点「恢复默认」移除开机配置。命令行也可操作。
+
+```sh
+tool="/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal"
+"$tool" status
+sudo "$tool" set 68 70
+sudo "$tool" reset
+```
 
 ## 配置与构建
 

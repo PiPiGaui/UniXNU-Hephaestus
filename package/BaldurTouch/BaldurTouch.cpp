@@ -16,6 +16,7 @@
 //     * TLMM GPIO 65 (active-low, externally pulled up on PMH0101 LDO1 / L1B_E0 1.8V)
 //     * 50ms debounce, updates native_keyboard_lid_closed, controls backlight & clamshell state
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -32,66 +33,36 @@
 #include "BaldurTouch.h"
 
 extern "C" {
-int  baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, size_t *out_size) __attribute__((weak_import));
+#include "GeniSpi.h"
+int  baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint32_t *out_size) __attribute__((weak_import));
 void baldur_backlight_power(bool on) __attribute__((weak_import));
 void baldur_cpufreq_kick_touch(void) __attribute__((weak_import));
+extern volatile uint32_t baldur_screen_state;
 
 volatile uint32_t native_keyboard_lid_closed = 0;
 }
 
 namespace {
 
-/* GENI SPI register offsets (Qualcomm QUPv3 SE GENI) */
-constexpr uint32_t kGeniFwRevision     = 0x0068u;
-constexpr uint32_t kGeniClkSel         = 0x007Cu;
-constexpr uint32_t kGeniSerMClkCfg     = 0x0048u;
-constexpr uint32_t kGeniSerSClkCfg     = 0x004Cu;
-constexpr uint32_t kGeniStatus         = 0x0040u;
-constexpr uint32_t kGeniIos            = 0x0908u;
-constexpr uint32_t kSeSpiCpha          = 0x0224u;
-constexpr uint32_t kSeSpiLoopback      = 0x022Cu;
-constexpr uint32_t kSeSpiCpol          = 0x0230u;
-constexpr uint32_t kSeSpiDemuxSel      = 0x0250u;
-constexpr uint32_t kSeSpiDemuxOutputInv = 0x0254u;
-constexpr uint32_t kSeSpiTransCfg      = 0x025Cu;
-constexpr uint32_t kSeSpiWordLen       = 0x0268u;
-constexpr uint32_t kSeSpiTxTransLen    = 0x026Cu;
-constexpr uint32_t kSeSpiRxTransLen    = 0x0270u;
-constexpr uint32_t kSeSpiPrePostCmdDly = 0x0274u;
-constexpr uint32_t kSeSpiDelayCounters = 0x0278u;
-constexpr uint32_t kSeGeniTxPackingCfg0 = 0x0260u;
-constexpr uint32_t kSeGeniTxPackingCfg1 = 0x0264u;
-constexpr uint32_t kSeGeniRxPackingCfg0 = 0x0284u;
-constexpr uint32_t kSeGeniRxPackingCfg1 = 0x0288u;
-constexpr uint32_t kSeGeniMCmd0        = 0x0600u;
-constexpr uint32_t kSeGeniMCmdCtrl     = 0x0604u;
-constexpr uint32_t kSeGeniMIrqStatus   = 0x0610u;
-constexpr uint32_t kSeGeniMIrqEn       = 0x0614u;
-constexpr uint32_t kSeGeniMIrqClear    = 0x0618u;
-constexpr uint32_t kSeGeniTxFifo       = 0x0700u;
-constexpr uint32_t kSeGeniRxFifo       = 0x0780u;
-constexpr uint32_t kSeGeniTxFifoStat   = 0x0800u;
-constexpr uint32_t kSeGeniRxFifoStat   = 0x0804u;
-constexpr uint32_t kSeGeniTxWatermark  = 0x080Cu;
-constexpr uint32_t kSeDmaModeEn        = 0x0258u;
-constexpr uint32_t kSeHwParam0         = 0x0E24u;
-
-constexpr uint32_t kSpiCmdTxOnly       = 1u << 27;
-constexpr uint32_t kSpiCmdRxOnly       = 2u << 27;
-constexpr uint32_t kSpiCmdTxRx         = 3u << 27;
-constexpr uint32_t kSpiParamFragment   = 1u << 0;
-constexpr uint32_t kMIrqCmdDone        = 1u << 0;
-constexpr uint32_t kMIrqCmdCancel      = 1u << 11;
-constexpr uint32_t kMIrqCmdAbort       = 1u << 12;
-
-/* GCC QUP4 SE0 / SPI19 offsets */
+/* GCC QUP4 SE0 / SPI19 offsets & Apps-SMMU QUP4 SID 0x0523 (kaanapali.dtsi) */
 constexpr uint32_t kGccGpll0Vote       = 0x52020u;
 constexpr uint32_t kGccQup4VoteMask    = 0x07C00000u; /* bits 22..26 */
+constexpr uint32_t kGccQup4CbcrMAhb    = 0x23548u;
+constexpr uint32_t kGccQup4CbcrSAhb    = 0x2354Cu;
+constexpr uint32_t kGccQup4CbcrCore    = 0x23550u;
+constexpr uint32_t kGccQup4CbcrC2x     = 0x23564u;
 constexpr uint32_t kGccQup4S0Cbcr      = 0xA9004u;
 constexpr uint32_t kGccQup4S0CmdRcgr   = 0xA9014u;
 constexpr uint32_t kGccQup4S0CfgRcgr   = 0xA9018u;
 constexpr uint32_t kGccQup4S0CmdDfsr   = 0xA9028u;
 constexpr uint32_t kGccQup4S0PerfCfg   = 0xA9030u;
+constexpr uint32_t kGccQup4S0PerfM     = 0xA9070u;
+constexpr uint32_t kGccQup4S0PerfN     = 0xA90B0u;
+
+constexpr uint64_t kQup4WrapPa         = 0x01AC0000ULL;
+constexpr uint64_t kQup4WrapSize       = 0x00004000ULL;
+constexpr uint32_t kQup4SmmuSid        = 0x00000523u;
+constexpr size_t   kGeniDmaBufSize     = 16384u; /* > BALDUR_NVT_XFER_CHUNK + 16 */
 
 struct RegWin {
     IOMemoryMap *map;
@@ -101,8 +72,20 @@ struct RegWin {
 struct BaldurTouchState {
     RegWin gcc;
     RegWin tlmm;
+    RegWin qup4;
     RegWin se19;
+    struct geni_spi spi;
     uint32_t txFifoDepth;
+    IOBufferMemoryDescriptor *dmaTxDesc;
+    IOBufferMemoryDescriptor *dmaRxDesc;
+    uint8_t *dmaTxVirt;
+    uint8_t *dmaRxVirt;
+    uint64_t dmaTxPhys;
+    uint64_t dmaRxPhys;
+    int16_t smmuSlot;
+    int16_t smmuBank;
+    bool useGpioSpi;
+    bool panelEnabled;
     struct baldur_nvt_dev nvt;
     uint8_t *txScratch;
     uint8_t *rxScratch;
@@ -142,108 +125,241 @@ bool mapWin(RegWin &w, uint64_t phys, uint64_t size)
     return w.va != nullptr;
 }
 
-/* Polled GENI SPI FIFO transfer (supports arbitrary length up to 4 KiB chunks cleanly,
- * avoiding any SMMU translation/cache hazard during host-download). */
+uint32_t spiSeRd(void *ctx, uint32_t reg)
+{
+    BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
+    return rd32(st->se19.va, reg);
+}
+
+void spiSeWr(void *ctx, uint32_t reg, uint32_t val)
+{
+    BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
+    wr32(st->se19.va, reg, val);
+}
+
+uint32_t spiWrapRd(void *ctx, uint32_t reg)
+{
+    BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
+    return rd32(st->qup4.va, reg);
+}
+
+void spiWrapWr(void *ctx, uint32_t reg, uint32_t val)
+{
+    BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
+    wr32(st->qup4.va, reg, val);
+}
+
+void spiDelayUs(void *, unsigned us)
+{
+    if (us > 0u) IODelay(us);
+}
+
+void geniDmaClean(void *, void *virt, size_t len)
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(virt) & ~63ULL;
+    uintptr_t end = reinterpret_cast<uintptr_t>(virt) + len;
+    for (; a < end; a += 64u) {
+        __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void geniDmaCleanInval(void *, void *virt, size_t len)
+{
+    uintptr_t a = reinterpret_cast<uintptr_t>(virt) & ~63ULL;
+    uintptr_t end = reinterpret_cast<uintptr_t>(virt) + len;
+    for (; a < end; a += 64u) {
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* SM8850 qsmmu-v500 (apps-smmu@15000000) Stage-1 M=0 translate bypass for QUP4 SID 0x0523.
+ * Note: On SM8850 qsmmu-v500, S2CR TYPE=BYPASS (1<<16) reads back as FAULT; routing S2CR
+ * TYPE=TRANSLATE to an M=0 context bank (CBA2R=1, CBAR=0x10000) is required in hardware. */
+bool smmuBypassQup4Sid(uint32_t sid, int16_t *slotOut, int16_t *bankOut)
+{
+    if (slotOut) *slotOut = -1;
+    if (bankOut) *bankOut = -1;
+    RegWin smmu = {};
+    if (!mapWin(smmu, BALDUR_APPS_SMMU_PA, 0x100000ULL)) return false;
+    if (baldur_apps_smmu_lock() != 0) {
+        smmu.map->release();
+        return false;
+    }
+
+    uint32_t idr0 = rd32(smmu.va, 0x20u);
+    uint32_t idr1 = rd32(smmu.va, 0x24u);
+    uint32_t idr2 = rd32(smmu.va, 0x28u);
+    uint32_t count = idr0 & 0xFFu;
+    uint32_t banks = idr1 & 0xFFu;
+    uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+    bool ok = false;
+
+    if ((idr0 & (1u << 30)) && (idr2 & (1u << 12)) && !(idr1 >> 31) &&
+        count > 0u && pages <= 128u && banks >= 2u && banks <= 128u &&
+        (uint64_t)(pages + banks) * 4096ULL <= 0x100000ULL) {
+        if (count > 128u) count = 128u;
+        for (uint32_t attempt = 0u; attempt < 16u && attempt < banks - 1u; attempt++) {
+            uint32_t bank = banks - 1u - attempt;
+            uint32_t slot = 0xFFFFFFFFu;
+            bool reuse = false, bad = false;
+            uint32_t matches = 0u;
+            for (uint32_t i = 0u; i < count; i++) {
+                uint32_t smr = rd32(smmu.va, 0x800u + 4u * i);
+                if (!(smr & 0x80000000u)) {
+                    if (slot == 0xFFFFFFFFu) slot = i;
+                    continue;
+                }
+                uint32_t s2cr = rd32(smmu.va, 0xC00u + 4u * i);
+                uint32_t mask = (smr >> 16) & 0x7FFFu;
+                bool match = (((smr ^ sid) & 0xFFFFu & ~mask) == 0u);
+                bool ourBank = (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xFFu) == bank);
+                if (match) {
+                    matches++;
+                    if (matches > 1u || mask != 0u || !ourBank) { bad = true; break; }
+                    reuse = true;
+                    slot = i;
+                } else if (ourBank) {
+                    bad = true; break;
+                }
+            }
+            if (bad || slot == 0xFFFFFFFFu) continue;
+
+            uint32_t cb = (pages + bank) * 4096u;
+            uint32_t sctlr = rd32(smmu.va, cb);
+            if ((sctlr & 1u) != 0u) continue;
+            if (reuse && (sctlr != 0u || rd32(smmu.va, 0x1000u + 4u * bank) != 0x10000u ||
+                          (rd32(smmu.va, 0x1800u + 4u * bank) & ~1u) != 0u)) {
+                continue;
+            }
+            if (!reuse) wr32(smmu.va, cb, 0u);
+            if (rd32(smmu.va, cb) != 0u) continue;
+            if (rd32(smmu.va, 0x1800u + 4u * bank) != 1u) wr32(smmu.va, 0x1800u + 4u * bank, 1u);
+            if (!reuse) wr32(smmu.va, 0x1000u + 4u * bank, 0x10000u);
+            if (rd32(smmu.va, 0x1800u + 4u * bank) != 1u ||
+                rd32(smmu.va, 0x1000u + 4u * bank) != 0x10000u ||
+                rd32(smmu.va, cb) != 0u) {
+                continue;
+            }
+            if (!reuse) {
+                wr32(smmu.va, 0xC00u + 4u * slot, bank);
+                if (rd32(smmu.va, 0xC00u + 4u * slot) != bank) continue;
+                wr32(smmu.va, 0x800u + 4u * slot, 0x80000000u | (sid & 0xFFFFu));
+                if (rd32(smmu.va, 0x800u + 4u * slot) != (0x80000000u | (sid & 0xFFFFu))) continue;
+            }
+            if (slotOut) *slotOut = (int16_t)slot;
+            if (bankOut) *bankOut = (int16_t)bank;
+            ok = true;
+            break;
+        }
+    }
+    baldur_apps_smmu_unlock();
+    smmu.map->release();
+    return ok;
+}
+
+bool allocSpi19DmaBuffers(BaldurTouchState *st)
+{
+    if (st->dmaTxVirt && st->dmaRxVirt) return true;
+    const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
+                              static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    st->dmaTxDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, kGeniDmaBufSize, 0xFFFFFFFFFFFFF000ULL);
+    st->dmaRxDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, opts, kGeniDmaBufSize, 0xFFFFFFFFFFFFF000ULL);
+    if (!st->dmaTxDesc || !st->dmaRxDesc) return false;
+    if (st->dmaTxDesc->prepare(kIODirectionInOut) != kIOReturnSuccess ||
+        st->dmaRxDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        return false;
+    }
+    IOByteCount txSeg = 0, rxSeg = 0;
+    uint64_t txPa = st->dmaTxDesc->getPhysicalSegment(0, &txSeg);
+    uint64_t rxPa = st->dmaRxDesc->getPhysicalSegment(0, &rxSeg);
+    if (!txPa || !rxPa || txSeg < kGeniDmaBufSize || rxSeg < kGeniDmaBufSize) {
+        return false;
+    }
+    st->dmaTxVirt = reinterpret_cast<uint8_t *>(st->dmaTxDesc->getBytesNoCopy());
+    st->dmaRxVirt = reinterpret_cast<uint8_t *>(st->dmaRxDesc->getBytesNoCopy());
+    st->dmaTxPhys = txPa;
+    st->dmaRxPhys = rxPa;
+    return (st->dmaTxVirt != nullptr && st->dmaRxVirt != nullptr);
+}
+
+void initGpioSpiPins()
+{
+    (void)baldur_tlmm_config_gpio(BALDUR_SPI19_GPIO_MISO, false, false, 0u, 5u);
+    (void)baldur_tlmm_config_gpio(BALDUR_SPI19_GPIO_MOSI, true,  false, 0u, 5u);
+    (void)baldur_tlmm_config_gpio(BALDUR_SPI19_GPIO_CLK,  true,  false, 0u, 5u);
+    (void)baldur_tlmm_config_gpio(BALDUR_SPI19_GPIO_CS,   true,  true,  3u, 5u);
+    IODelay(10);
+}
+
+int gpioSpiTransfer(BaldurTouchState *st, const uint8_t *tx, uint8_t *rx, size_t len)
+{
+    if (!st || !st->tlmm.va || len == 0) return -22;
+    constexpr uint32_t s = (uint32_t)BALDUR_TLMM_PIN_STRIDE;
+    volatile uint32_t *mosiReg = reinterpret_cast<volatile uint32_t *>(st->tlmm.va + BALDUR_SPI19_GPIO_MOSI * s + 4u);
+    volatile uint32_t *clkReg  = reinterpret_cast<volatile uint32_t *>(st->tlmm.va + BALDUR_SPI19_GPIO_CLK  * s + 4u);
+    volatile uint32_t *misoReg = reinterpret_cast<volatile uint32_t *>(st->tlmm.va + BALDUR_SPI19_GPIO_MISO * s + 4u);
+    volatile uint32_t *csReg   = reinterpret_cast<volatile uint32_t *>(st->tlmm.va + BALDUR_SPI19_GPIO_CS   * s + 4u);
+
+    *clkReg = 0u;
+    *csReg  = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(1);
+
+    uint32_t prevMosi = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t outb = tx ? tx[i] : 0u;
+        uint8_t inb = 0u;
+        for (int b = 7; b >= 0; b--) {
+            uint32_t mbit = ((outb >> b) & 1u) ? 2u : 0u;
+            if (mbit != prevMosi) {
+                *mosiReg = mbit;
+                prevMosi = mbit;
+            }
+            __asm__ volatile("nop; nop" ::: "memory");
+            *clkReg = 2u;
+            __asm__ volatile("nop; nop" ::: "memory");
+            if ((*misoReg & 1u) != 0u) {
+                inb |= (uint8_t)(1u << b);
+            }
+            *clkReg = 0u;
+            __asm__ volatile("nop; nop" ::: "memory");
+        }
+        if (rx) rx[i] = inb;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(1);
+    *csReg = 2u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+
+/* GENI SPI19 SE-DMA / FIFO transfer with glitch-free software CS (GPIO 51) framing. */
 int geniSpiTransfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
 {
     BaldurTouchState *st = static_cast<BaldurTouchState *>(ctx);
-    if (!st || !st->se19.va || len == 0 || len > 0xFFFFu) {
+    if (!st || len == 0 || len > 0xFFFFu) {
         return -22;
     }
-    volatile uint8_t *se = st->se19.va;
-
-    /* Ensure idle before starting. */
-    for (unsigned i = 0; i < 2000; i++) {
-        if ((rd32(se, kGeniStatus) & 0x0001u) == 0u) break;
-        IODelay(1);
+    if (st->useGpioSpi) {
+        return gpioSpiTransfer(st, tx, rx, len);
     }
-
-    wr32(se, kSeGeniMIrqClear, 0xFFFFFFFFu);
-    wr32(se, kSeDmaModeEn, 0u); /* Pure FIFO mode */
-
-    /* 1-byte per vector packing (4 bytes per 32-bit FIFO word, little-endian). */
-    wr32(se, kSeGeniTxPackingCfg0, 0x000FE100u);
-    wr32(se, kSeGeniTxPackingCfg1, 0x000FE100u);
-    wr32(se, kSeGeniRxPackingCfg0, 0x000FE100u);
-    wr32(se, kSeGeniRxPackingCfg1, 0x000FE100u);
-    wr32(se, kSeSpiWordLen, 8u - 4u); /* 8-bit words (reg = bits - 4) */
-
-    uint32_t opcode = 0;
-    if (tx && rx) {
-        wr32(se, kSeSpiTxTransLen, (uint32_t)len);
-        wr32(se, kSeSpiRxTransLen, (uint32_t)len);
-        opcode = kSpiCmdTxRx;
-    } else if (tx) {
-        wr32(se, kSeSpiTxTransLen, (uint32_t)len);
-        opcode = kSpiCmdTxOnly;
-    } else {
-        wr32(se, kSeSpiRxTransLen, (uint32_t)len);
-        opcode = kSpiCmdRxOnly;
+    if (!st->se19.va || !st->tlmm.va) {
+        return -22;
     }
-
-    wr32(se, kSeGeniMCmd0, opcode);
-
-    size_t txOff = 0;
-    size_t rxOff = 0;
-    uint32_t depth = st->txFifoDepth ? st->txFifoDepth : 16u;
-    uint32_t timeoutUs = (uint32_t)(len * 10u + 50000u);
-    uint32_t waitedUs = 0;
-
-    while (waitedUs < timeoutUs) {
-        /* Pump TX FIFO */
-        if (tx && txOff < len) {
-            uint32_t used = rd32(se, kSeGeniTxFifoStat) & 0x0FFFFFFFu;
-            while (txOff < len && used < depth) {
-                uint32_t w = 0;
-                for (unsigned b = 0; b < 4u && txOff < len; b++, txOff++) {
-                    w |= ((uint32_t)tx[txOff]) << (b * 8u);
-                }
-                wr32(se, kSeGeniTxFifo, w);
-                used++;
-            }
-        }
-
-        /* Drain RX FIFO */
-        if (rx && rxOff < len) {
-            uint32_t avail = rd32(se, kSeGeniRxFifoStat) & 0x0FFFFFFFu;
-            while (rxOff < len && avail > 0u) {
-                uint32_t w = rd32(se, kSeGeniRxFifo);
-                for (unsigned b = 0; b < 4u && rxOff < len; b++, rxOff++) {
-                    rx[rxOff] = (uint8_t)((w >> (b * 8u)) & 0xFFu);
-                }
-                avail--;
-            }
-        }
-
-        uint32_t irq = rd32(se, kSeGeniMIrqStatus);
-        if (irq & kMIrqCmdDone) {
-            /* Drain any trailing RX bytes after CMD_DONE. */
-            if (rx && rxOff < len) {
-                uint32_t avail = rd32(se, kSeGeniRxFifoStat) & 0x0FFFFFFFu;
-                while (rxOff < len && avail > 0u) {
-                    uint32_t w = rd32(se, kSeGeniRxFifo);
-                    for (unsigned b = 0; b < 4u && rxOff < len; b++, rxOff++) {
-                        rx[rxOff] = (uint8_t)((w >> (b * 8u)) & 0xFFu);
-                    }
-                    avail--;
-                }
-            }
-            wr32(se, kSeGeniMIrqClear, irq);
-            return ((tx && txOff < len) || (rx && rxOff < len)) ? -5 : 0;
-        }
-        IODelay(2);
-        waitedUs += 2;
-    }
-
-    /* Timeout: cancel & abort cleanly so the SE never wedges. */
-    wr32(se, kSeGeniMCmdCtrl, 1u << 1);
-    IODelay(100);
-    if (rd32(se, kGeniStatus) & 1u) {
-        wr32(se, kSeGeniMCmdCtrl, 1u << 2);
-        IODelay(100);
-    }
-    wr32(se, kSeGeniMIrqClear, 0xFFFFFFFFu);
-    return -110;
+    volatile uint32_t *csReg = reinterpret_cast<volatile uint32_t *>(
+        st->tlmm.va + BALDUR_SPI19_GPIO_CS * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u);
+    *csReg = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(1);
+    int rc = geni_spi_transfer(&st->spi, tx, rx, len, 0);
+    IODelay(1);
+    *csReg = 2u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return rc;
 }
 
 void nvtDelayMs(void *, uint32_t ms)
@@ -251,12 +367,28 @@ void nvtDelayMs(void *, uint32_t ms)
     if (ms > 0) IOSleep(ms);
 }
 
+uint32_t calcDfsSlotHz(volatile uint8_t *gcc, uint32_t idx)
+{
+    uint32_t pcfg = rd32(gcc, kGccQup4S0PerfCfg + 4u * idx);
+    uint32_t src  = (pcfg >> 8) & 7u;
+    uint32_t hdiv = (pcfg & 0x1Fu) + 1u;
+    uint64_t pHz  = (src == 0u) ? 19200000ULL : (src == 6u) ? 300000000ULL : (src == 1u) ? 600000000ULL : 0ULL;
+    if (!pHz || !hdiv) return 0u;
+    if (((pcfg >> 12) & 3u) != 0u) {
+        uint32_t m = rd32(gcc, kGccQup4S0PerfM + 4u * idx) & 0xFFFFu;
+        uint32_t notNM = rd32(gcc, kGccQup4S0PerfN + 4u * idx) & 0xFFFFu;
+        uint32_t n = (~notNM + m) & 0xFFFFu;
+        if (m && n) return (uint32_t)((2ULL * pHz * m) / ((uint64_t)hdiv * n));
+    }
+    return (uint32_t)((2ULL * pHz) / hdiv);
+}
+
 bool initSpi19Hardware(BaldurTouchState *st)
 {
     /* 1. Vote TVDD (L4B_E0 1.8V) via RPMh (matches baldur-touch.dtsi). */
     (void)baldur_rpmh_vote_vrm("L4B_E0", "ldob4", 1800u, 7u, true);
 
-    /* 2. Enable GPLL0 + QUP4 SE0 clocks atomically via BaldurGccArbiter. */
+    /* 2. Enable GPLL0 + all 5 QUP4 SE0 clocks atomically via BaldurGccArbiter. */
     uint32_t gpll = rd32(st->gcc.va, kGccGpll0Vote);
     if (!(gpll & 1u)) {
         wr32(st->gcc.va, kGccGpll0Vote, gpll | 1u);
@@ -264,53 +396,119 @@ bool initSpi19Hardware(BaldurTouchState *st)
     (void)baldur_gcc_52018_mmio_rmw(
         reinterpret_cast<volatile uint32_t *>(st->gcc.va + BALDUR_GCC_VOTE_REG_52018),
         BALDUR_GCC_OWNER_TOUCH, BALDUR_GCC_52018_QUP4_TOUCH_ALL, 0u, nullptr, nullptr);
-    for (unsigned i = 0; i < 2000; i++) {
-        if ((rd32(st->gcc.va, kGccQup4S0Cbcr) & (1u << 31)) == 0u) break;
+
+    static const uint32_t kCbcrs[5] = {
+        kGccQup4CbcrMAhb, kGccQup4CbcrSAhb, kGccQup4CbcrCore, kGccQup4CbcrC2x, kGccQup4S0Cbcr
+    };
+    uint32_t dfsr = rd32(st->gcc.va, kGccQup4S0CmdDfsr);
+    if ((dfsr & 1u) == 0u) {
+        wr32(st->gcc.va, kGccQup4S0CfgRcgr, 0u); /* bi_tcxo 19.2 MHz, div=1 */
+        wr32(st->gcc.va, kGccQup4S0CmdRcgr, rd32(st->gcc.va, kGccQup4S0CmdRcgr) | 1u);
+        IODelay(20);
+    }
+    uint32_t cbcrMask = 0x1Fu;
+    for (unsigned t = 0; t < 2000u; t++) {
+        cbcrMask = 0u;
+        for (unsigned k = 0; k < 5u; k++) {
+            if (rd32(st->gcc.va, kCbcrs[k]) & (1u << 31)) cbcrMask |= (1u << k);
+        }
+        if (cbcrMask == 0u) break;
         IODelay(2);
     }
-
-    /* 3. Configure TLMM SPI19 pins (GPIOs 48..51 func 1), INT (158 input), RST (66 pull-up). */
-    for (uint32_t pin = BALDUR_SPI19_GPIO_MISO; pin <= BALDUR_SPI19_GPIO_CS; pin++) {
-        uint32_t pull = (pin == BALDUR_SPI19_GPIO_CS) ? 3u : 0u; /* CS pull-up */
-        (void)baldur_tlmm_config_func(pin, 1u, pull, 3u /* 8mA */);
+    if (cbcrMask != 0u) {
+        printf("BALDUR Touch: clocks not ready cbcr=%x, skipping SPI19\n", cbcrMask);
+        return false;
     }
-    /* GPIO 158 INT: input, no pull (active-high per baldur-touch.dtsi). */
+
+    /* 3. Configure GPIO 158 INT (input, active-high) & GPIO 66 RST (pull-up, 16mA). */
     (void)baldur_tlmm_config_gpio(BALDUR_TOUCH_GPIO_INT, false, false, 0u, 0u);
-    /* GPIO 66 RST: pull-up, 16mA (drive-strength 7), leave high (do NOT assert reset). */
     (void)baldur_tlmm_config_gpio(BALDUR_TOUCH_GPIO_RST, false, true, 3u, 7u);
 
-    /* 4. Check GENI protocol == SPI (1) and configure SPI Mode 0 @ <= 19.2 MHz. */
-    uint32_t fwRev = rd32(st->se19.va, kGeniFwRevision);
-    uint32_t proto = (fwRev >> 28) & 0xFu;
-    uint32_t hw0 = rd32(st->se19.va, kSeHwParam0);
-    st->txFifoDepth = (hw0 >> 16) & 0x3Fu;
-    if (st->txFifoDepth == 0u) st->txFifoDepth = 16u;
+    /* Mux GPIO 48..50 (MISO/MOSI/CLK) to func 1 (qup4_se0); keep GPIO 51 (CS) as manual GPIO HIGH! */
+    (void)baldur_tlmm_config_func(BALDUR_SPI19_GPIO_MISO, 1u, 0u, 3u);
+    (void)baldur_tlmm_config_func(BALDUR_SPI19_GPIO_MOSI, 1u, 0u, 3u);
+    (void)baldur_tlmm_config_func(BALDUR_SPI19_GPIO_CLK,  1u, 0u, 3u);
+    (void)baldur_tlmm_config_gpio(BALDUR_SPI19_GPIO_CS,   true, true, 3u, 5u);
+    IODelay(20);
 
-    /* Select DFS slot 0 (typically 19.2 MHz XO) or configure direct XO 19.2 MHz, divider=2 -> 9.6 MHz safe. */
-    uint32_t dfsr = rd32(st->gcc.va, kGccQup4S0CmdDfsr);
-    if (dfsr & 1u) {
-        wr32(st->se19.va, kGeniClkSel, 0u);
-    } else {
-        /* Direct RCG2: source 0 (bi_tcxo 19.2 MHz), div = 1. */
-        wr32(st->gcc.va, kGccQup4S0CfgRcgr, 0u);
-        wr32(st->gcc.va, kGccQup4S0CmdRcgr, 1u);
-        IODelay(10);
+    /* 4. Check QUP4 SE0 protocol & FIFO_IF_DISABLE; set up SM8850 Apps-SMMU bypass + SE-DMA! */
+    st->smmuSlot = -1;
+    st->smmuBank = -1;
+    uint32_t seRev = rd32(st->se19.va, GENI_FW_REVISION_RO);
+    uint32_t ifDis = rd32(st->se19.va, GENI_IF_DISABLE_RO);
+    uint32_t dmaEn = rd32(st->se19.va, SE_GENI_DMA_MODE_EN);
+    bool wantDma = ((ifDis & GENI_FIFO_IF_DISABLE) != 0u) || (dmaEn != 0u);
+    bool dmaReady = false;
+    if (wantDma) {
+        if (smmuBypassQup4Sid(kQup4SmmuSid, &st->smmuSlot, &st->smmuBank) &&
+            allocSpi19DmaBuffers(st)) {
+            dmaReady = true;
+        }
     }
-    /* SER_M_CLK_CFG: bit0=enable, bits[15:4]=div (div=2 -> 9.6 MHz rock-solid for NT36536). */
-    wr32(st->se19.va, kGeniSerMClkCfg, (2u << 4) | 1u);
-    wr32(st->se19.va, kSeSpiCpha, 0u);
-    wr32(st->se19.va, kSeSpiCpol, 0u);
-    wr32(st->se19.va, kSeSpiLoopback, 0u);
-    wr32(st->se19.va, kSeSpiDemuxSel, 0u);
-    wr32(st->se19.va, kSeSpiDemuxOutputInv, 0u);
-    wr32(st->se19.va, kSeSpiTransCfg, 0u);
-    wr32(st->se19.va, kSeSpiPrePostCmdDly, 0u);
-    wr32(st->se19.va, kSeSpiDelayCounters, 0u);
-    wr32(st->se19.va, kSeGeniMIrqEn, 0u); /* Polled */
 
-    printf("BALDUR Touch: QUP4 SE0/SPI19 fw=%08x proto=%u fifo=%u dfsr=%x\n",
-           fwRev, proto, st->txFifoDepth, dfsr);
-    return (proto == 1u);
+    if (wantDma && !dmaReady) {
+        printf("BALDUR Touch: QUP4 SE-DMA unavailable (smmu=%d/%d); using TLMM GPIO-SPI\n",
+               (int)st->smmuSlot, (int)st->smmuBank);
+        initGpioSpiPins();
+        st->useGpioSpi = true;
+        return true;
+    }
+
+    memset(&st->spi, 0, sizeof(st->spi));
+    st->spi.se.ctx              = st;
+    st->spi.se.rd               = spiSeRd;
+    st->spi.se.wr               = spiSeWr;
+    st->spi.se.delay_us         = nullptr; /* Wire-speed spin poll */
+    st->spi.wrapper.ctx         = st;
+    st->spi.wrapper.rd          = spiWrapRd;
+    st->spi.wrapper.wr          = spiWrapWr;
+    st->spi.wrapper.delay_us    = spiDelayUs;
+    st->spi.allow_fifo_disabled = 1;
+    st->spi.poll_only           = 2; /* Keep SE_IRQ_EN latched internally while GIC IRQ 888 stays masked */
+    st->spi.poll_limit          = 2000000u;
+    if (dmaReady) {
+        st->spi.use_dma         = 1;
+        st->spi.dma.tx_virt     = st->dmaTxVirt;
+        st->spi.dma.rx_virt     = st->dmaRxVirt;
+        st->spi.dma.tx_phys     = st->dmaTxPhys;
+        st->spi.dma.rx_phys     = st->dmaRxPhys;
+        st->spi.dma.size        = kGeniDmaBufSize;
+        st->spi.dma.clean       = geniDmaClean;
+        st->spi.dma.clean_inval = geniDmaCleanInval;
+        st->spi.dma.inval       = geniDmaCleanInval;
+    }
+
+    int irc = geni_spi_init(&st->spi);
+    st->txFifoDepth = st->spi.info.tx_fifo_depth ? st->spi.info.tx_fifo_depth : 16u;
+    uint32_t selIdx = 0u, seHz = 19200000u, reqHz = 9600000u;
+    if (irc == 0) {
+        (void)geni_spi_setup(&st->spi, 0u, 0u);
+        wr32(st->se19.va, 0x278u /* SE_SPI_PRE_POST_CMD_DLY */, 0u);
+        if (dfsr & 1u) {
+            /* Pick clean DFS slot <= 100 MHz and divide to <= 19.2 MHz (NT36536 max 19.2 MHz). */
+            for (uint32_t i = 0u; i < 8u; i++) {
+                uint32_t hz = calcDfsSlotHz(st->gcc.va, i);
+                if (hz >= 9600000u && hz <= 100000000u) {
+                    selIdx = i;
+                    seHz = hz;
+                    uint32_t div = (hz + 16000000u - 1u) / 16000000u;
+                    if (div < 1u) div = 1u;
+                    reqHz = hz / div;
+                    if (hz == 19200000u) { reqHz = 19200000u; break; }
+                }
+            }
+        }
+        (void)geni_spi_set_clock(&st->spi, reqHz, seHz, selIdx);
+        st->useGpioSpi = false;
+    } else {
+        initGpioSpiPins();
+        st->useGpioSpi = true;
+    }
+
+    printf("BALDUR Touch: SPI19 init=%d mode=%s fw=%08x if_dis=%x smmu=%d/%d cbcr=%x dfs=%x(%u->%uHz)\n",
+           irc, st->useGpioSpi ? "gpio" : (dmaReady ? "dma" : "fifo"),
+           seRev, ifDis, (int)st->smmuSlot, (int)st->smmuBank, cbcrMask, dfsr, seHz, reqHz);
+    return true;
 }
 
 void touchWorker(void *, wait_result_t)
@@ -320,10 +518,10 @@ void touchWorker(void *, wait_result_t)
 
     /* Wait briefly for IOHIDFamily and PlatformIpc. */
     IOSleep(2500);
-    (void)baldur_hid_init();
+    (void)baldur_hid_init(st->panelEnabled);
 
     if (!initSpi19Hardware(st)) {
-        printf("BALDUR Touch: SPI19 proto check failed; touch loop inactive\n");
+        printf("BALDUR Touch: SPI19 unavailable; touch loop inactive\n");
         thread_terminate(current_thread());
         return;
     }
@@ -335,19 +533,42 @@ void touchWorker(void *, wait_result_t)
     st->nvt.rx_buf       = st->rxScratch;
 
     int rc = baldur_nvt_probe_chip(&st->nvt);
+    if (rc != 0) {
+        /* Pulse TP_RST (GPIO 66 active-low) once if chip was left asleep across warm reset. */
+        (void)baldur_tlmm_config_gpio(BALDUR_TOUCH_GPIO_RST, true, false, 3u, 7u);
+        IOSleep(12);
+        (void)baldur_tlmm_config_gpio(BALDUR_TOUCH_GPIO_RST, true, true, 3u, 7u);
+        IOSleep(35);
+        (void)baldur_tlmm_config_gpio(BALDUR_TOUCH_GPIO_RST, false, true, 3u, 7u);
+        rc = baldur_nvt_probe_chip(&st->nvt);
+    }
+    if (rc != 0 && !st->useGpioSpi) {
+        /* Fallback to pure 4-wire TLMM GPIO-SPI if QUP4 SE-DMA failed link probe. */
+        printf("BALDUR Touch: GENI probe rc=%d (snap irq=%x dmtx=%x dmrx=%x); retrying via GPIO-SPI\n",
+               rc, st->spi.snap_irq, st->spi.snap_dma_tx, st->spi.snap_dma_rx);
+        initGpioSpiPins();
+        st->useGpioSpi = true;
+        rc = baldur_nvt_probe_chip(&st->nvt);
+    }
     printf("BALDUR Touch: NT36536 probe rc=%d id=%02x%02x%02x%02x%02x%02x casc=%d\n",
            rc, st->nvt.trim_id[0], st->nvt.trim_id[1], st->nvt.trim_id[2],
            st->nvt.trim_id[3], st->nvt.trim_id[4], st->nvt.trim_id[5],
            st->nvt.is_cascade ? 1 : 0);
+    if (rc != 0) {
+        printf("BALDUR Touch: probe failed, skipping firmware download\n");
+        thread_terminate(current_thread());
+        return;
+    }
 
     const uint8_t *fwData = nullptr;
-    size_t fwSize = 0;
+    uint32_t fwSize = 0;
     if (baldur_addon_fw_get_cached &&
         baldur_addon_fw_get_cached("novatek_ts_fw.bin", &fwData, &fwSize) == 0 &&
         fwData && fwSize >= 4096u) {
-        int dl = baldur_nvt_host_download(&st->nvt, fwData, fwSize);
+        printf("BALDUR Touch: loading NT36536 firmware (%u B)\n", fwSize);
+        int dl = baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize);
         st->fwLoaded = (dl == 0);
-        printf("BALDUR Touch: host-download (%zu B) rc=%d fw_ver=0x%02x max=%ux%u pid=0x%04x\n",
+        printf("BALDUR Touch: host-download (%u B) rc=%d fw_ver=0x%02x max=%ux%u pid=0x%04x\n",
                fwSize, dl, st->nvt.fw_ver, st->nvt.abs_x_max, st->nvt.abs_y_max, st->nvt.pid);
     } else {
         printf("BALDUR Touch: novatek_ts_fw.bin not staged in NGPUADD2; probing live FW info\n");
@@ -366,43 +587,64 @@ void touchWorker(void *, wait_result_t)
     struct baldur_touch_frame frame;
     bool prevHadTouch = false;
     bool prevHadPen = false;
+    bool loggedContact = false;
     uint16_t scanTime = 0;
 
+    unsigned badFrames = 0;
+    uint32_t idlePolls = 0;
     for (;;) {
         if (__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u ||
             __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u) {
+            if (prevHadTouch) baldur_hid_cancel_touch();
+            prevHadTouch = false;
             IOSleep(25);
             continue;
         }
+        baldur_hid_poll_display_pairing();
 
         /* GPIO 158 INT is active-high per baldur-touch.dtsi; poll every 4ms when idle,
-         * 2ms when active (250-500 Hz responsiveness matching 165 Hz display!). */
+         * 2ms when active, with a lightweight 32ms fallback poll if INT pulse was short. */
         uint32_t intLvl = rd32(st->tlmm.va, BALDUR_TOUCH_GPIO_INT * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u;
         if (intLvl == 0u && !prevHadTouch && !prevHadPen) {
-            IOSleep(4);
-            continue;
+            if (++idlePolls < 8u) {
+                IOSleep(4);
+                continue;
+            }
         }
+        idlePolls = 0u;
 
         int frc = baldur_nvt_read_frame(&st->nvt, &frame);
         if (frc == 1) {
+            if (prevHadTouch) baldur_hid_cancel_touch();
+            prevHadTouch = false;
             /* WDT recovery requested by NT36536. */
             if (fwData && fwSize >= 4096u) {
                 baldur_nvt_sw_reset_idle(&st->nvt);
-                (void)baldur_nvt_host_download(&st->nvt, fwData, fwSize);
+                (void)baldur_nvt_host_download(&st->nvt, fwData, (size_t)fwSize);
             }
             IOSleep(10);
             continue;
         }
         if (frc != 0) {
+            if (prevHadTouch && ++badFrames >= 25) {
+                baldur_hid_cancel_touch();
+                prevHadTouch = false;
+            }
             IOSleep(4);
             continue;
         }
 
+        badFrames = 0;
         uint64_t nowAbs = mach_absolute_time();
         scanTime = (uint16_t)(scanTime + 40u);
 
         if (frame.count > 0u || prevHadTouch) {
-            if (baldur_hid_publish_touch(&frame, scanTime, nowAbs) == 0) {
+            int hidRc = baldur_hid_publish_touch(&frame, scanTime, nowAbs);
+            if (!loggedContact && frame.count > 0u) {
+                printf("BALDUR Touch: first contact count=%u HID rc=%d\n", (unsigned)frame.count, hidRc);
+                loggedContact = true;
+            }
+            if (hidRc == 0) {
                 __atomic_fetch_add(&st->touchFrames, 1u, __ATOMIC_RELAXED);
             }
             if (frame.count > 0u && baldur_cpufreq_kick_touch) {
@@ -431,7 +673,7 @@ void buttonsAndLidWorker(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "baldur-btns-lid");
 
     IOSleep(2800);
-    (void)baldur_hid_init();
+    (void)baldur_hid_init(st->panelEnabled);
 
     /* Keep Hall sensor VDDIO rail (L1B_E0 1.8V) powered (patch 0246). */
     (void)baldur_rpmh_vote_vrm("L1B_E0", "ldob1", 1800u, 7u, true);
@@ -444,6 +686,8 @@ void buttonsAndLidWorker(void *, wait_result_t)
     uint64_t powerHoldUntil = 0;
     uint64_t powerHoldDelta = 0;
     nanoseconds_to_absolutetime(420ULL * NSEC_PER_MSEC, &powerHoldDelta);
+    bool prevPhysPower = false;
+    bool suppressPowerUntilRelease = false;
 
     bool lidClosed = false;
     uint32_t lidDebounceCnt = 0;
@@ -463,6 +707,29 @@ void buttonsAndLidWorker(void *, wait_result_t)
         /* TLMM GPIO 101 Vol+ (active-low). */
         if ((rd32(st->tlmm.va, BALDUR_VOL_UP_GPIO * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u) == 0u) {
             mask |= BALDUR_BTN_VOL_UP;
+        }
+
+        /* When the panel is asleep (baldur_screen_state != 0), consume the power tap as a pure
+         * wake event via IOPMrootDomain::requestUserActive without forwarding a 420ms HID Power
+         * hold (which would immediately trigger SACLockScreenImmediate and re-sleep 10s later). */
+        const bool physPower = (mask & BALDUR_BTN_POWER) != 0u;
+        if (physPower && !prevPhysPower &&
+            __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0u) {
+            suppressPowerUntilRelease = true;
+            baldur_touch_set_panel_awake(true);
+            baldur_hid_tickle_user_activity("baldur power wake");
+            if (baldur_backlight_power) {
+                baldur_backlight_power(true);
+            }
+        }
+        prevPhysPower = physPower;
+        if (suppressPowerUntilRelease) {
+            if (physPower) {
+                mask &= ~BALDUR_BTN_POWER;
+                powerHoldUntil = 0ULL;
+            } else {
+                suppressPowerUntilRelease = false;
+            }
         }
 
         /* macOS loginwindow requires >= 350ms power press; hold brief taps to 420ms. */
@@ -517,24 +784,34 @@ void baldur_touch_start(void)
     if (!gTs) {
         gTs = static_cast<BaldurTouchState *>(IOMallocZeroData(sizeof(BaldurTouchState)));
         if (!gTs) return;
-        gTs->txScratch = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_NVT_XFER_CHUNK + 16u));
-        gTs->rxScratch = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_NVT_XFER_CHUNK + 16u));
-        if (!gTs->txScratch || !gTs->rxScratch) return;
         gTs->panelAwake = 1u;
     }
     if (__atomic_exchange_n(&gTs->started, 1u, __ATOMIC_ACQ_REL)) {
         return;
     }
-    if (!mapWin(gTs->gcc, BALDUR_GCC_PA, 0xB0000ULL) ||
-        !mapWin(gTs->tlmm, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE) ||
-        !mapWin(gTs->se19, BALDUR_SPI19_PA, BALDUR_SPI19_SIZE)) {
-        printf("BALDUR Touch: MMIO map failed\n");
+    if (!mapWin(gTs->tlmm, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+        printf("BALDUR Touch: TLMM map failed\n");
         return;
     }
 
-    thread_t t1 = nullptr;
-    if (kernel_thread_start(touchWorker, nullptr, &t1) == KERN_SUCCESS) {
-        thread_deallocate(t1);
+    /* Keep power, volume and lid handling independent of the touch controller. */
+    unsigned panel = 1u;
+    (void)PE_parse_boot_argn("touch-panel", &panel, sizeof(panel));
+    if (panel && mapWin(gTs->gcc, BALDUR_GCC_PA, 0xB0000ULL) &&
+        mapWin(gTs->qup4, kQup4WrapPa, kQup4WrapSize) &&
+        mapWin(gTs->se19, BALDUR_SPI19_PA, BALDUR_SPI19_SIZE)) {
+        gTs->txScratch = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_NVT_XFER_CHUNK + 16u));
+        gTs->rxScratch = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_NVT_XFER_CHUNK + 16u));
+        gTs->panelEnabled = gTs->txScratch && gTs->rxScratch;
+        thread_t t1 = nullptr;
+        if (gTs->panelEnabled && kernel_thread_start(touchWorker, nullptr, &t1) == KERN_SUCCESS) {
+            thread_deallocate(t1);
+        } else {
+            gTs->panelEnabled = false;
+        }
+    }
+    if (!gTs->panelEnabled) {
+        printf("BALDUR Touch: buttons only (touch-panel=%u)\n", panel);
     }
     thread_t t2 = nullptr;
     if (kernel_thread_start(buttonsAndLidWorker, nullptr, &t2) == KERN_SUCCESS) {

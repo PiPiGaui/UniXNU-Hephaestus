@@ -741,6 +741,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
          '!attributes->setObject("DefaultColorSpaceIsSRGB",native_legacy_gamma_mode()>=2?kOSBooleanTrue:kOSBooleanFalse) ||'),
         ('edid[24]=0x02;', 'edid[24]=0x06;'),
+        ('static inline bool nativeBgra(uint32_t format,uint32_t planes) {\n'
+         '    return (format==0x42475241 && !planes) || (format==0x26424741 && planes<=1);\n'
+         '}\n',
+         'static inline bool nativeBgra(uint32_t format,uint32_t planes) {\n'
+         '    return (format==0x42475241 || format==0x26424741) && planes<=1;\n'
+         '}\n'),
+        ('static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}\n',
+         'static inline bool nativeHalf(uint32_t format,uint32_t planes) {\n'
+         '    return (format==0x52476841 || format==0x26524768 || format==0x26524741) && planes<=1;\n'
+         '}\n'),
         ('!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0)',
          '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) ||\n'
          '               !putNumber(source,"IOMFBCompressionSupport",0) ||\n'
@@ -773,6 +783,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint32_t baldur_dpu_vig0_addr(void);\n'
          'extern "C" uint32_t baldur_dpu_panel_iova(void);\n'
          'extern "C" uint32_t baldur_dpu_panel_stride(void);\n'
+         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+         'extern "C" bool baldur_touch_keyboard_visible(void);\n'
+         'extern "C" uint32_t baldur_touch_keyboard_overlay(volatile void *dst,uint32_t stride);\n'
+         '#else\n'
+         'static inline bool baldur_touch_keyboard_visible(void) {return true;}\n'
+         'extern "C" uint32_t baldur_touch_keyboard_overlay(volatile void *dst,uint32_t stride) __attribute__((weak_import));\n'
+         '#endif\n'
          'extern "C" void baldur_backlight_note_frame(void);\n'),
         ('    IOMemoryMap *mdpMap=nullptr;\n    volatile uint32_t *mdp=nullptr;\n',
          ''),
@@ -987,6 +1004,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        return keep!=0;\n'
          '    }\n'
+         '    uint32_t tbOverlayKeyboard(uint32_t w,uint32_t h,uint64_t rowBytes) {\n'
+         '#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX\n'
+         '        if(!baldur_touch_keyboard_overlay)return 0;\n'
+         '#endif\n'
+         '        if(!primary || tbGopConsoleKeep() ||\n'
+         '           w!=1904 || h!=3040 || rowBytes<w*4u || rowBytes>UINT32_MAX ||\n'
+         '           !bootMapping || bootMapping->getLength()<rowBytes*h)return 0;\n'
+         '        return baldur_touch_keyboard_overlay(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                                      uint32_t(rowBytes));\n'
+         '    }\n'
          '    void handOffConsole() {\n'
          '        if(consoleReleased)return;\n'
          '        consoleReleased=true;\n'
@@ -1043,6 +1070,226 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         if text.count(before) != 1:
             raise SystemExit('NativeLegacyDisplay.cpp perf patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
+
+    # Mode 1 scans the boot mapping continuously. Include the overlay in the
+    # existing store barrier on each successful scaled, half or BGRA copy.
+    for anchor in ('const int blitted=native_legacy_blit_scaled(',
+                   'else if(!convertHalfRows(', 'if(!native_legacy_copy_scanout('):
+        start = text.index(anchor)
+        end = text.index('native_legacy_copy_timing_observed(', start)
+        barrier = text.index('__asm__ volatile("dsb sy"', start, end)
+        indent = text[text.rfind('\n', start, barrier) + 1:barrier]
+        if indent.strip():
+            raise SystemExit('NativeLegacyDisplay.cpp unexpected scanout barrier after ' + anchor)
+        text = text[:barrier] + 'tbOverlayKeyboard(width,height,video.v_rowBytes);\n' + indent + text[barrier:]
+    return add_landscape_mode(text)
+
+
+def add_landscape_mode(text):
+    """Expose a rotated desktop while leaving the console and DSI scanout in panel coordinates."""
+    # installBootDimensions supplies the original family slots, validateSwap,
+    # the IOAV timing and the EDID published before attachDisplayObject runs.
+    # All mapping checks, blank fills and DPU probes still use physical rows.
+    setup = r'''            unsigned land=0;
+            PE_parse_boot_argn("tb-land",&land,sizeof(land));
+            unsigned diff=0;PE_parse_boot_argn("tb-diff",&diff,sizeof(diff));
+            tbDiff=diff==1;
+            tbLandscape=(land==1 || land==2 || land==3) && video.v_display==1 && video.v_width==BALDUR_GOP_PANEL_WIDTH &&
+                video.v_height==BALDUR_GOP_PANEL_HEIGHT && video.v_rowBytes<=UINT32_MAX;
+            tbFlipped=tbLandscape && land==3;
+            const bool reduce=tbLandscape && land==2;
+            if(tbHalfSize!=reduce)tbClearSources();
+            tbHalfSize=reduce;
+            const unsigned scale=tbHalfSize?2u:1u;
+            const uint32_t logicalWidth=uint32_t(tbLandscape?video.v_height/scale:video.v_width);
+            const uint32_t logicalHeight=uint32_t(tbLandscape?video.v_width/scale:video.v_height);
+            installBootDimensions(logicalWidth,logicalHeight);
+            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+            valid=width==logicalWidth && height==logicalHeight;
+            if(tbLandscape)IOLog("BALDUR GopDisplay: landscape %ux%u -> GOP %ux%u stride=%u\n",
+                width,height,(unsigned)video.v_width,(unsigned)video.v_height,(unsigned)video.v_rowBytes);
+'''
+    # Full-frame swaps go straight from the mapped plane to the panel. A
+    # source rectangle can begin inside a larger surface. Only genuinely
+    # scaled or letterboxed frames need the temporary logical BGRX image.
+    present = r'''        if(tbLandscape) {
+            if(!tbGopConsoleKeep()) {
+                if(sourceStride>UINT32_MAX || video.v_rowBytes>UINT32_MAX) {
+                    native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                }
+                if(gpuBypass && !native_legacy_prepare_scanout()) {
+                    native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+                }
+                uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+                const uint8_t *table=half?halfTable():(native_legacy_gamma_mode()==1?native_legacy_srgb_table:nullptr);
+                if(half && !table){native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;}
+                const auto *pixels=static_cast<const uint8_t *>(sourcePixels);
+                uint64_t bytes=sourceBytes;
+                uint32_t stride=uint32_t(sourceStride);
+                bool copyHalf=half;
+                const bool directSource=srcRect[2]==width && srcRect[3]==height &&
+                    native_legacy_is_full_rect(dstRect,width,height);
+                if(directSource) {
+                    const uint64_t offset=uint64_t(srcRect[1])*sourceStride+uint64_t(srcRect[0])*bpp;
+                    if(offset>=bytes){native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;}
+                    pixels+=offset;bytes-=offset;
+                } else {
+                    if(!tbScaled)tbScaled=static_cast<uint8_t *>(IOMallocData(tbScaledBytes()));
+                    if(!tbScaled){native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;}
+                    stride=width*4u;
+                    if(!native_legacy_blit_scaled(tbScaled,tbScaledBytes(),stride,width,height,
+                        sourcePixels,sourceBytes,sourceStride,srcRect,dstRect,half?1:0,half?table:nullptr,0xff000000U)) {
+                        native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                    }
+                    pixels=tbScaled;bytes=tbScaledBytes();copyHalf=false;
+                    if(half)table=nullptr; // scaled blit already converted the half floats
+                }
+                // The overlay always uses native panel pixels. Convert only
+                // its visible boundary to the source image's coordinate space.
+                const uint32_t top=tbOverlayKeyboard(BALDUR_GOP_PANEL_WIDTH,BALDUR_GOP_PANEL_HEIGHT,video.v_rowBytes);
+                const uint32_t rows=top && top<BALDUR_GOP_PANEL_WIDTH ? top/(tbHalfSize?2u:1u) : height;
+                if(tbDiff && !tbPrev) {
+                    tbPrev=static_cast<uint8_t *>(IOMallocData(tbPrevBytes()));
+                    if(!tbPrev)tbDiff=false;
+                }
+                uint64_t gap=0;
+                absolutetime_to_nanoseconds(copyStart-tbPrevTime,&gap);
+                const bool compare=tbPrev && tbPrevRows==rows && tbPrevHalf==copyHalf &&
+                    tbPrevTable==table && gap<1000000000ull && tbPrevFrames<120;
+                const bool logGeometry=tbInfo++%64u==0u || tbPrevRows!=rows || tbPrevHalf!=copyHalf;
+                tbPrevRows=0;
+                uint32_t changed=0;
+                if(!baldur_copy_landscape(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                    bootMapping->getLength(),uint32_t(video.v_rowBytes),pixels,bytes,stride,copyHalf,table,
+                    rows,tbPrev,tbPrevBytes(),compare,&changed,tbHalfSize,tbFlipped)) {
+                    native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+                }
+                tbPrevRows=rows;tbPrevHalf=copyHalf;tbPrevTable=table;tbPrevTime=copyStart;
+                tbPrevFrames=compare?tbPrevFrames+1:1;
+                __asm__ volatile("dsb sy" ::: "memory");
+                uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));
+                native_legacy_copy_timing_observed(copyEnd-copyStart,changed*1024ull);
+                if(logGeometry)
+                    IOLog("BALDUR GopDisplay: rotation half=%u halfSize=%u surf=%ux%u src=%u,%u+%ux%u dst=%u,%u+%ux%u "
+                          "logical=%ux%u stride=%u scaled=%u copyHalf=%u rows=%u diff=%u\n",
+                          unsigned(half),unsigned(tbHalfSize),unsigned(surfW),unsigned(surfH),
+                          srcRect[0],srcRect[1],srcRect[2],srcRect[3],dstRect[0],dstRect[1],dstRect[2],dstRect[3],
+                          width,height,unsigned(sourceStride),unsigned(!directSource),unsigned(copyHalf),rows,unsigned(tbPrev!=nullptr));
+            }
+            shadowValid=false;transferred=true;countFormat(half?9:8);obsPath(half?5:4);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
+'''
+    patches = (
+        ('extern "C" void baldur_backlight_note_frame(void);\n',
+         'extern "C" void baldur_backlight_note_frame(void);\n'
+         'extern "C" void baldur_gop_rotation_done(void);\n'
+         'extern "C" void baldur_gop_swap_timing(uint64_t,unsigned,bool,bool,bool);\n'
+         'extern "C" bool baldur_copy_landscape(volatile void *,uint64_t,uint32_t,const void *,uint64_t,uint32_t,bool,const uint8_t *,uint32_t,uint8_t *,uint64_t,bool,uint32_t *,bool,bool);\n'),
+        ('    void tbClearSources() {\n',
+         '    bool tbLandscape=false,tbHalfSize=false,tbFlipped=false;\n'
+         '    unsigned tbScaledBytes() const {return BALDUR_GOP_PANEL_WIDTH*BALDUR_GOP_PANEL_HEIGHT*(tbHalfSize?1u:4u);}\n'
+         '    uint8_t *tbScaled=nullptr;\n'
+         '    unsigned tbPrevBytes() const {return tbScaledBytes()*2u;}\n'
+         '    uint8_t *tbPrev=nullptr;const uint8_t *tbPrevTable=nullptr;\n'
+         '    uint64_t tbPrevTime=0;uint32_t tbPrevRows=0,tbPrevFrames=0,tbInfo=0;\n'
+         '    bool tbPrevHalf=false,tbDiff=false;\n'
+         '    void tbClearSources() {\n'
+         '        if(tbPrev){IOFreeData(tbPrev,tbPrevBytes());tbPrev=nullptr;tbPrevRows=0;}\n'
+         '        if(tbScaled){IOFreeData(tbScaled,tbScaledBytes());tbScaled=nullptr;}\n'),
+        ('            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);\n'
+         '            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+         '            valid=width==video.v_width && height==video.v_height;\n', setup),
+        ('        PE_Video dv={};uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);\n',
+         '        PE_Video dv={};uint32_t dw=0,dh=0;getDisplayDimensions(&dw,&dh);\n'
+         '        if(tbLandscape){mode=1;dw=BALDUR_GOP_PANEL_WIDTH;dh=BALDUR_GOP_PANEL_HEIGHT;}\n'),
+        ('            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n',
+         '            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n'
+         '            if(tbLandscape){bw=BALDUR_GOP_PANEL_WIDTH;bh=BALDUR_GOP_PANEL_HEIGHT;}\n'),
+        ('        uint64_t length=(uint64_t)width*height*4;\n',
+         '        uint64_t length=(uint64_t)width*height*4;\n'
+         '        const uint32_t panelWidth=tbLandscape?BALDUR_GOP_PANEL_WIDTH:width;\n'
+         '        const uint32_t panelHeight=tbLandscape?BALDUR_GOP_PANEL_HEIGHT:height;\n'
+         '        const uint32_t sourceRows=tbLandscape?srcRect[1]+srcRect[3]:height;\n'),
+        ('           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
+         '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,',
+         '           video.v_width!=panelWidth || video.v_height!=panelHeight || video.v_depth!=32 || video.v_rotate ||\n'
+         '           !native_legacy_surface_bounds(panelWidth,panelHeight,video.v_rowBytes,'),
+        ('baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr)',
+         'baldur_gop_plane_span(sourceBaseOffset,sourceStride,sourceRows,memory->getLength(),nullptr,nullptr)'),
+        ('baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes)',
+         'baldur_gop_plane_span(sourceBaseOffset,sourceStride,sourceRows,source->getLength(),&sourceOffset,&sourceBytes)'),
+        ('native_legacy_surface_stride(surface),height,memory->getLength(),nullptr,nullptr)) {',
+         'native_legacy_surface_stride(surface),tbLandscape?srcRect[1]+srcRect[3]:height,memory->getLength(),nullptr,nullptr)) {'),
+        ('        if(!gpuBypass) {\n            if(!native_legacy_prepare_scanout())',
+         '        if(!gpuBypass && (!tbLandscape || !tbGopConsoleKeep())) {\n            if(!native_legacy_prepare_scanout())'),
+        ('if(nativeFull && !gpuBypass && native_legacy_gpu_offer(',
+         'const bool tbCanRotate=tbLandscape && !tbHalfSize && primary && !half && !sourceBaseOffset &&\n'
+         '            !tbGopConsoleKeep() && native_legacy_gamma_mode()!=1 && !baldur_touch_keyboard_visible();\n'
+         '        if(tbCanRotate && nativeFull && !gpuBypass && native_legacy_gpu_offer('),
+        ('shadowValid=false;gpuRequest=request;',
+         'tbPrevRows=0;shadowValid=false;gpuRequest=request;'),
+        ('unsigned early=1;PE_parse_boot_argn("early-retire"',
+         'unsigned early=0;PE_parse_boot_argn("early-retire"'),
+        # Distinguish the actual IRQ callback from the watchdog timer.
+        ('            native_legacy_vsync_observed(1,vsyncHz);\n            vsyncNext=now+vsyncInterval;',
+         '            native_legacy_vsync_observed(6,vsyncHz);\n            vsyncNext=now+vsyncInterval;'),
+        # The compositor may never subscribe to VSync. Sample completed swaps
+        # under the display gate, without changing the display object layout.
+        ('        gpuRequest=nullptr;\n        if(gpuRetired) {',
+         '        gpuRequest=nullptr;\n        if(!status)baldur_gop_rotation_done();\n        if(gpuRetired) {'),
+        ('        stat(11);note(6,-1,request);\n        removeValidated(request);',
+         '        stat(11);note(6,-1,request);\n        const uint64_t tbValidated=validatedMachAt(request);\n'
+         '        removeValidated(request);'),
+        ('        native_legacy_retirement_observed(this);\n',
+         '        native_legacy_retirement_observed(this);\n'
+         '        if(primary)baldur_gop_swap_timing(tbValidated,vsyncHz,vsyncWanted(),vsyncArmed,gopHwVblank);\n'),
+        ('        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n',
+         '        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n' + present),
+    )
+    for before, after in patches:
+        if text.count(before) != 1:
+            raise SystemExit('NativeLegacyDisplay.cpp landscape patch anchor changed: ' + before.split('\n')[0])
+        text = text.replace(before, after, 1)
+    # Use the board's split-panel DMA layer only after the firmware pipe census.
+    # Never advertise a detached layer unless both independent WC slots exist.
+    def board_hook(before, after):
+        nonlocal text
+        if text.count(before) != 1:
+            raise SystemExit('Baldur overlay anchor changed: ' + before[:86])
+        text = text.replace(before, after, 1)
+
+    board_hook('#include "GopDisplayLayout.h"\n',
+               '#include "GopDisplayLayout.h"\n#include "../BaldurDpuDisplay/BaldurDpuDisplay.h"\n'
+               '#include "../BaldurDpuDisplay/BaldurDpuProto.h"\nextern "C" unsigned baldur_overlay_take_test(void);\nextern "C" void baldur_pacing_set_irq(bool);\n')
+    board_hook('void sheng_display_standby_wait_awake(void)', 'bool sheng_display_standby_wait_awake(void)')
+    board_hook('        publishOneLayer();\n', '')
+    a = text.index('        return true;\n    }\n    // CoreAnimation reads how many layers')
+    b = text.index('    bool startDisplay(IOService *provider)', a)
+    text = text[:a] + '        tbPlaneStart();\n        return true;\n    }\n#include "BaldurOverlay.inc"\n' + text[b:]
+    board_hook('        if(presentNotDue(request))return;\n',
+               '        if(presentNotDue(request) || tbPlaneKick(request))return;\n')
+    board_hook('if(early==1 && retireSwap(request,true,0))', 'if(early==1 && !tbPlane().pending && retireSwap(request,true,0))')
+    board_hook('        if(!retireSwap(request,force,confirmedTime)) {',
+               '        tbPlaneCommit(request);\n        if(!retireSwap(request,force,confirmedTime)) {')
+    board_hook('            d->clearStaged();', '            d->tbPlaneStop();\n            d->clearStaged();')
+    board_hook('stopVsync();tbClearSources();if(logicalPM)', 'stopVsync();tbPlaneStop();tbClearSources();if(logicalPM)')
+    board_hook('    bool cancelSwapsAfterTimeout() override {\n',
+               '    bool cancelSwapsAfterTimeout() override {\n        tbPlaneDrop();\n')
+    board_hook('            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,',
+               '            if(ordinal==0){if(auto *wl=getWorkLoop())wl->runAction([](OSObject *o,void*,void*,void*,void*)->IOReturn{'
+               'static_cast<NativeLegacyDisplay *>(o)->tbPlaneDrop();return kIOReturnSuccess;},this);__atomic_store_n(&native_legacy_panel_off,')
+    board_hook('            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
+               '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
+               '            const bool pair=tbPlaneValidate(request,surfaces);\n'
+               '            if(pair && !surface && (word(kRequestMasks)&2u) && (surfaces[1] || !(word(kRequestMasks)&1u))) {\n'
+               '                reason=surfaces[1]?0:6;accepted=true;\n'
+               '            } else if(surface && surface->metaCast("IOSurface") && (pair || (!surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
+               '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))))) {')
+    board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
+               '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     return text
 
 
@@ -1091,9 +1338,10 @@ def main():
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
 
     includes = [output, gop_dir, device / 'package/BaldurGopDisplay', tree / '.cache/xnu-work/osfmk',
-                tree / '.cache/xnu-work/libkern']
+                tree / '.cache/xnu-work/libkern', device / 'package']
     objects = []
-    for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
+    for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),
+                              (gop_dir / 'NativeGOPPresenter.cpp', [])):
         obj = output / (path.stem + '.o')
         command = build_compile_cmd(cpp_record, path, obj, includes, extra_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
@@ -1103,7 +1351,7 @@ def main():
         if result.returncode:
             raise SystemExit(f'{path.name}:\n{result.stdout[-8000:]}')
         target.check_object(obj.read_bytes(), path.name)
-        if path.name == DISPLAY_SOURCE:
+        if path.name in (DISPLAY_SOURCE, 'NativeGOPPresenter.cpp'):
             init = '__GLOBAL__sub_I_' + path.name
             late = obj.with_suffix('.late.o')
             defer_constructor(obj, late, init)
@@ -1189,9 +1437,11 @@ def main():
     # M3 runs NativeSoftGpu + NativeSoftMetal only: there is no Adreno hardware
     # driver archive for the SM8850P, so no Adreno macro is defined and
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
-    stage_flags = []
     for source in (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp', device / 'package/BaldurGopDisplay/GopDisplayProbe.cpp', output / 'GopDisplayTraits.cpp'):
         obj = output / (source.stem + '.o')
+        # Let clang specialize fixed-size tile copies and comparisons.
+        # build_compile_cmd keeps the kernel's general-register-only ABI.
+        stage_flags = ['-O2'] if source.name == 'GopDisplaySupport.cpp' else []
         command = build_compile_cmd(cpp_record, source, obj, includes, stage_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
         result = subprocess.run(command, cwd=cpp_record['directory'], text=True,
@@ -1210,8 +1460,9 @@ def main():
             raise SystemExit(f'Archive references an original family symbol: {original}')
     defined = subprocess.check_output(['xcrun', 'nm', '-g', '-U', '-n', *map(str, objects)], text=True)
     for symbol in ('__ZTV19NativeLegacyDisplay', '__ZN19NativeLegacyDisplay10gMetaClassE',
-                   'native_baldur_legacy_parent', 'native_baldur_gop_display_start'):
-        if defined.count(symbol) != 1:
+                   '_native_gop_presenter_create', '_native_gop_gpu_offer',
+                   '_native_baldur_legacy_parent', '_native_baldur_gop_display_start'):
+        if sum(line.endswith(' ' + symbol) for line in defined.splitlines()) != 1:
             raise SystemExit(f'{symbol} is not defined exactly once in the archive')
 
     coalesce_weak_for_fixup_chains(tree, output, objects, 'native-legacy-display')

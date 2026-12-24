@@ -132,6 +132,44 @@ def apply_brahma_patches(component: Path) -> None:
     )
 
 
+def prepare_macos_tty(component: Path, out: Path) -> Path:
+    """Adapt the generated macOS tty without modifying the pinned source."""
+    tty = out / "qbt_tty.c"
+    source = (component / "src/qbt_tty.c").read_text()
+    # At 115200 baud a full Brahma reload can take about 30 seconds.
+    timeout = "struct timespec timeout={30,0};"
+    if source.count(timeout) != 3:
+        raise AssertionError("Unexpected QcaBluetooth tty power/open/boot timeouts")
+    source = source.replace(timeout, "struct timespec timeout={45,0};")
+    # A daemon restart can queue another power-on during the old session's
+    # BT_EN-low delay. Only completion of that request can release its waiter.
+    tty.write_text(source + r"""
+void baldur_qbt_runtime_fault(int error)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_tty.boot=error ? error : EIO;
+    bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+    printf("[bluetooth tty] power=0 error=%d pending_on=%u\n",
+           bt_tty.boot,bt_tty.power_pending ? 1u : 0u);
+    wakeup(&bt_tty.boot);
+    bt_tty_wake_readers();
+    bt_tty_wake_writers();
+    lck_mtx_unlock(&bt_tty_lock);
+    bt_kick();
+}
+""")
+    patch_once(
+        out / "include/qbt_transport.h",
+        "void qbt_transport_power_result(",
+        "#define BALDUR_QBT_RUNTIME_FAULT 1\n"
+        "void baldur_qbt_runtime_fault(int error);\n"
+        "void qbt_transport_power_result(",
+        marker="BALDUR_QBT_RUNTIME_FAULT",
+        label="baldur-tty-runtime-fault",
+    )
+    return tty
+
+
 def build_compile_cmd(record: dict, src: Path, obj: Path, includes: list[Path]) -> list[str]:
     base_args = list(record["arguments"])
     orig_file = str(record["file"])
@@ -186,16 +224,17 @@ def main() -> None:
         shutil.copy2(component / "include" / hdr, inc_out / hdr)
 
     # Default to macOS /dev/cu.BLTH when building macOS 27.3 (UNIXNU_XNU_TARGET=macosx).
-    front = "src/qbt_tty.c" if os.environ.get("UNIXNU_XNU_TARGET", "macosx") == "macosx" else "src/qbt_transport.c"
+    front = (prepare_macos_tty(component, out) if os.environ.get("UNIXNU_XNU_TARGET", "macosx") == "macosx"
+             else component / "src/qbt_transport.c")
     sources = [
         component / "src/qbt_core.c",
         component / "src/qbt_linux.c",
         component / "src/qbt_geni.c",
-        component / front,
+        front,
         component / "out/linux/btqca.c",
     ]
     record = load_compile_record(tree, "bsd/DEVELOPMENT/kern_exec.o.json")
-    includes = [component / "include", component / "src", component / "shim", component / "out/linux"]
+    includes = [inc_out, component / "include", component / "src", component / "shim", component / "out/linux"]
 
     objects: list[Path] = []
     for src in sources:

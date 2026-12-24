@@ -34,6 +34,54 @@
 #include "BaldurHardware.h"
 #include "BaldurPlatformIpc.h"
 
+// The existing board control service is available to the local macOS session.
+// Thermal settings are independent of panel power and of the DPU test action.
+extern "C" int32_t baldur_a840_temp_dc(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_temp_source(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
+
+static bool thermalNumber(OSDictionary *dict, const char *name, uint32_t value)
+{
+	OSNumber *number = OSNumber::withNumber(value, 32);
+	if (!number) return false;
+	bool ok = dict->setObject(name, number);
+	number->release();
+	return ok;
+}
+
+static IOReturn thermalControl(IOService *service, uint64_t request)
+{
+	// 0x10000 reads a snapshot, 0 restores defaults, other values are CPU | GPU << 8.
+	if (request > 0x10000U) return kIOReturnBadArgument;
+	if (request != 0x10000U && baldur_thermal_configure(request & 255U, request >> 8))
+		return kIOReturnBadArgument;
+	OSDictionary *dict = OSDictionary::withCapacity(8);
+	if (!dict) return kIOReturnNoMemory;
+	const uint32_t settings = baldur_thermal_settings();
+	const bool ok = thermalNumber(dict, "CPU", settings & 255U) &&
+	    thermalNumber(dict, "GPU", settings >> 8) &&
+	    thermalNumber(dict, "CPUDeciC", (uint32_t)baldur_cpu_temp_dc()) &&
+	    thermalNumber(dict, "GPUDeciC", &baldur_a840_temp_dc ? (uint32_t)baldur_a840_temp_dc() : (uint32_t)-1000) &&
+	    thermalNumber(dict, "GPUTempSource", &baldur_a840_temp_source ? baldur_a840_temp_source() : 0) &&
+	    thermalNumber(dict, "CPUTier", baldur_cpu_thermal_tier()) &&
+	    thermalNumber(dict, "GPUTier", &baldur_a840_thermal_tier ? baldur_a840_thermal_tier() : 0) &&
+	    thermalNumber(dict, "GPUCapMHz", &baldur_a840_cap_mhz ? baldur_a840_cap_mhz() : 0) &&
+	    service->setProperty("HephaestusThermalStatus", dict);
+	dict->release();
+	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
+// SetProperties queues one bounded panel test. Only the gated display path
+// owns the DMA slots. Never issue a CTL flush on the brightness thread.
+static uint64_t gBaldurOverlayTest;
+extern "C" unsigned baldur_overlay_take_test(void)
+{
+	if (!__atomic_load_n(&gBaldurOverlayTest, __ATOMIC_RELAXED)) return 0U;
+	const uint64_t v = __atomic_exchange_n(&gBaldurOverlayTest, 0ULL, __ATOMIC_ACQ_REL);
+	return mach_absolute_time() < (v & ~7ULL) ? unsigned(v & 7U) : 0U;
+}
+
 namespace {
 
 constexpr uint32_t kMaxLevel       = BALDUR_AW99706_MAX_BRIGHTNESS; /* 4095 */
@@ -349,6 +397,7 @@ public:
 		}
 		publishCalibration();
 		publishParameters(curLevel);
+		setProperty("HephaestusThermalVersion", 1ULL, 32);
 		registerService();
 		__atomic_store_n(&gStage, imp ? 4 : 3, __ATOMIC_RELEASE);
 		baldur_boot_log("baldur-bl: AW99706A@0x76 registered imp=%d init=%u/4095 nits=%u..%u\r\n",
@@ -361,6 +410,21 @@ public:
 		OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 		if (!dict) {
 			return kIOReturnBadArgument;
+		}
+		if (OSObject *request = dict->getObject("HephaestusThermalControl")) {
+			OSNumber *value = OSDynamicCast(OSNumber, request);
+			return value ? thermalControl(this, value->unsigned64BitValue()) : kIOReturnBadArgument;
+		}
+		if (dict->getObject("HephaestusThermalStatus") || dict->getObject("HephaestusThermalVersion"))
+			return kIOReturnBadArgument;
+		if (OSNumber *test = OSDynamicCast(OSNumber, dict->getObject("BaldurOverlayTest"))) {
+			const unsigned action = test->unsigned32BitValue();
+			if (action < 1 || action > 5) return kIOReturnBadArgument;
+			if (!baldur_dpu_overlay_ready()) return kIOReturnNotReady;
+			uint64_t dt;
+			nanoseconds_to_absolutetime(1500000000ULL, &dt);
+			__atomic_store_n(&gBaldurOverlayTest, ((mach_absolute_time() + dt) & ~7ULL) | action, __ATOMIC_RELEASE);
+			return kIOReturnSuccess;
 		}
 		if (OSCollectionIterator *it = OSCollectionIterator::withCollection(dict)) {
 			while (const OSSymbol *sym = OSDynamicCast(OSSymbol, it->getNextObject())) {

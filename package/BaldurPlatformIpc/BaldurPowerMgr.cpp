@@ -118,8 +118,6 @@ static RegWin   gTlmmWin  = {};
 static RegWin   gGccWin   = {};
 static RegWin   gSpmiObsWin = {};
 static bool     gSpmiObsIsV8 = false;
-static uint32_t gSpmiBus0Cnt = 0U;
-static uint32_t gSpmiBus1Cnt = 0U;
 static uint16_t gSpmiApidCachePpid[8] = {};
 static int16_t  gSpmiApidCacheVal[8]  = {-1,-1,-1,-1,-1,-1,-1,-1};
 static uint8_t  gSpmiApidCacheBus[8]  = {};
@@ -131,6 +129,9 @@ struct I2cBusState {
 	IOLock              *lock;
 	RegWin               win;
 	struct wuji_geni_i2c geni;
+	uint32_t             sdaPin;
+	uint32_t             sclPin;
+	bool                 useGpioBb;
 	bool                 ready;
 };
 
@@ -381,41 +382,62 @@ int spmiWrite8(volatile uint8_t *base, uint32_t stride, uint32_t apid, uint8_t r
 	return spmiWait(ch);
 }
 
-int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc)
+struct SpmiChannel {
+	uint32_t apid;
+	uint32_t localApid;
+	uint32_t owner;
+	bool     isV8;
+};
+
+/* gPwrLock held. CHNL_MAP, CHNLS and OBSRVR use global APIDs. Each v8 bus
+ * has its own CHNL_OWNER window, indexed from that bus's first APID. */
+int spmiFindChannelLocked(uint32_t bus, uint32_t ppid, bool writable, SpmiChannel &channel)
 {
-	RegWin core = {}, cmap = {}, owner = {}, chnls = {}, obs = {};
+	if (bus > 1U || ppid > 0x1FFFU) return -EINVAL;
+	RegWin core = {}, cmap = {}, owner = {};
 	const uint64_t ownerPa = (bus == 0U) ? BALDUR_SPMI_OWNER0_PA : BALDUR_SPMI_OWNER1_PA;
 	if (!mapWin(core, BALDUR_SPMI_CORE_PA, 0x3000ULL) ||
 	    !mapWin(cmap, BALDUR_SPMI_CHNL_MAP_PA, 0x8000ULL) ||
 	    !mapWin(owner, ownerPa, 0x8000ULL)) {
-		unmapWin(core); unmapWin(cmap); unmapWin(owner);
+		unmapWin(owner); unmapWin(cmap); unmapWin(core);
 		return -ENOMEM;
 	}
-	uint32_t ver     = rd32(core.va, 0x00U);
-	uint32_t feat0   = rd32(core.va, 0x04U);
-	uint32_t feat1   = rd32(core.va, 0x08U);
-	bool     isV8    = (ver >= 0x80000000U);
-	uint32_t bus0Cnt = isV8 ? (feat0 & 0x1FFFU) : 512U;
-	uint32_t bus1Cnt = isV8 ? (feat1 & 0x1FFFU) : 0U;
-	uint32_t start   = (bus == 0U || !isV8) ? 0U : bus0Cnt;
-	uint32_t end     = (bus == 0U || !isV8) ? bus0Cnt : (bus0Cnt + bus1Cnt);
+	const bool isV8 = rd32(core.va, 0x00U) >= 0x80000000U;
+	const uint32_t bus0Cnt = isV8 ? (rd32(core.va, 0x04U) & 0x1FFFU) : 512U;
+	const uint32_t start = (isV8 && bus == 1U) ? bus0Cnt : 0U;
+	const uint32_t count = (isV8 && bus == 1U) ? (rd32(core.va, 0x08U) & 0x1FFFU) : bus0Cnt;
+	const uint32_t ppidMask = isV8 ? 0x1FFFU : 0xFFFU;
 
-	int apid = -1, owFound = -1;
-	for (uint32_t i = start; i < end && i < 8192U; ++i) {
-		uint32_t m = rd32(cmap.va, i * 4U);
-		if (!m || (m & 0xFFFU) != ppid) continue;
-		uint32_t owAbs = rd32(owner.va, i * 4U) & 7U;
-		uint32_t owRel = rd32(owner.va, (i - start) * 4U) & 7U;
-		int ow = (owAbs == 0U || owRel == 0U) ? 0 : (int)owAbs;
-		if (apid < 0 || ow == 0) { apid = (int)i; owFound = ow; }
+	bool found = false;
+	for (uint32_t i = start; i < start + count && i < 8192U; ++i) {
+		const uint32_t m = rd32(cmap.va, i * 4U);
+		if (!m || (m & ppidMask) != ppid) continue;
+		const uint32_t ee = rd32(owner.va, (i - start) * 4U) & 7U;
+		/* Keep a non-EE0 match only as an observer fallback. */
+		if (!found || ee == 0U) {
+			channel = { i, i - start, ee, isV8 };
+			found = true;
+		}
+		if (ee == 0U) break;
 	}
-	unmapWin(core); unmapWin(cmap); unmapWin(owner);
+	unmapWin(owner); unmapWin(cmap); unmapWin(core);
 
-	if (apid < 0 || owFound != 0) {
+	if (writable && (!found || channel.owner != 0U)) {
 		baldur_boot_log("BALDUR-PWR: spmi bus%u ppid=0x%03x not EE0 (apid=%d ow=%d)\n",
-		                bus, ppid, apid, owFound);
+		                bus, ppid, found ? (int)channel.apid : -1, found ? (int)channel.owner : -1);
 		return -EACCES;
 	}
+	return found ? 0 : -ENOENT;
+}
+
+int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc)
+{
+	SpmiChannel channel = {};
+	const int lookup = spmiFindChannelLocked(bus, ppid, true, channel);
+	if (lookup != 0) return lookup;
+	const uint32_t apid = channel.apid;
+	const bool isV8 = channel.isV8;
+	RegWin chnls = {}, obs = {};
 	if (!mapWin(chnls, BALDUR_SPMI_CHNLS_PA, 0x400000ULL) ||
 	    !mapWin(obs, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
 		unmapWin(obs); unmapWin(chnls);
@@ -798,28 +820,14 @@ baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t out_src, 
 extern "C" int
 baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out)
 {
-	if (!val_out || ppid > 0xFFFU || bus > 1U) return -EINVAL;
+	if (!val_out || ppid > 0x1FFFU || bus > 1U) return -EINVAL;
 	IOLock *l = getAtomicLock(&gPwrLock);
 	if (!l) return -ENOMEM;
 	IOLockLock(l);
 
-	if (!gSpmiObsWin.va) {
-		RegWin core = {};
-		if (!mapWin(core, BALDUR_SPMI_CORE_PA, 0x3000ULL)) {
-			IOLockUnlock(l);
-			return -ENOMEM;
-		}
-		uint32_t ver   = rd32(core.va, 0x00U);
-		uint32_t feat0 = rd32(core.va, 0x04U);
-		uint32_t feat1 = rd32(core.va, 0x08U);
-		unmapWin(core);
-		gSpmiObsIsV8 = (ver >= 0x80000000U);
-		gSpmiBus0Cnt = gSpmiObsIsV8 ? (feat0 & 0x1FFFU) : 512U;
-		gSpmiBus1Cnt = gSpmiObsIsV8 ? (feat1 & 0x1FFFU) : 0U;
-		if (!mapWin(gSpmiObsWin, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
-			IOLockUnlock(l);
-			return -ENOMEM;
-		}
+	if (!mapWin(gSpmiObsWin, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
 	}
 
 	int apid = -1;
@@ -831,32 +839,60 @@ baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out)
 		}
 	}
 	if (apid < 0) {
-		RegWin cmap = {};
-		if (mapWin(cmap, BALDUR_SPMI_CHNL_MAP_PA, 0x8000ULL)) {
-			uint32_t start = (bus == 0U || !gSpmiObsIsV8) ? 0U : gSpmiBus0Cnt;
-			uint32_t end   = (bus == 0U || !gSpmiObsIsV8) ? gSpmiBus0Cnt : (gSpmiBus0Cnt + gSpmiBus1Cnt);
-			for (uint32_t i = start; i < end && i < 8192U; ++i) {
-				uint32_t m = rd32(cmap.va, i * 4U);
-				if (m && (m & 0xFFFU) == ppid) { apid = (int)i; break; }
-			}
-			unmapWin(cmap);
+		SpmiChannel channel = {};
+		const int lookup = spmiFindChannelLocked(bus, ppid, false, channel);
+		if (lookup != 0) {
+			IOLockUnlock(l);
+			return lookup;
 		}
-		if (apid >= 0) {
-			for (unsigned k = 0; k < 8U; ++k) {
-				if (gSpmiApidCacheVal[k] < 0) {
-					gSpmiApidCacheBus[k]  = (uint8_t)bus;
-					gSpmiApidCachePpid[k] = (uint16_t)ppid;
-					gSpmiApidCacheVal[k]  = (int16_t)apid;
-					break;
-				}
+		apid = (int)channel.apid;
+		gSpmiObsIsV8 = channel.isV8;
+		for (unsigned k = 0; k < 8U; ++k) {
+			if (gSpmiApidCacheVal[k] < 0) {
+				gSpmiApidCacheBus[k]  = (uint8_t)bus;
+				gSpmiApidCachePpid[k] = (uint16_t)ppid;
+				gSpmiApidCacheVal[k]  = (int16_t)apid;
+				break;
 			}
 		}
 	}
-	int rc = -ENOENT;
-	if (apid >= 0) {
-		const uint32_t obsStride = gSpmiObsIsV8 ? 0x20U : 0x1000U;
-		rc = spmiRead8(gSpmiObsWin.va, obsStride, (uint32_t)apid, reg, val_out);
+	const uint32_t obsStride = gSpmiObsIsV8 ? 0x20U : 0x1000U;
+	int rc = spmiRead8(gSpmiObsWin.va, obsStride, (uint32_t)apid, reg, val_out);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_spmi_write8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t val)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	static bool firstWrite = true;
+	if (firstWrite) {
+		baldur_boot_log("BALDUR-PWR: spmi wr8 lookup bus%u ppid=0x%03x reg=0x%02x\n", bus, ppid, reg);
 	}
+	SpmiChannel channel = {};
+	const int lookup = spmiFindChannelLocked(bus, ppid, true, channel);
+	if (lookup != 0) {
+		IOLockUnlock(l);
+		return lookup;
+	}
+	RegWin chnls = {};
+	if (!mapWin(chnls, BALDUR_SPMI_CHNLS_PA, 0x400000ULL)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	const uint32_t rwStride = channel.isV8 ? 0x200U : 0x1000U;
+	if (firstWrite) {
+		firstWrite = false;
+		baldur_boot_log("BALDUR-PWR: spmi wr8 bus%u ppid=0x%03x apid=%u local=%u ee=%u reg=0x%02x val=0x%02x wdata_pa=0x%llx\n",
+		                bus, ppid, channel.apid, channel.localApid, channel.owner, reg, val,
+		                (unsigned long long)(BALDUR_SPMI_CHNLS_PA + rwStride * channel.apid + 0x10U));
+	}
+	int rc = spmiWrite8(chnls.va, rwStride, channel.apid, reg, val);
+	unmapWin(chnls);
 	IOLockUnlock(l);
 	return rc;
 }
@@ -954,7 +990,175 @@ baldur_apps_smmu_unlock(void)
 	if (l) IOLockUnlock(l);
 }
 
-/* ---- Polled GENI I2C Controller Hub ---- */
+/* ---- Polled GENI I2C Controller Hub (+ Open-Drain TLMM GPIO Fallback for DMA-Only QUP1 SE4/SE5) ---- */
+
+namespace {
+
+inline void bbSdaHi(uint32_t sda) { (void)baldur_tlmm_config_gpio(sda, false, false, 3U, 2U); }
+inline void bbSdaLo(uint32_t sda) { (void)baldur_tlmm_config_gpio(sda, true,  false, 3U, 2U); }
+inline void bbSclLo(uint32_t scl) { (void)baldur_tlmm_config_gpio(scl, true,  false, 3U, 2U); }
+
+inline void bbSclHi(uint32_t scl)
+{
+	(void)baldur_tlmm_config_gpio(scl, false, false, 3U, 2U);
+	for (unsigned i = 0; i < 100U; ++i) {
+		if (baldur_tlmm_read_in(scl) != 0) break;
+		IODelay(2);
+	}
+}
+
+void bbInitPins(uint32_t sda, uint32_t scl)
+{
+	bbSdaHi(sda);
+	bbSclHi(scl);
+	IODelay(5);
+	if (baldur_tlmm_read_in(sda) == 0) {
+		for (unsigned i = 0; i < 9U && baldur_tlmm_read_in(sda) == 0; ++i) {
+			bbSclLo(scl); IODelay(3);
+			bbSclHi(scl); IODelay(3);
+		}
+		bbSdaLo(sda); IODelay(3);
+		bbSclHi(scl); IODelay(3);
+		bbSdaHi(sda); IODelay(3);
+	}
+}
+
+void bbStart(uint32_t sda, uint32_t scl)
+{
+	bbSdaHi(sda);
+	bbSclHi(scl);
+	IODelay(2);
+	bbSdaLo(sda);
+	IODelay(2);
+	bbSclLo(scl);
+	IODelay(2);
+}
+
+void bbStop(uint32_t sda, uint32_t scl)
+{
+	bbSdaLo(sda);
+	IODelay(2);
+	bbSclHi(scl);
+	IODelay(2);
+	bbSdaHi(sda);
+	IODelay(3);
+}
+
+bool bbWriteByte(uint32_t sda, uint32_t scl, uint8_t b)
+{
+	for (int bit = 7; bit >= 0; --bit) {
+		if ((b >> bit) & 1U) bbSdaHi(sda);
+		else                 bbSdaLo(sda);
+		IODelay(2);
+		bbSclHi(scl);
+		IODelay(2);
+		bbSclLo(scl);
+		IODelay(1);
+	}
+	bbSdaHi(sda);
+	IODelay(2);
+	bbSclHi(scl);
+	IODelay(2);
+	bool ack = (baldur_tlmm_read_in(sda) == 0);
+	bbSclLo(scl);
+	IODelay(1);
+	return ack;
+}
+
+uint8_t bbReadByte(uint32_t sda, uint32_t scl, bool sendAck)
+{
+	bbSdaHi(sda);
+	uint8_t val = 0U;
+	for (int bit = 7; bit >= 0; --bit) {
+		IODelay(2);
+		bbSclHi(scl);
+		IODelay(2);
+		if (baldur_tlmm_read_in(sda) != 0) {
+			val |= (uint8_t)(1U << bit);
+		}
+		bbSclLo(scl);
+	}
+	if (sendAck) bbSdaLo(sda);
+	else         bbSdaHi(sda);
+	IODelay(2);
+	bbSclHi(scl);
+	IODelay(2);
+	bbSclLo(scl);
+	bbSdaHi(sda);
+	IODelay(1);
+	return val;
+}
+
+int bbI2cProbe(uint32_t sda, uint32_t scl, uint8_t addr)
+{
+	bbStart(sda, scl);
+	bool ack = bbWriteByte(sda, scl, (uint8_t)((addr & 0x7FU) << 1));
+	bbStop(sda, scl);
+	return ack ? 0 : -ENXIO;
+}
+
+int bbI2cWrite(uint32_t sda, uint32_t scl, uint8_t addr, const uint8_t *tx, size_t len)
+{
+	if (!tx || len == 0U) return -EINVAL;
+	bbStart(sda, scl);
+	if (!bbWriteByte(sda, scl, (uint8_t)((addr & 0x7FU) << 1))) {
+		bbStop(sda, scl);
+		return -ENXIO;
+	}
+	for (size_t i = 0; i < len; ++i) {
+		if (!bbWriteByte(sda, scl, tx[i])) {
+			bbStop(sda, scl);
+			return -EIO;
+		}
+	}
+	bbStop(sda, scl);
+	return 0;
+}
+
+int bbI2cRead(uint32_t sda, uint32_t scl, uint8_t addr, uint8_t *rx, size_t len)
+{
+	if (!rx || len == 0U) return -EINVAL;
+	bbStart(sda, scl);
+	if (!bbWriteByte(sda, scl, (uint8_t)(((addr & 0x7FU) << 1) | 1U))) {
+		bbStop(sda, scl);
+		return -ENXIO;
+	}
+	for (size_t i = 0; i < len; ++i) {
+		rx[i] = bbReadByte(sda, scl, (i + 1U) < len);
+	}
+	bbStop(sda, scl);
+	return 0;
+}
+
+int bbI2cWriteRead(uint32_t sda, uint32_t scl, uint8_t addr,
+                   const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
+{
+	if (!tx || tx_len == 0U || !rx || rx_len == 0U) return -EINVAL;
+	bbStart(sda, scl);
+	if (!bbWriteByte(sda, scl, (uint8_t)((addr & 0x7FU) << 1))) {
+		bbStop(sda, scl);
+		return -ENXIO;
+	}
+	for (size_t i = 0; i < tx_len; ++i) {
+		if (!bbWriteByte(sda, scl, tx[i])) {
+			bbStop(sda, scl);
+			return -EIO;
+		}
+	}
+	/* Repeated START */
+	bbStart(sda, scl);
+	if (!bbWriteByte(sda, scl, (uint8_t)(((addr & 0x7FU) << 1) | 1U))) {
+		bbStop(sda, scl);
+		return -ENXIO;
+	}
+	for (size_t i = 0; i < rx_len; ++i) {
+		rx[i] = bbReadByte(sda, scl, (i + 1U) < rx_len);
+	}
+	bbStop(sda, scl);
+	return 0;
+}
+
+} /* namespace */
 
 extern "C" int
 baldur_i2c_ensure_bus(unsigned bus_id, uint32_t khz)
@@ -991,9 +1195,9 @@ baldur_i2c_ensure_bus(unsigned bus_id, uint32_t khz)
 		    reinterpret_cast<volatile uint32_t *>(gGccWin.va + BALDUR_GCC_VOTE_REG_52010),
 		    BALDUR_GCC_OWNER_BLIT, BALDUR_GCC_52010_BACKLIGHT_ALL, 0U, nullptr, nullptr);
 	}
+	b.sdaPin = sda;
+	b.sclPin = scl;
 	IODelay(200);
-	(void)baldur_tlmm_config_func(sda, func, 3U /* pull-up */, 0U /* 2mA */);
-	(void)baldur_tlmm_config_func(scl, func, 3U /* pull-up */, 0U /* 2mA */);
 
 	if (!mapWin(b.win, pa, 0x4000ULL)) {
 		IOLockUnlock(l);
@@ -1004,16 +1208,38 @@ baldur_i2c_ensure_bus(unsigned bus_id, uint32_t khz)
 	b.geni.ops.rd32     = i2cMmioRd32;
 	b.geni.ops.wr32     = i2cMmioWr32;
 	b.geni.ops.delay_us = i2cDelayUs;
-	b.geni.bus_khz      = khz ? khz : 400U;
-	b.geni.poll_only    = true;
+	b.geni.bus_khz             = khz ? khz : 400U;
+	b.geni.poll_only           = true;
+	b.geni.allow_fifo_disabled = false;
+
+	(void)wuji_geni_i2c_read_info(&b.geni);
+	if (b.geni.info.fifo_disabled) {
+		/* QUP1 SE4 (I2C4 Audio) & SE5 (I2C5 FSA4480) have FIFO_IF_DISABLE=1 permanently in qupfw;
+		 * drive them deterministically via open-drain TLMM GPIO I2C with zero GSI/DMA dependency. */
+		b.useGpioBb = true;
+		bbInitPins(sda, scl);
+		b.ready = true;
+		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx ready via TLMM GPIO(%u/%u) open-drain (if_dis=0x%x)\n",
+		                bus_id, (unsigned long long)pa, sda, scl, b.geni.info.if_disable);
+		IOLockUnlock(l);
+		return 0;
+	}
+
+	(void)baldur_tlmm_config_func(sda, func, 3U /* pull-up */, 0U /* 2mA */);
+	(void)baldur_tlmm_config_func(scl, func, 3U /* pull-up */, 0U /* 2mA */);
 	int rc = wuji_geni_i2c_init(&b.geni);
 	if (rc == 0) {
+		b.useGpioBb = false;
 		b.ready = true;
 		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx ready (%u kHz, fw=0x%x)\n",
 		                bus_id, (unsigned long long)pa, b.geni.bus_khz, b.geni.info.fw_revision);
 	} else {
-		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx init failed rc=%d proto=%u\n",
-		                bus_id, (unsigned long long)pa, rc, b.geni.info.protocol);
+		b.useGpioBb = true;
+		bbInitPins(sda, scl);
+		b.ready = true;
+		rc = 0;
+		baldur_boot_log("BALDUR-I2C: bus%u @ 0x%llx fallback->TLMM GPIO(%u/%u) (proto=%u)\n",
+		                bus_id, (unsigned long long)pa, sda, scl, b.geni.info.protocol);
 	}
 	IOLockUnlock(l);
 	return rc;
@@ -1024,9 +1250,16 @@ baldur_i2c_probe(unsigned bus_id, uint8_t addr)
 {
 	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
 	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
-	IOLock *l = gI2cBus[bus_id].lock;
+	I2cBusState &b = gI2cBus[bus_id];
+	IOLock *l = b.lock;
 	IOLockLock(l);
-	int rc = wuji_geni_i2c_probe_addr(&gI2cBus[bus_id].geni, addr);
+	int rc = b.useGpioBb ? bbI2cProbe(b.sdaPin, b.sclPin, addr)
+	                     : wuji_geni_i2c_probe_addr(&b.geni, addr);
+	if (!b.useGpioBb && rc == WUJI_I2C_ERR_TIMEDOUT) {
+		b.useGpioBb = true;
+		bbInitPins(b.sdaPin, b.sclPin);
+		rc = bbI2cProbe(b.sdaPin, b.sclPin, addr);
+	}
 	IOLockUnlock(l);
 	return rc;
 }
@@ -1036,9 +1269,16 @@ baldur_i2c_write(unsigned bus_id, uint8_t addr, const uint8_t *tx, size_t len)
 {
 	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
 	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
-	IOLock *l = gI2cBus[bus_id].lock;
+	I2cBusState &b = gI2cBus[bus_id];
+	IOLock *l = b.lock;
 	IOLockLock(l);
-	int rc = wuji_geni_i2c_write(&gI2cBus[bus_id].geni, addr, tx, len);
+	int rc = b.useGpioBb ? bbI2cWrite(b.sdaPin, b.sclPin, addr, tx, len)
+	                     : wuji_geni_i2c_write(&b.geni, addr, tx, len);
+	if (!b.useGpioBb && rc == WUJI_I2C_ERR_TIMEDOUT) {
+		b.useGpioBb = true;
+		bbInitPins(b.sdaPin, b.sclPin);
+		rc = bbI2cWrite(b.sdaPin, b.sclPin, addr, tx, len);
+	}
 	IOLockUnlock(l);
 	return rc;
 }
@@ -1048,9 +1288,16 @@ baldur_i2c_read(unsigned bus_id, uint8_t addr, uint8_t *rx, size_t len)
 {
 	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
 	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
-	IOLock *l = gI2cBus[bus_id].lock;
+	I2cBusState &b = gI2cBus[bus_id];
+	IOLock *l = b.lock;
 	IOLockLock(l);
-	int rc = wuji_geni_i2c_read(&gI2cBus[bus_id].geni, addr, rx, len);
+	int rc = b.useGpioBb ? bbI2cRead(b.sdaPin, b.sclPin, addr, rx, len)
+	                     : wuji_geni_i2c_read(&b.geni, addr, rx, len);
+	if (!b.useGpioBb && rc == WUJI_I2C_ERR_TIMEDOUT) {
+		b.useGpioBb = true;
+		bbInitPins(b.sdaPin, b.sclPin);
+		rc = bbI2cRead(b.sdaPin, b.sclPin, addr, rx, len);
+	}
 	IOLockUnlock(l);
 	return rc;
 }
@@ -1062,9 +1309,16 @@ baldur_i2c_write_read(unsigned bus_id, uint8_t addr,
 {
 	if (bus_id >= BALDUR_I2C_BUS_COUNT) return -EINVAL;
 	if (!gI2cBus[bus_id].ready && baldur_i2c_ensure_bus(bus_id, 400U) != 0) return -ENODEV;
-	IOLock *l = gI2cBus[bus_id].lock;
+	I2cBusState &b = gI2cBus[bus_id];
+	IOLock *l = b.lock;
 	IOLockLock(l);
-	int rc = wuji_geni_i2c_write_read(&gI2cBus[bus_id].geni, addr, tx, tx_len, rx, rx_len);
+	int rc = b.useGpioBb ? bbI2cWriteRead(b.sdaPin, b.sclPin, addr, tx, tx_len, rx, rx_len)
+	                     : wuji_geni_i2c_write_read(&b.geni, addr, tx, tx_len, rx, rx_len);
+	if (!b.useGpioBb && rc == WUJI_I2C_ERR_TIMEDOUT) {
+		b.useGpioBb = true;
+		bbInitPins(b.sdaPin, b.sclPin);
+		rc = bbI2cWriteRead(b.sdaPin, b.sclPin, addr, tx, tx_len, rx, rx_len);
+	}
 	IOLockUnlock(l);
 	return rc;
 }

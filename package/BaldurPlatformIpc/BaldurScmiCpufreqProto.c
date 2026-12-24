@@ -346,6 +346,7 @@ wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
 	if (!g) return;
 	for (size_t z = 0; z < sizeof(*g); z++) ((uint8_t *)g)[z] = 0U;
 	g->mode = mode;
+	g->tier1_c = WUJI_THERM_TIER1_ENTER_DC / 10;
 	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
 	for (uint32_t d = 0U; d < num_domains; d++) {
 		uint32_t cnt = domains[d].opp_count;
@@ -378,7 +379,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
                          uint64_t now_ms,
                          uint32_t touch_events,
                          uint32_t gpu_submits,
-                         int32_t gpu_temp_dc,
+                         int32_t cpu_temp_dc,
                          uint32_t thermal_flags,
                          const uint16_t *cluster_busy_pm,
                          uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS])
@@ -387,10 +388,16 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
 
 	const bool screen_off = (thermal_flags & WUJI_THERM_SCREEN_OFF) != 0U;
+	const bool adaptive = g->mode == 3U && !g->legacy_boost;
+	const bool gpu_was_active = g->gpu_hold_until_ms && now_ms <= g->gpu_hold_until_ms;
+	bool touch_start = false;
 
 	if (touch_events != g->last_touch_ev) {
 		g->last_touch_ev = touch_events;
 		if (!screen_off) {
+			/* The touch driver repeats kicks every 50 ms during a drag. */
+			touch_start = !g->last_touch_ms || now_ms - g->last_touch_ms >= 160ULL;
+			g->last_touch_ms = now_ms;
 			g->touch_hold_until_ms = now_ms + 400ULL;
 			g->boost_count++;
 		}
@@ -427,36 +434,38 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		}
 	}
 
-	/* Track A: SM8850 skin-comfort 3-tier thermal wall (70 / 76 / 82 C) with 3 C hysteresis (67 / 73 / 79 C).
-	 * Touch boost, GPU bursts, and CPU busy demand NEVER bypass the thermal wall at >= 70 C. */
+	/* The hottest CPU sensor drives all tiers. Only the first pair moves. */
+	const int32_t tier1_enter_dc = (g->tier1_c >= WUJI_THERM_TIER1_MIN_C && g->tier1_c <= WUJI_THERM_TIER1_MAX_C)
+	    ? g->tier1_c * 10 : WUJI_THERM_TIER1_ENTER_DC;
+	const int32_t tier1_clear_dc = tier1_enter_dc - (WUJI_THERM_TIER1_ENTER_DC - WUJI_THERM_TIER1_CLEAR_DC);
 	const bool flag_emerg = (thermal_flags & WUJI_THERM_EMERGENCY) != 0U;
 	const bool flag_lim   = (thermal_flags & WUJI_THERM_LIMITED) != 0U;
 	uint8_t tier = (g->therm_tier > 3U) ? 3U : g->therm_tier;
 
 	/* Escalate immediately when entering a hotter tier or thermal flag is asserted. */
-	if (flag_emerg || gpu_temp_dc >= WUJI_THERM_TIER3_ENTER_DC) {
+	if (flag_emerg || cpu_temp_dc >= WUJI_THERM_TIER3_ENTER_DC) {
 		tier = 3U;
-	} else if (gpu_temp_dc >= WUJI_THERM_TIER2_ENTER_DC) {
+	} else if (cpu_temp_dc >= WUJI_THERM_TIER2_ENTER_DC) {
 		if (tier < 2U) tier = 2U;
-	} else if (flag_lim || gpu_temp_dc >= WUJI_THERM_TIER1_ENTER_DC) {
+	} else if (flag_lim || cpu_temp_dc >= tier1_enter_dc) {
 		if (tier < 1U) tier = 1U;
 	}
 
 	/* Step down only once temperature cools to/below each tier's hysteresis clear point. */
-	if (tier == 3U && !flag_emerg && gpu_temp_dc <= WUJI_THERM_TIER3_CLEAR_DC) {
+	if (tier == 3U && !flag_emerg && cpu_temp_dc <= WUJI_THERM_TIER3_CLEAR_DC) {
 		tier = 2U;
 	}
-	if (tier == 2U && gpu_temp_dc <= WUJI_THERM_TIER2_CLEAR_DC) {
+	if (tier == 2U && cpu_temp_dc <= WUJI_THERM_TIER2_CLEAR_DC) {
 		tier = 1U;
 	}
-	if (tier == 1U && !flag_lim && gpu_temp_dc <= WUJI_THERM_TIER1_CLEAR_DC) {
+	if (tier == 1U && !flag_lim && cpu_temp_dc <= tier1_clear_dc) {
 		tier = 0U;
 	}
 	g->therm_tier = tier;
 
 	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
 	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
-	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 85U) && (gpu_temp_dc < WUJI_THERM_TIER1_ENTER_DC) && (tier == 0U);
+	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 85U) && (cpu_temp_dc < tier1_enter_dc) && (tier == 0U);
 
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + 60ULL);
 	bool any_step_down = false;
@@ -515,11 +524,30 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				demand = (lin_demand > cur_scaled) ? lin_demand : cur_scaled;
 			}
 
-			/* fix25/fix27: Prevent pure non-interactive background spikes from slamming
-			 * Performance (d0) or Prime (d1) to max OPP when touch and GPU are both inactive.
-			 * Cap non-interactive d0 busy scaling to ~65% OPP (~2.4-2.5 GHz vs 3.63 GHz) and
-			 * d1 to ~75% OPP while interactive/touch/GPU bursts keep full 100% top OPP. */
-			if (d == 0U && !touch_active && !gpu_active) {
+			if (adaptive) {
+				/* Launch at full speed for six 16 ms samples. During a gesture,
+				 * keep each busy cluster at peak independently. Bridge three
+				 * samples across short waits for the GPU or compositor. */
+				if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
+					g->peak_until_ms[d] = now_ms + 96ULL;
+				} else if ((touch_active || gpu_heavy) && busy >= 500U &&
+				           g->peak_until_ms[d] < now_ms + 48ULL) {
+					g->peak_until_ms[d] = now_ms + 48ULL;
+				}
+				if (busy >= 700U || now_ms < g->peak_until_ms[d]) {
+					demand = top;
+				} else if (busy < 500U && inter_floor) {
+					/* Ramp the interactive floor between 15% and 50% busy.
+					 * A hard threshold here makes a lightly loaded sibling
+					 * bounce between two widely separated OPPs. */
+					const uint32_t low = top * (d == 0U ? 40U : 30U) / 100U;
+					const uint32_t load = busy > WUJI_CPUFREQ_BUSY_MIN_PM ? busy - WUJI_CPUFREQ_BUSY_MIN_PM : 0U;
+					if (inter_floor > low)
+						inter_floor = low + (inter_floor - low) * load / (500U - WUJI_CPUFREQ_BUSY_MIN_PM);
+				}
+			} else if (g->mode == 3U) {
+				if (touch_active || gpu_heavy || busy >= 700U) demand = top;
+			} else if (d == 0U && !touch_active && !gpu_active) {
 				uint32_t bg_d0_cap = (top * 65U) / 100U;
 				if (demand > bg_d0_cap) demand = bg_d0_cap;
 			} else if (d == 1U && !touch_active && !gpu_active) {
@@ -535,6 +563,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				want = target_floor;
 			} else if (can_step_down) {
 				uint32_t step = (busy < 250U && !touch_active && !gpu_active) ? 3U : 2U;
+				if (adaptive && busy < WUJI_CPUFREQ_BUSY_MIN_PM) step = 4U;
 				want = (cur > target_floor + step) ? (cur - step) : target_floor;
 				any_step_down = true;
 			} else {
@@ -552,7 +581,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
 		} else if (tier == 1U) {
-			/* >= 70 C or WUJI_THERM_LIMITED (clears <= 67 C): 70% d0 / 55% d1 */
+			/* Adjustable first tier or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
 		}
@@ -573,10 +602,10 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
                       uint64_t now_ms,
                       uint32_t touch_events,
                       uint32_t gpu_submits,
-                      int32_t gpu_temp_dc,
+                      int32_t cpu_temp_dc,
                       uint32_t thermal_flags,
                       uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS])
 {
 	wuji_cpufreq_gov_step_ex(g, domains, num_domains, now_ms, touch_events,
-	                         gpu_submits, gpu_temp_dc, thermal_flags, NULL, desired_idx_out);
+	                         gpu_submits, cpu_temp_dc, thermal_flags, NULL, desired_idx_out);
 }

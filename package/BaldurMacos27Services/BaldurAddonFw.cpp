@@ -292,13 +292,33 @@ extern "C" int baldur_addon_fw_get_cached(const char *name, const uint8_t **out_
     if (!name || !out_data || !out_len) {
         return -22;
     }
-    for (const auto &slot : gA840Cache) {
+    for (auto &slot : gA840Cache) {
         if (strcmp(name, slot.fullPath) == 0 || strcmp(name, slot.baseName) == 0) {
             const uint8_t *data = __atomic_load_n(&slot.data, __ATOMIC_ACQUIRE);
             if (data && slot.len > 0u) {
                 *out_data = data;
                 *out_len = slot.len;
                 return 0;
+            }
+            /* On-demand load if requested before baldur_addon_fw_precache_a840() finishes. */
+            uint8_t *loaded = nullptr;
+            uint32_t loadedLen = 0;
+            if (baldur_addon_fw_load_any(slot.fullPath, &loaded, &loadedLen) == 0 &&
+                loaded && loadedLen > 0u) {
+                uint8_t *expected = nullptr;
+                slot.len = loadedLen;
+                if (__atomic_compare_exchange_n(&slot.data, &expected, loaded, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    *out_data = loaded;
+                    *out_len = loadedLen;
+                    return 0;
+                }
+                IOFreeData(loaded, loadedLen);
+                if (expected && slot.len > 0u) {
+                    *out_data = expected;
+                    *out_len = slot.len;
+                    return 0;
+                }
             }
             return -2;
         }

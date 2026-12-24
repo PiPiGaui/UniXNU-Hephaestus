@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MIT
+// On-device diagnostic. Build with clang++ -O2 -fobjc-arc -std=c++17
+// -I<tree>/drivers/Adreno740 -framework Foundation -framework CoreImage
+// -framework Metal -framework CoreGraphics -framework IOKit -framework AppKit -framework QuartzCore.
+#import <Foundation/Foundation.h>
+#import <CoreImage/CoreImage.h>
+#import <Metal/Metal.h>
+#import <IOKit/IOKitLib.h>
+#include "NativeAdrenoABI.h"
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <time.h>
+
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <cmath>
+
+// Exercise the live WindowServer with a small draggable-window-like surface.
+// A display-link callback is a scheduling sample, not proof of panel scanout.
+static int requestPlane(unsigned mode);
+@interface DesktopProbe : NSObject
+@property unsigned control;
+@property(strong) NSWindow *window;
+@property(strong) CALayer *card;
+@end
+@implementation DesktopProbe {
+    double start, prev, delta[2500];
+    unsigned count;
+}
+- (void)tick:(CADisplayLink *)link {
+    double t = CACurrentMediaTime();
+    if (!start) start = t;
+    double elapsed = t - start;
+    if (elapsed >= 1.0 && self.control) {
+        const unsigned action = self.control;
+        self.control = 0;
+        if (requestPlane(action)) { [link invalidate]; [NSApp terminate:nil]; return; }
+    }
+    if (elapsed > 1.0 && prev && count < 2500) delta[count++] = (t-prev)*1000;
+    prev = t;
+    if (elapsed >= 8.0 || count == 2500) {
+        [link invalidate];
+        [self.window orderOut:nil];
+        std::sort(delta,delta+count);
+        double sum=0;
+        unsigned slow=0;
+        for(unsigned i=0;i<count;i++) { sum+=delta[i]; slow+=delta[i]>16.9; }
+        if (count) printf("display-link callbacks=%u rate=%.2f p50=%.2fms p95=%.2fms max=%.2fms over16.9ms=%u\n",
+            count,count*1e3/sum,delta[(count-1)/2],delta[(count*95-1)/100],delta[count-1],slow);
+        [NSApp terminate:nil];
+        return;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.card.position = CGPointMake(380+180*sin(elapsed*4),210+68*cos(elapsed*3));
+    [CATransaction commit];
+}
+- (int)run {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSScreen *screen = NSScreen.mainScreen;
+    if (!screen) return 1;
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,760,420)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    self.window.opaque = NO;
+    self.window.hasShadow = NO;
+    self.window.ignoresMouseEvents = YES;
+    self.window.backgroundColor = NSColor.clearColor;
+    self.window.level = NSFloatingWindowLevel;
+    self.window.contentView.wantsLayer = YES;
+    [self.window center];
+    self.card = [CALayer layer];
+    self.card.frame = CGRectMake(0,0,360,228);
+    self.card.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.16 blue:0.30 alpha:0.95].CGColor;
+    self.card.cornerRadius = 18;
+    CATextLayer *label=[CATextLayer layer];
+    label.contentsScale=screen.backingScaleFactor;
+    label.frame=CGRectMake(0,74,360,66);
+    label.string=@"Y700   /   Adreno 840\nDisplay timing test";
+    label.alignmentMode=kCAAlignmentCenter;
+    label.fontSize=21;
+    [self.card addSublayer:label];
+    [self.window.contentView.layer addSublayer:self.card];
+    [self.window orderFrontRegardless];
+    CADisplayLink *link = [screen displayLinkWithTarget:self selector:@selector(tick:)];
+    if (!link) return 2;
+    if (getenv("BALDUR_MAX_RATE")) {
+        float hz=screen.maximumFramesPerSecond;
+        if (hz>0) link.preferredFrameRateRange=CAFrameRateRangeMake(hz,hz,hz);
+    }
+    printf("screen maxHz=%ld scale=%.1f\n", long(screen.maximumFramesPerSecond),screen.backingScaleFactor);
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 11*NSEC_PER_SEC), dispatch_get_main_queue(), ^{[NSApp terminate:nil];});
+    [NSApp run];
+    return count ? 0 : 3;
+}
+@end
+
+static double ms() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-6; }
+
+// Presentation setup informed by breezeczz/UniXNU-caihong, tools/PadDisplayBench.m
+// (fef30ed58e, UniXNU contributors, BSD-2-Clause-Patent). The pattern, geometry
+// and timing below exercise the Y700's rotated, split panel. WindowServer can
+// still composite these surfaces. Confirm actual planes separately at DPU latch.
+static int layers(id<MTLDevice> gpu) {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    NSScreen *screen = NSScreen.mainScreen;
+    id<MTLCommandQueue> queue = [gpu newCommandQueue];
+    if (!screen || !queue) return 1;
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:screen.frame
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.level = NSScreenSaverWindowLevel;
+    window.hasShadow = NO;
+    window.opaque = YES;
+    window.backgroundColor = NSColor.blackColor;
+    NSView *view = window.contentView;
+    view.wantsLayer = YES;
+    NSSize px = [view convertRectToBacking:view.bounds].size;
+    constexpr int w = 1280, h = 720;
+    const int W = int(lround(px.width)), H = int(lround(px.height));
+    if (W < w+128 || H < h+128) {
+        printf("layers insufficient backing size %dx%d\n",W,H);
+        return 2;
+    }
+    printf("layers backing=%dx%d scale=%.2f foreground=%dx%d 1:1\n",
+           W,H,window.backingScaleFactor,w,h);
+
+    // All rectangles are in backing pixels. The two axes also identify which
+    // side of the physical split is being scanned after a 90-degree rotation.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    auto stripe = [&](int x, int y, int width, int height, NSColor *color) {
+        CALayer *band = [CALayer layer];
+        band.frame = [view convertRectFromBacking:NSMakeRect(x,y,width,height)];
+        band.backgroundColor = color.CGColor;
+        [view.layer addSublayer:band];
+    };
+    NSColor *navy = [NSColor colorWithSRGBRed:0.05 green:0.12 blue:0.23 alpha:1];
+    NSColor *blue = [NSColor colorWithSRGBRed:0.18 green:0.38 blue:0.64 alpha:1];
+    stripe(0,0,W,H,navy);
+    stripe(0,0,W/2,H/2,blue);
+    stripe(W/2,H/2,W-W/2,H-H/2,blue);
+    stripe(W/2-3,0,6,H,NSColor.whiteColor);
+    stripe(0,H/2-3,W,6,NSColor.whiteColor);
+    CAMetalLayer *panel = [CAMetalLayer layer];
+    panel.device = gpu;
+    panel.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    panel.framebufferOnly = NO;
+    panel.displaySyncEnabled = NO;
+    panel.allowsNextDrawableTimeout = YES;
+    panel.contentsScale = window.backingScaleFactor;
+    panel.opaque = YES;
+    panel.frame = [view convertRectFromBacking:NSMakeRect((W-w)/2,(H-h)/2,w,h)];
+    panel.drawableSize = CGSizeMake(w,h);
+    [view.layer addSublayer:panel];
+    [CATransaction commit];
+    [window orderFrontRegardless];
+
+    struct Counts { unsigned done[4], failed; };
+    __block Counts counts = {};
+    unsigned sent[4] = {}, missed = 0;
+    int previous = -1;
+    const double start = ms(), end = start+8000;
+    double next = start;
+    while (ms() < end) @autoreleasepool {
+        // A bounded event wait also works on boots without display-link callbacks.
+        const double delay = std::max(0.,std::min(next,end)-ms());
+        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:delay/1000.]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (event) [NSApp sendEvent:event];
+        const double now = ms();
+        if (now < next || now >= end) continue;
+        next = now + 1000./60;
+        const double t = (now-start)/1000.;
+        const int phase = std::min(3,int(t/2));
+        const bool alpha = phase >= 2, moving = (phase & 1) != 0;
+        const double offset = moving ? sin((t-phase*2)*M_PI) : 0.;
+        const int x = (W-w)/2 + 2*int(lround(offset*((W-w)/2-64)/2));
+        const int y = (H-h)/2 + 2*int(lround(offset*((H-h)/2-64)/2));
+        if (phase != previous) {
+            printf("layers t=%.3f phase=%d %s %s\n", t,phase,
+                   alpha?"teal-alpha50":"orange-opaque",moving?"moving":"center");
+            fflush(stdout);
+            previous = phase;
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        panel.opaque = !alpha;
+        panel.frame = [view convertRectFromBacking:NSMakeRect(x,y,w,h)];
+        [CATransaction commit];
+        [CATransaction flush];
+
+        id<CAMetalDrawable> drawable = [panel nextDrawable];
+        if (!drawable) { ++missed; continue; }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto target = pass.colorAttachments[0];
+        target.texture = drawable.texture;
+        target.loadAction = MTLLoadActionClear;
+        target.storeAction = MTLStoreActionStore;
+        // Premultiplied BGRA. The white cross is hidden in orange and visible
+        // through teal. Modulate one channel so even stationary frames change.
+        const double v = 0.33 + 0.08*sin(t*6);
+        target.clearColor = alpha ? MTLClearColorMake(0.01,0.47,v,0.5)
+                                  : MTLClearColorMake(1,v,0.04,1);
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) { ++missed; continue; }
+        [enc endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
+            if (result.status == MTLCommandBufferStatusCompleted)
+                __atomic_fetch_add(&counts.done[phase],1u,__ATOMIC_RELAXED);
+            else __atomic_fetch_add(&counts.failed,1u,__ATOMIC_RELAXED);
+        }];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        ++sent[phase];
+    }
+    [window orderOut:nil];
+    [CATransaction flush];
+    bool all = true;
+    for (int i=0; i<4; ++i) {
+        const unsigned done = __atomic_load_n(&counts.done[i],__ATOMIC_RELAXED);
+        printf("layers phase=%d submitted=%u gpu_done=%u\n",i,sent[i],done);
+        all &= done != 0;
+    }
+    const unsigned failed = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
+    printf("layers elapsed_ms=%.1f missed=%u gpu_errors=%u\n",ms()-start,missed,failed);
+    return all && !failed ? 0 : 3;
+}
+
+// Follow Apple's "Managing your game window for Metal in macOS" for the
+// primary. A real AppKit fullscreen Space and two independent Metal windows
+// give WindowServer a choice. Only the driver can confirm hardware planes.
+@interface FullscreenState : NSObject <NSWindowDelegate>
+@property BOOL entered;
+@property BOOL failed;
+@property BOOL leaving;
+@property BOOL closed;
+@end
+@implementation FullscreenState
+- (NSApplicationPresentationOptions)window:(NSWindow *)window
+      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposed {
+    return NSApplicationPresentationFullScreen | NSApplicationPresentationAutoHideDock |
+           NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideToolbar;
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)note { self.entered = YES; }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window { self.failed = YES; }
+- (void)windowWillExitFullScreen:(NSNotification *)note { self.leaving = YES; }
+- (void)windowDidExitFullScreen:(NSNotification *)note { self.entered = NO; }
+- (void)windowWillClose:(NSNotification *)note { self.closed = YES; }
+@end
+
+static int fullscreen(id<MTLDevice> gpu, bool panel) {
+    const double start = ms();
+    // A stuck AppKit transition or drawable must not leave a full-screen test
+    // covering the desktop. Normal exit below closes both windows first.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,16*NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        fprintf(stderr,"fullscreen timeout=16s\n");
+        std::_Exit(5);
+    });
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching];
+    NSScreen *screen = NSScreen.mainScreen;
+    id<MTLCommandQueue> queue = [gpu newCommandQueue];
+    if (!screen || !queue) return 1;
+    FullscreenState *state = [FullscreenState new];
+    const NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
+    NSWindow *base = [[NSWindow alloc] initWithContentRect:panel ? screen.frame : NSMakeRect(0,0,800,480)
+        styleMask:panel ? NSWindowStyleMaskBorderless : style
+        backing:NSBackingStoreBuffered defer:NO screen:screen];
+    base.title = @"Y700 Metal display test   ·   Esc to exit";
+    base.titlebarAppearsTransparent = YES;
+    base.titleVisibility = NSWindowTitleHidden;
+    base.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    base.delegate = state;
+    if (panel) {
+        base.level = NSMainMenuWindowLevel + 1;
+        [base setFrame:screen.frame display:NO];
+    } else [base center];
+    const CGFloat scale = screen.backingScaleFactor;
+    NSWindow *card = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1280/scale,720/scale)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO screen:screen];
+    card.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;
+    card.animationBehavior = NSWindowAnimationBehaviorNone;
+    card.hasShadow = NO;
+    card.ignoresMouseEvents = YES;
+    auto attach = [&](NSWindow *window, NSColor *color) {
+        window.releasedWhenClosed = NO;
+        window.opaque = YES;
+        window.backgroundColor = color;
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = gpu;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        layer.allowsNextDrawableTimeout = YES;
+        layer.opaque = YES;
+        layer.frame = window.contentView.bounds;
+        window.contentView.layer = layer;
+        window.contentView.wantsLayer = YES;
+        return layer;
+    };
+    CAMetalLayer *ocean = attach(base,[NSColor colorWithSRGBRed:0.09 green:0.24 blue:0.33 alpha:1]);
+    CAMetalLayer *amber = attach(card,[NSColor colorWithSRGBRed:0.88 green:0.66 blue:0.36 alpha:1]);
+    auto resize = [](NSWindow *window, CAMetalLayer *layer) {
+        NSView *v = window.contentView;
+        const NSSize px = [v convertRectToBacking:v.bounds].size;
+        layer.frame = v.bounds;
+        layer.contentsScale = window.backingScaleFactor;
+        layer.drawableSize = px;
+        return px;
+    };
+    auto pump = [](double waitMs) {
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:std::max(0.,waitMs)/1000.]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (e.type == NSEventTypeKeyDown && e.keyCode == 53) return true;
+        if (e) [NSApp sendEvent:e];
+        return false;
+    };
+    [base makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0,*)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+    if (!panel) [base toggleFullScreen:nil];
+    else [base orderFrontRegardless];
+    bool escaped = false;
+    while (!panel && !state.entered && !state.failed && !state.closed && !state.leaving && ms()-start < 3000)
+        @autoreleasepool { if ((escaped = pump(10))) break; }
+    const bool entered = state.entered && (base.styleMask & NSWindowStyleMaskFullScreen);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    const NSSize bg = resize(base,ocean), fg = resize(card,amber);
+    [CATransaction commit];
+    const NSEdgeInsets safe = screen.safeAreaInsets;
+    printf("fullscreen screen=%.0fx%.0f frame=%.0fx%.0f safe=%.0f/%.0f/%.0f/%.0f\n",
+           screen.frame.size.width*scale,screen.frame.size.height*scale,
+           base.frame.size.width*scale,base.frame.size.height*scale,
+           safe.top*scale,safe.bottom*scale,safe.left*scale,safe.right*scale);
+    printf("fullscreen entered=%d notified=%d failed=%d wait_ms=%.1f backing=%.0fx%.0f scale=%.2f card=%.0fx%.0f\n",
+           int(entered),int(state.entered),int(state.failed),ms()-start,bg.width,bg.height,
+           base.backingScaleFactor,fg.width,fg.height);
+
+    struct Counts { unsigned sent[4][2], done[4][2], missed[2], failed; };
+    __block Counts counts = {};
+    auto draw = ^(CAMetalLayer *layer, unsigned phase, unsigned slot, MTLClearColor color) {
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) { ++counts.missed[slot]; return; }
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        auto target = pass.colorAttachments[0];
+        target.texture = drawable.texture;
+        target.loadAction = MTLLoadActionClear;
+        target.storeAction = MTLStoreActionStore;
+        target.clearColor = color;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) { ++counts.missed[slot]; return; }
+        [enc endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
+            if (result.status == MTLCommandBufferStatusCompleted)
+                __atomic_fetch_add(&counts.done[phase][slot],1u,__ATOMIC_RELAXED);
+            else __atomic_fetch_add(&counts.failed,1u,__ATOMIC_RELAXED);
+        }];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        ++counts.sent[phase][slot];
+    };
+    auto hideCard = [&]() {
+        if (card.parentWindow) [base removeChildWindow:card];
+        [card orderOut:nil];
+    };
+    const char *names[] = {"base","two-fixed","two-moving","base-restored"};
+    const double begin = ms(), end = std::min(begin+12000.,start+14900.);
+    double next = begin;
+    int previous = -1;
+    const bool sized = panel && NSEqualSizes(base.frame.size, screen.frame.size);
+    printf("fullscreen borderless=%d covers_screen=%d\n", int(panel),int(sized));
+    while ((entered || sized) && !escaped && !state.closed && !state.leaving && ms() < end) @autoreleasepool {
+        if ((escaped = pump(std::min(next,end)-ms())) || state.closed || state.leaving) break;
+        const double now = ms();
+        if (now < next || now >= end) continue;
+        next = now+1000./60;
+        const double t = (now-begin)/1000.;
+        const int phase = t < 3 ? 0 : t < 6 ? 1 : t < 10 ? 2 : 3;
+        const bool two = phase == 1 || phase == 2;
+        if (two && (phase == 2 || previous != phase)) {
+            // Travel across both center lines and return to center with zero
+            // endpoint velocity. Keep the window origin on whole points.
+            const double u = phase == 2 ? (t-6)/4 : 0;
+            const double offset = sin(2*M_PI*u)*sin(M_PI*u);
+            const NSRect area = [base.contentView convertRect:base.contentView.bounds toView:nil];
+            const NSRect bounds = [base convertRectToScreen:area];
+            const double dx = (bounds.size.width-card.frame.size.width)*0.5;
+            const double dy = (bounds.size.height-card.frame.size.height)*0.5;
+            [card setFrameOrigin:NSMakePoint(round(bounds.origin.x+dx*(1+offset)),
+                                             round(bounds.origin.y+dy*(1+offset)))];
+            if (!card.parentWindow) {
+                [base addChildWindow:card ordered:NSWindowAbove];
+                [card orderFront:nil];
+            }
+        } else if (phase == 3 && previous != phase) hideCard();
+        if (phase != previous) {
+            printf("fullscreen t=%.3f phase=%s style_full=%d card_visible=%d\n",t,names[phase],
+                   int((base.styleMask & NSWindowStyleMaskFullScreen)!=0),int([card isVisible]));
+            previous = phase;
+        }
+        // Independent opaque drawable streams, no text, masks or sublayers.
+        const double tint = 0.016*sin(1.2*t);
+        draw(ocean,phase,0,MTLClearColorMake(0.09,0.24+tint,0.33,1));
+        if (two) draw(amber,phase,1,MTLClearColorMake(0.88,0.66-tint,0.36,1));
+        [CATransaction flush];
+    }
+    hideCard();
+    if (state.entered && !state.leaving && !state.closed) [base toggleFullScreen:nil];
+    const double until = std::min(ms()+700.,start+15600.);
+    while (state.entered && !state.closed && ms()<until) @autoreleasepool { pump(10); }
+    base.delegate = nil;
+    [card close];
+    if (!state.closed) [base close];
+    [CATransaction flush];
+    bool complete = entered || sized;
+    for (int p=0;p<4;++p) {
+        const unsigned a = __atomic_load_n(&counts.done[p][0],__ATOMIC_RELAXED);
+        const unsigned b = __atomic_load_n(&counts.done[p][1],__ATOMIC_RELAXED);
+        printf("fullscreen phase=%s base_submitted=%u base_done=%u card_submitted=%u card_done=%u\n",
+               names[p],counts.sent[p][0],a,counts.sent[p][1],b);
+        complete &= a && a==counts.sent[p][0] && b==counts.sent[p][1] && (p==0 || p==3 || b);
+    }
+    const unsigned errors = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
+    printf("fullscreen elapsed_ms=%.1f esc=%d missed=%u/%u gpu_errors=%u\n",
+           ms()-start,int(escaped),counts.missed[0],counts.missed[1],errors);
+    return complete && !errors && !escaped ? 0 : 3;
+}
+
+// BaldurAw99706Backlight exposes the Apple class when impersonation succeeds.
+// Send one numeric request. A successful registry write alone does not prove
+// the DPU latched an overlay. Compare with the unmodified "layers" run.
+static int requestPlane(unsigned mode) {
+    for (const char *name : {"AppleARMBacklight", "BaldurBacklight"}) {
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name));
+        if (!service) continue;
+        const IOReturn rc = IORegistryEntrySetCFProperty(service, CFSTR("BaldurOverlayTest"),
+                                                         (__bridge CFNumberRef)@(mode));
+        IOObjectRelease(service);
+        fprintf(stderr, "plane service=%s BaldurOverlayTest=%u IOReturn=0x%08x\n", name, mode, unsigned(rc));
+        return rc != kIOReturnSuccess;
+    }
+    fprintf(stderr, "plane no backlight service IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
+    return 1;
+}
+
+// Force distinct L3 tables without allocating gigabytes of textures. One
+// normal 4 KiB BO at a time, only inside each client's reported address range.
+static int tables() {
+    io_service_t svc=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("BaldurAdrenoGpu"));
+    if (!svc) return 1;
+    io_connect_t ports[4]={};
+    unsigned total=0;
+    kern_return_t rc=0;
+    for (io_connect_t &port : ports) {
+        rc=IOServiceOpen(svc,mach_task_self(),0x4147,&port);
+        if (rc) break;
+        NativeAdrenoAbiDeviceInfo d={};
+        size_t n=sizeof(d);
+        rc=IOConnectCallStructMethod(port,NativeAdrenoMethodGetDeviceInfo,nullptr,0,&d,&n);
+        if (rc || n!=sizeof(d) || d.va_size<(1ull<<30)) break;
+        printf("window=0x%llx size=%lluMiB GMEM=%uKiB UBWC=%u\n", d.va_start,d.va_size>>20,d.gmem_bytes>>10,d.ubwc_version);
+        for(unsigned i=0;i<512;++i) {
+            NativeAdrenoAbiBoAlloc req={4096,12,0};
+            NativeAdrenoAbiBoAllocReply a={};
+            n=sizeof(a);
+            rc=IOConnectCallStructMethod(port,NativeAdrenoMethodBoAlloc,&req,sizeof(req),&a,&n);
+            if(rc || !a.handle) break;
+            NativeAdrenoAbiBoMap m={a.handle,d.va_start+(uint64_t(i)<<21),3,0,2,0};
+            NativeAdrenoAbiBoMapReply reply={};
+            n=sizeof(reply);
+            rc=IOConnectCallStructMethod(port,NativeAdrenoMethodBoMap,&m,sizeof(m),&reply,&n);
+            NativeAdrenoAbiBoFree f={a.handle};
+            kern_return_t fr=IOConnectCallStructMethod(port,NativeAdrenoMethodBoFree,&f,sizeof(f),nullptr,nullptr);
+            if (!rc) rc=fr;
+            if (rc || reply.iova!=m.iova) break;
+            ++total;
+        }
+        if (rc || total%512) break;
+    }
+    for(auto p:ports) if(p) IOServiceClose(p);
+    IOObjectRelease(svc);
+    printf("sparse map/free=%u expected=2048 rc=0x%x\n",total,rc);
+    return (rc || total!=2048) ? 1 : 0;
+}
+
+// A fixed integer workload with no memory or I/O contention. Check the result
+// across runs. The absolute score is specific to this build and instruction mix.
+static void cpu(unsigned count) {
+    constexpr unsigned rounds = 50000000;
+    alignas(64) uint32_t result[8] = {};
+    auto dst = result;
+    double t = ms();
+    dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        uint32_t v = 17 + i;
+        for (unsigned j = 0; j < rounds; ++j) {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+        }
+        dst[i] = v;
+    });
+    double elapsed = ms() - t;
+    uint32_t sum = 0;
+    for (unsigned i=0; i<count; ++i) sum ^= result[i];
+    printf("cpu threads=%u ms=%.2f Msteps/s=%.1f checksum=%08x\n", count, elapsed,
+           rounds * 0.001 * count / elapsed, sum);
+}
+
+// Measure completion-handler API behavior independently of the source compiler.
+static int pipelines(id<MTLDevice> gpu) {
+    const unsigned jobs = 12;
+    NSMutableString *source = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\n"];
+    for (unsigned i=0; i<jobs; ++i)
+        [source appendFormat:@"kernel void baldur%u(device uint *v [[buffer(0)]], uint x [[thread_position_in_grid]]) {v[x] = v[x] * %uu + x;}\n", i,i+1];
+    NSError *err=nil;
+    id<MTLLibrary> lib=[gpu newLibraryWithSource:source options:nil error:&err];
+    if (!lib) {printf("library %.200s\n",err.localizedDescription.UTF8String?:"");return 1;}
+    dispatch_group_t group=dispatch_group_create();
+    NSObject *lock=[NSObject new];
+    __block unsigned completed=0, failed=0, other=0;
+    NSThread *caller=NSThread.currentThread;
+    double t=ms();
+    for (unsigned i=0; i<jobs; ++i) {
+        id<MTLFunction> f=[lib newFunctionWithName:[NSString stringWithFormat:@"baldur%u",i]];
+        if (!f) return 2;
+        dispatch_group_enter(group);
+        [gpu newComputePipelineStateWithFunction:f completionHandler:^(id<MTLComputePipelineState> p, NSError *e){
+            @synchronized(lock) {
+                if (!p || e) ++failed;
+                if (NSThread.currentThread!=caller) ++other;
+                ++completed;
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    double issued=ms()-t;
+    if (dispatch_group_wait(group,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC))) return 3;
+    printf("pipelines=%u failed=%u off_caller=%u issue_ms=%.2f done_ms=%.2f\n",completed,failed,other,issued,ms()-t);
+    return failed || completed!=jobs ? 4 : 0;
+}
+
+static bool probe(id<MTLDevice> gpu, bool expand) {
+    NSString *include = @"#include \"CIKernelMetalLib.h\"";
+    NSString *s = [include stringByAppendingString:
+        @"\nusing namespace metal;\nkernel void baldurCI(device float4 *out [[buffer(0)]],"
+         " uint i [[thread_position_in_grid]]) { ci::sample_t a=out[i]; out[i]=clamp(a,0.f,1.f); }\n"];
+    if (expand) {
+        NSString *h = [NSString stringWithContentsOfFile:
+            @"/System/Library/Frameworks/CoreImage.framework/Headers/CIKernelMetalLib.h"
+            encoding:NSUTF8StringEncoding error:nullptr];
+        if (!h) return false;
+        s = [s stringByReplacingOccurrencesOfString:include withString:h];
+    }
+    NSError *e = nil;
+    double t = ms();
+    id<MTLLibrary> lib = [gpu newLibraryWithSource:s options:nil error:&e];
+    double t1 = ms();
+    id<MTLFunction> fn = [lib newFunctionWithName:@"baldurCI"];
+    id<MTLComputePipelineState> cs = fn ? [gpu newComputePipelineStateWithFunction:fn error:&e] : nil;
+    printf("include=%s source=%.2fms pipeline=%.2fms status=%s %.320s\n",
+        expand?"expanded":"system", t1-t, ms()-t1, cs?"ok":"failed", e.localizedDescription.UTF8String?:"");
+    if (!cs) return false;
+    id<MTLCommandQueue> q = [gpu newCommandQueue];
+    const unsigned n = 65536;
+    id<MTLBuffer> b = [gpu newBufferWithLength:4*n*sizeof(float) options:MTLResourceStorageModeShared];
+    if (!q || !b || !b.contents) return false;
+    float *v = (float *)b.contents;
+    for (unsigned i=0;i<4*n;++i) v[i] = float(int(i%9)-2)*.25f;
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [c computeCommandEncoder];
+    [enc setComputePipelineState:cs];
+    [enc setBuffer:b offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(n/64,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+    [enc endEncoding];
+    [c commit];
+    [c waitUntilCompleted];
+    unsigned mismatches = 0;
+    for (unsigned i=0;i<4*n;++i)
+        mismatches += v[i] != std::clamp(float(int(i%9)-2)*.25f,0.f,1.f);
+    printf("float_values=%u mismatches=%u command=%ld\n",4*n,mismatches,long(c.status));
+    return !mismatches && c.status == MTLCommandBufferStatusCompleted;
+}
+
+int main(int argc, char **argv) { @autoreleasepool {
+    setbuf(stdout,nullptr);
+    if (argc>1) {
+        const char *ops[]={"desktop","plane","detach","compose","poll","irq"};
+        for (unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i) if (!strcmp(argv[1],ops[i])) {
+            DesktopProbe *probe=[DesktopProbe new];
+            probe.control=i;
+            return [probe run];
+        }
+    }
+    if (argc>1 && !strcmp(argv[1],"tables")) return tables();
+    if (argc>1 && !strcmp(argv[1],"cpu")) {
+        for (unsigned n : {1,8,1,8,1,8,1,8,1,8}) cpu(n);
+        return 0;
+    }
+    id<MTLDevice> gpu=MTLCreateSystemDefaultDevice();
+    if (!gpu) return 2;
+    printf("gpu=%s\n",gpu.name.UTF8String);
+    if (argc>1 && !strcmp(argv[1],"layers")) return layers(gpu);
+    if (argc>1 && !strcmp(argv[1],"fullscreen")) return fullscreen(gpu,false);
+    if (argc>1 && !strcmp(argv[1],"panel")) return fullscreen(gpu,true);
+
+    if (argc>1 && !strcmp(argv[1],"pipelines")) return pipelines(gpu);
+    bool pass = probe(gpu,false);
+    probe(gpu,true);
+    double t = ms();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CIColorKernel *k = [CIColorKernel kernelWithString:
+        @"kernel vec4 baldurClamp(__sample s){ return clamp(s,0.0,1.0); }"];
+#pragma clang diagnostic pop
+    printf("CIColorKernel=%s %.2fms\n", k?"ok":"failed", ms()-t);
+    if (!k) return 3;
+    CIContext *ctx = [CIContext contextWithMTLDevice:gpu];
+    CIImage *input = [CIImage imageWithColor:[CIColor colorWithRed:1 green:0 blue:0 alpha:1]];
+    CGRect r = CGRectMake(0,0,64,64);
+    CIImage *im = [k applyWithExtent:r arguments:@[input]];
+    if (!im || !ctx) return 4;
+    std::array<unsigned char,64*64*4> pixels = {};
+    CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    [ctx render:im toBitmap:pixels.data() rowBytes:256 bounds:r format:kCIFormatBGRA8 colorSpace:color];
+    CGColorSpaceRelease(color);
+    unsigned bad=0;
+    for(unsigned i=0;i<pixels.size();i+=4)
+        bad += pixels[i]>1 || pixels[i+1]>1 || pixels[i+2]<254 || pixels[i+3]!=255;
+    printf("CI pixels=4096 bad=%u first BGRA=%u %u %u %u\n",bad,pixels[0],pixels[1],pixels[2],pixels[3]);
+    return pass && !bad ? 0 : 5;
+} }

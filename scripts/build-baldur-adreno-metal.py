@@ -686,20 +686,55 @@ def ensure_metal2vulkan_source(ux: Path) -> Path:
     return dst
 
 
+def stage_metal_plugin(ux: Path, stage: Path) -> None:
+    """Keep the pinned submodule and the framework's plugin output untouched."""
+    component = ux / "drivers/AdrenoMetal"
+    revision = subprocess.check_output(
+        ["git", "-C", component, "rev-parse", "HEAD"], text=True
+    ).strip()
+    if revision != "a28c12ee2abee7ad6297c43f54a2629a6c3c33d1":
+        raise SystemExit(f"Rebase the Baldur Metal patches for AdrenoMetal {revision} first")
+    (stage / "drivers").mkdir(parents=True)
+    (stage / "build").mkdir()
+    shutil.copytree(ux / "scripts", stage / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    for rel in (".cache", "kits", "drivers/Adreno740", "build/mesa-tu-macos27"):
+        (stage / rel).symlink_to((ux / rel).resolve(), target_is_directory=True)
+    private = stage / "drivers/AdrenoMetal"
+    run(["git", "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(component.resolve()), str(private)])
+    run(["git", "-C", str(private), "checkout", "--quiet", "--detach", revision])
+    for name in ("0001-coreimage-metal-header.patch", "0002-cache.patch", "0003-async.patch",
+                 "0004-coreimage-reflection.patch"):
+        run(["git", "-C", str(private), "apply", str(ROOT / "patches/adreno-metal" / name)])
+    run(["git", "-C", str(private), "diff", "--check"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="Output directory for NativeAdrenoMetal.bundle")
+    parser.add_argument("--unixnu", type=Path, default=WORK_UX, help="Prepared UniXNU build tree")
+    parser.add_argument("--reuse-turnip", action="store_true", help="Keep the existing A840 Mesa build and rebuild only the Metal plugin")
     args = parser.parse_args()
 
-    if not (WORK_UX / "scripts/build-turnip-darwin.py").is_file():
-        raise SystemExit(f"Missing UniXNU checkout at {WORK_UX}")
-
-    ensure_mesa_venv(WORK_UX)
-    ensure_mesa_source(WORK_UX)
-    ensure_metal2vulkan_source(WORK_UX)
+    ux = args.unixnu.expanduser().resolve()
+    if not (ux / "scripts/build-turnip-darwin.py").is_file():
+        raise SystemExit(f"Missing UniXNU checkout at {ux}")
 
     # 1. Build Mesa Turnip Vulkan ICD for macOS 27.3 arm64e (with A840v2 gpu_id + WC dsb sy barriers)
-    run([sys.executable, str(WORK_UX / "scripts/build-turnip-darwin.py"), "--target", "macos27"], cwd=WORK_UX)
+    if not args.reuse_turnip:
+        ensure_mesa_venv(ux)
+        ensure_mesa_source(ux)
+        ensure_metal2vulkan_source(ux)
+        run([sys.executable, str(ux / "scripts/build-turnip-darwin.py"), "--target", "macos27"], cwd=ux)
+    elif not (ux / "build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib").is_file():
+        raise SystemExit("Missing existing Turnip build")
+
+    with tempfile.TemporaryDirectory(prefix="baldur-metal-") as temp:
+        stage = Path(temp).resolve()
+        stage_metal_plugin(ux, stage)
+        build_metal_plugin(stage, args.out.resolve())
+
+
+def build_metal_plugin(stage: Path, out_dir: Path) -> None:
 
     # 2. Build Rust metal2vulkan bridge + Objective-C++ NativeAdrenoMetal.bundle (4 KiB ad-hoc signed).
     # Disable LLVM's AArch64 machine outliner on arm64e-apple-darwin so tail-call `br Xn` stays
@@ -711,25 +746,24 @@ def main() -> None:
     plugin_env["RUSTFLAGS"] = f"{existing_rf} {outliner_flag}".strip() if existing_rf else outliner_flag
     run([
         sys.executable,
-        str(WORK_UX / "scripts/build-adreno-metal-plugin.py"),
+        str(stage / "scripts/build-adreno-metal-plugin.py"),
         "--target", "macos27",
         "--no-replay",
-        "--reuse-bridge",
-    ], cwd=WORK_UX, env=plugin_env)
+        "--pagesize", "4096",
+    ], cwd=stage, env=plugin_env)
 
-    src_bundle = WORK_UX / "build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle"
+    src_bundle = stage / "build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle"
     if not (src_bundle / "Contents/MacOS/NativeAdrenoMetal").is_file():
         raise SystemExit(f"Missing built NativeAdrenoMetal executable under {src_bundle}")
     if not (src_bundle / "Contents/MacOS/libvulkan_freedreno.dylib").is_file():
         raise SystemExit(f"Missing built libvulkan_freedreno.dylib under {src_bundle}")
 
-    out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     dst_bundle = out_dir / "NativeAdrenoMetal.bundle"
     if dst_bundle.exists():
         shutil.rmtree(dst_bundle)
     shutil.copytree(src_bundle, dst_bundle)
-    trust_src = WORK_UX / "build/adreno-metal-plugin-macos27/trust.json"
+    trust_src = stage / "build/adreno-metal-plugin-macos27/trust.json"
     if trust_src.is_file():
         shutil.copy2(trust_src, out_dir / "trust.json")
     print(f"NativeAdrenoMetal.bundle ready: {dst_bundle}")

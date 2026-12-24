@@ -195,22 +195,7 @@ void ensureLocks() {
 
 void ensureMacDerived() {
 	if (gS2.macReady) return;
-	uint8_t seed[32];
-	size_t seedLen = 0;
-	memset(seed, 0, sizeof(seed));
-
-	if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-		if (OSData *chipId = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
-			unsigned n = chipId->getLength();
-			if (n > sizeof(seed)) n = sizeof(seed);
-			if (n > 0U && chipId->getBytesNoCopy()) {
-				memcpy(seed, chipId->getBytesNoCopy(), n);
-				seedLen = n;
-			}
-		}
-		chosen->release();
-	}
-	wuji_wifi_derive_mac(seed, seedLen, gS2.mac);
+	wuji_wifi_board_mac(gS2.mac);
 	int r = snprintf(gS2.macBin, sizeof(gS2.macBin), "address=%02x%02x%02x%02x%02x%02x\n",
 	                 gS2.mac[0], gS2.mac[1], gS2.mac[2], gS2.mac[3], gS2.mac[4], gS2.mac[5]);
 	gS2.macBinLen = (r > 0 && static_cast<size_t>(r) < sizeof(gS2.macBin)) ? static_cast<size_t>(r) : 0U;
@@ -973,6 +958,7 @@ void stage2Worker(void *, wait_result_t) {
 		uint64_t sliceStart      = nowNs();
 		uint64_t nextLogMs       = nowMs() + 15000ULL;
 		uint64_t nextLinkChkMs   = nowMs() + 2000ULL;
+		uint64_t nextAttachMs    = 0;
 		uint32_t lastLoggedStage = nw_wifi_stats.stage;
 		uint32_t lastLoggedMsi   = 0U;
 		uint32_t lastLoggedScans = 0U;
@@ -1002,13 +988,17 @@ void stage2Worker(void *, wait_result_t) {
 			}
 
 			if (nw_wifi_stats.stage >= 4U) {
-				if (gS2.mode >= WUJI_WIFI_MODE_STAGE3 && !gS2.netStarted) {
-					gS2.netStarted = true;
+				if (gS2.mode >= WUJI_WIFI_MODE_STAGE3 && !gS2.netStarted && loopMs >= nextAttachMs) {
+					/* Keep servicing the radio while IONetworkingFamily finishes
+					 * publishing en0. A missing controller is not a ready interface. */
+					if (!nextAttachMs) setStage("S2b-NET", 0);
+					nextAttachMs = loopMs + 250ULL;
 					gS2.netStaticInited = true;
-					setStage("S2b-NET", 0);
-					wuji_wifi_net_start(gS2.mac);
-					(void)registerControlSocket();
-					IOLog("baldur: wifi: Stage 2b en0 + Apple80211 + control socket ready\n");
+					if (wuji_wifi_net_start(gS2.mac)) {
+						gS2.netStarted = true;
+						(void)registerControlSocket();
+						IOLog("baldur: wifi: Stage 2b en0 + Apple80211 ready\n");
+					}
 				} else if (gS2.mode == WUJI_WIFI_MODE_STAGE2 && !gS2.initialScanSent) {
 					gS2.initialScanSent = true;
 					setStage("S2a-READY", 0);
@@ -1109,6 +1099,25 @@ void wuji_wifi_stage2_logf(int level, const char *fmt, ...) {
 
 void wuji_wifi_stage2_wake(void) {
 	imsiWake(nullptr);
+}
+
+void wuji_wifi_board_mac(uint8_t out[6]) {
+	uint8_t seed[32];
+	size_t seedLen = 0;
+	memset(seed, 0, sizeof(seed));
+
+	if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+		if (OSData *chipId = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+			unsigned n = chipId->getLength();
+			if (n > sizeof(seed)) n = sizeof(seed);
+			if (n > 0U && chipId->getBytesNoCopy()) {
+				memcpy(seed, chipId->getBytesNoCopy(), n);
+				seedLen = n;
+			}
+		}
+		chosen->release();
+	}
+	wuji_wifi_derive_mac(seed, seedLen, out);
 }
 
 void wuji_wifi_stage2_publish_mac_early(void) {

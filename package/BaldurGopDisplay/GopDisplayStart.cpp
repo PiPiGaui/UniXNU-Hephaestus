@@ -87,6 +87,10 @@ static OSData *baldur_display_edid(void)
     return OSData::withBytes(e, sizeof(e));
 }
 extern "C" void baldur_gop_meta_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+extern "C" void baldur_presenter_meta_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
+extern "C" IOService *native_gop_presenter_create(void);
+extern "C" void native_gop_presenter_set_source(IOService *, IOService *);
+extern "C" void baldur_publish_presenter(IOService *);
 extern "C" IOService *native_legacy_display_allocate(void);
 
 namespace {
@@ -600,7 +604,12 @@ extern "C" void native_baldur_gop_display_start(void)
         printf("BALDUR GopDisplay: preModLoad failed\n");
         return;
     }
+    unsigned land = 0, gpu = 0;
+    PE_parse_boot_argn("tb-land", &land, sizeof(land));
+    PE_parse_boot_argn("fb-gpu", &gpu, sizeof(gpu));
+    const bool rotate = (land == 1 || land == 3) && gpu == 1;
     baldur_gop_meta_init();
+    if (rotate) baldur_presenter_meta_init();
     printf("BALDUR GopDisplay: NativeLegacyDisplay metaclass installed\n");
     OSReturn status = OSMetaClass::postModLoad(handle);
     if (status != kOSReturnSuccess) {
@@ -718,6 +727,22 @@ extern "C" void native_baldur_gop_display_start(void)
         printf("BALDUR GopDisplay: registerService\n");
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
+        // Keep the original display's provider hierarchy. Only the device
+        // memory comes from that provider, as on iceland's hand-off path.
+        if (rotate) {
+            IOService *presenter = native_gop_presenter_create();
+            bool online = false;
+            if (presenter && presenter->init()) {
+                native_gop_presenter_set_source(presenter, provider);
+                if (presenter->attach(resources)) {
+                    online = presenter->start(resources);
+                    if (online) baldur_publish_presenter(presenter);
+                    else presenter->detach(resources);
+                }
+            }
+            printf("BALDUR GopDisplay: GPU rotate presenter=%u\n", (unsigned)online);
+            OSSafeReleaseNULL(presenter);
+        }
     }
     display->release();
     resources->release();

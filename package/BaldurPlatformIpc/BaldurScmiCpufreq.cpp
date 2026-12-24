@@ -17,6 +17,7 @@
 
 extern "C" {
 uint32_t baldur_a840_issued(void) __attribute__((weak_import));
+uint64_t baldur_cpu_idle_ticks(int cpu);
 }
 
 namespace {
@@ -26,6 +27,12 @@ struct FcMap {
 	IOMemoryMap        *map;
 	volatile uint32_t  *va32;
 	volatile uint64_t  *va64;
+};
+
+struct GovernorWindow {
+	uint32_t samples, limited, maxGapUs, maxKickUs;
+	uint32_t reads[WUJI_SCMI_MAX_DOMAINS], top[WUJI_SCMI_MAX_DOMAINS];
+	uint32_t mhzSum[WUJI_SCMI_MAX_DOMAINS];
 };
 
 struct BaldurCpuFreqState {
@@ -49,6 +56,12 @@ struct BaldurCpuFreqState {
 	volatile uint32_t   govRunning;
 	volatile uint32_t   govRerun;
 	uint64_t            lastTouchKickAbs;
+	uint64_t            sampleAt, reportAt;
+	uint64_t            lastIdle[WUJI_CPUFREQ_NUM_CPUS];
+	uint16_t            busy[WUJI_SCMI_MAX_DOMAINS];
+	uint32_t            peak[WUJI_SCMI_MAX_DOMAINS];
+	GovernorWindow      window;
+	bool                wasAsleep;
 	int32_t             probeRc;
 	int32_t             lastScmiSt;
 	uint32_t            protoVer;
@@ -58,6 +71,13 @@ struct BaldurCpuFreqState {
 };
 
 static BaldurCpuFreqState gCf = {};
+
+/* Both governors read one atomic policy word. Only govCallback owns gCf.gov's
+ * thermal fields, so reconfiguring the thresholds does not reset hysteresis. */
+static constexpr uint32_t kThermalDefaultC = WUJI_THERM_TIER1_ENTER_DC / 10U;
+static uint32_t gThermalSettings = kThermalDefaultC | (kThermalDefaultC << 8);
+/* Low 16 bits hold signed decidegrees, high 16 bits the resulting CPU tier. */
+static uint32_t gCpuThermalSample = (uint16_t)WUJI_TSENS_INVALID_DC;
 
 bool mapFcReg(uint64_t pa, FcMap *out)
 {
@@ -166,7 +186,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	__atomic_store_n(&gCf.govRerun, 0U, __ATOMIC_RELAXED);
 
 	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE)) {
-		uint32_t mode = 2U;
+		uint32_t perf = 0;
+		PE_parse_boot_argn("tb-perf", &perf, sizeof(perf));
+		uint32_t mode = perf == 1U ? 3U : 2U;
 		PE_parse_boot_argn("baldur-cpufreq", &mode, sizeof(mode));
 
 		gCf.txDesc = IOMemoryDescriptor::withPhysicalAddress(
@@ -200,6 +222,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		}
 
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
+		uint32_t legacyBoost = 0;
+		PE_parse_boot_argn("tb-cpu-r27", &legacyBoost, sizeof(legacyBoost));
+		gCf.gov.legacy_boost = legacyBoost == 1U;
 		(void)mapFcReg(WUJI_TSENS1_PA, &gCf.tsensWin[0]);
 		(void)mapFcReg(WUJI_TSENS3_PA, &gCf.tsensWin[1]);
 		gCf.cpuTempDc[0] = WUJI_TSENS_INVALID_DC;
@@ -220,22 +245,23 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 				uint32_t top = dom->opp_count - 1U;
 				int32_t lst = 0;
 				(void)wuji_scmi_perf_limits_set(&tr, d, dom->opp_perf[top], dom->opp_perf[0], &lst);
-				(void)applyDomainPerf(d, wuji_scmi_domain_set_arg(dom, top), &tr, &lst);
-				gCf.gov.cur_idx[d] = top;
-				dom->cur_idx = top;
-				dom->cur_mhz = dom->opp_mhz[top];
+				if (applyDomainPerf(d, wuji_scmi_domain_set_arg(dom, top), &tr, &lst) == 0) {
+					gCf.gov.cur_idx[d] = top;
+					dom->cur_idx = top;
+					dom->cur_mhz = dom->opp_mhz[top];
+				} else gCf.gov.set_err++;
 			}
 		}
 		gCf.gov.touch_hold_until_ms = nowMs() + 8000ULL;
 		__atomic_store_n(&gCf.ready, 1U, __ATOMIC_RELEASE);
-		baldur_boot_log("BALDUR-CPUFREQ: SCMI v0x%x online dom=%u d0=%u/%uMHz d1=%u/%uMHz mode=%u\n",
+		baldur_boot_log("BALDUR-CPUFREQ: SCMI v0x%x online dom=%u d0=%u/%uMHz d1=%u/%uMHz mode=%u r27=%u\n",
 		                gCf.protoVer, gCf.numDomains,
 		                gCf.domains[0].boot_mhz,
 		                gCf.domains[0].opp_count ? gCf.domains[0].opp_mhz[gCf.domains[0].opp_count - 1U] : 0U,
 		                gCf.numDomains > 1U ? gCf.domains[1].boot_mhz : 0U,
 		                (gCf.numDomains > 1U && gCf.domains[1].opp_count)
 		                    ? gCf.domains[1].opp_mhz[gCf.domains[1].opp_count - 1U] : 0U,
-		                mode);
+		                mode, gCf.gov.legacy_boost);
 	}
 
 	struct wuji_scmi_transport tr = { &gCf, pdpScmiXfer };
@@ -260,12 +286,65 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		tflags |= WUJI_THERM_SCREEN_OFF;
 	}
 
+	const uint64_t sample = mach_absolute_time(), now = nowMs();
+	const uint64_t dt = gCf.sampleAt && sample > gCf.sampleAt ? sample - gCf.sampleAt : 0;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(dt, &ns);
+	auto &w = gCf.window;
+	const bool asleep = (tflags & WUJI_THERM_SCREEN_OFF) != 0U;
+	const bool collect = gCf.gov.mode == 3U && !asleep && !gCf.wasAsleep && ns >= 2000000ULL;
+	if (asleep && !gCf.wasAsleep) {
+		w = {};
+		gCf.peak[0] = gCf.peak[1] = 0;
+	} else if (!asleep && gCf.wasAsleep) {
+		gCf.reportAt = now;
+	}
+	gCf.wasAsleep = asleep;
+	if (!asleep && touchEv != gCf.gov.last_touch_ev) {
+		const uint64_t kick = __atomic_load_n(&gCf.lastTouchKickAbs, __ATOMIC_RELAXED);
+		if (kick && sample >= kick) {
+			uint64_t lag = 0;
+			absolutetime_to_nanoseconds(sample - kick, &lag);
+			if (lag / 1000ULL > w.maxKickUs) w.maxKickUs = (uint32_t)(lag / 1000ULL);
+		}
+	}
+	if (!dt || ns >= 2000000ULL) {
+		uint64_t idle[WUJI_CPUFREQ_NUM_CPUS];
+		for (unsigned i = 0; i < WUJI_CPUFREQ_NUM_CPUS; ++i)
+			idle[i] = baldur_cpu_idle_ticks((int)i);
+		wuji_cpufreq_compute_cluster_busy(dt, idle, gCf.lastIdle, gCf.busy);
+		gCf.sampleAt = sample;
+	}
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
-	wuji_cpufreq_gov_step(&gCf.gov, gCf.domains, gCf.numDomains, nowMs(),
-	                      touchEv, gpuSub, maxTemp, tflags, want);
+	gCf.gov.tier1_c = (uint8_t)(baldur_thermal_settings() & 0xffU);
+	wuji_cpufreq_gov_step_ex(&gCf.gov, gCf.domains, gCf.numDomains, now,
+	                         touchEv, gpuSub, maxTemp, tflags, gCf.busy, want);
+	__atomic_store_n(&gCpuThermalSample, (uint16_t)maxTemp | ((uint32_t)gCf.gov.therm_tier << 16),
+	                 __ATOMIC_RELEASE);
+	if (collect) {
+		++w.samples;
+		if (gCf.gov.therm_tier) ++w.limited;
+		if (ns / 1000ULL > w.maxGapUs) w.maxGapUs = (uint32_t)(ns / 1000ULL);
+	}
 
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
 		if (gCf.domains[d].opp_count == 0U) continue;
+		// Only report observed firmware levels. A successful write is a request.
+		auto &dom = gCf.domains[d];
+		if (dom.fc_get.valid && gCf.fcGetVal[d].va32) {
+			const uint32_t raw = *gCf.fcGetVal[d].va32;
+			dom.hw_get_raw = raw;
+			for (uint32_t i = 0; i < dom.opp_count; ++i) {
+				if (wuji_scmi_domain_set_arg(&dom, i) != raw) continue;
+				if (dom.opp_mhz[i] > gCf.peak[d]) gCf.peak[d] = dom.opp_mhz[i];
+				if (collect) {
+					++w.reads[d];
+					w.mhzSum[d] += dom.opp_mhz[i];
+					if (i == gCf.gov.max_idx[d]) ++w.top[d];
+				}
+				break;
+			}
+		}
 		uint32_t wi = want[d];
 		if (wi >= gCf.domains[d].opp_count) wi = gCf.domains[d].opp_count - 1U;
 		if (wi != gCf.gov.cur_idx[d]) {
@@ -282,8 +361,23 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		}
 	}
 
+	if (gCf.gov.mode == 3U && now - gCf.reportAt >= 6000ULL && !(tflags & WUJI_THERM_SCREEN_OFF)) {
+		// Sampled firmware levels, not cycle counts. gap and kick measure governor dispatch.
+		auto ratio = [](uint32_t n, uint32_t total) { return total ? n / total : 0U; };
+		printf("BALDUR-CPUFREQ: busy_pm=%u/%u req=%u/%u get=%u/%u peak_MHz=%u/%u temp_dC=%d/%d tier=%u touch=%u err=%u\n",
+		       gCf.busy[0], gCf.busy[1], gCf.domains[0].cur_mhz, gCf.domains[1].cur_mhz,
+		       gCf.domains[0].hw_get_raw, gCf.domains[1].hw_get_raw, gCf.peak[0], gCf.peak[1],
+		       gCf.cpuTempDc[0], gCf.cpuTempDc[1], gCf.gov.therm_tier, touchEv, gCf.gov.set_err);
+		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u\n",
+		       ratio(w.mhzSum[0], w.reads[0]), ratio(w.mhzSum[1], w.reads[1]),
+		       ratio(w.top[0] * 1000U, w.reads[0]), ratio(w.top[1] * 1000U, w.reads[1]),
+		       ratio(w.limited * 1000U, w.samples), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost);
+		w = {};
+		gCf.reportAt = now;
+		gCf.peak[0] = gCf.peak[1] = 0;
+	}
 	if (gCf.govCall && gCf.gov.mode != 0U) {
-		uint32_t periodMs = (tflags & WUJI_THERM_SCREEN_OFF) ? 250U : 40U;
+		uint32_t periodMs = (tflags & WUJI_THERM_SCREEN_OFF) ? 250U : (gCf.gov.mode == 3U ? 16U : 40U);
 		uint64_t dl = 0ULL;
 		clock_interval_to_deadline(periodMs, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gCf.govCall, dl);
@@ -295,6 +389,38 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 }
 
 } /* namespace */
+
+extern "C" int
+baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c)
+{
+	if (cpu_c == 0U && gpu_c == 0U) {
+		cpu_c = gpu_c = kThermalDefaultC;
+	} else if (cpu_c < WUJI_THERM_TIER1_MIN_C || cpu_c > WUJI_THERM_TIER1_MAX_C ||
+	           gpu_c < WUJI_THERM_TIER1_MIN_C || gpu_c > WUJI_THERM_TIER1_MAX_C) {
+		return -1;
+	}
+	const uint32_t old = __atomic_exchange_n(&gThermalSettings, cpu_c | (gpu_c << 8), __ATOMIC_ACQ_REL);
+	if ((old & 0xffU) != cpu_c) baldur_cpufreq_wake_now();
+	return 0;
+}
+
+extern "C" uint32_t
+baldur_thermal_settings(void)
+{
+	return __atomic_load_n(&gThermalSettings, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int32_t
+baldur_cpu_temp_dc(void)
+{
+	return (int16_t)(__atomic_load_n(&gCpuThermalSample, __ATOMIC_ACQUIRE) & 0xffffU);
+}
+
+extern "C" uint32_t
+baldur_cpu_thermal_tier(void)
+{
+	return __atomic_load_n(&gCpuThermalSample, __ATOMIC_ACQUIRE) >> 16;
+}
 
 extern "C" void
 baldur_cpufreq_schedule_start(void)
@@ -321,6 +447,7 @@ baldur_cpufreq_kick_touch(void)
 		if (dtNs < 50000000ULL) return;
 	}
 	__atomic_store_n(&gCf.lastTouchKickAbs, nowAbs, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&baldur_input_touch_events, 1U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCf.govRerun, 1U, __ATOMIC_SEQ_CST);
 	(void)thread_call_enter(gCf.govCall);
 }
@@ -336,7 +463,7 @@ baldur_cpufreq_wake_now(void)
 extern "C" void
 baldur_cpufreq_set_mode(uint32_t mode)
 {
-	if (mode > 2U) mode = 2U;
+	if (mode > 3U) mode = 2U;
 	gCf.gov.mode = mode;
 }
 

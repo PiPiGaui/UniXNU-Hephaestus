@@ -38,6 +38,7 @@
 #include "BaldurEthernetSlots.h"
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void wuji_wifi_board_mac(uint8_t out[6]);
 
 namespace {
 
@@ -283,29 +284,6 @@ void installOverride(uint64_t *table, const uint16_t *divs, unsigned slot, void 
     table[slot] = (uint64_t)(uintptr_t)signedPtr;
 }
 
-void deriveBoardMac(uint8_t out[6])
-{
-    uint64_t seed = 0x0055463332334254ull; /* "TB323FU\0" fallback */
-    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-    if (chosen) {
-        OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
-        if (id && id->getLength() >= sizeof(seed)) {
-            uint64_t chip = 0;
-            memcpy(&chip, id->getBytesNoCopy(), sizeof(chip));
-            if (chip != 0) seed = chip;
-        }
-        chosen->release();
-    }
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned i = 0; i < 8; ++i) {
-        h = (h ^ ((seed >> (8 * i)) & 0xffu)) * 0x100000001b3ull;
-    }
-    for (unsigned i = 0; i < 6; ++i) {
-        out[i] = (uint8_t)(h >> (8 * i));
-    }
-    out[0] = (uint8_t)((out[0] & 0xfeu) | 0x02u);
-}
-
 /* ---- IOEthernetInterface (BaldurWifiInterface) overrides ---- */
 
 const OSMetaClass *if_getMetaClass(const void *) { return gIfaceMeta; }
@@ -450,7 +428,9 @@ bool eth_start(void *self, IOService *provider)
 {
     BaldurEthObj *obj = reinterpret_cast<BaldurEthObj *>(self);
     IOService *svc = reinterpret_cast<IOService *>(self);
-    deriveBoardMac(obj->mac);
+    /* IOEthernetController asks for its address before Wi-Fi association.
+     * Use the same address as the device tree and the WCN7860 firmware. */
+    wuji_wifi_board_mac(obj->mac);
     obj->linkSpeedBps = 1000000000ULL;
     printf("BALDUR Ethernet: start en0 MAC %02x:%02x:%02x:%02x:%02x:%02x (Wi-Fi ready=%d)\n",
            obj->mac[0], obj->mac[1], obj->mac[2], obj->mac[3], obj->mac[4], obj->mac[5],

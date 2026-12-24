@@ -57,6 +57,8 @@ int baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin,
                          uint8_t out_src, bool is_alt_func);
 /* Read-only SPMI v8 observer register read (cached mapping for PON/sensor polling). */
 int baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out);
+/* HLOS EE0-verified SPMI v8 channel 1-byte register write (e.g. PMIH0108 eUSB2 repeater). */
+int baldur_spmi_write8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t val);
 
 /* ---- TLMM GPIO / Pinmux helper (handles SM8850 eGPIO BIT(11)/BIT(12)) ---- */
 int  baldur_tlmm_config_gpio(uint32_t pin, bool output, bool high,
@@ -95,6 +97,13 @@ int baldur_i2c_reg_read16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_
 int baldur_ufs_read_modem_file(const char *path, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
+
+/* First thermal tier in whole degrees C. Both values must be 55..73, or
+ * (0, 0) to restore 70/70. Invalid pairs leave the live policy unchanged. */
+int      baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c);
+uint32_t baldur_thermal_settings(void);  /* cpu_c | (gpu_c << 8) */
+int32_t  baldur_cpu_temp_dc(void);       /* hottest TSENS point in 0.1 C, -1000 if unavailable */
+uint32_t baldur_cpu_thermal_tier(void);  /* 0..3, latest governor sample */
 
 /* ---- SM8850P Oryon Dual-Cluster SCMI CPUFreq ---- */
 void   baldur_cpufreq_schedule_start(void);

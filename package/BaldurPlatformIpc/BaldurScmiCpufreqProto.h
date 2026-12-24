@@ -121,16 +121,18 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
 
-/* Track A: SM8850 skin-comfort thermal wall tiers (decidegrees C) with 3 C hysteresis */
-#define WUJI_THERM_TIER1_ENTER_DC     700  /* >= 70.0 C or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
-#define WUJI_THERM_TIER1_CLEAR_DC     670  /* <= 67.0 C clears tier 1 -> tier 0 */
+/* First tier is adjustable in whole degrees C. All tiers retain 3 C hysteresis. */
+#define WUJI_THERM_TIER1_MIN_C        55U
+#define WUJI_THERM_TIER1_MAX_C        73U
+#define WUJI_THERM_TIER1_ENTER_DC     700  /* default, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
+#define WUJI_THERM_TIER1_CLEAR_DC     670  /* default clear point */
 #define WUJI_THERM_TIER2_ENTER_DC     760  /* >= 76.0 C -> cap 55% d0 / 42% d1 */
 #define WUJI_THERM_TIER2_CLEAR_DC     730  /* <= 73.0 C clears tier 2 -> tier 1 */
 #define WUJI_THERM_TIER3_ENTER_DC     820  /* >= 82.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
 #define WUJI_THERM_TIER3_CLEAR_DC     790  /* <= 79.0 C clears tier 3 -> tier 2 */
 
 struct wuji_cpufreq_gov {
-	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto (default) */
+	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto, 3=performance under load */
 	uint32_t last_touch_ev;
 	uint32_t last_gpu_hint;
 	uint64_t touch_hold_until_ms;
@@ -146,8 +148,11 @@ struct wuji_cpufreq_gov {
 	uint32_t min_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t max_idx[WUJI_SCMI_MAX_DOMAINS];
 	uint16_t last_busy_pm[WUJI_SCMI_MAX_DOMAINS]; /* 0..1000 busiest-core utilization per cluster */
-	uint8_t  therm_tier;      /* 0=cool, 1=>=70C(<=67C), 2=>=76C(<=73C), 3=>=82C(<=79C) */
-	uint8_t  therm_pad[3];
+	uint8_t  therm_tier;      /* 0=cool, 1=adjustable, 2=76C, 3=82C */
+	uint8_t  legacy_boost;    /* tb-cpu-r27=1 restores the original mode 3 policy */
+	uint8_t  tier1_c;         /* first tier entry point in whole degrees C */
+	uint64_t last_touch_ms;
+	uint64_t peak_until_ms[WUJI_SCMI_MAX_DOMAINS];
 };
 
 static inline uint32_t
@@ -193,7 +198,7 @@ void     wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
                                   uint64_t now_ms,
                                   uint32_t touch_events,
                                   uint32_t gpu_submits,
-                                  int32_t gpu_temp_dc,
+                                  int32_t cpu_temp_dc,
                                   uint32_t thermal_flags,
                                   const uint16_t *cluster_busy_pm,
                                   uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS]);
@@ -203,7 +208,7 @@ void     wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
                                uint64_t now_ms,
                                uint32_t touch_events,
                                uint32_t gpu_submits,
-                               int32_t gpu_temp_dc,
+                               int32_t cpu_temp_dc,
                                uint32_t thermal_flags,
                                uint32_t desired_idx_out[WUJI_SCMI_MAX_DOMAINS]);
 

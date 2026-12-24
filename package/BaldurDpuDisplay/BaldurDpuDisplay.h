@@ -34,10 +34,26 @@ uint32_t baldur_dpu_live_hz(void);
 bool     baldur_dpu_set_refresh_hz(uint32_t target_hz);
 void     baldur_dpu_display_init(void);
 size_t   baldur_dpu_format_diag(char *buf, size_t cap);
+/* Boot-time VIG/CTL snapshot, up to 220 bytes including NUL. No live MMIO. */
+size_t   baldur_dpu_format_route(char *buf, size_t cap);
+size_t   baldur_dpu_format_overlay(char *buf, size_t cap);
+
+/* Linear premultiplied BGRA8, pre-rotated panel coordinates, no scaling.
+ * iova is the start of a clean, inactive 10 MiB splash slot. These calls
+ * sleep. Reuse the prior slot only when present/disable returns true. */
+struct baldur_dpu_overlay {
+	uint32_t iova, stride;
+	uint32_t src_x, src_y, dst_x, dst_y, width, height;
+};
+bool     baldur_dpu_overlay_ready(void);
+bool     baldur_dpu_overlay_present(const struct baldur_dpu_overlay *plane);
+bool     baldur_dpu_overlay_disable(void);
 
 /* Strong GopFramebuffer VBlank & standby hooks (supersede weak stubs in GopDisplaySupport.cpp) */
 int      sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void     sheng_dpu_vblank_arm(bool enable);
+/* One independent internal frame waiter. NULL releases only this vote. */
+bool     baldur_dpu_pacing_vote(void (*cb)(void));
 uint64_t sheng_dpu_vblank_last_abs(void);
 void     sheng_display_standby_notify(bool off);
 bool     sheng_display_standby_wait_awake(void);

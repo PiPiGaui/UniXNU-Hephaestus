@@ -18,7 +18,7 @@
 #define CONFIG_ACTION_MODIFY (2u << 30)
 
 enum control_state {
-    CTRL_SETUP, CTRL_IN_WAIT, CTRL_IN_ACTIVE, CTRL_OUT_WAIT, CTRL_OUT_ACTIVE,
+    CTRL_SETUP, CTRL_IN_ACTIVE, CTRL_OUT_ACTIVE,
     CTRL_STATUS_IN_WAIT, CTRL_STATUS_IN_ACTIVE, CTRL_STATUS_OUT_WAIT,
     CTRL_STATUS_OUT_ACTIVE
 };
@@ -53,11 +53,12 @@ _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
 _Static_assert(DWC3_RX_BYTES >= 512 && DWC3_RX_BYTES <= EP_BUFFER_BYTES,
                "RX ring must fit a high-speed packet and the endpoint DMA buffer");
 
+/* Single CDC ACM function. Advertise the 02/02 compatible ID to usbser.sys. */
 static const uint8_t device_descriptor[] = {
-    18, 1, 0, 2, 2, 0, 0, 64, 0, 0, 0, 0,
+    18, 1, 0, 2, 2, 2, 0, 64, 0, 0, 0, 0,
     0, 1, 1, 2, 3, 1
 };
-static const uint8_t qualifier[] = {10, 6, 0, 2, 2, 0, 0, 64, 1, 0};
+static const uint8_t qualifier[] = {10, 6, 0, 2, 2, 2, 0, 64, 1, 0};
 #define CONFIG_BYTES(mpslo, mpshi, dtype) \
     9, dtype, 67, 0, 2, 1, 0, 0x80, 50, \
     9, 4, 0, 0, 1, 2, 2, 1, 0, \
@@ -350,7 +351,8 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {
         reply = d->line_coding; n = 7; ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x20 && index == 0 && value == 0 && length == 7) {
-        d->control_length = 7; d->control_state = CTRL_OUT_WAIT; return 0;
+        d->control_length = 7; d->control_state = CTRL_OUT_ACTIVE;
+        return transfer(d, 0, DWC3_TRBCTL_CONTROL_DATA, 64);
 #ifdef ELDEN_USB_ROOT_BOOT_LOG
     } else if (s[0] == 0xc0 && s[1] == 0x52 && length == DWC3_BOOT_LOG_FRAME_BYTES &&
                d->configured && d->read_boot_log) {
@@ -370,7 +372,9 @@ static int setup_request(struct dwc3 *d)
         if (n > sizeof(d->control_reply)) return stall(d);
         copy(buffer(d, 1), reply, n);
         d->control_length = (uint16_t)n;
-        d->control_state = CTRL_IN_WAIT;
+        /* Arm DATA as soon as SETUP completes. Only STATUS needs NRDY. */
+        d->control_state = CTRL_IN_ACTIVE;
+        return transfer(d, 1, DWC3_TRBCTL_CONTROL_DATA, d->control_length);
     } else d->control_state = CTRL_STATUS_IN_WAIT;
     return 0;
 }
@@ -380,14 +384,6 @@ static int control_not_ready(struct dwc3 *d, unsigned ep, unsigned status)
     uint32_t status_type = d->control_three_stage ? DWC3_TRBCTL_CONTROL_STATUS3 :
                                                   DWC3_TRBCTL_CONTROL_STATUS2;
     switch (d->control_state) {
-    case CTRL_IN_WAIT:
-        if (ep != 1 || status != DEPEVT_STATUS_CONTROL_DATA) return 0;
-        d->control_state = CTRL_IN_ACTIVE;
-        return transfer(d, 1, DWC3_TRBCTL_CONTROL_DATA, d->control_length);
-    case CTRL_OUT_WAIT:
-        if (ep != 0 || status != DEPEVT_STATUS_CONTROL_DATA) return 0;
-        d->control_state = CTRL_OUT_ACTIVE;
-        return transfer(d, 0, DWC3_TRBCTL_CONTROL_DATA, 64);
     case CTRL_STATUS_IN_WAIT:
         if (ep != 1 || status != DEPEVT_STATUS_CONTROL_STATUS) return 0;
         d->control_state = CTRL_STATUS_IN_ACTIVE;
@@ -577,6 +573,8 @@ int dwc3_init(void *context, size_t context_bytes,
     if (!interrupts || interrupts > 32) return -2;
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
+    /* Give the hub a disconnect interval between firmware and CDC. */
+    d->io.delay_us(d->io.cookie, 25000);
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_CSFTRST);
     if (wait_mask(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0)) return -3;
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
@@ -586,7 +584,10 @@ int dwc3_init(void *context, size_t context_bytes,
     zero(dma_cpu, DWC3_DMA_BYTES);
     sync(d, dma_cpu, DWC3_DMA_BYTES, DWC3_TO_DEVICE);
     wr(d, DWC3_GCTL, (rd(d, DWC3_GCTL) & ~(DWC3_GCTL_PRTCAPDIR(3) |
-         DWC3_GCTL_GBLHIBERNATIONEN)) | DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE));
+         DWC3_GCTL_GBLHIBERNATIONEN)) | DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_DEVICE) |
+         DWC3_GCTL_DSBLCLKGTNG);
+    wr(d, DWC3_GUSB2PHYCFG(0), rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
+    wr(d, DWC3_GUSB3PIPECTL(0), rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_DCFG, (rd(d, DWC3_DCFG) & ~(DWC3_DCFG_SPEED_MASK | DWC3_DCFG_DEVADDR_MASK |
          DWC3_DCFG_LPM_CAP)) | DWC3_DCFG_HIGHSPEED);
     wr(d, DWC3_GEVNTADRLO(0), (uint32_t)dma_device);

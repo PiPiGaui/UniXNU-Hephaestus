@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Adapted from UniXNU/UniXNU-sheng@1108068537d5396edb2c63b2f8c6f5b97b0a4bbc,
 // package/BootWatchdogPolicy.c. Runs after writable Data + firmlinks mount,
-// before /sbin/launchd exec, to write disabled.plist when disable-watchdogd=1.
+// before /sbin/launchd exec, to merge the boot rules into disabled.plist.
+#include <kern/kalloc.h>
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -20,49 +21,140 @@
 extern errno_t VNOP_READDIR(vnode_t, struct uio *, int, int *, int *,
                             vfs_context_t);
 
-static const char policy_head[] =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-    "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[] = "<key>com.apple.watchdogd</key><true/>";
+#define POLICY_XML "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+#define POLICY_DTD "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+#define POLICY_PLIST "<plist version=\"1.0\">"
+static const char policy_head[] = POLICY_XML "\n" POLICY_DTD "\n" POLICY_PLIST "<dict>";
 static const char policy_tail[] = "</dict></plist>\n";
 
 volatile int baldur_watchdog_policy_status = -1;
 
+/* One temporary allocation, released before launchd. Reuse the input buffer
+ * for output only after the entire flat boolean dictionary was accepted. */
+struct launch_policy {
+    char xml[32768];
+    char entries[32768]; /* sequence of '0' or '1', label, NUL; zero byte ends list */
+    int changed;
+};
+
 static int
-append_job(char *policy, size_t cap, const char **cursor)
+policy_set(struct launch_policy *s, const char *label, int disabled, int importing)
 {
-    const char *p = *cursor;
-    while (*p == ',') {
-        ++p;
-    }
-    if (!*p) {
-        *cursor = p;
-        return 0;
-    }
-    const char *start = p;
-    while (*p && *p != ',') {
-        char ch = *p;
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-              (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) {
-            return EINVAL;
+    char value = disabled ? '1' : '0';
+    char *at = s->entries;
+    for (; *at; at += strlen(at + 1) + 2) {
+        if (!strcmp(at + 1, label)) {
+            /* Last existing value wins. Boot rules are applied afterwards. */
+            if (importing || *at != value) s->changed = 1;
+            *at = value;
+            return 0;
         }
-        ++p;
     }
-    size_t len = (size_t)(p - start);
-    if (!len || len > 120) {
+    size_t n = strlen(label);
+    if (n + 3 > sizeof(s->entries) - (size_t)(at - s->entries)) return EFBIG;
+    *at = value;
+    memcpy(at + 1, label, n + 1);
+    at[n + 2] = '\0';
+    if (!importing) s->changed = 1;
+    return 0;
+}
+
+static int
+policy_take(char **cursor, const char *token)
+{
+    char *p = *cursor;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    size_t n = strlen(token);
+    if (strncmp(p, token, n)) return 0;
+    *cursor = p + n;
+    return 1;
+}
+
+static int
+policy_parse(struct launch_policy *s)
+{
+    char *p = s->xml;
+    (void)policy_take(&p, POLICY_XML);
+    (void)policy_take(&p, POLICY_DTD);
+    if (!policy_take(&p, POLICY_PLIST) && !policy_take(&p, "<plist>")) return EINVAL;
+    if (policy_take(&p, "<dict>")) {
+        while (policy_take(&p, "<key>")) {
+            char *label = p;
+            while (*p && *p != '<') {
+                if (*p == '&' || (unsigned char)*p < 0x20) return EINVAL;
+                ++p;
+            }
+            if (p == label || strncmp(p, "</key>", 6)) return EINVAL;
+            *p = '\0';
+            p += 6;
+            int disabled = policy_take(&p, "<true");
+            if ((!disabled && !policy_take(&p, "<false")) || !policy_take(&p, "/>")) return EINVAL;
+            int error = policy_set(s, label, disabled, 1);
+            if (error) return error;
+        }
+        if (!policy_take(&p, "</dict>")) return EINVAL;
+    } else if (!policy_take(&p, "<dict/>") && !policy_take(&p, "<dict />")) {
         return EINVAL;
     }
-    char label[128];
-    memcpy(label, start, len);
-    label[len] = '\0';
-    if (strlcat(policy, "<key>", cap) >= cap ||
-        strlcat(policy, label, cap) >= cap ||
-        strlcat(policy, "</key><true/>", cap) >= cap) {
-        return ENAMETOOLONG;
+    if (!policy_take(&p, "</plist>")) return EINVAL;
+    (void)policy_take(&p, "");
+    return *p ? EINVAL : 0;
+}
+
+static int
+policy_load(struct launch_policy *s, const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+    if (error == ENOENT) return 0;
+    if (error) return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    error = vnode_getattr(vp, &va, ctx);
+    if (!error && (!vnode_isreg(vp) || !va.va_data_size)) error = EINVAL;
+    if (!error && va.va_data_size >= sizeof(s->xml)) error = EFBIG;
+    if (!error) {
+        int resid = 0;
+        int len = (int)va.va_data_size;
+        error = vn_rdwr(UIO_READ, vp, s->xml, len, 0, UIO_SYSSPACE, 0,
+                        vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        if (!error && resid) error = EIO;
+        s->xml[len] = '\0';
+        if (!error && strlen(s->xml) != (size_t)len) error = EINVAL;
     }
-    *cursor = p;
-    return 0;
+    int close_error = vnode_close(vp, FREAD, ctx);
+    if (error || close_error) return error ? error : close_error;
+    return policy_parse(s);
+}
+
+static int
+policy_merge(struct launch_policy *s, unsigned enabled, char *jobs)
+{
+    int error;
+    if (enabled && (error = policy_set(s, "com.apple.watchdogd", 1, 0))) return error;
+    while (*jobs) {
+        if (*jobs == ',') { ++jobs; continue; }
+        char *label = jobs;
+        while (*jobs && *jobs != ',') {
+            char ch = *jobs++;
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')) return EINVAL;
+        }
+        if (jobs - label > 120) return EINVAL;
+        if (*jobs) *jobs++ = '\0';
+        if ((error = policy_set(s, label, 1, 0))) return error;
+    }
+    if (!s->changed) return 0;
+    size_t used = strlcpy(s->xml, policy_head, sizeof(s->xml));
+    for (const char *at = s->entries; *at; at += strlen(at + 1) + 2) {
+        int n = snprintf(s->xml + used, sizeof(s->xml) - used, "<key>%s</key><%s/>",
+                         at + 1, *at == '1' ? "true" : "false");
+        if (n < 0 || (size_t)n >= sizeof(s->xml) - used) return EFBIG;
+        used += (size_t)n;
+    }
+    return strlcat(s->xml, policy_tail, sizeof(s->xml)) >= sizeof(s->xml) ? EFBIG : 0;
 }
 
 static void
@@ -98,26 +190,18 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
         return 0;
     }
 
-    char policy[2048];
-    policy[0] = '\0';
-    strlcat(policy, policy_head, sizeof(policy));
-    if (enabled) {
-        strlcat(policy, policy_watchdogd, sizeof(policy));
-    }
     int error = 0;
-    for (const char *c = jobs; *c;) {
-        if ((error = append_job(policy, sizeof(policy), &c)) != 0) {
-            baldur_watchdog_policy_status = error;
-            printf("BALDUR boot-policy: invalid disable-jobs (%d)\n", error);
-            return error;
-        }
-    }
-    strlcat(policy, policy_tail, sizeof(policy));
-
     int32_t result = 0;
-    int fd = -1;
+    int fd = -1, staged = 0, updated = 0;
     const char *directory = "/private/var/db/com.apple.xpc.launchd";
     const char *path = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
+    const char *temp = "/private/var/db/com.apple.xpc.launchd/.baldur-disabled.tmp";
+    struct launch_policy *s = kalloc_data(sizeof(*s), Z_WAITOK | Z_ZERO);
+    if (!s) {
+        error = ENOMEM;
+        goto done;
+    }
+    jobs[sizeof(jobs) - 1] = '\0';
     if ((error = copyout(directory, scratch, strlen(directory) + 1)) != 0) {
         goto done;
     }
@@ -126,21 +210,32 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
     if (error && error != EEXIST) {
         goto done;
     }
-    if ((error = copyout(path, scratch, strlen(path) + 1)) != 0) {
+    error = policy_load(s, path);
+    if (!error) error = policy_merge(s, enabled, jobs);
+    if (error || !s->changed) goto done;
+
+    /* This runs once before launchd. Stage in the same directory so a failed
+     * write, sync or validation leaves the user's original overrides intact. */
+    if ((error = copyout(path, scratch, strlen(path) + 1)) != 0 ||
+        (error = copyout(temp, scratch + 0x100, strlen(temp) + 1)) != 0) {
         goto done;
     }
+    struct unlink_args stale = { .path = scratch + 0x100 };
+    error = unlink(p, &stale, &result);
+    if (error && error != ENOENT) goto done;
     struct open_args op = {
-        .path = scratch,
-        .flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        .path = scratch + 0x100,
+        .flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
         .mode = 0644,
     };
     if ((error = open(p, &op, &result)) != 0) {
         goto done;
     }
     fd = result;
-    for (size_t sent = 0, policy_len = strlen(policy); sent < policy_len;) {
+    staged = 1;
+    for (size_t sent = 0, policy_len = strlen(s->xml); sent < policy_len;) {
         size_t piece = policy_len - sent < 0x1f0 ? policy_len - sent : 0x1f0;
-        if ((error = copyout(policy + sent, scratch + 0x200, piece)) != 0) {
+        if ((error = copyout(s->xml + sent, scratch + 0x200, piece)) != 0) {
             goto done;
         }
         struct write_args wr = { .fd = fd, .cbuf = scratch + 0x200, .nbyte = piece };
@@ -173,7 +268,7 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
         goto done;
     }
     if (st.st_uid != 0 || st.st_gid != 0 || !S_ISREG(st.st_mode) ||
-        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)strlen(policy)) {
+        (st.st_mode & 0777) != 0644 || st.st_size != (off_t)strlen(s->xml)) {
         error = EINVAL;
     }
 done:
@@ -182,6 +277,18 @@ done:
         int e = sys_close(p, &cl, &result);
         if (!error) {
             error = e;
+        }
+    }
+    if (s) kfree_data(s, sizeof(*s));
+    if (staged) {
+        if (!error) {
+            struct rename_args move = { .from = scratch + 0x100, .to = scratch };
+            error = rename(p, &move, &result);
+            updated = !error;
+        }
+        if (error) {
+            struct unlink_args discard = { .path = scratch + 0x100 };
+            (void)unlink(p, &discard, &result);
         }
     }
     if (!error) {
@@ -203,13 +310,13 @@ done:
         }
     }
     baldur_watchdog_policy_status = error;
-    printf("BALDUR boot-policy: disable-watchdogd=%u status=%d\n", enabled, error);
+    printf("BALDUR boot-policy: disable-watchdogd=%u status=%d updated=%d\n", enabled, error, updated);
     if (!error && enabled == 1u) {
         /* The plist only gates launchd's job import; pl45b showed the job still ran
          * (exec pid 84/239 watchdogd) and its brk #1 exit panicked the kernel. The
-         * kernel side of the same boot argument (patch 0050) is what keeps that exit
+         * kernel side of the same boot argument (patch 0013) is what keeps that exit
          * from becoming a panic, so report both halves in one place. */
-        printf("BALDUR boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
+        printf("BALDUR boot-policy: launchd override ready; kernel watchdogd exit guard armed\n");
     }
     return error;
 }

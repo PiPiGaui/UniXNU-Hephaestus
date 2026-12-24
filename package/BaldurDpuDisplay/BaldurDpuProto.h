@@ -32,6 +32,8 @@ extern "C" {
 #define BALDUR_DPU_VIG1_REC0            0x00036000U
 #define BALDUR_DPU_REC_SIZE             0x0014U /* SRC_SIZE: (height << 16) | pipe_width */
 #define BALDUR_DPU_REC_XY               0x0018U /* SRC_XY:   (y << 16) | x */
+#define BALDUR_DPU_REC_OUT_SIZE         0x001CU
+#define BALDUR_DPU_REC_OUT_XY           0x0020U
 #define BALDUR_DPU_REC_ADDR             0x004CU /* SRC0_ADDR */
 #define BALDUR_DPU_REC_STRIDE           0x005CU /* SRC_YSTRIDE0 */
 
@@ -47,6 +49,30 @@ extern "C" {
 #define BALDUR_DPU_CTL_INTF_ACTIVE      0x00F4U
 #define BALDUR_DPU_CTL_FETCH_ACTIVE     0x00FCU
 #define BALDUR_DPU_CTL_INTF_FLUSH       0x0110U
+#define BALDUR_DPU_CTL_PIPE_ACTIVE      0x012CU
+#define BALDUR_DPU_CTL_LAYER_ACTIVE     0x0130U
+
+/* dpu_13_0_kaanapali.h + MDP offset 0x1000, dpu_hw_lm.c v12+,
+ * Kaanapali mixer sub-block in dpu_hw_catalog.c. */
+#define BALDUR_DPU_LM0                  0x00104000U
+#define BALDUR_DPU_LM_STEP              0x00008000U
+#define BALDUR_DPU_LM_SIZE              0x04U
+#define BALDUR_DPU_LM_BG                0x14U
+#define BALDUR_DPU_LM_STAGE0            0x40U
+#define BALDUR_DPU_LM_STAGE_STEP        0x30U
+#define BALDUR_DPU_LM_STAGES            11U
+#define BALDUR_DPU_LM_SRC               0x04U
+#define BALDUR_DPU_LM_EMPTY             0xC0C0U
+
+/* Kaanapali DMA SSPP0/1, REC0 and shared CTL flush bits. See Linux
+ * dpu_hw_sspp_v13.c, dpu_hw_ctl.c and dpu_hw_catalog.c _DMA_SBLK_V13. */
+#define BALDUR_DPU_DMA0                 0x00098000U
+#define BALDUR_DPU_DMA_STEP             0x00009000U
+#define BALDUR_DPU_DMA_REC0             0x00001000U
+#define BALDUR_DPU_FLUSH_LM01           ((1U << 6) | (1U << 7))
+#define BALDUR_DPU_DMA_FLUSH_SHIFT      11U
+#define BALDUR_DPU_OVERLAY_FIRST        (BALDUR_SPLASH_FB_PA + 0x01700000ULL)
+#define BALDUR_DPU_OVERLAY_SLOT_BYTES   0x00A00000U
 
 #define BALDUR_DPU_FLUSH_VIG01          ((1U << 0) | (1U << 1))
 #define BALDUR_DPU_FLUSH_CTL            (1U << 17)
@@ -148,6 +174,14 @@ struct baldur_dpu_vig_regs {
 	uint32_t size;
 	uint32_t xy;
 };
+
+struct baldur_dpu_overlay;
+struct baldur_dpu_overlay_rect {
+	uint32_t size, src, dst;
+};
+/* Returns the participating DMA pipe mask, or zero on invalid geometry. */
+uint32_t baldur_dpu_split_overlay(const struct baldur_dpu_overlay *plane, bool shared,
+                                  struct baldur_dpu_overlay_rect out[2]);
 
 struct baldur_dpu_ctl_regs {
 	uint32_t layer0;

@@ -22,6 +22,7 @@ def main() -> None:
     device, tree, framework, _ = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     c_record = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
+    processor_record = load_compile_record(tree, "osfmk/DEVELOPMENT/processor.o.json")
     cxx_record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
 
     src_dir = device / "package/BaldurPlatformIpc"
@@ -44,6 +45,7 @@ def main() -> None:
     ]
 
     c_sources = [
+        "BaldurCpuIdle.c",
         "BaldurGccArbiter.c",
         "BaldurGeniI2c.c",
         "BaldurQcomSmem.c",
@@ -65,8 +67,9 @@ def main() -> None:
     for name in c_sources:
         path = src_dir / name
         obj = output / (path.stem + ".o")
-        cmd = build_compile_cmd(c_record, path, obj, includes, common_flags, c_only=True)
-        res = subprocess.run(cmd, cwd=c_record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        record = processor_record if name == "BaldurCpuIdle.c" else c_record
+        cmd = build_compile_cmd(record, path, obj, includes, common_flags, c_only=True)
+        res = subprocess.run(cmd, cwd=record["directory"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:
             raise SystemExit(f"{path.name} compile failed:\n{res.stdout[-6000:]}")

@@ -1,0 +1,107 @@
+diff --git a/bridge/NativeMetalArchive.rs b/bridge/NativeMetalArchive.rs
+--- a/bridge/NativeMetalArchive.rs
++++ b/bridge/NativeMetalArchive.rs
+@@ -172,7 +172,13 @@
+             let name=entry.file_name(); let Some(name)=name.to_str() else { continue; };
+             let Some(digest)=name.strip_prefix("pipelines-") else { continue; };
+             if digest.len()!=64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { continue; }
+-            if let Some(bytes)=system.read(&PathBuf::from(runtime_namespace()).join(name),32<<20) { let _=crate::cache_store::import_blob(&self.cache_root,name,&bytes); }
++            // import_blob uses O_EXCL. Do not read a full system blob just to get EEXIST.
++            // Still count matching entries toward the same four-candidate scan budget.
++            if std::fs::symlink_metadata(self.cache_root.join(name)).is_err() {
++                if let Some(bytes) = system.read(&PathBuf::from(runtime_namespace()).join(name), 32 << 20) {
++                    let _ = crate::cache_store::import_blob(&self.cache_root, name, &bytes);
++                }
++            }
+             remaining-=1; if remaining==0 { break; }
+         }
+     }
+@@ -198,23 +204,40 @@
+     }
+     pub fn prepare_render(&self, device: &rt::Device, descriptor: &RenderPipelineDescriptor) {
+         if self.system.is_none() && self.archives.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+-        if !self.first_lookup(1, *device.translator().queried_render_descriptor_key(descriptor).digest()) { return; }
+-        let translator=device.translator();
+-        let record=format!("renders/{}",hex(translator.queried_render_descriptor_key(descriptor).digest()));
+-        if let Some(bytes)=self.seed(&record) {
++        let translator = device.translator();
++        let digest = *translator.queried_render_descriptor_key(descriptor).digest();
++        if !self.first_lookup(1, digest) { return; }
++        let record = format!("renders/{}", hex(&digest));
++        // A record and the descriptor often request the same two translations.
++        // Remember only successful imports during this call, never misses or errors.
++        let mut imported = [None::<Hash256>; 2];
++        if let Some(bytes) = self.seed(&record) {
+             // Only derive bounded digest names; the runtime checks record versions, keys and checksum.
+-            if bytes.len()==122 && &bytes[..8]==b"m2vrndr1" {
+-                for at in [48usize,81] { if bytes[at]==1 { self.seed(&format!("translations/{}",hex(&bytes[at+1..at+33]))); } }
++            if bytes.len() == 122 && &bytes[..8] == b"m2vrndr1" {
++                for (slot, at) in [48usize, 81].into_iter().enumerate() {
++                    if bytes[at] != 1 { continue; }
++                    let key = &bytes[at + 1..at + 33];
++                    let name = format!("translations/{}", hex(key));
++                    if let Some(data) = self.read(&name) {
++                        if let Ok(true) = crate::cache_store::import(&self.cache_root, &name, &data) {
++                            imported[slot] = key.try_into().ok();
++                        }
++                    }
++                }
+             }
+         }
+         let Ok(keys)=translator.render_variant_key(descriptor,&VariantKey::new(),&Budget::standard(),&StageEntries::new()) else { return; };
+         for (source,inputs) in [(Some(&descriptor.vertex), keys.vertex_inputs.as_ref()),(descriptor.fragment.as_ref(),keys.fragment_inputs.as_ref())] {
+             if let (Some(StageSource::Function(function)),Some(inputs))=(source,inputs) {
+-                self.seed(&format!("translations/{}",hex(translator.function_compile_key(function,inputs).digest())));
++                let key = translator.function_compile_key(function, inputs);
++                if !imported.contains(&Some(*key.digest())) {
++                    self.seed(&format!("translations/{}", hex(key.digest())));
++                }
+             }
+         }
+     }
+     fn publish_changed(&self, seen: &mut BTreeMap<PathBuf, std::time::SystemTime>) {
++        use std::os::unix::fs::PermissionsExt;
+         let mut directories = vec![self.cache_root.clone()];
+         for entry in std::fs::read_dir(&self.cache_root).into_iter().flatten().flatten() {
+             let name=entry.file_name(); let Some(name)=name.to_str() else { continue; };
+@@ -233,7 +256,13 @@
+             seen.insert(directory.clone(),modified);
+             self.published(&directory);
+             for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+-                if entry.file_type().is_ok_and(|kind| kind.is_file()) && !entry.file_name().to_string_lossy().starts_with('.') { self.published(&entry.path()); }
++                // DirEntry::metadata does not follow symlinks. New private files still
++                // go through the descriptor-relative checks in publish_permissions.
++                if !entry.file_name().to_string_lossy().starts_with('.')
++                    && entry.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o7777 != 0o644)
++                {
++                    self.published(&entry.path());
++                }
+             }
+         }
+     }
+@@ -661,7 +690,13 @@
+     }
+     // SAFETY: the fresh descriptor is transferred once to OwnedFd.
+     let mut directory = unsafe { OwnedFd::from_raw_fd(root_fd) };
+-    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o755) } != 0 {
++    let mut root_info: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstat(directory.as_raw_fd(), &mut root_info) } != 0 {
++        return Err("cannot stat cache publication root".into());
++    }
++    if root_info.st_mode & 0o7777 != 0o755
++        && unsafe { libc::fchmod(directory.as_raw_fd(), 0o755) } != 0
++    {
+         return Err("cannot publish cache root permissions".into());
+     }
+     let parts = relative.components().collect::<Vec<_>>();
+@@ -697,7 +732,9 @@
+         } else {
+             return Err("cache publication entry is not a directory or regular file".into());
+         };
+-        if unsafe { libc::fchmod(opened.as_raw_fd(), mode) } != 0 {
++        if info.st_mode & 0o7777 != mode
++            && unsafe { libc::fchmod(opened.as_raw_fd(), mode) } != 0
++        {
+             return Err("cannot publish cache entry permissions".into());
+         }
+         directory = opened;

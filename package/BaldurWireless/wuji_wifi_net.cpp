@@ -240,6 +240,9 @@ uint32_t gRssiBoundsHits = 0U;
 uint32_t gBpfInTaps = 0U;
 wuji_wifi_pkt_stats gPktsIn{};
 wuji_wifi_pkt_stats gPktsOut{};
+/* Diagnostic state for the keyboard header. A DHCP ACK is an offer of a
+ * lease, not proof that configd has installed it. */
+uint32_t gLeaseState, gLeaseAddr, gRequestId;
 uint32_t gLoggedMask[8];
 
 /* Forward declaration for IO80211APIUserClient registry */
@@ -300,6 +303,7 @@ void postLink(bool up) {
 		return;
 	}
 	gLastLinkUp = next;
+	__atomic_store_n(&gLeaseState, up ? 10u : 0u, __ATOMIC_RELEASE);
 	gLinkUpMs = up ? continuousMs() : 0ULL;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	baldur_ethernet_wifi_link(up);
@@ -568,6 +572,18 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 	}
 	if (kind != WUJI_PKT_DHCP) return;
 
+	const uint32_t id = ((uint32_t)info.dhcp_xid[0] << 24) | ((uint32_t)info.dhcp_xid[1] << 16) |
+	                    ((uint32_t)info.dhcp_xid[2] << 8) | info.dhcp_xid[3];
+	if (out && (info.dhcp_msg_type == 1u || info.dhcp_msg_type == 3u)) {
+		__atomic_store_n(&gRequestId, id, __ATOMIC_RELEASE);
+		__atomic_store_n(&gLeaseState, info.dhcp_msg_type, __ATOMIC_RELEASE);
+	} else if (!out && id == __atomic_load_n(&gRequestId, __ATOMIC_ACQUIRE) &&
+	           (info.dhcp_msg_type == 2u || info.dhcp_msg_type == 5u || info.dhcp_msg_type == 6u)) {
+		uint32_t addr = ((uint32_t)info.ip_src[0] << 24) | ((uint32_t)info.ip_src[1] << 16) |
+		                ((uint32_t)info.ip_src[2] << 8) | info.ip_src[3];
+		__atomic_store_n(&gLeaseAddr, addr, __ATOMIC_RELAXED);
+		__atomic_store_n(&gLeaseState, info.dhcp_msg_type, __ATOMIC_RELEASE);
+	}
 	static uint32_t dhcpShown[2];
 	uint32_t idx = __atomic_fetch_add(&dhcpShown[out ? 1 : 0], 1U, __ATOMIC_RELAXED);
 	if (idx < 24U && len >= 14U + 20U + 8U + 240U) {
@@ -685,6 +701,9 @@ mbuf_t allocRxMbuf(size_t len) {
 }
 
 void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (!gIf) gIf = baldur_ethernet_ifnet();
+#endif
 	if (!gIf || length < 14U) return;
 	constexpr size_t kAlign = 2U;
 	mbuf_t m = allocRxMbuf(length + kAlign);
@@ -1859,8 +1878,23 @@ void pushUcEvent(uint32_t, const void *, uint16_t) {}
 
 extern "C" {
 
-void wuji_wifi_net_start(const uint8_t mac[6]) {
-	if (gStarted || !mac) return;
+void baldur_wifi_keyboard_status(char *label, size_t size) {
+	uint32_t state = __atomic_load_n(&gLeaseState, __ATOMIC_ACQUIRE);
+	uint32_t ip = __atomic_load_n(&gLeaseAddr, __ATOMIC_RELAXED);
+	if (state == 5u && ip) {
+		snprintf(label, size, "ACK %u.%u.%u.%u", ip >> 24, (ip >> 16) & 255u, (ip >> 8) & 255u, ip & 255u);
+		return;
+	}
+	const char *step = state == 1 ? "Discover" : state == 2 ? "Offer" :
+	                   state == 3 ? "Request" : state == 5 ? "ACK" :
+	                   state == 6 ? "NAK" : state == 10 ? "Link" : "Offline";
+	snprintf(label, size, "%s  RX %u TX %u", step, __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED) % 1000000u,
+	         __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED) % 1000000u);
+}
+
+bool wuji_wifi_net_start(const uint8_t mac[6]) {
+	if (gStarted) return true;
+	if (!mac) return false;
 	memcpy(gMac, mac, 6U);
 	if (!gLockGrp) gLockGrp = lck_grp_alloc_init("wuji-wifi-net", LCK_GRP_ATTR_NULL);
 	if (!gNetLock && gLockGrp) gNetLock = lck_mtx_alloc_init(gLockGrp, LCK_ATTR_NULL);
@@ -1886,17 +1920,18 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 		memcpy(reqPtr, &rq, sizeof(rq));
 		return rc;
 	};
-	for (unsigned tries = 0; tries < 50U; ++tries) {
-		if (baldur_ethernet_wifi_attach(macOutput, macUserIoctl, macKernelIoctl)) break;
-		IOSleep(100);
-	}
+	if (!baldur_ethernet_wifi_attach(macOutput, macUserIoctl, macKernelIoctl)) return false;
 	gIf = baldur_ethernet_ifnet();
+	if (gIf) {
+		const uint8_t *addr = static_cast<const uint8_t *>(ifnet_lladdr(gIf));
+		netLog(6, "en0 and radio address match=%d", addr && memcmp(addr, gMac, 6U) == 0);
+	}
 	gLastLinkUp = -1;
 	nw_wifi_set_events(&kNetEvents);
 	gStarted = true;
 	netLog(6, "en0 attached to BaldurEthernet MAC=%02x:%02x:%02x:%02x:%02x:%02x",
 	       gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5]);
-	return;
+	return true;
 #else
 	if (gIf != nullptr) {
 		ifnet_set_lladdr(gIf, gMac, 6U);
@@ -1905,7 +1940,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 		gStarted = true;
 		netLog(6, "en0 resumed MAC=%02x:%02x:%02x:%02x:%02x:%02x",
 		       gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5]);
-		return;
+		return true;
 	}
 
 	struct ifnet_init_eparams p;
@@ -1934,7 +1969,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 	errno_t e = ifnet_allocate_extended(&p, &ifp);
 	if (e != 0 || !ifp) {
 		netLog(3, "ifnet_allocate_extended failed: %d", e);
-		return;
+		return false;
 	}
 	ifnet_set_mtu(ifp, 1500U);
 	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xFFFF);
@@ -1947,7 +1982,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 	if (e != 0) {
 		netLog(3, "ifnet_attach failed: %d", e);
 		ifnet_release(ifp);
-		return;
+		return false;
 	}
 	ifnet_set_lladdr(ifp, gMac, 6U);
 	e = bpf_attach(ifp, DLT_EN10MB, 14U, nullptr, nullptr);
@@ -1964,6 +1999,7 @@ void wuji_wifi_net_start(const uint8_t mac[6]) {
 	netLog(6, "en0 up MAC=%02x:%02x:%02x:%02x:%02x:%02x",
 	       gMac[0], gMac[1], gMac[2], gMac[3], gMac[4], gMac[5]);
 #endif
+	return true;
 }
 
 void wuji_wifi_net_stop(void) {
