@@ -1,29 +1,134 @@
 # UniXNU-Hephaestus
 
-**联想拯救者 Y700 五代的 macOS 移植** · Lenovo Legion Tab Y700 Gen 5 · TB323FU · SM8850P · Adreno 840
+**Lenovo Legion Tab Y700 Gen 5** · TB323FU · `baldur` · macOS 27.3
 
-[适配待办清单](devices/baldur/TODO.md) · [R38 至 R45 实测和开发记录](devices/baldur/records/2026-12-24-r38-r39.md) · [适配进度与构建方法](devices/baldur/README.md) · [设备源码](devices/baldur/) · [实机验证记录](devices/baldur/porting.toml) · [独立设备分支](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) · [UniXNU 框架说明](README.upstream.md)
+[简体中文](#简体中文) · [English](#english) · [设备指南](devices/baldur/README.md) · [开发清单](devices/baldur/TODO.md) · [实测记录](devices/baldur/records/) · [硬件档案](devices/baldur/porting.toml)
 
-本设备适配分支由 [PiPiGaui](https://github.com/PiPiGaui) 维护。
+## 简体中文
 
-## 当前可以做什么
+**联想给了它两个 USB-C 口，我们又给它加了一个 Dock。**
 
-在 16 GiB + 512 GB 测试机上，macOS 27.3 开发版已能进入 3040 × 1904 横屏桌面。系统使用原生多点触屏，支持双指滚动、缩放和三指手势。两个 USB-C 口均已通过同一扩展坞的键鼠和换口测试。
+Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发的拯救者 Y700 五代 macOS 移植，名字取自希腊神话中的火神。
 
-- **显示**　Adreno 840 参与桌面旋转，已在双路 DSI 上验证独立硬件图层的叠加和撤下。R38 开机自动双层试验出现黑屏，R39 调回单层启动后桌面可用。内屏自动分层、独立扫描缓冲和 UBWC 压缩直出仍待验证。
-- **外接显示器**　长边口能自动识别 USB-C 直连显示器和扩展坞后的 HDMI 显示器。HDMI 拔插前后 5 个 USB 设备保持在线。R45 日志项的 5 次镜像请求中，1 次在 PG27UCDM 上显示了 60 秒桌面，短边的 5 个 USB 设备保持在线。实际信号为 1080p60。已读到 4K 240 Hz 时序，尚未高刷出图。首次视频同步、扩展桌面和 HDMI 实际出图仍待验证。
-- **电源**　电池读数可用。[Hephaestus Thermal](devices/baldur/scripts/HephaestusThermal.mm) 提供 CPU 和 GPU 独立降频起点与开机恢复。内核自带默认策略，已实测 CLI 保存、重启恢复和重置。GPU 策略暂用 CPU 温度源。
+拿在手里，双指滚动、捏合缩放、三指切换。回到桌前，长边接显示器，短边接键鼠，直接把窗口拖到外屏。两种用法共用一个启动项。
 
-## 代码布局
+> [!IMPORTANT]
+> 目前是开发版。下文实测来自一台 **16 GB + 512 GB 的 TB323FU**。这台机器使用单系统布局，macOS 占用 Android 的 `userdata` 分区，写入会清除原有用户数据。仓库只提供源码和构建配置，不分发系统镜像、密钥或厂商固件。
 
-`main` 从 [UniXNU 官方主仓库](https://github.com/UniXNU/UniXNU) 派生，在 `devices/baldur` 内包含完整设备源码。单独使用设备配置时可检出 `device/baldur` 分支。板级代码继承 [buhuisi/UniXNU-baldur](https://github.com/buhuisi/UniXNU-baldur) 的提交历史，感谢上游开发者及 UniXNU 社区。
+### 测试机
 
-从本仓库根目录检查设备配置和所选系统版本。
+| 部件 | 规格与运行配置 |
+| --- | --- |
+| 平台 | Snapdragon 8 Elite Gen 5 · SM8850P · 6 个 Oryon 核心 + 2 个 Prime 核心 |
+| 图形与显示 | Adreno 840 · DPU 13 · 双路 DSI · 横屏 3040 × 1904 |
+| 内存与存储 | 16 GB RAM，系统可见约 13 GiB · 512 GB UFS，实测 APFS Data 卷 430 GiB |
+| 系统 | macOS 27.3 `26C5035r` · XNU `12377.121.6` · 4 KiB CPU 页 |
+| 无线与输入 | WCN7860 · 联咏 NT36536 多点触控 · 双 USB-C |
 
-```sh
-git submodule update --init --recursive
-python3 scripts/porting-record.py check --device devices/baldur
-python3 unixnu status --json --os macos-27.3-26C5035r -D devices/baldur
-```
+### 最近做到了哪一步
 
-**开发中，请先阅读[板级说明](devices/baldur/README.md)。** 测试机的 macOS 布局占用 Android 的 `userdata` 分区。写入可能造成原系统数据丢失。不同固件与机型的布局需要分别确认。此仓库不提供可直接刷入的 macOS 镜像或厂商固件。
+- **桌面**　[原生 Metal 试验](devices/baldur/records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](devices/baldur/records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
+- **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](devices/baldur/records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
+- **调度**　[R65b](devices/baldur/records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先用两颗 Prime，繁忙时可以转到另外六颗核心。固定单线程整数负载快了约 20%，[八线程成绩](devices/baldur/records/2026-12-24-r66.md)仍在追赶旧版。
+- **供电**　[R68b](devices/baldur/records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。需要正常快充时，关掉这个开关即可。
+
+### 120 Hz 跑起来怎么样？
+
+显示器的输入读数、驱动换帧次数和应用帧率分开记。以下数字取自不同版本的指定负载。
+
+| 测试场景 | 实机读数 | 计数方式 |
+| --- | ---: | --- |
+| [R60](devices/baldur/records/2026-12-24-r60.md) · 4K120 扩展，仅外屏播放测试动画 | 119.99 / 119.92 次/秒 | 外屏锁存，两轮 |
+| [R60](devices/baldur/records/2026-12-24-r60.md) · 内外屏同时播放动画 | 108.10 / 108.36 次/秒 | 同上，仅计外屏 |
+| [R61 记录](devices/baldur/records/2026-12-24-r61.md) · R60 外屏快速移窗 | 69.40 次/秒 | 外屏锁存，首轮开启窗口阴影 |
+| [R68b](devices/baldur/records/2026-12-24-r68.md) · CPU 并发负载，隐藏「登录项」设置窗口 | 118.33 次/秒 | 内屏缓冲交换，小电流维持，GPU 独立温控试验 |
+| [R68b](devices/baldur/records/2026-12-24-r68.md) · 再次显示同一设置窗口 | 73.32 次/秒 | 同上，移窗调用 P95 达 10.30 ms |
+
+火神的压力测试，居然是打开「系统设置」。普通充电时也能复现这次掉帧，接下来要分别测量窗口合成、提交等待和 GPU 旋转的耗时。
+
+### 硬件支持
+
+| 子系统 | 状态 | 已验证的范围与限制 |
+| --- | --- | --- |
+| 启动与存储 | 可用 | UFS 上的 APFS 系统可进入桌面。带屏冷启动曾发生 I/O 超时，建议进桌面后再接屏 |
+| 内屏与背光 | 可用 | 横屏、GPU 旋转、系统亮度调节。双路扫描计数约 120 Hz，仍需对齐 165 Hz 软件回调 |
+| 触控 | 可用 | 实测五指并发，支持滚动、缩放和三指手势。十指和手写笔待测 |
+| USB 与 Wi-Fi | 可用 | 两个口分别通过键鼠换口测试，长边 DP 与短边键鼠可共存。Wi-Fi 已用于 SSH 和无线更新 |
+| DisplayPort | 部分可用 | 已验证直连镜像和独立扩展，PG27UCDM 扩展实测含 1440p120、4K60、4K120。4K120 为 RGB 6 bpc，切换可能回退。4K240 只读到时序 |
+| DPU 分层 | 实验 | [跨双路 DSI 叠层、换址和撤层](devices/baldur/records/2026-12-24-r47.md)通过。自动分层曾黑屏，日常单层启动。UBWC 压缩直出待验 |
+| NativeMetal | 实验 | 已跑通系统桌面、离屏读回和部分应用测试。仍在验证复杂窗口、长帧和图形兼容性 |
+| CPU 与温控 | 部分可用 | 8 核运行，CPU 和 GPU 可分别设置降频起点。[11 路 GPU 测温](devices/baldur/records/2026-12-24-r67.md)已验证，日常 GPU 策略仍参考 CPU 热点 |
+| 电池与 PD | 部分可用 | 可读电量、温度和电流。自动旁路默认关闭，通过限制电池充电电流维持小电流，尚未确认电池物理隔离。R67 接电后曾意外重启一次，原因待查 |
+| 蓝牙与音频 | 调试中 | 蓝牙控制器可识别，HCI 仍会超时。CoreAudio 已接入，扬声器播放和麦克风录音待验 |
+| 视频与睡眠 | 待验证 | Iris 硬件编解码、整机休眠和唤醒后外设恢复尚未通过完整测试 |
+
+### 源码导航
+
+| 想了解什么 | 从这里开始 |
+| --- | --- |
+| 板级配置与固件 | [board.toml](devices/baldur/board.toml) · [内核配置](devices/baldur/configs/) · [固件清单](devices/baldur/proprietary-files.txt) |
+| CPU、内屏与外设 | [CPU](devices/baldur/package/BaldurArmCpu/) · [DPU](devices/baldur/package/BaldurDpuDisplay/) · [USB-C、DP 与电池](devices/baldur/package/BaldurUsbDp/) |
+| 原生图形与性能 | [NativeMetal 构建](devices/baldur/scripts/build-baldur-native-metal.py) · [Metal 与移窗测试](devices/baldur/scripts/baldur-metal-check.mm) · [温控面板](devices/baldur/scripts/HephaestusThermal.mm) |
+| 复测与提交 | [版本记录](devices/baldur/records/) · [移植状态](devices/baldur/porting.toml) · [开发清单](devices/baldur/TODO.md) |
+
+### 从源码开始
+
+`main` 包含 UniXNU 框架和 [devices/baldur](devices/baldur/) 设备目录。已有框架的开发者也可以单独检出 [device/baldur](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) 分支。
+
+1. 按 [UniXNU 框架说明](README.upstream.md) 准备环境。使用 Python 3.11 或更高版本，在本仓库根目录检查子模块、适配记录和目标系统。
+
+   ```sh
+   git submodule update --init --recursive
+   python3 scripts/porting-record.py check --device devices/baldur
+   python3 unixnu status --json --os macos-27.3-26C5035r -D devices/baldur
+   ```
+
+2. 对照[板级构建指南](devices/baldur/README.md#配置与构建)准备匹配的系统输入、固件和本地平台参数。`board.toml` 还保留了未通过实机启动验证的 iPadOS 配置，构建 macOS 时请显式选定系统。
+3. 准备好工具链后，从框架根目录配置并编译内核。
+
+   ```sh
+   ./unixnu defconfig baldur_macos_defconfig -D devices/baldur --out out --os macos-27.3-26C5035r
+   ./unixnu kernel -D devices/baldur --out out --os macos-27.3-26C5035r -j 12
+   ```
+
+内核编译完成后，UEFI、图形插件和启动镜像仍需分别处理。[设备说明](devices/baldur/README.md)还收录了显示诊断、温控和 PD 旁路的用法。
+
+### 致谢
+
+感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 和 [NativeMetal](https://github.com/UniXNU/NativeMetal) 的开发者。本设备分支保留了 [buhuisi 的 baldur 移植](https://github.com/buhuisi/UniXNU-baldur) 的提交历史，部分平台代码来自 [Wuji](https://github.com/K1ym/UniXNU-wuji)。
+
+同平台适配参考 [Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)，显示与性能验证参考 [Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)，充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。首页编排借鉴 [KMUIPRO 的 Iceland](https://github.com/KMUIPRO/UniXNU-iceland)。
+
+---
+
+## English
+
+**Lenovo gave the Y700 two USB-C ports. We added a Dock.**
+
+Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](https://github.com/UniXNU/UniXNU) port of macOS 27.3 (`26C5035r`) to the Lenovo Legion Tab Y700 Gen 5. The board name in the source tree is `baldur`.
+
+> [!WARNING]
+> The tested TB323FU uses Android’s `userdata` partition for macOS. Installing this single-OS layout erases existing user data. Check your own partition map and back up your device. System images and vendor firmware are not included.
+
+### Test hardware and support
+
+The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 GB of RAM and 512 GB of UFS storage. XNU `12377.121.6` uses 4 KiB CPU pages.
+
+| Area | What works on the tablet | Open work |
+| --- | --- | --- |
+| Tablet | 3040 × 1904 landscape desktop, GPU rotation, brightness, five simultaneous touches, scrolling, pinch and three-finger gestures | Hardware VSync, automatic DPU plane assignment and compressed scanout |
+| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge | Bluetooth HCI timeouts, audio playback and recording, sleep and wake |
+| Displays | Plug a USB-C monitor into the long edge after login. Arrange displays in System Settings. Direct extension has worked at 1440p120 and 4K120 with 2× HiDPI | A monitor attached at boot has triggered an I/O timeout. Mode changes can fall back. The tested 4K120 link used 6 bits per channel |
+| Graphics | WindowServer and the rotation service ran on the experimental NativeMetal driver. The previous backend remains available | App compatibility, fast window movement and sustained frame pacing |
+| Power | XNU Edge scheduling across two clusters, adjustable CPU and GPU thresholds, battery telemetry and opt-in PD charging control | GPU policy still uses CPU temperatures by default. Other chargers and sustained loads need testing |
+
+### What the counters say
+
+- [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
+- [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
+
+### Building and testing
+
+Use the [framework instructions](README.upstream.md) and [board guide](devices/baldur/README.md#配置与构建). Initialize submodules, supply matching local firmware and OS inputs, then run the [configuration and kernel commands](#从源码开始) from the repository root. The standalone [device/baldur branch](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) contains just the board tree.
+
+[Device configuration](devices/baldur/board.toml) · [Firmware list](devices/baldur/proprietary-files.txt) · [Test notes](devices/baldur/records/) · [Open work](devices/baldur/TODO.md)
