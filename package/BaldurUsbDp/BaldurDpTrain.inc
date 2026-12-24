@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AuxProbe internals. Only used for the isolated 4-lane HBR2 pattern.
+// AuxProbe internals. Only used for the isolated HBR2 pattern on two or four lanes.
 // See the TB323FU Linux DP clock-order patches and SM8850 IcelandDp S3.
 
 	uint8_t savedConfig[9], savedPower, savedAssr;
@@ -88,7 +88,7 @@
 		return false;
 	}
 
-	bool trainingPhase(unsigned tps, unsigned &swing, unsigned &pre)
+	bool trainingPhase(unsigned tps, unsigned count, unsigned &swing, unsigned &pre)
 	{
 		if (!current() || !linkClocked()) return false;
 		wr32(link, 4, 0);
@@ -110,13 +110,13 @@
 			uint8_t levels[4];
 			const uint8_t v = swing | (pre << 3) | (swing == 3 ? 4 : 0) | (pre == 3 ? 32 : 0);
 			memset(levels, v, sizeof(levels));
-			if (!dpcd(false, 0x103, levels, 4)) return false;
+			if (!dpcd(false, 0x103, levels, count)) return false;
 			if (interval) IOSleep((interval > 4 ? 4 : interval) * 4);
 			else IODelay(cr ? 100 : 400);
 			uint8_t stat[6] = {};
 			if (!dpcd(true, 0x202, stat, 6)) return false;
 			unsigned lanes = 7, nextSwing = 0, nextPre = 0;
-			for (unsigned i = 0; i < 4; ++i) {
+			for (unsigned i = 0; i < count; ++i) {
 				const unsigned shift = (i & 1U) * 4U;
 				lanes &= stat[i / 2] >> shift;
 				unsigned req = stat[4 + i / 2] >> shift;
@@ -145,7 +145,7 @@
 		return false;
 	}
 
-	bool train(bool reverse, const char *&stage)
+	bool train(bool reverse, unsigned lanes, const char *&stage)
 	{
 		stage = "sink snapshot";
 		if (!dpcd(true, 0x100, savedConfig, sizeof(savedConfig)) ||
@@ -160,7 +160,7 @@
 		if (!put(0x600, (savedPower & ~7U) | 1U)) return false;
 		IOSleep(2);
 		stage = "PHY/PLL clocks";
-		if (!phyLinkOn(reverse, 4, 0x14) || !current() || !linkClocked()) return false;
+		if (!phyLinkOn(reverse, lanes, 0x14) || !current() || !linkClocked()) return false;
 		stage = "mainlink";
 		savedControl = rd32(link, 0);
 		savedState = rd32(link, 4);
@@ -176,20 +176,20 @@
 		wr32(link, 0, savedControl | (1U << 25) | 1U);
 		const bool enhanced = caps[2] & 0x80U;
 		const bool assr = caps[13] & 1U;
-		wr32(link, 8, 0x4137U | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
+		wr32(link, 8, 0x4107U | ((lanes - 1U) << 4) | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
 		wr32(link, 0x38, 0xe4U);
 		uint8_t coding[] = { (uint8_t)((caps[3] & 1) ? 0x10 : 0), 1 };
-		stage = "sink HBR2 x4";
-		if (!put(0x101, enhanced ? 0x84 : 4) || !put(0x100, 0x14) ||
+		stage = "sink HBR2";
+		if (!put(0x101, (uint8_t)(lanes | (enhanced ? 0x80U : 0U))) || !put(0x100, 0x14) ||
 		    !dpcd(false, 0x107, coding, 2) || (assr && !put(0x10a, 1))) return false;
 		unsigned swing = 0, pre = 0;
 		const unsigned eq = (caps[3] & 0x80) ? 4 : (caps[2] & 0x40) ? 3 : 2;
 		baldur_boot_log("BALDUR-DP: training TPS1/TPS%u enhanced=%u assr=%u spread=%02x interval=%02x\n",
 		                eq, (unsigned)enhanced, (unsigned)assr, (unsigned)coding[0], (unsigned)caps[14]);
 		stage = "clock recovery";
-		if (!trainingPhase(1, swing, pre)) return false;
+		if (!trainingPhase(1, lanes, swing, pre)) return false;
 		stage = "equalization";
-		if (!trainingPhase(eq, swing, pre) || !current() || !linkClocked()) return false;
+		if (!trainingPhase(eq, lanes, swing, pre) || !current() || !linkClocked()) return false;
 		stage = "clear training";
 		wr32(link, 4, 0);
 		if (!put(0x102, 0)) return false;
@@ -197,37 +197,82 @@
 		return current() && linkClocked();
 	}
 
-	void runPattern(const BaldurDpAltEvent &ev, const uint8_t *base)
+	/* A short HPD pulse is acknowledged by PAN. Only this worker can
+	 * operate AUX. Sample sink status also without an interrupt, so the
+	 * source's VIDEO_READY cannot be mistaken for sink lane lock. */
+	bool monitorPattern(unsigned lanes)
 	{
-		if (ev.mux_mode != 2 || (ev.pin_assign != 3 && ev.pin_assign != 5)) {
-			baldur_boot_log("BALDUR-DP: TPG needs DP4, mux=%u pin=%u\n",
-			                (unsigned)ev.mux_mode, (unsigned)ev.pin_assign);
-			return;
+		uint32_t seen = 0;
+		unsigned lost = 0, reads = 0, locked = 0;
+		bool retry = false;
+		for (unsigned tick = 0; tick < 600 && current(); ++tick) {
+			IOSleep(50);
+			IOLockLock(st->lock);
+			const uint32_t irq = st->serviceIrqs;
+			IOLockUnlock(st->lock);
+			if (!current() || !patClocked()) break;
+			if (seen == irq && !lost && tick && tick != 19 && (tick + 1) % 100) continue;
+			uint8_t s[8] = {};
+			if (!dpcd(true, 0x200, s, sizeof(s)) || !current()) {
+				lost = 0;
+				seen = irq;
+				continue;
+			}
+			const bool synced = (s[2] & 0x77U) == 0x77U &&
+			                    (lanes == 2U || (s[3] & 0x77U) == 0x77U) && (s[4] & 1U);
+			++reads;
+			locked += (unsigned)synced;
+			if (reads <= 12U || tick == 599U || !synced)
+				baldur_boot_log("BALDUR-DP: sink gen=%u tick=%u irq=%u vec=%02x lane=%02x/%02x align=%02x rx=%02x lock=%u main=%x\n",
+				                generation, tick + 1, irq, s[1], s[2], s[3], s[4], s[5],
+				                (unsigned)synced, rd32(link, 0x40));
+			seen = irq;
+			if (synced) lost = 0;
+			else if (++lost == 3U) {
+				retry = true;
+				break;
+			}
 		}
-		if (caps[0] < 0x12 || caps[1] < 0x14 || (caps[2] & 31) != 4) {
-			baldur_boot_log("BALDUR-DP: TPG needs DP1.2 HBR2 x4, rev=%02x rate=%02x lanes=%u\n",
-			                (unsigned)caps[0], (unsigned)caps[1], caps[2] & 31U);
-			return;
+		baldur_boot_log("BALDUR-DP: stream gen=%u locked=%u/%u irq=%u lost=%u current=%u\n",
+		                generation, locked, reads, seen, lost, (unsigned)current());
+		return retry && current();
+	}
+
+	bool runPattern(const BaldurDpAltEvent &ev, const uint8_t *base)
+	{
+		const bool direct = ev.mux_mode == 2 && (ev.pin_assign == 3 || ev.pin_assign == 5);
+		const bool dock = ev.mux_mode == 3 && (ev.pin_assign == 4 || ev.pin_assign == 6);
+		const unsigned lanes = direct ? 4U : 2U;
+		if ((!direct && !dock) || caps[0] < 0x12 || caps[1] < 0x14 || (caps[2] & 31U) < lanes) {
+			baldur_boot_log("BALDUR-DP: unsupported mux=%u pin=%u rev=%02x rate=%02x lanes=%u\n",
+			                ev.mux_mode, ev.pin_assign, caps[0], caps[1], caps[2] & 31U);
+			return false;
 		}
 		if (!supportsPattern(base)) {
 			baldur_boot_log("BALDUR-DP: TPG skipped, EDID 1080p60 not confirmed\n");
-			return;
+			return false;
 		}
-		if (!current()) return;
+		if (!current()) return false;
 		if (!mapWin(st->link, BALDUR_DP0_LINK_PA, 0x1000) || !mapWin(st->p0, BALDUR_DP0_P0_PA, 0x1000)) {
 			baldur_boot_log("BALDUR-DP: TPG map failed at %s\n", st->link.va ? "P0" : "LINK");
-			return;
+			return false;
 		}
 		link = st->link.va;
 		p0 = st->p0.va;
-		baldur_boot_log("BALDUR-DP: starting HBR2 x4 1080p60 test\n");
+		bool retry = false;
+		baldur_boot_log("BALDUR-DP: starting HBR2 x%u 1080p60 test\n", lanes);
 		const char *stage = "start";
-		if (train(ev.reverse, stage)) {
-			baldur_boot_log("BALDUR-DP: trained HBR2 x4, starting P0\n");
-			const bool ready = startPattern();
+		if (train(ev.reverse, lanes, stage)) {
+			baldur_boot_log("BALDUR-DP: trained HBR2 x%u, starting P0\n", lanes);
+			const bool ready = startPattern(lanes);
 			if (ready) {
 				baldur_boot_log("BALDUR-DP: TPG ready for 30s\n");
-				for (unsigned n = 0; n < 600 && current(); ++n) IOSleep(50);
+				IOLockLock(st->lock);
+				if (current() && patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
+				    !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff))
+					baldur_dpu_log_dp_route(generation);
+				IOLockUnlock(st->lock);
+				retry = monitorPattern(lanes);
 			} else {
 				baldur_boot_log("BALDUR-DP: TPG start failed pixel_owned=%u configured=%u gen_current=%u\n",
 				                (unsigned)patClockOwned, (unsigned)patConfigured, (unsigned)current());
@@ -236,20 +281,31 @@
 		} else baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());
 		if (current() && sinkChanged) {
 			(void)put(0x102, 0);
-			(void)dpcd(false, 0x103, savedConfig + 3, 4);
+			(void)dpcd(false, 0x103, savedConfig + 3, lanes);
 			(void)dpcd(false, 0x100, savedConfig, 2);
 			(void)dpcd(false, 0x107, savedConfig + 7, 2);
 			if (caps[13] & 1) (void)put(0x10a, savedAssr);
 			(void)put(0x600, savedPower);
 		}
+		/* R39: a link-local reset left the next TPS1 stuck. Follow
+		 * msm_dp_ctrl_off_link / Iceland s3_down: disable mainlink, pulse
+		 * controller SW_RESET with the link clocks still on, then unwind. */
+		if (controllerChanged) {
+			if (linkClocked()) {
+				wr32(link, 4, 0);
+				wr32(link, 0, rd32(link, 0) & ~1U);
+			}
+			wr32(dp, kDpSwReset, oldReset | 1U);
+			IOSleep(1);
+			wr32(dp, kDpSwReset, oldReset & ~1U);
+		}
+		restorePattern();
 		if (controllerChanged && linkClocked()) {
-			wr32(link, 4, 0);
-			wr32(link, 0, savedControl);
-			wr32(link, 0, savedControl | 2U);
 			wr32(link, 0, savedControl);
 			wr32(link, 8, savedConfigCtrl);
 			wr32(link, 0x38, savedLaneMap);
 		}
 		phyLinkOff();
 		baldur_boot_log("BALDUR-DP: TPG end, connected=%u\n", (unsigned)current());
+		return retry && current();
 	}

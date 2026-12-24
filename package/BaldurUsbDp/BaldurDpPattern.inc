@@ -41,11 +41,12 @@
 		       (rd32(cc, patRcg + 4) & 0x371fU) == 0x2201U;
 	}
 
-	void patTiming(bool restore)
+	void patTiming(bool restore, unsigned lanes = 0U)
 	{
-		/* CTA VIC 16, positive sync. HBR2 x4 carries 8.25 valid symbols per
-		 * 40-symbol TU, hence one boundary of 9 followed by three of 8.
-		 * MVID/NVID = 148500/540000, with the same multiplier on both. */
+		/* CTA VIC 16, positive sync. MVID/NVID = 148500/540000 for either
+		 * link width. Linux TU rows recorded in IcelandDp.c (tu_fact):
+		 * x4 sends 8.25 symbols per TU of 40, x2 sends 13.2 per TU of 32.
+		 * The upper boundary occurs once, the lower three or four times. */
 		constexpr uint32_t ht = 2200, vt = 1125, x = ht - 1920 - 88, y = vt - 1080 - 4;
 		constexpr uint32_t scale = 0x8000U / 100U;
 		struct Word { bool pixel; uint8_t offset; uint32_t value; };
@@ -74,17 +75,27 @@
 			if (!restore) {
 				const uint32_t old = patSaved[i] = rd32(base, w.offset);
 				value = w.value;
+				if (!w.pixel && lanes == 2U) {
+					if (w.offset == 0x30U) value = (38U << 16) | 14U;
+					if (w.offset == 0x4cU) value = 31U;
+					if (w.offset == 0x34U) value = 0x41001bU;
+				}
 				if (i == 0) value |= old;
 				if (i == 1) value |= old & ~0xffU;
 				if (w.pixel && w.offset == 0x14) value = old & ~0x10U;
+			} else if (i == 0) {
+				/* LINK_CTRL was captured after training enabled the link.
+				 * The caller restores its actual pre-training value. */
+				continue;
 			}
 			wr32(base, w.offset, value);
 		}
 	}
 
-	bool startPattern()
+	bool startPattern(unsigned lanes)
 	{
-		if (!current() || !linkClocked() || !p0 || patClockOwned) return false;
+		if ((lanes != 2U && lanes != 4U) || !current() || !linkClocked() || !p0 || patClockOwned)
+			return false;
 		if (!patPixelClock()) {
 			baldur_boot_log("BALDUR-DP: PIXEL0 unavailable cmd=%x cb=%x\n",
 			                rd32(cc, patRcg), rd32(cc, patBranch));
@@ -92,7 +103,7 @@
 		}
 		if (!current() || !patClocked() || (rd32(p0, 0x10) & 1U) ||
 		    (rd32(p0, 0) & 1U) || rd32(p0, 0x60)) return false;
-		patTiming(false);
+		patTiming(false, lanes);
 		patConfigured = true;
 		(void)patAck(1U);
 		wr32(p0, 0x60, 0x100U); /* checkered rectangles */
@@ -107,24 +118,40 @@
 			if (event && (ready & 1U)) break;
 			IOSleep(1);
 		}
-		baldur_boot_log("BALDUR-DP: TPG 1920x1080@60 event=%u mainlink=%x\n", (unsigned)event, ready);
+		baldur_boot_log("BALDUR-DP: TPG 1920x1080@60 event=%u mainlink=%x HBR2x%u\n",
+		                (unsigned)event, ready, lanes);
 		return event && (ready & 1U) && current() && patClocked();
 	}
 
 	void stopPattern()
 	{
-		if (!patClockOwned) return;
-		if (patConfigured && patClocked()) {
-			wr32(p0, 0x60, 0);
-			wr32(p0, 0, 0);
-			wr32(p0, 0x10, 0);
+		if (!patClockOwned || !patConfigured || !patClocked()) return;
+		/* msm_dp_display_disable_helper pushes idle on active streams.
+		 * Keep P0 timing running until the stream can finish a frame.
+		 * The source must still stop if HPD dropped in the meantime. */
+		const uint32_t ready = rd32(link, 0x40);
+		if (ready & 1U) {
 			(void)patAck(8U);
-			wr32(link, 4, 0x100U); /* PUSH_IDLE even after unplug */
-			unsigned i = 0;
-			while (i < 30 && !patAck(8U)) { IOSleep(1); ++i; }
-			if (i == 30) baldur_boot_log("BALDUR-DP: TPG idle timeout\n");
-			if (patClocked()) patTiming(true);
-		}
+			wr32(link, 4, 0x100U); /* PUSH_IDLE */
+			bool idle = patAck(8U);
+			for (unsigned i = 0; !idle && i < 30; ++i) {
+				IOSleep(1);
+				idle = patAck(8U);
+			}
+			if (!patClocked()) return;
+			baldur_boot_log("BALDUR-DP: TPG idle %s mainlink=%x->%x intr2=%x\n",
+			                idle ? "sent" : "timeout", ready, rd32(link, 0x40), rd32(dp, 0x24));
+		} else baldur_boot_log("BALDUR-DP: TPG idle skipped mainlink=%x\n", ready);
+		wr32(p0, 0x60, 0);
+		wr32(p0, 0, 0);
+		wr32(p0, 0x10, 0);
+	}
+
+	/* Called after the controller reset, with LINK and PIXEL0 still on. */
+	void restorePattern()
+	{
+		if (!patClockOwned) return;
+		if (patConfigured && patClocked()) patTiming(true);
 		patConfigured = false;
 		/* Switch back while the PHY clock still runs, then release PIXEL0. */
 		for (unsigned i = 4; i; --i) wr32(cc, patRcg + i * 4, patOldClock[i - 1]);

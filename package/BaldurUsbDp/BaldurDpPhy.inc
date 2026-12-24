@@ -60,7 +60,8 @@
 
 	bool phyLinkOn(bool reverse, unsigned lanes, unsigned rate)
 	{
-		if (lanes != 4U || rate != 0x14U || hbrCount || !qmp || !cc || !current()) return false;
+		if ((lanes != 2U && lanes != 4U) || rate != 0x14U || hbrCount || !qmp || !cc || !current())
+			return false;
 		if ((rd32(cc, kHbrLink) | rd32(cc, kHbrIntf) | rd32(cc, kHbrCmd)) & 1U) {
 			baldur_boot_log("BALDUR-DP: DPTX0 link clock busy\n");
 			return false;
@@ -76,8 +77,14 @@
 		}
 		if (!driveLink(0U, 0U)) return false;
 
+		/* Linux phy-qcom-qmp-combo.c, qmp_combo_configure_dp_mode and
+		 * qmp_v4_configure_dp_phy (Kaanapali patch 0096). In D/F the
+		 * normal plug drives TX1 (lanes 2/3), reversed drives TX0 (0/1).
+		 * The same pair mask selects power and bias. Leave USB PCS alone. */
+		const bool pairActive[2] = { lanes == 4U || reverse, lanes == 4U || !reverse };
+		const uint32_t pd = 0x65U | (pairActive[0] ? 8U : 0U) | (pairActive[1] ? 16U : 0U);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_CFG1, 0x0fU);
-		wr32(qmp, kHbrPhy + BALDUR_QMP_DP_PHY_PD_CTL, 0x7dU);
+		wr32(qmp, kHbrPhy + BALDUR_QMP_DP_PHY_PD_CTL, pd);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_MODE, reverse ? 0x4cU : 0x5cU);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_AUX_CFG1, 0x13U);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_AUX_CFG2, 0xa4U);
@@ -98,7 +105,7 @@
 		for (unsigned i = 0; i < 2U; ++i) {
 			const uint32_t tx = i ? BALDUR_QMP8_DP_TX1_OFF : BALDUR_QMP8_DP_TX0_OFF;
 			hbrWrite(tx + BALDUR_QMP_TX_HIGHZ_DRVR_EN, 0x10U);
-			hbrWrite(tx + BALDUR_QMP_TX_TRANS_BIAS_EN, 0x3fU);
+			hbrWrite(tx + BALDUR_QMP_TX_TRANS_BIAS_EN, pairActive[i] ? 0x3fU : 0x15U);
 		}
 		hbrWrite(cfg, 0x18U);
 		IODelay(2000U);
@@ -106,8 +113,8 @@
 		(void)waitMask(qmp, kHbrStatus, 2U, 2U, 20U, 500U);
 		const uint32_t ready = rd32(qmp, kHbrReady), common = rd32(qmp, kHbrCommon);
 		const uint32_t status = rd32(qmp, kHbrStatus), status8 = rd32(qmp, kHbrPhy + 0x114U);
-		baldur_boot_log("BALDUR-DP: HBR2x4 PLL ready=%x cmn=%x PHY=%x/%x old-layout=%x/%x\n",
-		                ready, common, status, status8, rd32(qmp, kHbrPll + 0x1f8U),
+		baldur_boot_log("BALDUR-DP: HBR2x%u PLL ready=%x cmn=%x PHY=%x/%x pd=%x reverse=%u old-layout=%x/%x\n",
+		                lanes, ready, common, status, status8, pd, (unsigned)reverse, rd32(qmp, kHbrPll + 0x1f8U),
 		                rd32(qmp, kHbrPll + 0x1d0U));
 		if (!current() || !(ready & 1U) || !((status | status8) & 2U)) return false;
 		for (unsigned i = 0; i < 2U; ++i) {
