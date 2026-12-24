@@ -4,7 +4,7 @@
 // As with validatedAt, these instance fields are zeroed by the IOKit allocator.
 IOTimerEventSource *tbExtTimer;
 uint64_t tbExtPoll, tbExtNext, tbExtInterval;
-uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects;
+uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales;
 bool tbExtTicking, tbExtDraining, tbExtDrainPending;
 const OriginalLegacySwapRequest *tbExtHead;
 uint64_t tbExtSince;
@@ -20,17 +20,19 @@ TbExtStage tbExtStage;
 struct TbExtFrame {
     IOMemoryDescriptor *memory;
     uint64_t base, bytes;
-    uint32_t stride;
+    uint32_t stride, format;
 };
 bool tbExtMode() const {
-    return (tbExtWidth==1920 && tbExtHeight==1080 && (tbExtHz==60 || tbExtHz==120)) ||
-           (tbExtWidth==1280 && tbExtHeight==720 && tbExtHz==60);
+    if(tbExtSelected>=tbExtCount || tbExtCount>baldurVideo::DesktopCount)return false;
+    const auto &mode=tbExtModes[tbExtSelected]; // already matched against desktop timings
+    return tbExtWidth==mode.width && tbExtHeight==mode.height && tbExtHz==mode.refresh_hz;
 }
-// Index by the family's existing validated[] queue. Identity only: the
-// family owns the surface until completion. Never dereference a saved address.
+// Keep the accepted geometry with each validated request, including across
+// retries. The family owns the surface. Never dereference its saved address.
 struct TbExtTicket {
     uintptr_t surface;
-    uint32_t ready;
+    uint32_t ready, src[4], dst[4];
+    bool scaled;
 };
 TbExtTicket tbExtTickets[8];
 TbExtTicket *tbExtTicket(const OriginalLegacySwapRequest *r) {
@@ -48,10 +50,17 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
     if(!pending) {
         if(word(kRequestOptions) || word(kRequestOptions+4) ||
            word(kRequestDims)!=tbExtWidth || word(kRequestDims+4)!=tbExtHeight)return false;
-        ticket={uintptr_t(s),ready};
+        ticket.surface=uintptr_t(s);
+        ticket.ready=ready;
         if(!s)return native_legacy_blank_state(update,ready,bg);
         // With a real layer 0, bit 0 can also mean already completed.
         if(!native_legacy_single_layer_state(update,ready&~1U,bg))return false;
+        memcpy(ticket.src,bytes+kRequestRect0,sizeof(ticket.src));
+        memcpy(ticket.dst,bytes+kRequestRect1,sizeof(ticket.dst));
+        ticket.scaled=!native_legacy_is_full_rect(ticket.src,tbExtWidth,tbExtHeight) ||
+                      !native_legacy_is_full_rect(ticket.dst,tbExtWidth,tbExtHeight);
+        if(ticket.scaled && (!baldur_dp_external_scale ||
+           !native_legacy_rect_in_bounds(ticket.dst,tbExtWidth,tbExtHeight)))return false;
     } else {
         // IOMFB ORs the completed layers into masks+4 before kickSwapQueue.
         // A valid 1/0 becomes 1/1 while the IOSurface is still present.
@@ -59,23 +68,34 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
         if(uintptr_t(s)!=ticket.surface)return false;
         if(!s)return true;
     }
-    uint32_t src[4],dst[4];
-    memcpy(src,bytes+kRequestRect0,sizeof(src));memcpy(dst,bytes+kRequestRect1,sizeof(dst));
-    if(!native_legacy_is_full_rect(src,tbExtWidth,tbExtHeight) ||
-       !native_legacy_is_full_rect(dst,tbExtWidth,tbExtHeight) ||
-       !s->metaCast("IOSurface") ||
-       !nativeBgra(native_legacy_surface_format(s),native_legacy_surface_planes(s)) ||
-       native_legacy_surface_width(s)<tbExtWidth || native_legacy_surface_height(s)<tbExtHeight)return false;
+    if(!s->metaCast("IOSurface"))return false;
+    f.format=native_legacy_surface_format(s);
+    const auto *src=ticket.src;
+    if(!nativeBgra(f.format,native_legacy_surface_planes(s)) ||
+       !native_legacy_rect_in_bounds(src,native_legacy_surface_width(s),native_legacy_surface_height(s)))return false;
+    // The DP copier receives the plane origin and offsets into it with src.
+    // Bound the bottom-right pixel of a crop, not the physical output size.
+    const uint32_t rows=src[1]+src[3];
     f.memory=native_legacy_surface_descriptor(s);
     f.base=native_legacy_surface_base_offset(s);
     const uint64_t pitch=native_legacy_surface_stride(s);
     if(!f.memory || !f.memory->metaCast("IOMemoryDescriptor") || ((pitch|f.base)&3u) ||
-       pitch>UINT32_MAX/tbExtHeight || !native_legacy_surface_bounds(tbExtWidth,tbExtHeight,pitch,
+       pitch>UINT32_MAX/rows || !native_legacy_surface_bounds(src[0]+src[2],rows,pitch,
            native_legacy_surface_allocation(s),f.memory->getLength()) ||
-       !baldur_gop_plane_span(f.base,pitch,tbExtHeight,f.memory->getLength(),nullptr,nullptr))return false;
+       !baldur_gop_plane_span(f.base,pitch,rows,f.memory->getLength(),nullptr,nullptr))return false;
     f.stride=uint32_t(pitch);
-    f.bytes=pitch*tbExtHeight;
+    f.bytes=pitch*rows;
     return true;
+}
+void tbExtGeometry(const char *tag,const OriginalLegacySwapRequest *r,const TbExtFrame &f) const {
+    const auto *bytes=reinterpret_cast<const unsigned char *>(r);
+    uint32_t src[4],dst[4],options[3];
+    memcpy(src,bytes+kRequestRect0,sizeof(src));
+    memcpy(dst,bytes+kRequestRect1,sizeof(dst));
+    memcpy(options,bytes+kRequestOptions,sizeof(options));
+    IOLog("BALDUR-EXTDISP: %s src=%u,%u+%ux%u dst=%u,%u+%ux%u fmt=%x pitch=%u opts=%x/%x drop=%x\n",
+          tag,src[0],src[1],src[2],src[3],dst[0],dst[1],dst[2],dst[3],f.format,f.stride,
+          options[0],options[1],options[2]);
 }
 bool tbExtValidate(const OriginalLegacySwapRequest *request) {
     TbExtFrame f={};
@@ -87,6 +107,7 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
         addValidated(request);
         if(auto *slot=tbExtTicket(request)) {
             *slot=ticket;
+            if(ticket.scaled && ++tbExtScales<=2)tbExtGeometry("scale",request,f);
             return true;
         }
     }
@@ -96,11 +117,12 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
         memcpy(masks,bytes+kRequestMasks,sizeof(masks));memcpy(dims,bytes+kRequestDims,sizeof(dims));
         IOLog("BALDUR-EXTDISP: rejected %ux%u on %ux%u@%u masks=%x/%x/%x depth=%u\n",
               dims[0],dims[1],tbExtWidth,tbExtHeight,tbExtHz,masks[0],masks[1],masks[2],validatedCount());
+        tbExtGeometry("reject",request,f);
     }
     return false;
 }
 
-bool tbExtCopy(const TbExtFrame &f) {
+bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(!f.memory)return baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
     // Capture one A840 sequence number. Waiting on newer submissions (including
     // the panel's) on each retry would starve this head under sustained load.
@@ -128,7 +150,9 @@ bool tbExtCopy(const TbExtFrame &f) {
         tbExtStage=TbExtStage::Flushed;
     }
     const uint64_t startUs=nowUs();
-    const bool ok=baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+    const bool ok=ticket.scaled ?
+        baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
+        baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
     if(ok)tbExtPerf.copyUs+=nowUs()-startUs;
     else ++tbExtPerf.busy;
     return ok;
@@ -169,7 +193,7 @@ void tbExtSubmit() {
                   update,ticket->ready,ready,
                   tbPlaneWord(request,kRequestDropReasons),unsigned(valid),unsigned(!ticket->surface));
         if(!valid)tbExtStage=TbExtStage::Dropped;
-        else if(tbExtCopy(f)) {
+        else if(tbExtCopy(f,*ticket)) {
             tbExtStage=TbExtStage::Copied;
             tbExtPerf.headUs+=nowUs()-tbExtSince;
             if(++tbExtFrames==1 || tbExtFrames==120)
@@ -205,7 +229,7 @@ void tbExtDrain() {
     tbExtDrainPending=pendingSwapRequest()!=nullptr;
     for(auto r:validated)if(r)removeValidated(r);
     tbExtHead=nullptr;tbExtNext=0;tbExtRate=0;
-    tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=0;
+    tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
     tbExtPerf={};
     tbClearSources();
     tbExtDraining=false;

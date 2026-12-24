@@ -1316,6 +1316,7 @@ bool baldur_dp_is_ready(void) __attribute__((weak_import));
 bool baldur_dp_set_mode(const BaldurDpTiming *, bool) __attribute__((weak_import));
 unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *, unsigned *, uint8_t *, unsigned *) __attribute__((weak_import));
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *) __attribute__((weak_import));
 }
 """)
     hook('#include "BaldurOverlay.inc"', '#include "BaldurOverlay.inc"\n#include "BaldurExternal.inc"')

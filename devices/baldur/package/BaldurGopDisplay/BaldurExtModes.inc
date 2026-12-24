@@ -31,14 +31,15 @@ bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected
                   const uint8_t *edid, unsigned bytes)
 {
     IOService *provider = getProvider();
-    if (!provider || !modes || selected >= count || count > 3U ||
+    if (!provider || !modes || selected >= count || count > baldurVideo::DesktopCount ||
         !edid || bytes < 128U || bytes > 512U || (bytes & 127U)) return false;
-    // Keep the worker's indices intact. In particular, never publish a P0
-    // test pattern as a selectable desktop mode.
+    // Keep the worker's compact indices. QHD and UHD can share timings
+    // with diagnostic modes, but only the desktop list has full BGRA slots.
     for (unsigned i = 0; i < count; ++i) {
-        if (!baldurVideo::modes[baldurVideo::HD].matches(modes[i]) &&
-            !baldurVideo::modes[baldurVideo::FHD].matches(modes[i]) &&
-            !baldurVideo::modes[baldurVideo::Fast].matches(modes[i])) return false;
+        bool supported = false;
+        for (unsigned id : baldurVideo::DesktopModes)
+            if (baldurVideo::modes[id].matches(modes[i])) { supported = true; break; }
+        if (!supported) return false;
     }
 
     const unsigned vendor = (unsigned(edid[8]) << 8) | edid[9];
@@ -125,9 +126,10 @@ bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected
             !putNumber(attrs, "PreciseAspectRatio", (uint64_t(active.width) << 16) / active.height)) break;
         if (edid[21] && edid[22] && (!putNumber(attrs, "MaxHorizontalImageSize", edid[21]) ||
                                      !putNumber(attrs, "MaxVerticalImageSize", edid[22]))) break;
+        const unsigned ratio = baldur_dp_external_scale ? 4U : 1U;
         if (!putString(transport, "Upstream", "DisplayPort") || !putString(transport, "Downstream", "DisplayPort") ||
-            !putNumber(layers, "MaxNumLayers", 1) || !putNumber(scale, "RGBLayer_MinScaleFraction", 1) ||
-            !putNumber(scale, "RGBLayer_MaxScale", 1) || !putNumber(source, "MaxSrcBufferWidth", 16384) ||
+            !putNumber(layers, "MaxNumLayers", 1) || !putNumber(scale, "RGBLayer_MinScaleFraction", ratio) ||
+            !putNumber(scale, "RGBLayer_MaxScale", ratio) || !putNumber(source, "MaxSrcBufferWidth", 16384) ||
             !putNumber(source, "MaxSrcBufferHeight", 16384) || !putNumber(source, "MaxSrcRectWidth", 8192) ||
             !putNumber(source, "MaxSrcRectTotal", 0) || !putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0) ||
             !putNumber(source, "IOMFBCompressionSupport", 0) || !putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0)) break;

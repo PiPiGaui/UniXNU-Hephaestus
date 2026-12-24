@@ -14,31 +14,38 @@
 	bool framesPrepare()
 	{
 		const unsigned width = video().planeWidth, height = video().t.height, pitch = video().pitch();
-		constexpr uint64_t first = BALDUR_DPU_OVERLAY_FIRST;
-		constexpr unsigned slotBytes = BALDUR_DPU_OVERLAY_SLOT_BYTES;
-		constexpr unsigned length = 2U * slotBytes;
-		if (!video().valid(slotBytes) || !baldur_dpu_dp_available() ||
-		    __atomic_load_n(&dpMirror::m.phase, __ATOMIC_ACQUIRE) != dpMirror::Off) return false;
-		static_assert(((first | slotBytes) & 0x3fffU) == 0, "DP slot misaligned");
-		static_assert(first >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
-		              first + length <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
+		const uint64_t first = video().first();
+		const unsigned slotBytes = video().slotBytes(), length = 2U * slotBytes;
+		constexpr auto legacy = baldurVideo::modes[baldurVideo::FHD];
+		static_assert(legacy.first() == BALDUR_DPU_OVERLAY_FIRST &&
+		              legacy.slotBytes() == BALDUR_DPU_OVERLAY_SLOT_BYTES, "legacy DP slot layout");
+		static_assert(legacy.first() >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
+		              legacy.first() + 2ULL*legacy.slotBytes() <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
 		              "DP slots overlap panel or exceed splash");
+		if (!video().valid(slotBytes) || ((first | slotBytes) & 0x3fffU) || !baldur_dpu_dp_available() ||
+		    (video().largeDesktop() && (!external || !st->desktopSlots)) ||
+		    __atomic_load_n(&dpMirror::m.phase, __ATOMIC_ACQUIRE) != dpMirror::Off) return false;
 
 		unsigned overlay = 0;
 		// The host lease spans the whole transaction in the shared test.
 		// AUX-only mode never sets testPattern. Keep both overlay slots
 		// exclusive to mode 1 regardless of the active USB connector.
 		if (dpFrames || !st->testPattern || !current() ||
-		    (st->shared && (hostRails != 0xfU || hbrRate != 0x14U || hbrLanes != 2U)) ||
+		    (st->shared && (hostRails != 0xfU || hbrRate != video().rate() || hbrLanes != video().lanes())) ||
 		    !PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) || overlay != 1U) {
 			baldur_boot_log("BALDUR-DP: frames refused gen=%u shared=%u rails=%x mode=%u\n",
 			                generation, (unsigned)st->shared, hostRails, overlay);
 			return false;
 		}
-		auto *mem = IOMemoryDescriptor::withPhysicalAddress(first, length, kIODirectionInOut);
-		if (!mem) return false;
-		dpFrames = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
-		mem->release();
+		if (video().largeDesktop()) {
+			dpFrames = st->desktopSlots;
+			dpFrames->retain();
+		} else {
+			auto *mem = IOMemoryDescriptor::withPhysicalAddress(first, length, kIODirectionInOut);
+			if (!mem) return false;
+			dpFrames = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+			mem->release();
+		}
 		if (!dpFrames) return false;
 		const uintptr_t va = dpFrames->getVirtualAddress();
 		if (!va || (va & 0xfffU) || dpFrames->getLength() < length ||
@@ -49,7 +56,8 @@
 
 		if (external) {
 			if (video().bpp != 4U || width != video().t.width) { framesRelease(); return false; }
-			memset(reinterpret_cast<void *>(va), 0, length);
+			// Only slot zero is scanned before the first full desktop copy.
+			memset(reinterpret_cast<void *>(va), 0, pitch * height);
 			__asm__ volatile("dsb sy" ::: "memory");
 			return current();
 		}

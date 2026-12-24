@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // DP0 timings, checked against exact EDID rows. TU from sheng 7ef6081
 // (ShengDpCore.h) and msm_dp_ctrl_calc_tu, including 18-bit RGB for UHD120.
-// Only the original three modes have a DMA2 layout. UHD uses the P0 TPG.
+// Keep the P0 diagnostics separate from the full-width desktop profiles.
 #pragma once
 #include "BaldurUsbDp.h"
 
 namespace baldurVideo {
+constexpr unsigned LargeFirst = 0xcb800000U, LargeSlot = 0x02000000U;
+static_assert(LargeFirst + 2U * LargeSlot == 0xcf800000U, "end at upper BootShim destination");
 struct Mode {
 	BaldurDpTiming t;
 	unsigned planeWidth, imageWidth, bpp;
@@ -16,6 +18,10 @@ struct Mode {
 	constexpr unsigned lanes() const { return wide() ? 4U : 2U; }
 	constexpr unsigned depth() const { return link == QuadHbr3Rgb6 ? 6U : 8U; }
 	constexpr unsigned rate() const { return link == QuadHbr3Rgb6 ? 0x1eU : 0x14U; }
+	constexpr bool largeDesktop() const { return bpp == 4U && planeWidth >= 2560U; }
+	constexpr bool uhdDesktop() const { return largeDesktop() && t.width == 3840U && t.height == 2160U; }
+	constexpr unsigned first() const { return largeDesktop() ? LargeFirst : 0xfdf00000U; }
+	constexpr unsigned slotBytes() const { return largeDesktop() ? LargeSlot : 0x00a00000U; }
 	constexpr unsigned pitch() const { return planeWidth * bpp; }
 	constexpr unsigned x() const { return t.h_sync_width + t.h_back_porch; }
 	constexpr unsigned y() const { return t.v_sync_width + t.v_back_porch; }
@@ -32,7 +38,7 @@ struct Mode {
 		return pitch() * t.height <= bytes && !(pitch() & 63U) &&
 		       planeWidth <= t.width && imageWidth <= planeWidth &&
 		       !((t.width | imageWidth | planeWidth) & 3U) &&
-		       (bpp == 3U || bpp == 4U) && !wide() && clocksValid();
+		       (bpp == 3U || bpp == 4U) && (wide() == uhdDesktop()) && clocksValid();
 	}
 	bool matches(const BaldurDpTiming &s) const {
 		return s.width == t.width && s.height == t.height && s.refresh_hz == t.refresh_hz &&
@@ -43,7 +49,10 @@ struct Mode {
 	}
 };
 
-enum : unsigned { FHD, Fast, QHD, UHD120, UHD60, UHD30, UHD120Cta, HD, Count };
+enum : unsigned { FHD, Fast, QHD, UHD120, UHD60, UHD30, UHD120Cta, HD,
+                  QHDDesktop, UHD60Desktop, UHD120Desktop, Count };
+constexpr unsigned DesktopModes[] = { FHD, Fast, HD, QHDDesktop, UHD60Desktop, UHD120Desktop };
+constexpr unsigned DesktopCount = sizeof(DesktopModes) / sizeof(DesktopModes[0]);
 constexpr Mode modes[Count] = {
 	{{1920, 1080,  60, 148500, 88, 44, 148, 4, 5, 36, 1, 1}, 1920, 1724, 4,
 	 11, 100, 55*327, 200*327, 0x26000e, 31, 0x41001b, Mode::DualHbr2},
@@ -66,7 +75,16 @@ constexpr Mode modes[Count] = {
 	// Independent SDR framebuffer, CTA-4.
 	{{1280, 720, 60, 74250, 110, 40, 220, 5, 5, 20, 1, 1}, 1280, 1280, 4,
 	 11, 200, 55*163, 400*163, 0x58000d, 62, 0, Mode::DualHbr2},
+	// Full-size BGRA. Never reuse the letterboxed RGB888 test plane.
+	{{2560, 1440, 60, 241500, 48, 32, 80, 3, 5, 33, 1, 0}, 2560, 2560, 4,
+	 161, 900, 161*182, 360*182, 0x200024, 52, 0x450047, Mode::DualHbr2},
+	{{3840, 2160, 60, 594000, 176, 88, 296, 8, 10, 72, 1, 1}, 3840, 3840, 4,
+	 11, 50, 11*3275, 10*3275, 0x0b0021, 39, 0, Mode::QuadHbr2},
+	{{3840, 2160, 120, 1097750, 48, 32, 80, 3, 5, 119, 1, 0}, 3840, 3840, 4,
+	 4391, 10800, 4391*10, 3240*10, 0x120025, 47, 0x230049, Mode::QuadHbr3Rgb6},
 };
+static_assert(modes[QHDDesktop].valid(LargeSlot) && modes[UHD60Desktop].valid(LargeSlot) &&
+              modes[UHD120Desktop].valid(LargeSlot), "desktop PHY and slot capacity");
 static_assert(modes[UHD120].clocksValid() && modes[UHD60].clocksValid() &&
               modes[UHD30].clocksValid() && modes[UHD120Cta].clocksValid(), "UHD PHY and MSA clocks");
 } // namespace baldurVideo

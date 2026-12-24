@@ -3,8 +3,8 @@
  * TB323FU: DP Alt Mode on the long edge (SoCCP port 0).
  * dp=1 logs PAN/HPD only. dp=2 (default on the USB2-only host) probes
  * after a valid HPD. tb-tpg=1 is isolated. tb-tpg=2 requires the HS
- * host on UTMI and a shared PHY lease. Only explicit UHD60/120 tests
- * can take all four lanes of a pin C plug. Default is an HBR2 x2
+ * host on UTMI and a shared PHY lease. Only UHD60/120 on a pin C
+ * plug can take all four lanes. Default is an HBR2 x2
  * 1080p pattern. On the shared diagnostic route, follow that pattern
  * with the external desktop. Manual tests remain available after dp-stop.
  *
@@ -16,10 +16,12 @@
 #include <string.h>
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -32,6 +34,8 @@
 #include "BaldurQmpV8Tables.h"
 #include "BaldurUsbDp.h"
 #include "BaldurDpVideo.h"
+
+extern "C" boolean_t pmap_valid_page(ppnum_t);
 
 namespace {
 
@@ -86,6 +90,7 @@ struct DpState {
 	bool desktop, online, changing, writing, queued;
 	unsigned shownMode, wantMode, backSlot;
 	uintptr_t deskBase;
+	IOMemoryMap *desktopSlots; // one WC mapping, lifetime of the worker
 	IOMemoryDescriptor *scanout; // lifetime of the DP worker, log entry only
 	unsigned profile;
 	uint8_t edid[512];
@@ -93,6 +98,70 @@ struct DpState {
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
 };
+
+// The lower BootShim destination ends before this pool, the upper one
+// begins at its end. An older ADT must not enable these addresses. Recheck
+// the loader's actual choices before creating the single WC mapping.
+static IOMemoryMap *mapDesktopSlots()
+{
+	constexpr uint64_t first = baldurVideo::LargeFirst;
+	constexpr uint64_t length = 2ULL * baldurVideo::LargeSlot;
+	constexpr uint64_t end = first + length;
+	static_assert(first == 0xc7800000ULL + 0x04000000ULL && end == 0xcf800000ULL,
+	              "reserved gap between BootShim destinations");
+	auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (!chosen) return nullptr;
+	auto overlaps = [](uint64_t base, uint64_t size) {
+		return size && base < end && (base >= first || size > first - base);
+	};
+	auto ranges = [&](const char *key, unsigned step, bool needPool) {
+		OSData *d = OSDynamicCast(OSData, chosen->getProperty(key));
+		if (!d || !d->getLength() || d->getLength() % step) return false;
+		const auto *raw = static_cast<const uint8_t *>(d->getBytesNoCopy());
+		bool found = false;
+		for (unsigned off = 0; off < d->getLength(); off += step) {
+			uint64_t span[2];
+			memcpy(span, raw + off, sizeof(span));
+			if (!overlaps(span[0],span[1])) continue;
+			if (!needPool || found || span[0] != first || span[1] != length) return false;
+			found = true;
+		}
+		return found == needPool;
+	};
+	const bool reserved = ranges("darwinboot-memory-outside-kept", 16, true) &&
+	                      ranges("darwinboot-loader-inputs", 32, false) &&
+	                      ranges("darwinboot-memory-outside", 16, false) &&
+	                      ranges("darwinboot-memory-excluded", 16, false);
+	chosen->release();
+	uint64_t audio = 0;
+	if (!reserved || (PE_parse_boot_argn("wuji-audio-pa", &audio, sizeof(audio)) && overlaps(audio, 0x80000U)))
+		return nullptr;
+	for (uint64_t pa = first; pa < end; pa += PAGE_SIZE)
+		if (pmap_valid_page(ppnum_t(pa >> PAGE_SHIFT))) return nullptr;
+	auto *mem = IOMemoryDescriptor::withPhysicalAddress(first, length, kIODirectionInOut);
+	if (!mem) return nullptr;
+	IOByteCount contiguous = 0;
+	auto *map = mem->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone) == first && contiguous >= length ?
+	            mem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+	mem->release();
+	if (!map) return nullptr;
+	const uintptr_t va = map->getVirtualAddress();
+	if (!va || (va & PAGE_MASK) || map->getLength() != length || map->getPhysicalAddress() != first) {
+		map->release();
+		return nullptr;
+	}
+	return map;
+}
+
+static bool desktopSupported(const DpState *st, unsigned index)
+{
+	const auto &v = baldurVideo::modes[index];
+	if (!v.largeDesktop()) return true;
+	if (!st->desktopSlots || !st->shared || !st->testPattern ||
+	    st->receiver.rate < v.rate() || st->receiver.lanes < v.lanes()) return false;
+	return !v.uhdDesktop() || (st->alt.mux_mode == 2U && st->alt.pin_assign == 3U &&
+	                           (v.depth() == 8U || st->receiver.revision >= 0x14U));
+}
 
 DpState *volatile gDp = nullptr;
 volatile uint32_t gDpStarted = 0U;
@@ -875,6 +944,10 @@ baldur_dp_start(bool shared_usb2)
 		if (st->testPattern && PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) && overlay == 1U)
 			st->scanout = IOMemoryDescriptor::withPhysicalAddress(BALDUR_DPU_OVERLAY_FIRST,
 			                  2U * BALDUR_DPU_OVERLAY_SLOT_BYTES, kIODirectionInOut);
+		if (st->shared && st->scanout) {
+			st->desktopSlots = mapDesktopSlots();
+			baldur_boot_log("BALDUR-DP: large desktop slots mapped=%u\n", unsigned(st->desktopSlots != nullptr));
+		}
 		reportSink(st, "disconnected");
 		__atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
 		thread_deallocate(th);
@@ -919,9 +992,9 @@ extern "C" unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *modes, unsigned *
 	IOLockLock(st->lock);
 	unsigned count = 0;
 	if (st->desktop && st->online && st->alt.connected && st->edidLen >= 128U && st->edidLen <= 512U) {
-		constexpr unsigned allow[] = {baldurVideo::FHD, baldurVideo::Fast, baldurVideo::HD};
-		*active = 3U;
-		for (unsigned id : allow) {
+		*active = baldurVideo::DesktopCount;
+		for (unsigned id : baldurVideo::DesktopModes) {
+			if (!desktopSupported(st,id)) continue;
 			for (unsigned i = 0; i < st->modeCount; ++i) {
 				if (!baldurVideo::modes[id].matches(st->modes[i])) continue;
 				if (id == st->shownMode) *active = count;
@@ -966,15 +1039,14 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !mode || enable_tpg) return false;
 	unsigned index = baldurVideo::Count;
-	constexpr unsigned usable[] = {baldurVideo::FHD, baldurVideo::Fast, baldurVideo::HD};
-	for (unsigned i : usable)
+	for (unsigned i : baldurVideo::DesktopModes)
 		if (baldurVideo::modes[i].matches(*mode)) index = i;
 	if (index == baldurVideo::Count) return false;
 	IOLockLock(st->lock);
 	bool listed = false;
 	for (unsigned i = 0; i < st->modeCount; ++i)
 		if (baldurVideo::modes[index].matches(st->modes[i])) listed = true;
-	if (!listed || !st->desktop || !st->online || st->changing) {
+	if (!listed || !desktopSupported(st,index) || !st->desktop || !st->online || st->changing) {
 		IOLockUnlock(st->lock);
 		return false;
 	}
@@ -983,7 +1055,7 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 		st->changing = true;
 		IOLockWakeup(st->lock, &st->queued, false);
 		uint64_t dl = 0;
-		clock_interval_to_deadline(5000U, NSEC_PER_MSEC, &dl);
+		clock_interval_to_deadline(baldurVideo::modes[index].uhdDesktop() ? 8500U : 5000U, NSEC_PER_MSEC, &dl);
 		while (st->changing) {
 			if (IOLockSleepDeadline(st->lock, &st->changing, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
 				if (st->changing) st->wantMode = st->shownMode;
@@ -998,24 +1070,52 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 
 // The source is WindowServer's *external* surface, never the panel. Pin
 // the inactive slot until the copy completes, including across an unplug.
-extern "C" bool baldur_dp_external_present(const void *src, uint64_t bytes, uint32_t stride,
-                                           uint32_t width, uint32_t height)
+static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint32_t width, uint32_t height,
+                          const uint32_t *crop, const uint32_t *rect)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || !width || !height || width > 1920 || height > 1080 ||
-	    (src && (stride < 4U * width || bytes < uint64_t(height-1U)*stride + 4U*width))) return false;
+	if (!st || !width || !height || width > 3840 || height > 2160) return false;
+	if (crop) {
+		if (!src || !rect || !crop[2] || !crop[3] || !rect[2] || !rect[3] ||
+		    ((uintptr_t(src) | stride) & 3U) || uint64_t(crop[0]) + crop[2] > 16384U ||
+		    uint64_t(crop[1]) + crop[3] > 16384U || uint64_t(rect[0]) + rect[2] > width ||
+		    uint64_t(rect[1]) + rect[3] > height || (crop[0] + crop[2])*4U > stride ||
+		    uint64_t(crop[1]+crop[3])*stride > bytes) return false;
+	} else if (src && (stride < 4U*width || bytes < uint64_t(height-1U)*stride + 4U*width)) return false;
 	IOLockLock(st->lock);
 	const auto &v = baldurVideo::modes[st->shownMode];
 	if (!st->desktop || !st->online || st->changing || st->writing || st->queued ||
+	    !st->deskBase || st->backSlot > 1U || !v.valid(v.slotBytes()) ||
 	    v.t.width != width || v.t.height != height || v.pitch() != width * 4U) {
 		IOLockUnlock(st->lock);
 		return false;
 	}
 	st->writing = true;
-	auto *dst = reinterpret_cast<uint8_t *>(st->deskBase + st->backSlot * BALDUR_DPU_OVERLAY_SLOT_BYTES);
+	auto *dst = reinterpret_cast<uint8_t *>(st->deskBase + st->backSlot * v.slotBytes());
 	IOLockUnlock(st->lock);
 	if (!src) memset(dst, 0, width*height*4U);
-	else if (stride == width*4U) memcpy(dst, src, width*height*4U);
+	else if (crop) {
+		// IOSurface origin and both rectangles are in pixels. Fill only
+		// the margins; a scaled compositor surface can be much smaller
+		// than the link timing. Do not touch the panel's mirror buffers.
+		const unsigned left = rect[0], top = rect[1], w = rect[2], h = rect[3];
+		const unsigned pitch = width * 4U;
+		const uint64_t step = (uint64_t(crop[2]) << 32) / w;
+		if (top) memset(dst, 0, top*pitch);
+		for (unsigned y = 0; y < h; ++y) {
+			const unsigned sy = crop[1] + ((2U*y+1U) * crop[3]) / (2U*h);
+			const auto *in = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src) + uint64_t(sy)*stride) + crop[0];
+			auto *out = reinterpret_cast<uint32_t *>(dst + (y+top)*pitch);
+			if (left) memset(out, 0, left*4U);
+			if (w == crop[2]) memcpy(out+left, in, 4U*w);
+			else {
+				uint64_t sx = step >> 1;
+				for (unsigned x = 0; x < w; ++x, sx += step) out[left+x] = in[sx >> 32];
+			}
+			if (left+w < width) memset(out+left+w, 0, (width-left-w)*4U);
+		}
+		if (top+h < height) memset(dst+(top+h)*pitch, 0, (height-top-h)*pitch);
+	} else if (stride == width*4U) memcpy(dst, src, width*height*4U);
 	else for (unsigned y = 0; y < height; ++y)
 		memcpy(dst + y * width * 4U, static_cast<const uint8_t *>(src) + uint64_t(y)*stride, width * 4U);
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -1026,4 +1126,16 @@ extern "C" bool baldur_dp_external_present(const void *src, uint64_t bytes, uint
 	IOLockWakeup(st->lock, &st->queued, false);
 	IOLockUnlock(st->lock);
 	return publish;
+}
+
+extern "C" bool baldur_dp_external_present(const void *src, uint64_t bytes, uint32_t stride,
+                                           uint32_t width, uint32_t height)
+{
+	return submitDesktop(src,bytes,stride,width,height,nullptr,nullptr);
+}
+
+extern "C" bool baldur_dp_external_scale(const void *src, uint64_t bytes, uint32_t stride,
+                                         uint32_t width, uint32_t height, const uint32_t *crop, const uint32_t *rect)
+{
+	return crop && rect && submitDesktop(src,bytes,stride,width,height,crop,rect);
 }
