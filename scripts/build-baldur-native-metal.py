@@ -189,6 +189,8 @@ def main():
                         help="test reuse of the private texture shape in the render descriptor key")
     parser.add_argument("--pass-index", action="store_true",
                         help="test indexed pre-pass resource lookup with exact-key collision handling")
+    parser.add_argument("--retained-cache", action="store_true",
+                        help="reduce retained object cache collisions within each command buffer")
     parser.add_argument("--submission-timing", action="store_true",
                         help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
     args = parser.parse_args()
@@ -213,6 +215,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-texture.patch", cwd=src)
     if args.pass_index:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-index.patch", cwd=src)
+    if args.retained_cache:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-retained-cache.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
