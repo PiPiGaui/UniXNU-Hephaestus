@@ -197,6 +197,42 @@
 		return current() && linkClocked();
 	}
 
+	/* Keep the tested PLL, pixel clock and stream timing. Once CTL1 has
+	 * started, follow Iceland DP10: replace TPG pixels with INTF0 pixels
+	 * on the existing mainlink. A running SEND_VIDEO need not emit a
+	 * second VIDEO_READY edge, so read back the source and sink as well. */
+	bool dpuTouched;
+	bool canScan() const
+	{
+		return current() && patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
+		       !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff);
+	}
+
+	bool selectScanout()
+	{
+		if (!canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
+		    !(rd32(link, 0x40) & 1U) || !framesPrepare() || !canScan()) return false;
+		dpuTouched = true;
+		if (!baldur_dpu_dp_begin(generation) || !canScan()) return false;
+		(void)patAck(1U);
+		wr32(p0, 0x60U, 0U);
+		wr32(p0, 0U, 0U);
+		wr32(p0, 0x10U, 0U);
+		wr32(link, 4U, 0x80U);
+		bool event = false;
+		for (unsigned i = 0; i < 100U && canScan(); ++i) {
+			event |= patAck(1U);
+			if (event && (rd32(link, 0x40U) & 1U)) break;
+			IOSleep(1);
+		}
+		if (!canScan()) return false;
+		const uint32_t ready = rd32(link, 0x40U);
+		const uint32_t tpg = rd32(p0, 0x60U) | rd32(p0, 0U) | rd32(p0, 0x10U);
+		baldur_boot_log("BALDUR-DP: INTF0 gen=%u video-event=%u main=%x tpg=%x\n",
+		                generation, (unsigned)event, ready, tpg);
+		return (ready & 1U) && !tpg;
+	}
+
 	/* A short HPD pulse is acknowledged by PAN. Only this worker can
 	 * operate AUX. Sample sink status also without an interrupt, so the
 	 * source's VIDEO_READY cannot be mistaken for sink lane lock. */
@@ -204,16 +240,22 @@
 	{
 		uint32_t seen = 0;
 		unsigned lost = 0, reads = 0, locked = 0;
-		bool retry = false;
-		for (unsigned tick = 0; tick < 600 && current(); ++tick) {
+		bool retry = false, scan = false, offered = false;
+		unsigned flips = 0, switchTick = 0U, limit = 600U;
+		for (unsigned tick = 0; tick < limit && current(); ++tick) {
 			IOSleep(50);
 			IOLockLock(st->lock);
 			const uint32_t irq = st->serviceIrqs;
+			const bool request = current() && st->canSwitch && st->switchRequested;
+			if (request) st->canSwitch = st->switchRequested = false;
 			IOLockUnlock(st->lock);
 			if (!current() || !patClocked()) break;
-			if (seen == irq && !lost && tick && tick != 19 && (tick + 1) % 100) continue;
+			const bool flip = scan && tick > switchTick && (tick - switchTick) % 40U == 0U;
+			if (!request && !flip && seen == irq && !lost && tick && tick != 19 &&
+			    (tick + 1) % 100U && tick + 1 != limit && (!scan || tick != switchTick + 1U)) continue;
 			uint8_t s[8] = {};
 			if (!dpcd(true, 0x200, s, sizeof(s)) || !current()) {
+				if (scan || request) break;
 				lost = 0;
 				seen = irq;
 				continue;
@@ -222,17 +264,46 @@
 			                    (lanes == 2U || (s[3] & 0x77U) == 0x77U) && (s[4] & 1U);
 			++reads;
 			locked += (unsigned)synced;
-			if (reads <= 12U || tick == 599U || !synced)
+			if (reads <= 12U || tick + 1 == limit || !synced || scan)
 				baldur_boot_log("BALDUR-DP: sink gen=%u tick=%u irq=%u vec=%02x lane=%02x/%02x align=%02x rx=%02x lock=%u main=%x\n",
 				                generation, tick + 1, irq, s[1], s[2], s[3], s[4], s[5],
 				                (unsigned)synced, rd32(link, 0x40));
 			seen = irq;
-			if (synced) lost = 0;
-			else if (++lost == 3U) {
-				retry = true;
-				break;
+			if (!synced) {
+				if (scan || request || ++lost == 3U) {
+					retry = !scan && !request;
+					break;
+				}
+				continue;
+			}
+			lost = 0;
+			if (request) {
+				if (!(s[5] & 1U) || !selectScanout()) {
+					baldur_boot_log("BALDUR-DP: INTF0 start refused gen=%u\n", generation);
+					break;
+				}
+				scan = true;
+				switchTick = tick;
+				limit = tick + 401U; /* 20 s, switch every 2 s */
+			} else if (flip && tick + 1 < limit) {
+				if (!canScan() || !(s[5] & 1U) || !baldur_dpu_dp_flip((flips + 1U) & 1U)) {
+					baldur_boot_log("BALDUR-DP: INTF0 flip stopped after %u\n", flips);
+					break;
+				}
+				++flips;
+			} else if (!scan && !offered && tick >= 19U && tick < 580U && locked >= 2U && (s[5] & 1U) &&
+			           hbrRate == 0x14U && lanes == 2U && canScan()) {
+				IOLockLock(st->lock);
+				if (current()) st->canSwitch = offered = true;
+				IOLockUnlock(st->lock);
+				baldur_boot_log("BALDUR-DP: dp-scanout available gen=%u\n", generation);
 			}
 		}
+		IOLockLock(st->lock);
+		st->canSwitch = st->switchRequested = false;
+		IOLockUnlock(st->lock);
+		if (scan) baldur_boot_log("BALDUR-DP: INTF0 gen=%u flips=%u current=%u\n",
+		                          generation, flips, (unsigned)current());
 		baldur_boot_log("BALDUR-DP: stream gen=%u locked=%u/%u irq=%u lost=%u current=%u\n",
 		                generation, locked, reads, seen, lost, (unsigned)current());
 		return retry && current();
@@ -242,15 +313,14 @@
 	{
 		const bool direct = ev.mux_mode == 2 && (ev.pin_assign == 3 || ev.pin_assign == 5);
 		const bool dock = ev.mux_mode == 3 && (ev.pin_assign == 4 || ev.pin_assign == 6);
-		/* All three profiles carry the same 148.5 MHz RGB888 mode.
-		 * HBR x4 reduces per-lane rate. HBR2 x2 only uses lanes 0/1
-		 * when a marginal pair prevents clock recovery on all four. */
+		/* R41 sustained 1080p60 on HBR2 x2 after losing lock on x4.
+		 * Try that first. Only a direct four-lane plug can take x4. */
 		const unsigned available = caps[2] & 31U;
 		const bool four = direct && available >= 4U;
-		const unsigned lanes = four && profile < 2U ? 4U : 2U;
-		const unsigned rate = lanes == 4U && (profile == 1U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
+		const unsigned lanes = four && (profile || caps[1] < 0x14U) ? 4U : 2U;
+		const unsigned rate = lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
 		if ((!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||
-		    (!four && profile) || (profile == 1U && caps[1] < 0x14U)) {
+		    (profile && (!four || caps[1] < 0x14U))) {
 			baldur_boot_log("BALDUR-DP: unsupported mux=%u pin=%u rev=%02x rate=%02x lanes=%u\n",
 			                ev.mux_mode, ev.pin_assign, caps[0], caps[1], caps[2] & 31U);
 			return false;
@@ -285,6 +355,8 @@
 				                (unsigned)patClockOwned, (unsigned)patConfigured, (unsigned)current());
 			}
 			stopPattern();
+			if (dpuTouched) baldur_dpu_dp_end();
+			framesRelease();
 		} else {
 			retry = controllerChanged && (!strcmp(stage, "clock recovery") || !strcmp(stage, "equalization"));
 			baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());

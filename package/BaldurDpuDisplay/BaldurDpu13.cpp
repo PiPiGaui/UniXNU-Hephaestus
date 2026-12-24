@@ -1338,14 +1338,13 @@ sheng_display_standby_wait_awake(void)
  * Like Iceland's dpoBusy(), inspect CTL ownership, never a gated SSPP or LM.
  * Kaanapali LM4 feeds PP4. DMA2 uses bit 2 in PIPE/FETCH (not its FLUSH bit).
  * A candidate is only a snapshot, not a reservation or an active display. */
-extern "C" void
-baldur_dpu_log_dp_route(uint32_t generation)
+static bool dpRouteCandidate(uint32_t generation)
 {
 	if (!generation || !__atomic_load_n(&gDpu.censusLen, __ATOMIC_ACQUIRE) ||
 	    !__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) || !gDpu.mdss.va ||
 	    !gIrq.lock || !IOLockTryLock(gIrq.lock)) {
 		baldur_boot_log("BALDUR-DP: route gen=%u skipped (DPU unavailable)\n", generation);
-		return;
+		return false;
 	}
 	const uintptr_t b = gDpu.mdss.va;
 	const auto asleep = []() {
@@ -1395,15 +1394,24 @@ baldur_dpu_log_dp_route(uint32_t generation)
 	IOLockUnlock(gIrq.lock);
 	if (why) {
 		baldur_boot_log("BALDUR-DP: route gen=%u skipped (%s)\n", generation, why);
-		return;
+		return false;
 	}
 	const bool busy = intf || pipe || fetch || lm || flush || en || dpOwners ||
-	                  dma2Owners || lm4Owners || mux[1] == 4U || mux[2] == 4U;
+	                  dma2Owners || lm4Owners || mux[0] != 15U || mux[1] || mux[2] != 1U;
 	baldur_boot_log("BALDUR-DP: route gen=%u %s ctl1(i/p/f/l)=%x/%x/%x/%x flush=%x "
 	                "intf0=%u pp0/1/2=%x/%x/%x owners(dp/dma2/lm4)=%x/%x/%x\n",
 	                generation, busy ? "busy" : "candidate", intf, pipe, fetch, lm, flush,
 	                en, mux[0], mux[1], mux[2], dpOwners, dma2Owners, lm4Owners);
+	return !busy;
 }
+
+extern "C" void
+baldur_dpu_log_dp_route(uint32_t generation)
+{
+	(void)dpRouteCandidate(generation);
+}
+
+#include "BaldurDpScanout.inc"
 
 extern "C" void
 baldur_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx)

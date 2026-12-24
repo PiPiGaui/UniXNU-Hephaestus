@@ -38,7 +38,7 @@
 // Thermal settings are independent of panel power and of the DPU test action.
 extern "C" int32_t baldur_a840_temp_dc(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_temp_source(void) __attribute__((weak_import));
-extern "C" bool baldur_dp_repeat_pattern(void) __attribute__((weak_import));
+extern "C" bool baldur_dp_repeat_pattern(unsigned action) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
 
@@ -414,9 +414,10 @@ public:
 		}
 		if (OSObject *request = dict->getObject("BaldurDpPattern")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
-			if (!value || value->unsigned64BitValue() != 1U) return kIOReturnBadArgument;
+			if (!value || (value->unsigned64BitValue() != 1U && value->unsigned64BitValue() != 2U))
+				return kIOReturnBadArgument;
 			if (!&baldur_dp_repeat_pattern) return kIOReturnUnsupported;
-			return baldur_dp_repeat_pattern() ? kIOReturnSuccess : kIOReturnNotReady;
+			return baldur_dp_repeat_pattern(value->unsigned32BitValue()) ? kIOReturnSuccess : kIOReturnNotReady;
 		}
 		if (OSObject *request = dict->getObject("HephaestusThermalControl")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
