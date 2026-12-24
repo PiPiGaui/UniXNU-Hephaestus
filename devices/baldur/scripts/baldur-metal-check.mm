@@ -300,10 +300,42 @@ static NSString *fenceSummary(NSDictionary *first, NSDictionary *last, bool deta
 
 struct DisplayCounts {
     long long us, panel, dp, under;
+    long long dsiUs;
+    uint32_t left, right, epoch;
 };
 static DisplayCounts displayCounts(NSDictionary *v = readPerf()) {
-    return { [v[@"display_us"] longLongValue], [v[@"panel_swaps"] longLongValue],
-             [v[@"dp_latches"] longLongValue], [v[@"dp_under"] longLongValue] };
+    DisplayCounts d = { [v[@"display_us"] longLongValue], [v[@"panel_swaps"] longLongValue],
+                        [v[@"dp_latches"] longLongValue], [v[@"dp_under"] longLongValue], 0, 0, 0, 0 };
+    NSArray *pair = [v[@"dsi_frames"] componentsSeparatedByString:@"/"];
+    if (pair.count == 2) {
+        d.dsiUs = [v[@"dsi_us"] longLongValue];
+        d.epoch = uint32_t([v[@"dsi_epoch"] longLongValue]);
+        d.left = uint32_t([pair[0] longLongValue]);
+        d.right = uint32_t([pair[1] longLongValue]);
+    }
+    return d;
+}
+
+// Counters are sampled before rotation, on an existing scanout check.
+// Use their timestamps, not the reader's polling interval or the advertised
+// display mode. Reject stale snapshots and any sleep/wake discontinuity.
+struct ScanRates {
+    double left, right;
+    bool valid;
+};
+static ScanRates scanRates(DisplayCounts a, DisplayCounts b) {
+    auto fresh = [](DisplayCounts d) {
+        return d.epoch && d.dsiUs > 0 && d.us >= d.dsiUs && d.us-d.dsiUs <= 50000;
+    };
+    if (!fresh(a) || !fresh(b) || a.epoch != b.epoch || b.panel <= a.panel ||
+        b.dsiUs <= a.dsiUs) return {};
+    const long long dt = b.dsiUs-a.dsiUs;
+    if (dt < 750000 || dt > 30000000) return {};
+    const uint32_t dl = b.left-a.left, dr = b.right-a.right;
+    if (std::max(dl,dr)-std::min(dl,dr) > 2u) return {};
+    const double left = dl*1e6/dt, right = dr*1e6/dt;
+    if (left<20 || left>200 || right<20 || right>200) return {};
+    return {left,right,true};
 }
 
 // The R75 internal swap callback records continuous ticks (event 0x40).
@@ -374,6 +406,14 @@ static void reportCounts(const char *phase, DisplayCounts a, DisplayCounts b) {
     printf("display-delta phase=%s valid=1 elapsed_us=%lld panel_swaps=%lld panel_per_s=%.2f "
            "dp_latches=%lld dp_per_s=%.2f dp_under=%lld\n",
            phase,b.us-a.us,b.panel-a.panel,(b.panel-a.panel)/sec,b.dp-a.dp,(b.dp-a.dp)/sec,b.under-a.under);
+    const ScanRates rates = scanRates(a,b);
+    if (rates.valid) {
+        printf("panel-scan phase=%s valid=1 elapsed_us=%lld frames=%u/%u left_hz=%.3f right_hz=%.3f edge_us=%lld/%lld\n",
+               phase,b.dsiUs-a.dsiUs,b.left-a.left,b.right-a.right,rates.left,rates.right,
+               a.us-a.dsiUs,b.us-b.dsiUs);
+    } else if (a.dsiUs || b.dsiUs) {
+        printf("panel-scan phase=%s valid=0\n",phase);
+    }
 }
 
 // Loop intervals only. Cumulative display counters do not carry individual timestamps.
@@ -1319,15 +1359,19 @@ static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
         return read>0 && age>=0 && age<500000 ?
             [NSString stringWithFormat:@"%.0f",change(@"cpu_mhz_us")/read] : @"--";
     };
+    const ScanRates rates = scanRates(displayCounts(prev),displayCounts(now));
+    NSString *scan = rates.valid ?
+        [NSString stringWithFormat:@"DSI scan L/R %.1f / %.1f Hz\n",rates.left,rates.right] :
+        @"DSI scan L/R --\n";
     return [NSString stringWithFormat:
-        @"Panel swaps/s %5.1f    DP latches/s %5.1f\n"
+        @"%@Panel swaps/s %5.1f    DP latches/s %5.1f\n"
          "GPU busy %@    vote %@ MHz    Q %@\n"
          "CPU avg 6C %@ / 2P %@ MHz\n"
          "CPU hot %@    tier time %@\n"
          "GPU %@ %@    cap %@ MHz\n"
          "GPU tier time %@    demand > cap %@\n"
          "DP under +%.0f    GPU head ≥48 ms +%.0f",
-        delta(@"panel_swaps")/dt,delta(@"dp_latches")/dt,busy,vote,q,cpu(0),cpu(1),
+        scan,delta(@"panel_swaps")/dt,delta(@"dp_latches")/dt,busy,vote,q,cpu(0),cpu(1),
         cpuFresh ? thermal(@"cpu_dC",@"cpu_tier") : @"--",share(@"cpu_limit_us"),
         sensor,gpuThermal,(fresh && now[@"gpu_cap_mhz"]) ? now[@"gpu_cap_mhz"] : @"--",
         share(@"gpu_limit_us"),share(@"gpu_clip_us"),
@@ -1394,7 +1438,7 @@ static int monitor(bool show, unsigned seconds) {
         NSScreen *screen=NSScreen.mainScreen;
         if (!screen) return 2;
         const NSRect f=screen.visibleFrame;
-        const CGFloat height=prevFence ? 213 : 191;
+        const CGFloat height=prevFence ? 235 : 213;
         hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-height-16,420,height)
             styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];

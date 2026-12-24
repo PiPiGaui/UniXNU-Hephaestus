@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **内屏扫描**　[R85](records/2026-12-25-r85.md) 增加双路计数复核，性能工具分别报告扫描率和交换率。已编译并完成构建机回放，未部署。
 - **旋转输出诊断**　[R84](records/2026-12-25-r84.md) 增加测试窗口位置与 Metal 启动阶段检测，已通过构建机验证。真机在原版测试预热期间失去远程响应，原因待查。
 - **移窗计时**　[R83](records/2026-12-25-r83.md) 对齐了应用与内屏回调。35 个完整覆盖的长间隔各有 3 次完成回调，尚不能证明窗口位置同步更新。
 - **桌面回归**　[R82](records/2026-12-25-r82.md) 在七个进程中确认加载 R81 原生插件。Core Image 和 Safari 本地页面回读通过。内屏共享时，系统设置前台仍有移窗长帧，Finder 也出现一次集中降速。
@@ -189,9 +190,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R84 的实测索引与早期移植结果</summary>
+<summary>R38 至 R85 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R85 内屏双路计数](records/2026-12-25-r85.md)。记录扫描率、交换率和计数复核边界。
 
 [R84 旋转输出与启动诊断](records/2026-12-25-r84.md)。记录测试卡定位、离线回放与远程连接故障。
 
@@ -317,6 +320,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R85](records/2026-12-25-r85.md) rechecks paired DSI counters and reports panel scan rates separately from swaps. Build and host replay passed. Device tests are pending.
 - [R84](records/2026-12-25-r84.md) adds test window tracking and Metal startup diagnostics. Host checks passed. Tablet access stalled during the unmodified baseline test. The cause remains open.
 - [R83](records/2026-12-25-r83.md) matched window timing to internal display callbacks. Each of the 35 fully traced long intervals contained three callbacks. Distinct visible positions still need verification.
 - [R82](records/2026-12-25-r82.md) confirmed the R81 native bundle in seven processes. Core Image and local Safari readbacks passed. Window motion still stalled with System Settings in front and during one Finder run while sharing the internal display.

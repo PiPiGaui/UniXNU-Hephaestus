@@ -4681,6 +4681,7 @@ baldur_vote_mhz(uint32_t level)
 }
 
 extern uint64_t baldur_panel_swaps(void) __attribute__((weak_import));
+extern uint64_t baldur_panel_counters(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
 
 static int
@@ -4718,12 +4719,16 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 			if (have_tsens) break;
 		}
 	}
+	uint32_t dsi_left = 0, dsi_right = 0, dsi_epoch = 0;
+	uint64_t dsi_ns = 0;
+	const uint64_t stamp = baldur_panel_counters ? baldur_panel_counters(&dsi_left, &dsi_right, &dsi_epoch) : 0;
+	if (stamp) absolutetime_to_nanoseconds(stamp, &dsi_ns);
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	if (at) absolutetime_to_nanoseconds(at, &cpu_ns);
 	uint64_t under = 0;
 	const uint64_t panel = baldur_panel_swaps ? baldur_panel_swaps() : 0;
 	const uint64_t dp = baldur_dp_latches ? baldur_dp_latches(&under) : 0;
-	char text[1792];
+	char text[1856];
 	int used = snprintf(text, sizeof(text),
 	    "ready=1 stamp_us=%llu gpu_age_us=%llu elapsed_us=%llu busy_us=%llu samples=%llu pending=%llu backlog=%llu "
 	    "issued=%u retired=%u depth=%u head16=%llu head48=%llu "
@@ -4733,7 +4738,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    "cpu_tsens_us=%llu cpu_hot_dC=%d/%d cpu_hot_ch=%d/%d cpu_valid=%u/%u "
 	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
 	    "gpu_vote_mhz=%u bw_vote=%u bw_vote_kBps=%u extra_bw_us=%llu vote_errors=%llu "
-	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu gpu_vote_us=",
+	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu dsi_us=%llu dsi_frames=%u/%u dsi_epoch=%u gpu_vote_us=",
 	    s.stamp_ns / 1000ull, (now_ns - s.stamp_ns) / 1000ull, s.elapsed_ns / 1000ull, s.busy_ns / 1000ull,
 	    (unsigned long long)s.samples, (unsigned long long)s.pending, (unsigned long long)s.backlog,
 	    s.issued, s.retired, s.depth, (unsigned long long)s.head16, (unsigned long long)s.head48,
@@ -4748,7 +4753,8 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    have_tsens ? cpu_ns / 1000ull : 0ull, hot[0], hot[1], channel[0], channel[1], valid[0], valid[1],
 	    baldur_vote_mhz(s.demand), baldur_vote_mhz(s.thermal_cap), baldur_vote_mhz(s.cap), s.clip_ns / 1000ull,
 	    baldur_vote_mhz(s.vote), s.bw, gpu_ddr_kbps[s.bw], s.extra_bw_ns / 1000ull, (unsigned long long)s.failures,
-	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under);
+	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under,
+	    dsi_ns / 1000ull, dsi_left, dsi_right, dsi_epoch);
 	for (uint32_t i = 0; i < NGPU; i++) {
 		if (used < 0 || (size_t)used >= sizeof(text)) return EOVERFLOW;
 		int len = snprintf(text + used, sizeof(text) - (size_t)used, "%s%u:%llu",
