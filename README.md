@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **主线程与内屏排队**　[R94](records/2026-12-25-r94.md) 可选诊断能区分捕获等待、提交和合成收尾的重叠时间。仅通过离线验证。
 - **内屏等待**　[R93](records/2026-12-25-r93.md) 日常双屏配置可独立测试中断等待。默认仍轮询，已通过主机回放，未部署。
 - **窗口移动**　[R92](records/2026-12-25-r92.md) 重新分析 4,004 次内屏交换。系统设置在前台时，下次排队前的间隔显著延长。新增分配测量工具尚未部署。
 - **着色器编译**　[R91](records/2026-12-25-r91.md) A840 减少满占用时无法获选的重试。循环与间接参数组编译加快，界面与旋转组没有稳定收益。未部署。
@@ -198,9 +199,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R93 的实测索引与早期移植结果</summary>
+<summary>R38 至 R94 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R94 主线程采样](records/2026-12-25-r94.md)。记录主线程时间与交换间隔的重叠验证。
 
 [R93 内屏中断等待](records/2026-12-25-r93.md)。记录切换条件、退避、主机时序回放与测试顺序。
 
@@ -344,6 +347,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R94](records/2026-12-25-r94.md) aligns optional WindowServer CPU samples with display queue gaps. Tested offline only.
 - [R93](records/2026-12-25-r93.md) decouples panel IRQ wait tests from the overlay. Polling remains the default. Hardware tests are pending.
 - [R92](records/2026-12-25-r92.md) separates display queue timing in recorded traces and adds GPU allocation counters to the HUD. Device tests are pending.
 - [R91](records/2026-12-25-r91.md) cuts A840 shader retries in selected host workloads. UI and rotation showed no consistent gain. Device testing is pending.

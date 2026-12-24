@@ -1,0 +1,158 @@
+Record WindowServer main-thread intervals inside the existing CPU sample.
+Reuse the original clocks, do not change capture synchronization or GPU work.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2827,6 +2827,44 @@
+         ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+ }
+
++// CLOCK_UPTIME_RAW, the same timebase as the device window probe. Only
++// the main thread may touch this history, even when a profile starts on
++// a different queue. Emit once, after the existing CPU measurement stops.
++struct BaldurWsTimeline {
++    struct Span { const char *name; uint64_t start, end; };
++    Span rows[512];
++    uint64_t epoch;
++    unsigned count, lost;
++    void reset(uint64_t from) {
++        if (!pthread_main_np()) return;
++        epoch = from;
++        count = lost = 0;
++    }
++    void add(const char *name, uint64_t from, uint64_t to) {
++        if (!pthread_main_np() || !epoch || from < epoch ||
++            !gNmCpuProf.active.load(std::memory_order_acquire) ||
++            epoch != gNmCpuProf.startWallNs.load(std::memory_order_relaxed)) return;
++        if (from > to || count >= sizeof(rows) / sizeof(rows[0])) {
++            ++lost;
++            return;
++        }
++        rows[count++] = {name, from, to};
++    }
++    void dump(FILE *fp, uint64_t duration) {
++        if (!pthread_main_np() || !epoch ||
++            epoch != gNmCpuProf.startWallNs.load(std::memory_order_relaxed)) return;
++        fprintf(fp, "WS_TIMELINE v=1 start=%llu end=%llu n=%u lost=%u\n",
++                (unsigned long long)epoch, (unsigned long long)(epoch + duration), count, lost);
++        for (unsigned i = 0; i < count; ++i) {
++            const Span &s = rows[i];
++            fprintf(fp, "WS_SPAN kind=%s start=%llu end=%llu\n", s.name,
++                    (unsigned long long)s.start, (unsigned long long)s.end);
++        }
++        epoch = 0;
++    }
++};
++static BaldurWsTimeline gBaldurWs;
++
+ struct NMV2WsStageScope {
+     const NMV2WsStage stage;
+     uint64_t wall;
+@@ -2837,6 +2875,8 @@
+     static inline void record(NMV2WsStage s, uint64_t from, uint64_t to, uint64_t cpuNs) noexcept {
+         if (!from || from > to || !gNmCpuProf.active.load(std::memory_order_acquire) ||
+             from < gNmCpuProf.startWallNs.load(std::memory_order_relaxed)) return;
++        if (s == kWsExecute || s == kWsFfi)
++            gBaldurWs.add(kWsStageNames[s], from, to);
+         auto &sum = gNmWsStages[s][pthread_main_np() ? 0 : 1];
+         sum.calls.fetch_add(1, std::memory_order_relaxed);
+         sum.wallNs.fetch_add(to - from, std::memory_order_relaxed);
+@@ -3140,6 +3180,7 @@
+             gNmCpuProf.mainTid = pthread_self();
+             gNmCpuProf.startWallNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+             gNmCpuProf.startCpuNs.store(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), std::memory_order_relaxed);
++            gBaldurWs.reset(gNmCpuProf.startWallNs.load(std::memory_order_relaxed));
+             gNmCpuProf.active.store(true, std::memory_order_release);
+         }
+         return;
+@@ -3196,6 +3237,7 @@
+                 (unsigned long long)gNmCpuProf.capWaitCount.load(std::memory_order_relaxed),
+                 (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
+         nm_v2_ws_dump_stages(fp, denom);
++        gBaldurWs.dump(fp, totWallNs);
+         const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
+         if (capBtLen > 0) {
+             fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
+@@ -3368,6 +3410,7 @@
+             gNmWsInExternalUpdate.store(true, std::memory_order_release);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
++                gBaldurWs.add("begin", nowNs, nowNs);
+             }
+             return beginOriginal(selfObj, beginSel, update, software);
+         }));
+@@ -3384,7 +3427,9 @@
+             gNmWsInExternalUpdate.store(false, std::memory_order_release);
+             if (prof) {
+                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+-                gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
++                const uint64_t stopNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                gNmCpuProf.wsFinishDrainNs.fetch_add(stopNs - t0, std::memory_order_relaxed);
++                gBaldurWs.add("drain", t0, stopNs);
+             }
+             return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+         }));
+@@ -28175,7 +28220,9 @@
+             wsFence.stop();
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+-                gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
++                const uint64_t stopNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                gNmCpuProf.capWaitNs.fetch_add(stopNs - t0, std::memory_order_relaxed);
++                gBaldurWs.add("capture", t0, stopNs);
+             }
+         }
+     }

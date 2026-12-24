@@ -8,7 +8,8 @@ the same test. Add BALDUR_ROTATE_CARD=1 for R84 default panel-window
 edge samples. Use --iomfb separately for a ktrace trace -f S0x3180
 --ndjson capture with the R75 internal screen only. --match-iomfb pairs
 one R83 window log with a shorter capture inside its measured interval
-on the same boot, using continuous ticks in the callback. None of these streams
+on the same boot, using continuous ticks in the callback. With --match-iomfb,
+--ws-profile accepts a R94 CPU sample from the same boot and test. No stream can
 measure the time a pixel reached the panel.
 """
 
@@ -203,7 +204,7 @@ def window_pool(lines):
               f" relock_ms={wait/1e6:.3f} overlap={overlap}")
 
 
-def report(path, rotation, markers=None):
+def report(path, rotation, markers=None, profile=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
                 "peak type subtype", "peak_begin peak_end", "card_x card_bottom")
@@ -263,7 +264,7 @@ def report(path, rotation, markers=None):
     if markers is not None:
         if one(lines, "window id=")["builtin"] != "1" or int(display["dp_latches"]):
             raise ValueError("clock matching requires the internal panel alone")
-        match_callbacks(one(lines, "window-clock "), x, slow, markers)
+        match_callbacks(one(lines, "window-clock "), x, slow, markers, profile)
     if slow:
         def avg(key):
             return mean(a[key] for _, _, a in slow) / 1e6
@@ -290,6 +291,70 @@ def report(path, rotation, markers=None):
         counts = [bisect_right(times, u) - bisect_right(times, t) for t, u, _ in slow]
         print(f"handoffs-per-app-ge48 zero={counts.count(0)} one={counts.count(1)}"
               f" multiple={sum(n >= 2 for n in counts)}")
+
+
+def read_ws_profile(path):
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    head = one(lines, "pid=")
+    stamp = one(lines, "WS_TIMELINE ")
+    pid = int(head["pid"])
+    start, stop = int(stamp["start"]), int(stamp["end"])
+    parts = {k: [] for k in ("begin", "drain", "execute", "ffi", "capture")}
+    records = [fields(s) for s in lines if s.startswith("WS_SPAN ")]
+    if (pid <= 0 or head["commits"] != "90" or stamp["v"] != "1" or
+            not 0 < start < stop or stamp["lost"] != "0" or
+            not 0 < len(records) == int(stamp["n"]) <= 512):
+        raise ValueError("incomplete WindowServer CPU timeline")
+    for rec in records:
+        kind, a, b = rec["kind"], int(rec["start"]), int(rec["end"])
+        if kind not in parts or not start <= a <= b <= stop or (kind == "begin" and a != b):
+            raise ValueError("invalid WindowServer span")
+        parts[kind].append((a, b))
+    return pid, start, stop, parts
+
+
+def union_length(intervals):
+    end = total = 0
+    for a, b in sorted(intervals):
+        total += max(0, b-max(a, end))
+        end = max(end, b)
+    return total
+
+
+def ws_gaps(profile, markers, indices, low, high, label):
+    # A span may be inside execute and a capture wait simultaneously.
+    # Measure unions, never sum nested inclusive costs. Use inner and
+    # outer gap limits from the observed clock bounds, not a point offset.
+    _, start, stop, parts = profile
+    gaps = []
+    for i in indices:
+        a, b = markers[i-1][2][0x1ea], markers[i][2][0x1e1]
+        if a < b and start <= a+low and b+high <= stop:
+            gaps.append((a, b))
+    if not gaps:
+        if label == "trace":
+            raise ValueError("no complete queue gap inside the CPU sample")
+        print(f"ws-{label} covered=0")
+        return
+    inner = [(a+high, b+low) for a, b in gaps if a+high < b+low]
+    outer = [(a+low, b+high) for a, b in gaps]
+    def begins(windows):
+        return sum(any(a < t <= b for a, b in windows) for t, _ in parts["begin"])
+
+    print(f"ws-{label} covered={len(gaps)} gap_ms={sum(b-a for a, b in gaps)/1e6:.3f}"
+          f" begins_inner={begins(inner)} begins_outer={begins(outer)}"
+          f" offset_spread_ns={high-low}")
+    # Each named row is inclusive. The combined row excludes duplicates.
+    spans = [row for name, rows in parts.items() if name != "begin" for row in rows]
+    for name in ("capture", "drain", "ffi", "execute", "combined"):
+        events = spans if name == "combined" else parts[name]
+
+        def clipped(windows):
+            return union_length((max(a, x), min(b, y))
+                                for a, b in windows for x, y in events if x < b and y > a)
+
+        print(f"ws-{label}-{name} inner_ms={clipped(inner)/1e6:.3f}"
+              f" outer_ms={clipped(outer)/1e6:.3f}")
 
 
 def callback_pairs(markers, indices, label="app-ge48"):
@@ -323,7 +388,7 @@ def callback_pairs(markers, indices, label="app-ge48"):
 
 # TB323FU, R75 kernel, single internal display. ktrace --ndjson uses a
 # trace-relative clock. Only use the embedded 0x40 ticks to join the two.
-def match_callbacks(clock, steps, slow, markers):
+def match_callbacks(clock, steps, slow, markers, profile=None):
     # Only the R75 single-display callback writes mach_continuous_time
     # into event 0x40. Never align using ktrace's relative epoch alone.
     numer, denom = int(clock["numer"]), int(clock["denom"])
@@ -378,13 +443,17 @@ def match_callbacks(clock, steps, slow, markers):
     pairs = []
     print("callbacks-per-app-ge48", counts([(a, b) for a, b, _ in slow], pairs))
     callback_pairs(markers, pairs)
+    if profile:
+        low, high = min(offsets)-hi, max(offsets)-lo
+        ws_gaps(profile, markers, range(1, len(markers)), low, high, "trace")
+        ws_gaps(profile, markers, pairs, low, high, "app-ge48")
     if "peak_begin" in steps[0]:
         peaks = [(r["peak_begin"], r["peak_end"]) for r in steps[:-1]
                  if (r["type"], r["subtype"]) == (13, 4) and r["peak"] >= 16_666_667]
         print("callbacks-per-moved-ge16.7", counts(peaks))
 
 
-def iomfb_report(path, match=False):
+def iomfb_report(path, match=False, ws_pid=None):
     submit = (0x1e1, 0x50, 0x10, 0x308, 0x1e2)
     retire = (0x1e9, 0x310, 0x1ea)
     stages = submit + retire
@@ -438,6 +507,8 @@ def iomfb_report(path, match=False):
         if list(times.values()) != sorted(times.values()):
             raise ValueError("unexpected IOMFB stage order")
         if match:
+            if ws_pid is not None and row[0x1e1][1] != ws_pid:
+                raise ValueError("WindowServer process differs from the trace")
             mark = callbacks.get(sid)
             if (not mark or mark[2:] != row[0x1e9][1:] or
                     not times[0x1e9] <= mark[1] <= times.get(0x310, times[0x1ea])):
@@ -474,7 +545,10 @@ def main():
     parser.add_argument("--match-iomfb", type=Path,
                         help="match one R83 window log and its own shorter R75 panel trace")
     parser.add_argument("--rotation", type=Path)
+    parser.add_argument("--ws-profile", type=Path, help="R94 WindowServer CPU timeline for this capture")
     args = parser.parse_args()
+    if args.ws_profile and not args.match_iomfb:
+        parser.error("--ws-profile requires --match-iomfb")
     if args.match_iomfb and (args.iomfb or args.rotation or len(args.windows) != 1):
         parser.error("--match-iomfb requires exactly one window log and no other trace")
     if args.iomfb and (args.windows or args.rotation):
@@ -485,9 +559,12 @@ def main():
         for path in args.iomfb or []:
             iomfb_report(path)
         trace = load_rotation(args.rotation) if args.rotation else None
+        profile = read_ws_profile(args.ws_profile) if args.ws_profile else None
         for path in args.windows:
-            markers = iomfb_report(args.match_iomfb, match=True) if args.match_iomfb else None
-            report(path, trace, markers)
+            markers = None
+            if args.match_iomfb:
+                markers = iomfb_report(args.match_iomfb, match=True, ws_pid=profile[0] if profile else None)
+            report(path, trace, markers, profile)
     except (KeyError, ValueError, TypeError, OSError) as exc:
         print(f"frame report: {exc}", file=sys.stderr)
         return 1
