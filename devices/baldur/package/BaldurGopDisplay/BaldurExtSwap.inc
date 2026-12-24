@@ -9,6 +9,11 @@ bool tbExtTicking, tbExtDraining, tbExtDrainPending;
 const OriginalLegacySwapRequest *tbExtHead;
 uint64_t tbExtSince;
 uint32_t tbExtTarget;
+struct TbExtPerf {
+    uint64_t flushUs, copyUs, headUs;
+    unsigned layer, fence, busy, activate, missed;
+};
+TbExtPerf tbExtPerf;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
 TbExtStage tbExtStage;
 
@@ -117,10 +122,16 @@ bool tbExtCopy(const TbExtFrame &f) {
     // A retry still owns the same immutable source and cached mapping. Avoid
     // invalidating another full frame just because the DP slot was busy.
     if(tbExtStage!=TbExtStage::Flushed) {
+        const uint64_t startUs=nowUs();
         flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+        tbExtPerf.flushUs+=nowUs()-startUs;
         tbExtStage=TbExtStage::Flushed;
     }
-    return baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+    const uint64_t startUs=nowUs();
+    const bool ok=baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+    if(ok)tbExtPerf.copyUs+=nowUs()-startUs;
+    else ++tbExtPerf.busy;
+    return ok;
 }
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     if(!activateOnlyPendingSwap(request))return false;
@@ -151,7 +162,7 @@ void tbExtSubmit() {
         const uint32_t update=tbPlaneWord(request,kRequestMasks);
         const uint32_t ready=tbPlaneWord(request,kRequestMasks+4);
         if(ready!=update && !tbPlaneWord(request,kRequestDropReasons) &&
-           nowUs()-tbExtSince<250000u){++tbExtRetries;return;}
+           nowUs()-tbExtSince<250000u){++tbExtPerf.layer;++tbExtRetries;return;}
         const bool valid=ready==update && tbExtFrame(request,f,*ticket,true);
         if(tbExtStage==TbExtStage::New && (!tbExtFrames || !valid) && tbExtDrops<3)
             IOLog("BALDUR-EXTDISP: head update=%x ready=%x->%x drop=%x valid=%u blank=%u\n",
@@ -160,15 +171,27 @@ void tbExtSubmit() {
         if(!valid)tbExtStage=TbExtStage::Dropped;
         else if(tbExtCopy(f)) {
             tbExtStage=TbExtStage::Copied;
+            tbExtPerf.headUs+=nowUs()-tbExtSince;
             if(++tbExtFrames==1 || tbExtFrames==120)
                 IOLog("BALDUR-EXTDISP: %ux%u@%u copied=%u blank=%u retries=%u drops=%u\n",
                       tbExtWidth,tbExtHeight,tbExtHz,tbExtFrames,!f.memory?1u:0u,tbExtRetries,tbExtDrops);
-        } else if(nowUs()-tbExtSince<250000u){++tbExtRetries;return;}
+            if(!(tbExtFrames%120U)) {
+                const auto &p=tbExtPerf;
+                IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u\n",
+                      tbExtFrames,unsigned(p.headUs/120U),unsigned(p.flushUs/120U),unsigned(p.copyUs/120U),
+                      p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops);
+                tbExtPerf={};
+            }
+        } else if(nowUs()-tbExtSince<250000u){
+            if(tbExtStage==TbExtStage::Fence || tbExtStage==TbExtStage::New)++tbExtPerf.fence;
+            ++tbExtRetries;
+            return;
+        }
         else tbExtStage=TbExtStage::Dropped;
         if(tbExtStage==TbExtStage::Dropped && ++tbExtDrops<=3)
             IOLog("BALDUR-EXTDISP: withdrawing swap after %u us\n",unsigned(nowUs()-tbExtSince));
     }
-    tbExtComplete(request);
+    if(!tbExtComplete(request))++tbExtPerf.activate;
 }
 void tbExtDrain() {
     if(!tbExternal || tbExtDraining)return;
@@ -183,15 +206,17 @@ void tbExtDrain() {
     for(auto r:validated)if(r)removeValidated(r);
     tbExtHead=nullptr;tbExtNext=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=0;
+    tbExtPerf={};
     tbClearSources();
     tbExtDraining=false;
 }
 
-// A family kick can reenter from completion or vsync. Submit only on the
-// timer, at most one head per refresh, without waiting on a worker or fence.
+// Keep the nominal display clock independent of queue progress. A kick
+// signals a new head or a layer completion. Wake on the workloop even if
+// a future vsync is already armed. A reentrant kick is covered by the tail
+// check below. Never copy from inside the family's kick callback.
 void tbExtKick() {
-    if(!tbExternal || !tbExtConnected || !tbExtTimer || tbExtNext || tbExtTicking || tbExtDraining || tbExtDrainPending)return;
-    tbExtNext=mach_absolute_time();
+    if(!tbExternal || !tbExtConnected || !tbExtTimer || tbExtTicking || tbExtDraining || tbExtDrainPending)return;
     tbExtTimer->setTimeoutUS(1);
 }
 void tbExtTick(IOTimerEventSource *timer) {
@@ -204,28 +229,41 @@ void tbExtTick(IOTimerEventSource *timer) {
         nanoseconds_to_absolutetime(tbExtConnected?100000000ull:200000000ull,&span);
         tbExtPoll=mach_absolute_time()+span;
     }
-    const uint64_t now=mach_absolute_time();
+    uint64_t wake=tbExtPoll;
     if(tbExtConnected && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
+        const uint64_t now=mach_absolute_time();
         if(tbExtRate!=tbExtHz) {
             tbExtRate=tbExtHz;
             nanoseconds_to_absolutetime(1000000000ull/tbExtRate,&tbExtInterval);
-            tbExtNext=now;
+            tbExtNext=0;
         }
-        if(now>=tbExtNext) {
-            if(vsyncWanted())native_legacy_vsync_notify(this,now,mach_continuous_time(),tbExtInterval);
-            const bool hadHead=pendingSwapRequest()!=nullptr;
-            if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer)tbExtSubmit();
-            // Preserve the cadence across a temporarily empty queue, including
-            // clients that enqueue immediately after each completion.
-            if(hadHead || vsyncWanted() || pendingSwapRequest()) {
-                if(!tbExtNext)tbExtNext=now;
-                const uint64_t elapsed=mach_absolute_time()-tbExtNext;
-                tbExtNext+=(1+elapsed/tbExtInterval)*tbExtInterval;
-            } else tbExtNext=0;
+        if(vsyncWanted()) {
+            if(!tbExtNext)tbExtNext=now;
+            if(now>=tbExtNext) {
+                const uint64_t skipped=(now-tbExtNext)/tbExtInterval;
+                tbExtPerf.missed+=unsigned(skipped);
+                tbExtNext+=(skipped+1u)*tbExtInterval;
+                native_legacy_vsync_notify(this,now,mach_continuous_time(),tbExtInterval);
+            }
+        } else tbExtNext=0;
+        // One bounded attempt per wake. The worker still owns both scanout
+        // slots until latch. A retry never fabricates a vsync or repeats
+        // the cache flush and copy for an already submitted request.
+        if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer)tbExtSubmit();
+        if(tbExtNext && tbExtNext<wake)wake=tbExtNext;
+        const auto *head=pendingSwapRequest();
+        if(tbExtConnected && !tbExtDrainPending && head && isValidated(head)) {
+            uint64_t delay=0;
+            // New head: consume on a fresh workloop turn. The slot can
+            // stay busy across a blank, so don't spin while waiting for it.
+            const bool slot=tbExtStage==TbExtStage::Flushed || tbExtStage==TbExtStage::Copied;
+            nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:slot?900000ULL:500000ULL,&delay);
+            const uint64_t retry=mach_absolute_time()+delay;
+            if(retry<wake)wake=retry;
         }
     } else tbExtNext=0;
     tbExtTicking=false;
-    if(timer==tbExtTimer)timer->wakeAtTime(tbExtNext && tbExtNext<tbExtPoll?tbExtNext:tbExtPoll);
+    if(timer==tbExtTimer)timer->wakeAtTime(wake);
 }
 static void tbExtFired(OSObject *owner,IOTimerEventSource *timer) {
     auto *d=static_cast<NativeLegacyDisplay *>(owner);

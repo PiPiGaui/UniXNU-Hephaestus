@@ -1015,6 +1015,7 @@ extern "C" bool baldur_dp_external_present(const void *src, uint64_t bytes, uint
 	auto *dst = reinterpret_cast<uint8_t *>(st->deskBase + st->backSlot * BALDUR_DPU_OVERLAY_SLOT_BYTES);
 	IOLockUnlock(st->lock);
 	if (!src) memset(dst, 0, width*height*4U);
+	else if (stride == width*4U) memcpy(dst, src, width*height*4U);
 	else for (unsigned y = 0; y < height; ++y)
 		memcpy(dst + y * width * 4U, static_cast<const uint8_t *>(src) + uint64_t(y)*stride, width * 4U);
 	__asm__ volatile("dsb sy" ::: "memory");
