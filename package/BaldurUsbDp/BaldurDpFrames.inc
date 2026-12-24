@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* AuxProbe members. The isolated log entry leaves both overlay slots free.
+/* AuxProbe members. The diagnostic log entry leaves both overlay slots free.
  * Fill once before INTF0 starts. Never draw into an active scanout. */
 	IOMemoryMap *dpFrames;
 
@@ -26,9 +26,16 @@
 		              "DP slots overlap panel or exceed splash");
 
 		unsigned overlay = 0;
-		if (dpFrames || !st->testPattern || st->shared || !current() ||
-		    !PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) || overlay != 1U)
+		// The host lease spans the whole transaction in the shared test.
+		// AUX-only mode never sets testPattern. Keep both overlay slots
+		// exclusive to mode 1 regardless of the active USB connector.
+		if (dpFrames || !st->testPattern || !current() ||
+		    (st->shared && (hostRails != 0xfU || hbrRate != 0x14U || hbrLanes != 2U)) ||
+		    !PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) || overlay != 1U) {
+			baldur_boot_log("BALDUR-DP: frames refused gen=%u shared=%u rails=%x mode=%u\n",
+			                generation, (unsigned)st->shared, hostRails, overlay);
 			return false;
+		}
 		auto *mem = IOMemoryDescriptor::withPhysicalAddress(first, length, kIODirectionInOut);
 		if (!mem) return false;
 		dpFrames = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
