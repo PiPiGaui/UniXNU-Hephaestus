@@ -3346,7 +3346,11 @@ static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed
 static uint64_t gpu_stat_fast, gpu_stat_fallback;
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
-enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u };
+enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u };
+#define DCVS_TICK_MS        16u
+#define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
+#define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
+static uint32_t gpu_follow_enabled;
 static bool gpu_touch_enabled;
 static uint64_t gpu_last_submit_abs;
 static uint32_t gpu_reuse_lines;
@@ -3361,6 +3365,35 @@ gpu_dcvs_wake(uint32_t reason)
 		thread_wakeup(&gpu_dcvs_chan);
 	}
 }
+
+/* A short isolated update can end the 8 ms sampling window before the
+ * next submission qualifies for RESUME. Only bridge that gap. The control
+ * is per boot, and disabling it must not clear other pending wake reasons. */
+static uint32_t
+gpu_gap_reason(uint64_t gap)
+{
+	if (gap >= DCVS_RESUME_NS) return GPU_KICK_RESUME;
+	if (gap >= DCVS_WAKE_NS && __atomic_load_n(&gpu_follow_enabled, __ATOMIC_ACQUIRE))
+		return GPU_KICK_FOLLOW;
+	return 0;
+}
+
+static int
+gpu_follow_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&gpu_follow_enabled, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	if (value && !__atomic_load_n(&gpu_touch_enabled, __ATOMIC_ACQUIRE)) return ENOTSUP;
+	__atomic_store_n(&gpu_follow_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dcvs_follow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_follow_control, "I", "This boot only: recheck sparse GPU updates before idle resume");
 
 void baldur_a840_kick_touch(void);
 void
@@ -3827,7 +3860,8 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		if (gpu_last_submit_abs && posted > gpu_last_submit_abs) {
 			uint64_t gap;
 			absolutetime_to_nanoseconds(posted - gpu_last_submit_abs, &gap);
-			if (gap >= 50ull * NSEC_PER_MSEC) gpu_dcvs_wake(GPU_KICK_RESUME);
+			const uint32_t reason = gpu_gap_reason(gap);
+			if (reason) gpu_dcvs_wake(reason);
 		}
 		gpu_last_submit_abs = posted;
 		uint64_t ns;
@@ -4579,14 +4613,12 @@ gpu_thermal_limit(const struct gpu_thermal_state *s)
 #define GMU_POWER_COUNTER_SELECT_XO0  0x1fc40u
 #define GMU_POWER_COUNTER_XO0_L       0x1fca0u
 #define GMU_POWER_COUNTER_XO0_H       0x1fca1u
-#define DCVS_TICK_MS        16u
 #define DCVS_INITIAL        3u
 #define DCVS_BOOST_MIN_HZ   578000000u
 #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
 #define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
 #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
 #define DCVS_WAKE_HZ        826000000u
-#define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_ACTIVE_MS      8u
 #define DCVS_QUIET_MS       24u
 #define DCVS_UI_GAP_NS      (45ull * NSEC_PER_MSEC)
@@ -4627,8 +4659,12 @@ gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t su
     uint32_t depth, uint64_t head_ns, bool heavy, uint32_t peak_hz)
 {
 	if (submitted) {
+		/* Servicing isolated 32-45 ms updates promptly must not turn
+		 * three of them into a perpetual UI and DDR boost. A real burst,
+		 * touch, backlog or heavy work still gets the normal response. */
+		const bool sparse = (kicks & GPU_KICK_FOLLOW) && submitted <= 2u && depth <= 1u && !heavy;
 		const bool repeat = ui->last_submit && now - ui->last_submit <= DCVS_UI_GAP_NS &&
-		    !(kicks & GPU_KICK_RESUME);
+		    !(kicks & GPU_KICK_RESUME) && !sparse;
 		if (!repeat) ui->streak = 0;
 		ui->streak = MIN(ui->streak + MIN(submitted, 3u), 3u);
 		if (repeat && ui->streak == 3u) ui->ui_until = now + DCVS_UI_HOLD_NS;
@@ -4727,6 +4763,7 @@ struct baldur_dvfs_stats {
 	uint64_t stamp_ns, elapsed_ns, busy_ns, vote_ns[NGPU], extra_bw_ns;
 	uint64_t cpu_limit_ns, gpu_limit_ns, clip_ns;
 	uint64_t samples, pending, backlog, head16, head48, failures;
+	uint64_t follow, follow_quiet, follow_empty;
 	uint32_t issued, retired, depth, vote, demand, bw, cap, thermal_cap;
 	uint32_t cpu_tier, gpu_tier, source;
 	int32_t cpu_dc, gpu_dc;
@@ -4815,6 +4852,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    "cpu_tsens_us=%llu cpu_hot_dC=%d/%d cpu_hot_ch=%d/%d cpu_valid=%u/%u "
 	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
 	    "gpu_vote_mhz=%u bw_vote=%u bw_vote_kBps=%u extra_bw_us=%llu vote_errors=%llu "
+	    "follow=%llu/%llu/%llu "
 	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu dsi_us=%llu dsi_frames=%u/%u dsi_epoch=%u gpu_vote_us=",
 	    s.stamp_ns / 1000ull, (now_ns - s.stamp_ns) / 1000ull, s.elapsed_ns / 1000ull, s.busy_ns / 1000ull,
 	    (unsigned long long)s.samples, (unsigned long long)s.pending, (unsigned long long)s.backlog,
@@ -4830,6 +4868,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    have_tsens ? cpu_ns / 1000ull : 0ull, hot[0], hot[1], channel[0], channel[1], valid[0], valid[1],
 	    baldur_vote_mhz(s.demand), baldur_vote_mhz(s.thermal_cap), baldur_vote_mhz(s.cap), s.clip_ns / 1000ull,
 	    baldur_vote_mhz(s.vote), s.bw, gpu_ddr_kbps[s.bw], s.extra_bw_ns / 1000ull, (unsigned long long)s.failures,
+	    s.follow, s.follow_quiet, s.follow_empty,
 	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under,
 	    dsi_ns / 1000ull, dsi_left, dsi_right, dsi_epoch);
 	for (uint32_t i = 0; i < NGPU; i++) {
@@ -5062,6 +5101,13 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			}
 		}
 		const uint32_t submitted = issued_now - last_issued;
+		/* Count consumed batches of wake reasons, not doorbells. The
+		 * preceding sample can already have observed this sequence. */
+		if (kicks & GPU_KICK_FOLLOW) {
+			stats.follow++;
+			stats.follow_quiet += tick_ms == DCVS_QUIET_MS;
+			stats.follow_empty += submitted == 0;
+		}
 		last_issued = issued_now;
 		absolutetime_to_nanoseconds(t, &since);
 		const enum gpu_boost_reason reason = gpu_pick_boost(kicks, submitted, depth, busy_ns, ns);

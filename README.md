@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **稀疏任务调频**　[R104](records/2026-12-25-r104.md) 增加按需复查开关。已编译，尚未实测功耗与帧间隔。
 - **拖窗调频测量**　[R103](records/2026-12-25-r103.md) 复用运动区间首尾读数，分开统计两簇 CPU 读回与 GPU 请求。
 - **连续裁剪**　[R102](records/2026-12-25-r102.md) 仅更新变化的裁剪框。已完成主机命令对照，尚未上机。
 - **桌面提交测量**　[R101](records/2026-12-25-r101.md) 按完成序号关联捕获等待与已生成的命令。已编译，待上机。
@@ -208,9 +209,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R103 的实测索引与早期移植结果</summary>
+<summary>R38 至 R104 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R104 稀疏调频](records/2026-12-25-r104.md)。模拟验证采样时序，实际帧收益待测。
 
 [R103 调频测量](records/2026-12-25-r103.md)。工具已编译，待采集真机数据。
 
@@ -374,6 +377,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R104](records/2026-12-25-r104.md) adds a default-off GPU governor recheck. Kernel built, hardware tests pending.
 - [R103](records/2026-12-25-r103.md) aligns CPU readback and GPU votes with window motion. Host replay only.
 - [R102](records/2026-12-25-r102.md) tests scissor-only changes on the build host. The driver option remains off.
 - [R101](records/2026-12-25-r101.md) links CPU-side work counters to capture waits. Host tests passed. No rollout yet.
