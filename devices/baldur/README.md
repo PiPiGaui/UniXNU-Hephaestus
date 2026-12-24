@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **原生 GPU 命令生成**　[R98](records/2026-12-25-r98.md) 按需建立资源引用索引，构建机 240 组输出相同。平板尚未部署。
 - **外屏缓存维护**　[R97](records/2026-12-25-r97.md) 已编译按物理段维护的可选路径，保留默认方式，实际锁存收益待测。
 - **图形缓冲区导入**　[R96](records/2026-12-25-r96.md) 合并连续物理页查询，减少一次页数组分配和复制。内屏末页和碎片化内存已回放，尚未上机。
 - **CPU 热点采样**　[R95](records/2026-12-25-r95.md) 修正热点通道漏读时提前解除限温的问题。两个簇的正常读数决策对照通过，内核尚未部署。
@@ -202,9 +203,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R97 的实测索引与早期移植结果</summary>
+<summary>R38 至 R98 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R98 资源引用索引](records/2026-12-25-r98.md)。在引用密集的合成批次上减少命令生成时间。保留计算写屏障，尚无真机性能结论。
 
 [R97 外屏页集](records/2026-12-25-r97.md)。只复用已有固定页，需在实际外屏核对覆盖率。
 
@@ -356,6 +359,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R98](records/2026-12-25-r98.md) adds optional A840 relocation indexing on demand. Host output matched in 240 cases. Device testing is pending.
 - [R97](records/2026-12-25-r97.md) Optional external cache maintenance for pinned runs, compiled with host replay only.
 - [R96](records/2026-12-25-r96.md) A840 import runs and page array ownership, compiled and tested on the build host.
 - [R95](records/2026-12-25-r95.md) CPU thermal release on missing hotspot data, compiled and replayed offline.

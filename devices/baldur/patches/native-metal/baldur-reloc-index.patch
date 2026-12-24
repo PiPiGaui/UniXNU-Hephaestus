@@ -1,0 +1,337 @@
+Baldur A840: build the per-command relocation index only on actual lookup.
+Keep batch validation and all access, overlap and small-budget checks.
+Based on UniXNU/NativeMetal cpp/pm4-a740.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1248,15 +1248,18 @@
+         size_t size() const { return len; }
+         bool empty() const { return len == 0; }
+     };
+-    // R16-0: Keep CSR reloc index built via thread-local scratch (zero heap allocs) even
+-    // under `skip_reloc_tables` so GMEM UAV write & pass-fusion overlap checks (`L2225`/`L2253`/`L2347`)
+-    // stay 100% exact while `IbWriter` still skips output `bo_refs`/`relocs` table construction.
++    // Desktop direct submissions never append output relocs. When the
++    // entire batch fits the per-IB reloc limit, every inner command fits
++    // too. Keep the original count for tighter budgets and table output.
++    const bool lazy_relocs = nm_chip_a8xx && limits.skip_reloc_tables &&
++                             hdr.reloc_count <= limits.max_relocs_per_ib;
+     static thread_local std::vector<uint32_t> tls_reloc_offsets;
+     static thread_local std::vector<NmRelocEntry> tls_reloc_sorted;
+     static thread_local std::vector<uint32_t> tls_reloc_cursor;
+     const NmRelocEntry *reloc_base = nullptr;
+     const uint32_t *reloc_offsets_ptr = nullptr;
+-    if (hdr.reloc_count > 0 && hdr.command_count > 0) {
++    auto build_reloc_index = [&]() {
++        if (!hdr.reloc_count || !hdr.command_count) return;
+         const size_t offset_len = static_cast<size_t>(hdr.command_count) + 1u;
+         if (tls_reloc_offsets.capacity() > 65536u && offset_len <= 16384u) {
+             std::vector<uint32_t>().swap(tls_reloc_offsets);
+@@ -1287,17 +1290,16 @@
+             reloc_base = tls_reloc_sorted.data();
+         }
+         reloc_offsets_ptr = tls_reloc_offsets.data();
+-    }
+-    struct RelocsByCmd {
+-        const NmRelocEntry *base;
+-        const uint32_t *offsets;
+-        RelocSpan operator[](uint32_t idx) const {
+-            if (!offsets) return RelocSpan{nullptr, 0u};
+-            const uint32_t start = offsets[idx];
+-            const uint32_t end = offsets[idx + 1u];
+-            return RelocSpan{base ? (base + start) : nullptr, end - start};
+-        }
+-    } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
++    };
++    if (!lazy_relocs) build_reloc_index();
++    // GMEM hazards, output tables and UBWC queries still see the full
++    // validated list, including non-monotonic command order.
++    auto relocs_by_cmd = [&](uint32_t idx) -> RelocSpan {
++        if (!reloc_offsets_ptr && lazy_relocs) build_reloc_index();
++        if (!reloc_offsets_ptr) return RelocSpan{nullptr, 0u};
++        const uint32_t start = reloc_offsets_ptr[idx];
++        return RelocSpan{reloc_base + start, reloc_offsets_ptr[idx + 1u] - start};
++    };
+
+     // A detached drawable is often presented in a separate command buffer.
+     // Keep the hardware submission and the normal producer/consumer barriers.
+@@ -1344,8 +1346,19 @@
+         std::min<uint32_t>(nm_pm4_lrz_active_slots(limits.chip_id), NM_PM4_LRZ_MAX_SLOTS);
+     const uint32_t vsc_min_bo_bytes =
+         (limits.chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
++    bool no_ubwc_resources = false;
+     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
+-        const auto rspan = relocs_by_cmd[idx];
++        // Check actual layouts, not the chip's default planner policy.
++        if (lazy_relocs && !reloc_offsets_ptr) {
++            if (no_ubwc_resources || !hdr.reloc_count) return false;
++            bool found = false;
++            for (uint32_t i = 0; i < hdr.resource_count; ++i) {
++                if (resources[i].layout == NM_LAYOUT_UBWC_4) { found = true; break; }
++            }
++            no_ubwc_resources = !found;
++            if (!found) return false;
++        }
++        const auto rspan = relocs_by_cmd(idx);
+         for (const auto &rel : rspan) {
+             if ((rel.access_flags & 2u) != 0u &&
+                 rel.resource_index < hdr.resource_count &&
+@@ -1897,7 +1910,7 @@
+                 return rd.token;
+             }
+         }
+-        for (const auto &rel : relocs_by_cmd[idx]) {
++        for (const auto &rel : relocs_by_cmd(idx)) {
+             const auto &rd = resources[rel.resource_index];
+             if (rd.gpu_addr.va != 0ULL && va >= rd.gpu_addr.va &&
+                 va < rd.gpu_addr.va + rd.gpu_addr.size_bytes) {
+@@ -1912,7 +1925,7 @@
+             return NM_EMIT_OK;
+         }
+         const auto &c = commands[idx];
+-        const auto &c_relocs = relocs_by_cmd[idx];
++        const auto &c_relocs = relocs_by_cmd(idx);
+         for (uint32_t r = 0; r < c.resource_count; ++r) {
+             NmEmitStatus rs = writer.add_bo_ref(resources[c.resource_start + r].token);
+             if (rs != NM_EMIT_OK) return rs;
+@@ -1934,7 +1947,7 @@
+             return 0u;
+         }
+         const auto &c = commands[idx];
+-        const auto c_relocs = relocs_by_cmd[idx];
++        const auto c_relocs = relocs_by_cmd(idx);
+         std::pair<uint64_t, uint32_t> stack_added[32];
+         uint32_t stack_n = 0u;
+         std::vector<std::pair<uint64_t, uint32_t>> heap_added;
+@@ -2082,8 +2095,7 @@
+     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
+                                           PassInnerState &pstate) -> NmEmitStatus {
+         const auto &c = commands[idx];
+-        const auto &c_relocs = relocs_by_cmd[idx];
+-        const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
++        const uint32_t n_rel = lazy_relocs ? 0u : relocs_by_cmd(idx).len;
+         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
+         NmEmitStatus rs = NM_EMIT_OK;
+
+@@ -3656,8 +3668,7 @@
+             st = ensure_sysmem_ccu_mode();
+             if (st != NM_EMIT_OK) return st;
+         }
+-        const auto &cmd_relocs = relocs_by_cmd[ci];
+-        const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(cmd_relocs.size());
++        const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : relocs_by_cmd(ci).len;
+         const uint32_t n_bos = limits.skip_reloc_tables ? 0u : (cmd.resource_count + n_relocs);
+
+         auto attach_cmd_refs = [&]() -> NmEmitStatus {
+@@ -4718,7 +4729,7 @@
+                                 for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                     note_bo(resources[c.resource_start + r].token);
+                                 }
+-                                for (const auto &rel : relocs_by_cmd[j]) {
++                                for (const auto &rel : relocs_by_cmd(j)) {
+                                     note_bo(resources[rel.resource_index].token);
+                                     total_pass_relocs += 1u;
+                                 }
+@@ -4947,7 +4958,7 @@
+                                     // Private per-fiber PVT_MEM scratch BO relocs are not cross-pass UAV writes.
+                                     continue;
+                                 }
+-                                for (const auto &rel : relocs_by_cmd[j]) {
++                                for (const auto &rel : relocs_by_cmd(j)) {
+                                     // bit 1 = ACCESS_WRITE (prevents cross-tile RAW/WAW/WAR UAV hazards)
+                                     if ((rel.access_flags & 2u) != 0u) {
+                                         return true;
+@@ -4975,7 +4986,7 @@
+                                 if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+                                     continue;
+                                 }
+-                                for (const auto &rel : relocs_by_cmd[j]) {
++                                for (const auto &rel : relocs_by_cmd(j)) {
+                                     if ((rel.access_flags & 2u) != 0u) {
+                                         return true;
+                                     }
+@@ -5072,7 +5083,7 @@
+                                         return true;
+                                     }
+                                 }
+-                                for (const auto &rel : relocs_by_cmd[j]) {
++                                for (const auto &rel : relocs_by_cmd(j)) {
+                                     const auto &rd = resources[rel.resource_index];
+                                     if (range_overlaps_any(rd.gpu_addr.va, res_eff_size(rd), ranges)) {
+                                         return true;
+@@ -5394,7 +5405,7 @@
+                                             for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                                 note_cand_bo(resources[c.resource_start + r].token);
+                                             }
+-                                            for (const auto &rel : relocs_by_cmd[j]) {
++                                            for (const auto &rel : relocs_by_cmd(j)) {
+                                                 note_cand_bo(resources[rel.resource_index].token);
+                                                 cand_relocs += 1u;
+                                             }
+@@ -7398,7 +7409,7 @@
+                                     for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                         note_unseen(resources[c.resource_start + r].token);
+                                     }
+-                                    for (const auto &rel : relocs_by_cmd[j]) {
++                                    for (const auto &rel : relocs_by_cmd(j)) {
+                                         note_unseen(resources[rel.resource_index].token);
+                                         pass_relocs += 1u;
+                                     }
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <cstddef>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+
+@@ -364,6 +365,93 @@
+         std::abort();
+     }
+     assert(!batch.words.empty());
++
++    // Exercise the desktop NO_RELOC_TABLES path against the same pass
++    // with ordinary output tables. Include interleaved command indices.
++    {
++        auto h = hdr;
++        h.reloc_count = 96;
++        h.relocs_bytes = h.reloc_count * sizeof(NmRelocEntry);
++        h.fences_offset += h.relocs_bytes;
++        h.payload_offset += h.relocs_bytes;
++        h.total_bytes += h.relocs_bytes;
++        std::vector<uint8_t> with_relocs = blob;
++        with_relocs.insert(with_relocs.begin() + h.relocs_offset, h.relocs_bytes, 0);
++        std::memcpy(with_relocs.data(), &h, sizeof(h));
++        NmRelocEntry rel{};
++        for (uint32_t i = 0; i < h.reloc_count; ++i) {
++            rel.command_index = (i & 1u) ? 1u : 3u;
++            rel.resource_index = i % 3;
++            rel.expected_va = ress[rel.resource_index].gpu_addr.va;
++            std::memcpy(with_relocs.data() + h.relocs_offset + i * sizeof(rel), &rel, sizeof(rel));
++        }
++        auto emit = [&](bool skip, uint32_t limit, nm::pm4::SegmentedBatch &result) {
++            auto l = lim;
++            l.skip_reloc_tables = skip;
++            l.max_relocs_per_ib = limit;
++            auto crc2 = nm_command_batch_compute_checksum(with_relocs.data(), with_relocs.size());
++            std::memcpy(with_relocs.data() + offsetof(NmCommandBatchHeader, checksum), &crc2, sizeof(crc2));
++            return nm::pm4::emit_command_batch(with_relocs.data(), with_relocs.size(), as_gen, l, result);
++        };
++        nm::pm4::SegmentedBatch tables{}, direct{}, split{}, small{}, invalid{};
++        assert(emit(false, 256, tables) == NM_EMIT_OK);
++        assert(emit(true, 96, direct) == NM_EMIT_OK);
++        assert(direct.words == tables.words && direct.ib2_words == tables.ib2_words);
++        assert(emit(true, 48, split) == NM_EMIT_OK);
++        assert(split.words == tables.words && split.ib2_words == tables.ib2_words);
++        assert(emit(true, 1, small) == NM_EMIT_ERR_UNSPLITTABLE_PASS);
++        // Two compute dispatches separated by a barrier. The only write to
++        // the compressed resource can be before or after that barrier.
++        NmCommandRecord cs[5]{};
++        cs[0].opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++        cs[0].resource_count = 1;
++        cs[0].inline_args[0] = ress[0].gpu_addr.va;
++        cs[0].inline_args[1] = 2;
++        cs[0].inline_args[2] = 4;
++        cs[0].inline_args[4] = 1;
++        cs[1].opcode = NM_CMD_DISPATCH_COMPUTE;
++        cs[1].inline_args[0] = 1ULL | (1ULL << 32);
++        cs[1].inline_args[1] = 1;
++        cs[1].inline_args[2] = 8ULL | (8ULL << 32);
++        cs[1].inline_args[3] = 1;
++        cs[2].opcode = NM_CMD_BARRIER;
++        cs[2].flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++        cs[3] = cs[1];
++        cs[4].opcode = NM_CMD_NOP;
++        assert(h.commands_bytes == sizeof(cs));
++        std::memcpy(with_relocs.data() + h.commands_offset, cs, sizeof(cs));
++        auto dispatch = [&](bool compressed, bool before, bool after) {
++            auto image = ress[2];
++            image.layout = compressed ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
++            std::memcpy(with_relocs.data() + h.resources_offset + 2 * sizeof(image), &image, sizeof(image));
++            for (uint32_t i : {2u, 5u}) {
++                auto *at = with_relocs.data() + h.relocs_offset + i * sizeof(rel);
++                NmRelocEntry entry{};
++                std::memcpy(&entry, at, sizeof(entry));
++                entry.access_flags = (i == 2 ? after : before) ? 2u : 1u;
++                std::memcpy(at, &entry, sizeof(entry));
++            }
++            nm::pm4::SegmentedBatch full{}, fast{};
++            assert(emit(false, 256, full) == NM_EMIT_OK);
++            assert(emit(true, 96, fast) == NM_EMIT_OK);
++            assert(full.words == fast.words && full.ib2_words == fast.ib2_words);
++            return fast.words;
++        };
++        const auto reads = dispatch(true, false, false);
++        assert(reads == dispatch(false, true, true));
++        const auto prev_write = dispatch(true, true, false);
++        const auto next_write = dispatch(true, false, true);
++        if (!std::getenv("NATIVE_METAL_DISABLE_CS_UCHE_LOOKAHEAD") &&
++            !std::getenv("NATIVE_METAL_A8XX_FAST_SYNC") &&
++            !std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC")) {
++            assert(reads != prev_write && reads != next_write);
++        }
++        std::puts("PASS: A840 compute relocation lookup across UBWC barriers");
++        rel.command_index = h.command_count;
++        std::memcpy(with_relocs.data() + h.relocs_offset, &rel, sizeof(rel));
++        assert(emit(true, 256, invalid) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
++        std::puts("PASS: A840 direct and indexed commands, short budget and invalid relocation");
++    }
+
+     // The A8xx register sweep in this test already checks CP_PROTECT for every write.
+     validate_a8xx_words(batch.words);
