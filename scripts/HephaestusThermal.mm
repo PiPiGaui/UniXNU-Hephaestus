@@ -4,6 +4,56 @@
 #import <IOKit/IOKitLib.h>
 #include <initializer_list>
 #include <unistd.h>
+#include <sys/sysctl.h>
+
+// Fetch the published caches only. Opening the app never switches the
+// thermal source, starts MMIO sampling or changes the saved thresholds.
+static NSDictionary *snapshot(const char *name) {
+    char buf[2048] = {};
+    size_t size = sizeof(buf);
+    if (sysctlbyname(name, buf, &size, nullptr, 0) || !size || size>sizeof(buf) || buf[size-1]) return nil;
+    NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    for (NSString *token in [[NSString stringWithUTF8String:buf] componentsSeparatedByString:@" "]) {
+        NSRange split = [token rangeOfString:@"="];
+        if (split.location != NSNotFound && NSMaxRange(split) < token.length)
+            fields[[token substringToIndex:split.location]] = [token substringFromIndex:NSMaxRange(split)];
+    }
+    return fields;
+}
+
+static NSString *gpuProbe(NSDictionary *d) {
+    if (!d || ![d[@"mode"] intValue]) return @"GPU 独立测温未开启";
+    NSString *mode = [d[@"mode"] intValue] == 1 ? @"只测温" : @"独立温控试验";
+    unsigned mask = [d[@"valid"] intValue];
+    int channel = [d[@"channel"] intValue];
+    if (!d[@"age_us"] || [d[@"age_us"] longLongValue] < 0 || [d[@"age_us"] longLongValue] > 500000 ||
+        !d[@"hot_dC"] || !d[@"channel"] || channel < 0 || channel > 10 || !(mask & (1u<<channel)))
+        return [mode stringByAppendingString:@"   ·   暂无新读数"];
+    return [NSString stringWithFormat:@"GPU 热点 %.1f °C   ·   %d/11 路有效   ·   %@",
+        [d[@"hot_dC"] intValue]/10., __builtin_popcount(mask & 2047u), mode];
+}
+
+// Time with a nonzero tier may include an idle GPU. gpu_clip_us counts
+// only demand in excess of a cap. Neither counter represents lost frames.
+static NSString *pressure(NSDictionary *prev, NSDictionary *now) {
+    if (!now) return @"当前内核没有提供温控占时";
+    auto delta = [&](NSString *key) -> long long {
+        if (!prev[key] || !now[key]) return -1;
+        return [now[key] longLongValue] - [prev[key] longLongValue];
+    };
+    long long dt = delta(@"elapsed_us"), wall = delta(@"display_us");
+    if (dt < 500000 || wall < 500000 || wall > 5000000 || dt > wall + 500000 || dt < wall - 500000)
+        return @"等待下一次采样…";
+    auto percent = [&](NSString *key) -> NSString * {
+        long long q = delta(key);
+        if (q < 0 || q > dt) return @"—";
+        if (q && q * 2000 < dt) return @"<0.1%";
+        return [NSString stringWithFormat:@"%.1f%%",100.*q/dt];
+    };
+    return [NSString stringWithFormat:@"近 %.1f 秒   ·   CPU 限温 %@   ·   GPU 限温 %@   ·   GPU 需求超上限 %@",
+        dt/1e6, percent(@"cpu_limit_us"), percent(@"gpu_limit_us"), percent(@"gpu_clip_us")];
+}
+
 
 static constexpr unsigned Query = 0x10000;
 static NSString *lastError;
@@ -94,8 +144,8 @@ static NSString *temperature(NSNumber *n) {
 }
 static NSString *sensor(NSDictionary *d) {
     switch ([d[@"GPUTempSource"] intValue]) {
-        case 1: return @"GPU 传感器";
-        case 2: return @"参考 CPU 最高温";
+        case 1: return @"按 GPU 调节";
+        case 2: return @"按 CPU 调节";
         default: return @"传感器不可用";
     }
 }
@@ -110,7 +160,8 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
 @interface Thermal : NSObject <NSApplicationDelegate> {
     NSWindow *win;
     NSSlider *sliders[2];
-    NSTextField *values[2], *readings[2], *message;
+    NSTextField *values[2], *readings[2], *message, *probe, *load;
+    NSDictionary *baseline;
     NSButton *apply, *reset;
     BOOL loaded;
 }
@@ -122,6 +173,12 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
 }
 - (void)refresh:(unsigned)request {
     NSDictionary *d = request == Query ? transaction(Query) : applyPolicy(request);
+    NSDictionary *now = snapshot("hw.baldur_dvfs");
+    if ([now[@"ready"] intValue] != 1 || !now[@"gpu_age_us"] ||
+        [now[@"gpu_age_us"] longLongValue] < 0 || [now[@"gpu_age_us"] longLongValue] > 500000) now = nil;
+    probe.stringValue = gpuProbe(snapshot("hw.baldur_gpuss"));
+    load.stringValue = pressure(baseline, now);
+    baseline = now;
     BOOL ok = d != nil;
     apply.enabled = reset.enabled = ok;
     for (int i=0;i<2;i++) sliders[i].enabled = ok;
@@ -137,7 +194,7 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
         sliders[1].intValue = [d[@"GPU"] intValue];
         [self changed:nil];
         message.stringValue = request == 0 ? @"已恢复两项默认值" :
-            (request == Query ? @"内核温控已启用" : @"已保存，重启后自动恢复");
+            (request == Query ? @"限温占时包含空闲时间" : @"已保存，重启后自动恢复");
         loaded = YES;
     }
     readings[0].stringValue = [NSString stringWithFormat:@"CPU 最高温 %@   ·   限温档位 %@   ·   已设 %@ °C",
@@ -150,20 +207,20 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
 - (void)reset:(id)sender { [self refresh:0]; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,546,402)
+    win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,546,470)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     win.releasedWhenClosed = NO;
     win.title = @"Hephaestus · Y700 温控";
     NSView *v = win.contentView;
     NSImageView *icon = [NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"flame.fill" accessibilityDescription:@"温控"]];
-    icon.frame = NSMakeRect(19,344,34,34);
+    icon.frame = NSMakeRect(19,412,34,34);
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightMedium];
     icon.contentTintColor = NSColor.systemOrangeColor;
     [v addSubview:icon];
-    label(v,@"开始降频的温度",NSMakeRect(60,346,350,29),21,NSFontWeightSemibold);
+    label(v,@"温控与降频起点",NSMakeRect(60,414,350,29),21,NSFontWeightSemibold);
     for (int i=0;i<2;i++) {
-        CGFloat y = 292 - 106*i;
+        CGFloat y = 360 - 106*i;
         label(v,i ? @"GPU   Adreno 840" : @"CPU   Oryon",NSMakeRect(26,y,290,24),16,NSFontWeightSemibold);
         values[i] = label(v,@"70 °C",NSMakeRect(430,y,90,24),17,NSFontWeightMedium);
         values[i].alignment = NSTextAlignmentRight;
@@ -176,6 +233,11 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
         readings[i] = label(v,@"读取中…",NSMakeRect(26,y-57,498,20),12,NSFontWeightRegular);
         readings[i].textColor = NSColor.secondaryLabelColor;
     }
+    probe = label(v,@"",NSMakeRect(26,155,502,20),13,NSFontWeightMedium);
+    load = label(v,@"",NSMakeRect(26,131,502,20),13,NSFontWeightMedium);
+    NSBox *rule = [[NSBox alloc] initWithFrame:NSMakeRect(26,119,494,1)];
+    rule.boxType = NSBoxSeparator;
+    [v addSubview:rule];
     label(v,@"默认 70 °C，降温 3 °C 后退出第一档。后两档固定为 76 °C 和 82 °C。",
           NSMakeRect(26,91,504,20),13,NSFontWeightRegular);
     label(v,@"应用后自动保存，开机时恢复。恢复默认会删除已保存的策略。",NSMakeRect(26,69,502,20),13,NSFontWeightRegular);

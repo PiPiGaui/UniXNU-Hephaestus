@@ -985,15 +985,20 @@ static bool probe(id<MTLDevice> gpu, bool expand) {
 
 // Display rates come from the framebuffer and DP worker, never from this
 // window's own refresh callback. The text path works over SSH without AppKit.
-static NSDictionary *readPerf() {
+static NSDictionary *readCounters(const char *name) {
     char text[2048] = {};
     size_t n = sizeof(text);
-    if (sysctlbyname("hw.baldur_dvfs",text,&n,nullptr,0) || !n || n>sizeof(text) || text[n-1]) return nil;
+    if (sysctlbyname(name,text,&n,nullptr,0) || !n || n>sizeof(text) || text[n-1]) return nil;
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     for (NSString *field in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@" "]) {
         NSArray *pair = [field componentsSeparatedByString:@"="];
         if (pair.count==2) d[pair[0]] = pair[1];
     }
+    return d;
+}
+
+static NSDictionary *readPerf() {
+    NSDictionary *d=readCounters("hw.baldur_dvfs");
     return [d[@"ready"] intValue]==1 && d[@"display_us"] && d[@"panel_swaps"] && d[@"dp_latches"] ? d : nil;
 }
 
@@ -1059,7 +1064,12 @@ static int traceThermal(unsigned seconds) {
         @"gpu_vote_mhz",@"gpu_cap_mhz",@"gpu_clip_us",@"gpu_limit_us",@"gpu_demand_mhz",@"elapsed_us"];
     NSArray<NSString *> *keys=[baseKeys arrayByAddingObjectsFromArray:
         @[@"cpu_tsens_us",@"cpu_hot_dC",@"cpu_hot_ch",@"cpu_valid"]];
-    printf("wall_ms,%s\n",[keys componentsJoinedByString:@","].UTF8String);
+    // The optional probe publishes separately at 100 ms. Its timestamp,
+    // not the polling rate or the preceding DVFS sample, identifies repeats.
+    NSArray<NSString *> *gpuss=@[@"mode",@"sample_us",@"age_us",@"hot_dC",@"channel",@"valid",@"full"];
+    printf("wall_ms,%s",[keys componentsJoinedByString:@","].UTF8String);
+    for (NSString *k in gpuss) printf(",gpuss_%s",k.UTF8String);
+    putchar('\n');
     const double start=ms(), stop=start + seconds*1000.;
     for (double next=start; next<stop; next+=20.) @autoreleasepool {
         const double wait=next-ms();
@@ -1073,6 +1083,8 @@ static int traceThermal(unsigned seconds) {
             NSString *value=d[key] ?: @"";
             printf(",%s",value.UTF8String);
         }
+        NSDictionary *g=readCounters("hw.baldur_gpuss");
+        for (NSString *k in gpuss) printf(",%s",[(g[k] ?: @"") UTF8String]);
         putchar('\n');
         const double lag=ms()-next;
         if (lag>=20.) next+=floor(lag/20.)*20.;

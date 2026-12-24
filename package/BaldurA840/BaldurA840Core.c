@@ -31,6 +31,8 @@ int baldur_addon_fw_load_any(const char *path, uint8_t **out_data, uint32_t *out
 int baldur_addon_fw_get_cached(const char *name, const uint8_t **out_data, uint32_t *out_len);
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_with_prot(vm_offset_t, vm_size_t, vm_prot_t);
+extern volatile uint32_t baldur_screen_state;
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
@@ -4224,26 +4226,60 @@ baldur_a840_cap_mhz(void)
 	return (uint32_t)(__atomic_load_n(&gpu_thermal_snapshot, __ATOMIC_ACQUIRE) >> 48);
 }
 
+/* TB323FU Canoe/CanoeP TSENS5 TM. Channels 0..10 are GPUSS, 11 is
+ * DDR. Only DCVS reads TM_Sn_STATUS, never SROT, clocks or trip controls.
+ * The low two bits select off, observation or independent control. The
+ * generation keeps a stale sample from authorizing a new session. */
+#define GPUSS_ALL 0x7ffu
+static uint32_t gpuss_request;
+struct gpuss_sample {
+	uint64_t stamp_us;
+	uint32_t request, valid, full;
+	int32_t hottest, channel;
+};
+
 struct gpu_thermal_state {
+	struct gpuss_sample gpuss;
+	bool map_attempted;
 	vm_offset_t tm;
 	uint64_t elapsed_ns;
 	uint32_t tier, source, first_c, ceiling;
 	int32_t dc;
 };
 
-/* Kaanapali TSENS v2: TM_Sn_STATUS only. Channels 0..10 are GPUSS,
- * channel 11 belongs to DDR. Never touch SROT, clocks or trip controls. */
-static int32_t
-gpu_tsens_max(vm_offset_t tm)
+static void
+gpuss_poll(struct gpu_thermal_state *s)
 {
-	int32_t hottest = -1000;
-	for (unsigned i = 0; tm && i < 11; i++) {
-		const uint32_t status = gpu_rd(tm, 0xa0u + 4u * i);
+	uint32_t request = __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE);
+	uint32_t full = s->gpuss.request == request ? s->gpuss.full : 0;
+	uint64_t prev = s->gpuss.stamp_us;
+	s->gpuss = (struct gpuss_sample){ .request = request, .hottest = -1000, .channel = -1 };
+	if (!(request & 3u) || (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return;
+	if (!s->map_attempted) {
+		s->map_attempted = true;
+		s->tm = ml_io_map_with_prot(0x0c22e000ull, 0x1000u, VM_PROT_READ);
+	}
+	if (!s->tm) return;
+	struct gpuss_sample v = s->gpuss;
+	for (unsigned i = 0; i < 11; i++) {
+		const uint32_t status = gpu_rd(s->tm, 0xa0u + 4u * i);
 		if (status == 0xffffffffu || !(status & (1u << 21))) continue;
 		const int32_t dc = (int32_t)(status << 20) >> 20;
-		if (dc > hottest) hottest = dc;
+		if (dc > v.hottest) {
+			v.hottest = dc;
+			v.channel = (int32_t)i;
+		}
+		v.valid |= 1u << i;
 	}
-	return hottest;
+	if (request != __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE) ||
+	    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return;
+	uint64_t now;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	v.stamp_us = now / 1000ull;
+	if (!prev || v.stamp_us - prev > 500000ull) full = 0;
+	if (v.valid == GPUSS_ALL && v.channel >= 0 && v.hottest > 0)
+		v.full = MIN(full + 1u, 1000u);
+	s->gpuss = v;
 }
 
 static void
@@ -4252,11 +4288,17 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	uint32_t first = baldur_thermal_settings ? (baldur_thermal_settings() >> 8) & 0xffu : 0;
 	if (first < 55 || first > 73) first = 70;
 	const int32_t trips[] = { (int32_t)first * 10, 760, 820 };
-	int32_t dc = gpu_tsens_max(s->tm);
-	uint32_t source = 1;
-	if (dc == -1000) {
-		dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
-		source = dc == -1000 ? 0 : 2;
+	gpuss_poll(s);
+	int32_t dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
+	uint32_t source = dc == -1000 ? 0 : 2;
+	/* Require full coverage to replace the CPU proxy. Keep CPU protection
+	 * at the second and emergency trips. A partial scan may only raise
+	 * the temperature. Observation alone never changes this decision. */
+	if ((s->gpuss.request & 3u) == 2u && s->gpuss.channel >= 0 &&
+	    ((s->gpuss.full && dc < trips[1] && (s->tier < 2 || dc <= trips[1] - 30)) ||
+	     s->gpuss.hottest > dc)) {
+		dc = s->gpuss.hottest;
+		source = 1;
 	}
 	/* A missing reading is not a cooldown. Keep the last tier until a
 	 * valid sample arrives. A runtime trip change takes effect here too. */
@@ -4446,6 +4488,7 @@ gpu_head_sample(uint32_t level)
  * busy counter measures GPU activity. GX and DDR votes are HFI requests,
  * not measured clocks or throughput. Queue depth is sampled, not timed. */
 struct baldur_dvfs_stats {
+	struct gpuss_sample gpuss;
 	uint64_t stamp_ns, elapsed_ns, busy_ns, vote_ns[NGPU], extra_bw_ns;
 	uint64_t cpu_limit_ns, gpu_limit_ns, clip_ns;
 	uint64_t samples, pending, backlog, head16, head48, failures;
@@ -4560,6 +4603,62 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dvfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, baldur_dvfs_read, "A", "Baldur CPU and GPU governor samples and cumulative residency");
 
+/* Writes require the kernel's normal root sysctl authorization. Reads
+ * only return the latest published snapshot. No MMIO or wakeup here. */
+static struct gpuss_sample
+gpuss_snapshot(void)
+{
+	lck_mtx_lock(&baldur_dvfs_lock);
+	struct gpuss_sample g = baldur_dvfs_last.gpuss;
+	lck_mtx_unlock(&baldur_dvfs_lock);
+	return g;
+}
+
+static int
+gpuss_mode SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	uint32_t old = __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE);
+	int value = (int)(old & 3u), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value < 0 || value > 2) return EINVAL;
+	if ((unsigned)value == (old & 3u)) return 0;
+	if (value == 2) {
+		struct gpuss_sample g = gpuss_snapshot();
+		uint64_t now;
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		if ((old & 3u) != 1u || g.request != old || g.full < 3 ||
+		    !g.stamp_us || now / 1000ull - g.stamp_us > 500000ull ||
+		    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return EBUSY;
+	}
+	uint32_t next = ((old & ~3u) + 4u) | (uint32_t)value;
+	return __atomic_compare_exchange_n(&gpuss_request, &old, next, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : EBUSY;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpuss_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpuss_mode, "I", "This boot only, 0 CPU fallback, 1 observe, 2 GPUSS");
+
+static int
+gpuss_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	struct gpuss_sample g = gpuss_snapshot();
+	uint64_t now;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	char text[192];
+	int n = snprintf(text, sizeof(text),
+	    "mode=%u sample_us=%llu age_us=%lld hot_dC=%d channel=%d valid=%u full=%u",
+	    g.request & 3u, (unsigned long long)g.stamp_us,
+	    g.stamp_us ? (long long)(now / 1000ull - g.stamp_us) : -1LL,
+	    g.stamp_us ? g.hottest : -1000, g.stamp_us ? g.channel : -1, g.valid, g.full);
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpuss, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, gpuss_read, "A", "Baldur TSENS5 GPUSS sample, decimal validity mask");
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
@@ -4574,13 +4673,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
-	/* The saved TB323FU live tree lacks TSENS5. Keep independent GPUSS
-	 * reads opt-in until confirmed on this firmware. */
+	/* Preserve the explicit boot override. The daily menu leaves it off. */
 	struct gpu_thermal_state thermal = { 0 };
 	uint32_t read_gpuss = 0;
-	if (PE_parse_boot_argn("tb-gpu-tsens", &read_gpuss, sizeof(read_gpuss)) && read_gpuss == 1) {
-		thermal.tm = ml_io_map(0x0c22e000ull, 0x1000u);
-	}
+	if (PE_parse_boot_argn("tb-gpu-tsens", &read_gpuss, sizeof(read_gpuss)) && read_gpuss == 1)
+		__atomic_store_n(&gpuss_request, 2u, __ATOMIC_RELEASE);
 	gpu_thermal_sample(&thermal, top);
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
@@ -4817,6 +4914,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		stats.gpu_dc = thermal.dc;
 		stats.gpu_tier = thermal.tier;
 		stats.source = thermal.source;
+		stats.gpuss = thermal.gpuss;
 		stats.cap = cap;
 		stats.thermal_cap = thermal.ceiling;
 		if (lck_mtx_try_lock(&baldur_dvfs_lock)) {

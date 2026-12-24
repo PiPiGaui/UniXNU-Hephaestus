@@ -101,6 +101,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R67 verifies 11 GPUSS channels. A CPU proxy missed 82.2 C in a compute workload. Independent control is experimental with a measured FP16 regression. See records/2026-12-24-r67.md.",
   "R66b adds per-cluster TSENS sample metadata and permits default QoS spill to Prime. CoreMark 8T median 179930, still 2.79% below R64. See records/2026-12-24-r66.md for thermal and display measurements.",
   "R65b runs XNU Edge with 6 + 2 active CPUs. Foreground and initiated pthread samples moved to Prime. Eight-thread CoreMark regressed 6.22% versus R64. Restored 13941866496 bytes with window-auto=0. See records/2026-12-24-r65.md.",
   "R46 adaptive CPU, five fixed-work samples per case. Median single-thread 600.6 Msteps/s and eight-thread 4738.0 Msteps/s with consistent checksums. This short test does not establish sustained clocks.",
