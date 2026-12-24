@@ -575,7 +575,7 @@ static void distribution(const char *kind, std::vector<double> &v, double period
     } else puts("");
 }
 
-static int moveWindow(bool external, bool shadow, unsigned seconds) {
+static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace) {
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
@@ -602,6 +602,24 @@ static int moveWindow(bool external, bool shadow, unsigned seconds) {
         break;
     }
     if (!target || !std::isfinite(hz) || hz<=0 || hz>1000) return 2;
+    if (pace && pace > hz + .5) return 2;
+    if (pace) hz = pace;
+    printf("window producer_hz=%.3f backdrop=%d\n",hz,int(backdrop));
+    // Occlude existing windows without touching their layout or display mode.
+    // Both trial windows leave the mouse and foreground application alone.
+    NSWindow *under = nil;
+    if (backdrop) {
+        under = [[NSWindow alloc] initWithContentRect:target.frame
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        under.releasedWhenClosed = NO;
+        under.level = NSFloatingWindowLevel-1;
+        under.opaque = YES;
+        under.ignoresMouseEvents = YES;
+        under.hasShadow = NO;
+        under.backgroundColor = [NSColor colorWithSRGBRed:.31 green:.41 blue:.45 alpha:1.];
+        [under orderFrontRegardless];
+        [under displayIfNeeded];
+    }
     const NSRect area = target.visibleFrame;
     const double width = std::min(840.,area.size.width*.55);
     const double height = std::min(500.,area.size.height*.55);
@@ -667,6 +685,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds) {
     NSDictionary *finalCounts = readPerf();
     [w orderOut:nil];
     [w close];
+    [under orderOut:nil];
+    [under close];
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
     distribution("window-loop",ticks,period);
     if (valid && !ticks.empty()) {
@@ -1269,12 +1289,19 @@ int main(int argc, char **argv) { @autoreleasepool {
             return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
         }
         if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
-            // panel-window [no-shadow] [--seconds=N], likewise external-window.
-            bool shadow = true, timed = false;
+            // panel-window [no-shadow] [--seconds=N] [--backdrop] [--pace=Hz], likewise external-window.
+            bool shadow = true, timed = false, backdrop = false;
+            unsigned pace = 0;
             unsigned seconds = 12;
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
-                else if (!timed && !strncmp(argv[i],"--seconds=",10)) {
+                else if (!backdrop && !strcmp(argv[i],"--backdrop")) backdrop = true;
+                else if (!pace && !strncmp(argv[i],"--pace=",7)) {
+                    char *end = nullptr;
+                    long value = strtol(argv[i]+7,&end,10);
+                    if (!end || *end || value<1 || value>1000) return 2;
+                    pace = unsigned(value);
+                } else if (!timed && !strncmp(argv[i],"--seconds=",10)) {
                     char *end = nullptr;
                     long value = strtol(argv[i]+10,&end,10);
                     if (*end || value<1 || value>3600) return 2;
@@ -1282,7 +1309,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                     timed = true;
                 } else return 2;
             }
-            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds);
+            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
