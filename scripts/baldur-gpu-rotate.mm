@@ -5,6 +5,8 @@
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_ROTATE=tile4 opts in to vectorized tiling. Explicit CLI choices win.
 // Live scanout always serializes completion against its one physical buffer.
+// BALDUR_ROTATE_TRACE=1 reports per-offer host and CPU timing after
+// COMPLETE_SWAP and cumulative device counters every 120 offers if available.
 // --test-mirror verifies both DP layouts on anonymous memory. --mirror opts
 // into the board's per-swap slot grant when the DP mapping is available.
 #import <Foundation/Foundation.h>
@@ -23,6 +25,10 @@
 #import "BaldurNativeDevice.h"
 #endif
 
+@protocol BaldurRotationCounters <MTLDevice>
+- (NSDictionary<NSString *, NSNumber *> *)nmTelemetrySnapshot;
+@end
+
 namespace {
 constexpr uint32_t W = 3040, H = 1904;
 constexpr unsigned interval = 120;
@@ -34,13 +40,14 @@ struct MirrorSwap {
 };
 static_assert(sizeof(MirrorSwap) == sizeof(NGPSwap) + 8);
 static_assert(1920 * 1080 * 4 <= slotBytes && 2304 * 1440 * 3 <= slotBytes);
-enum class Kernel { Scalar, Tile, Quad, Tile4 };
+enum class Kernel { Scalar, Tile, Quad, Tile4, Quad128 };
 constexpr Kernel defaultKernel = Kernel::Tile;
 const char *kernelName(Kernel k) {
+    if (k == Kernel::Quad128) return "quad128";
     if (k == Kernel::Tile4) return "tile4";
     return k == Kernel::Tile ? "tile" : k == Kernel::Quad ? "quad" : "scalar";
 }
-bool vectorPitch(Kernel k) { return k == Kernel::Quad || k == Kernel::Tile4; }
+bool vectorPitch(Kernel k) { return k == Kernel::Quad || k == Kernel::Quad128 || k == Kernel::Tile4; }
 volatile sig_atomic_t stopping;
 void stop(int) { stopping = 1; }
 uint64_t now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -163,6 +170,10 @@ kernel void baldur_rotate(device const uint4 *src [[buffer(0)]],
                           device uint4 *dst [[buffer(1)]],
                           constant uint2 &pitch [[buffer(2)]],
                           uint2 p [[thread_position_in_grid]]) {
+#ifdef TB_QUAD128
+    // The last 8x16 group has twelve live rows. No barrier in this kernel.
+    if (p.y >= 476u) return;
+#endif
     const uint sp = pitch.x >> 2, dp = pitch.y >> 2;
     const uint base = p.y * 4u * sp + p.x;
     const uint4 a = src[base], b = src[base + sp];
@@ -227,6 +238,61 @@ bool validPlane(uint64_t address, uint64_t bytes, uint64_t pitch, uint32_t w, ui
            bytes <= UINT32_MAX && pitch <= bytes / h;
 }
 
+// Wall times in CLOCK_UPTIME_RAW ns, CPU deltas in thread ns.
+// NativeMetal's timestamps describe host-side submit and completion events,
+// including prior GPU work.
+// Never add scheduled handlers or waits to collect them.
+struct RotationTrace {
+    uint64_t poll, commit, returned, ready;
+    uint64_t commitCPU, returnedCPU, readyCPU, notifyCPU, doneCPU;
+    id<MTLCommandBuffer> command;
+
+    static void counters(id<MTLDevice> device, uint64_t frames) {
+        if (![device respondsToSelector:@selector(nmTelemetrySnapshot)]) return;
+        @try {
+            NSDictionary *s = [(id<BaldurRotationCounters>)device nmTelemetrySnapshot];
+            if (!s[@"submit_count"]) return;
+            fprintf(stderr, "rotate: counters frames=%llu submitted=%llu completed=%llu inline=%llu "
+                    "queued=%llu cleanCalls=%llu cleanBytes=%llu invalidateCalls=%llu invalidateBytes=%llu\n",
+                    frames, [s[@"submit_count"] unsignedLongLongValue], [s[@"completed_count"] unsignedLongLongValue],
+                    [s[@"inline_submit_count"] unsignedLongLongValue], [s[@"queued_submit_count"] unsignedLongLongValue],
+                    [s[@"cache_clean_calls"] unsignedLongLongValue], [s[@"cache_clean_bytes"] unsignedLongLongValue],
+                    [s[@"cache_invalidate_calls"] unsignedLongLongValue], [s[@"cache_invalidate_bytes"] unsignedLongLongValue]);
+        } @catch (NSException *) {
+            // No device counters on some versions. Keep the ordinary swap path.
+        }
+    }
+
+    void report(const MirrorSwap &frame, bool ok, bool audited, uint64_t start,
+                uint64_t notify, uint64_t done) const {
+        uint64_t worker = 0, queued = 0, finished = 0;
+        @try {
+            if (ok && [command respondsToSelector:@selector(kernelStartTime)] &&
+                [command respondsToSelector:@selector(kernelEndTime)] &&
+                [command respondsToSelector:@selector(GPUEndTime)]) {
+                const double a = command.kernelStartTime * 1e9;
+                const double b = command.kernelEndTime * 1e9;
+                const double c = command.GPUEndTime * 1e9;
+                if (commit && commit <= a && a <= b && b <= c && c <= ready) {
+                    worker = uint64_t(a + .5);
+                    queued = uint64_t(b + .5);
+                    finished = uint64_t(c + .5);
+                }
+            }
+        } @catch (NSException *) {
+            // Optional selectors can be unavailable on the compatibility driver.
+        }
+        fprintf(stderr, "rotate: trace seq=%llu dp=%u ok=%d audit=%d poll=%llu start=%llu commit=%llu "
+                "returned=%llu ready=%llu notify=%llu done=%llu worker=%llu queued=%llu finished=%llu "
+                "cpuCommit=%llu cpuWait=%llu cpuNotify=%llu\n",
+                frame.swap.sequence, frame.layout, int(ok), int(audited), poll, start, commit,
+                returned, ready, notify, done, worker, queued, finished,
+                returnedCPU >= commitCPU ? returnedCPU - commitCPU : 0,
+                readyCPU >= returnedCPU ? readyCPU - returnedCPU : 0,
+                doneCPU >= notifyCPU ? doneCPU - notifyCPU : 0);
+    }
+};
+
 struct Rotator {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -263,7 +329,9 @@ struct Rotator {
                 reverse ? "reverse (tb-land=3)" : "original (tb-land=1)");
         NSError *error = nil;
         NSString *shader = kernel == Kernel::Tile4 ? tile4Shader : kernel == Kernel::Tile ? tileShader :
-                           kernel == Kernel::Quad ? quadShader : scalarShader;
+                           (kernel == Kernel::Quad || kernel == Kernel::Quad128) ? quadShader : scalarShader;
+        if (kernel == Kernel::Quad128)
+            shader = [@"#define TB_QUAD128 1\n" stringByAppendingString:shader];
         NSString *program = reverse ? [@"#define TB_REVERSE 1\n" stringByAppendingString:shader] : shader;
         id<MTLLibrary> library = [device newLibraryWithSource:program options:nil error:&error];
         id<MTLFunction> function = [library newFunctionWithName:@"baldur_rotate"];
@@ -316,7 +384,8 @@ struct Rotator {
         return buffer;
     }
 
-    id<MTLCommandBuffer> submit(const NGPSwap &s, id<MTLBuffer> output, uint32_t layout = 0, uint32_t slot = 0) {
+    id<MTLCommandBuffer> submit(const NGPSwap &s, id<MTLBuffer> output, uint32_t layout = 0,
+                               uint32_t slot = 0, RotationTrace *trace = nullptr) {
         if (s.width != W || s.height != H || s.format != NGP_BGRX8888 ||
             !validPlane(s.address, s.bytes, s.stride, W, H) || !output ||
             (vectorPitch(kernel) && (s.stride & 15))) return nil;
@@ -333,6 +402,10 @@ struct Rotator {
         static_assert(H % 16 == 0 && W % 32 == 0);
         if (kernel == Kernel::Scalar) {
             [encoder dispatchThreadgroups:MTLSizeMake(H / 16, W / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        } else if (kernel == Kernel::Quad128) {
+            static_assert(H / 4 == 476);
+            [encoder dispatchThreadgroups:MTLSizeMake(W / 32, (H + 63) / 64, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 16, 1)];
         } else {
             [encoder dispatchThreadgroups:MTLSizeMake(W / 32, H / 16, 1)
                     threadsPerThreadgroup:MTLSizeMake(kernel == Kernel::Quad ? 8 : 32, 4, 1)];
@@ -352,7 +425,15 @@ struct Rotator {
             [scale dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
             [scale endEncoding];
         }
+        if (trace) {
+            trace->commitCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            trace->commit = now();
+        }
         [command commit];
+        if (trace) {
+            trace->returned = now();
+            trace->returnedCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        }
         return command;
     }
 
@@ -364,8 +445,15 @@ struct Rotator {
         return false;
     }
 
-    bool run(const MirrorSwap &frame) {
-        return complete(submit(frame.swap, target, frame.layout, frame.slot));
+    bool run(const MirrorSwap &frame, RotationTrace *trace = nullptr) {
+        auto command = submit(frame.swap, target, frame.layout, frame.slot, trace);
+        const bool ok = complete(command);
+        if (trace) {
+            trace->ready = now();
+            trace->readyCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            trace->command = command;
+        }
+        return ok;
     }
 };
 
@@ -373,6 +461,7 @@ struct Rotator {
 // Destroy Metal resources before unmapping even if a validation fails.
 struct TestPages {
     uint32_t *src = nullptr, *dst = nullptr;
+    uint32_t salt = 0;
     uint8_t *mirror = nullptr;
     size_t srcBytes = 0, dstBytes = 0;
     NGPSwap swap{};
@@ -384,7 +473,7 @@ struct TestPages {
         if (mirror && mirror != MAP_FAILED) munmap(mirror, mirrorBytes);
     }
     uint32_t pattern(size_t i) const {
-        return uint32_t(i) * 0x9e3779b1u + 0x107f0081u + 0x10007u * (swap.reserved - 1u);
+        return uint32_t(i) * 0x9e3779b1u + salt + 0x107f0081u + 0x10007u * (swap.reserved - 1u);
     }
     bool init(size_t dp, unsigned slot) {
         auto pages = [](size_t bytes) {
@@ -438,8 +527,14 @@ int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned 
                 return 1;
             }
         }
-        // Warmup must not leave correct pixels behind for a no-op measured run.
-        for (unsigned i = 0; i < depth; ++i) memset(plane[i].dst, 0x5a, wholePages(plane[i].dstBytes));
+        // Reuse the same imports with different CPU pixels. Stale reads and
+        // no-op dispatches must both fail even after a successful warmup.
+        for (unsigned i = 0; i < depth; ++i) {
+            TestPages &p = plane[i];
+            p.salt = 0x5d1e3ab7u;
+            for (size_t j = 0; j < wholePages(p.srcBytes) / 4; ++j) p.src[j] = p.pattern(j);
+            memset(p.dst, 0x5a, wholePages(p.dstBytes));
+        }
         id<MTLCommandBuffer> pending[3] = {};
         uint64_t begin[3] = {}, latency[interval] = {};
         bool ok = true;
@@ -555,6 +650,8 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     // import. This is a rotation check, not verification of panel scanout.
     const char *audit = getenv("BALDUR_ROTATE_AUDIT");
     const bool sample = audit && !strcmp(audit, "1");
+    const char *trace = getenv("BALDUR_ROTATE_TRACE");
+    const bool profile = trace && !strcmp(trace, "1");
     uint64_t checked = 0, different = 0, badFrames = 0;
     bool mirror = false;
     if (dpAddress) {
@@ -576,6 +673,8 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         const size_t expected = mirror ? sizeof frame : sizeof swap;
         size_t size = expected;
         const uint32_t selector = mirror ? waitMirror : uint32_t(NGP_METHOD_WAIT_SWAP);
+        RotationTrace timing{};
+        if (profile) timing.poll = now();
         kern_return_t kr = IOConnectCallStructMethod(connection, selector, &wait, sizeof wait, &frame, &size);
         if (kr == kIOReturnTimeout) { ++timeouts; continue; }
         if (mirror && (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument)) {
@@ -588,12 +687,13 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         const uint64_t begin = now();
         bool ok = false;
         @try {
-            ok = gpu.run(frame);
+            ok = gpu.run(frame, profile ? &timing : nullptr);
         } @catch (NSException *exception) {
             fprintf(stderr, "rotate: Metal exception: %s\n", exception.reason.UTF8String);
         }
-        if (sample && ok && frames % 12 == 0 && swap.width == W && swap.height == H &&
-            validPlane(swap.address, swap.bytes, swap.stride, W, H)) {
+        const bool audited = sample && ok && frames % 12 == 0 && swap.width == W && swap.height == H &&
+            validPlane(swap.address, swap.bytes, swap.stride, W, H);
+        if (audited) {
             const auto *in = reinterpret_cast<const volatile uint32_t *>(swap.address);
             const auto *out = reinterpret_cast<const volatile uint32_t *>(address);
             unsigned bad = 0;
@@ -616,8 +716,15 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         // after reporting completion, including on a failed command.
         const bool wroteDP = ok && frame.layout != 0;
         const NGPComplete done = {swap.sequence, ok ? 0u : uint32_t(kIOReturnError), wroteDP ? 1u : 0u};
+        if (profile) timing.notifyCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        const uint64_t notify = profile ? now() : 0;
         kr = IOConnectCallStructMethod(connection, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, nullptr);
         if (kr) return failed("complete", kr);
+        const uint64_t returned = now();
+        if (profile) {
+            timing.doneCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+            timing.report(frame, ok, audited, begin, notify, returned);
+        }
         if (wroteDP) {
             if (++mirrored == 1 || mirrored % interval == 0)
                 fprintf(stderr, "rotate: DP writes=%llu seq=%llu layout=%u slot=%u\n",
@@ -626,7 +733,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             mirror = false;
             fprintf(stderr, "rotate: DP submission failed, using ordinary swaps\n");
         }
-        const uint64_t ns = now() - begin;
+        const uint64_t ns = returned - begin;
         latency[frames % interval] = ns;
         total += ns;
         if (ns > peak) peak = ns;
@@ -637,6 +744,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
                     swap.sequence, swap.width, swap.height, swap.stride, swap.format, swap.reserved,
                     ok ? "ok" : "fallback", ns / 1000);
         if (frames % interval == 0) {
+            if (profile) RotationTrace::counters(gpu.device, frames);
             qsort(latency, interval, sizeof(latency[0]), [](const void *a, const void *b) {
                 const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
                 return (x > y) - (x < y);
@@ -697,8 +805,8 @@ int run(Kernel kernel, bool mirror) {
 }
 
 int usage() {
-    fprintf(stderr, "usage: baldur-rotate [--mirror|--test-mirror] [--scalar|--tile|--quad]\n"
-                    "       baldur-rotate (--test|--test-reverse) [--scalar|--tile|--quad|--compare] [--depth=1|--depth=3]\n"
+    fprintf(stderr, "usage: baldur-rotate [--mirror|--test-mirror] [--scalar|--tile|--quad|--quad128]\n"
+                    "       baldur-rotate (--test|--test-reverse) [--scalar|--tile|--quad|--quad128|--compare] [--depth=1|--depth=3]\n"
                     "       BALDUR_ROTATE=tile4 selects the vector tile; compare pairs it with tile in tests only.\n");
     return 2;
 }
@@ -729,6 +837,7 @@ int main(int argc, char **argv) {
                 if (!strcmp(arg, "--scalar")) kernel = Kernel::Scalar;
                 else if (!strcmp(arg, "--tile")) kernel = Kernel::Tile;
                 else if (!strcmp(arg, "--quad")) kernel = Kernel::Quad;
+                else if (!strcmp(arg, "--quad128")) kernel = Kernel::Quad128;
                 else if (!strcmp(arg, "--compare")) compare = true;
                 else return usage();
             }
@@ -750,7 +859,9 @@ int main(int argc, char **argv) {
             }
         }
         if (testing) {
-            const Kernel variants[] = {Kernel::Scalar, Kernel::Tile, Kernel::Quad, Kernel::Tile4};
+            // --compare retains its original suite. --quad128 is an explicit opt-in.
+            const Kernel variants[] = {Kernel::Scalar, Kernel::Tile,
+                kernel == Kernel::Quad128 ? Kernel::Quad128 : Kernel::Quad, Kernel::Tile4};
             int result = 0;
             for (Kernel k : variants) if (k == kernel || (k == Kernel::Tile4 ? paired : compare)) @autoreleasepool {
                 @try {
