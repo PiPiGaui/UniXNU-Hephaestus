@@ -4190,6 +4190,8 @@ uint32_t baldur_a840_body_top;
 extern uint32_t baldur_thermal_settings(void) __attribute__((weak_import));
 extern int32_t baldur_cpu_temp_dc(void) __attribute__((weak_import));
 extern uint32_t baldur_cpu_thermal_tier(void) __attribute__((weak_import));
+extern bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
+    uint32_t valid[2], int32_t *dc, uint32_t *tier) __attribute__((weak_import));
 extern uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t read_us[2],
     uint64_t mhz_us[2], uint64_t top_us[2]) __attribute__((weak_import));
 
@@ -4496,9 +4498,24 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	 * a stopped sampler. No register access or governor wake on a read. */
 	uint64_t at = 0, reads = 0, mhz = 0, now_ns, cpu_ns = 0;
 	uint64_t read_us[2] = { 0 }, mhz_us[2] = { 0 }, top_us[2] = { 0 };
+	/* TSENS1 (six cores) and TSENS3 (Prime), local zero-based channels.
+	 * Report CPU temperature and tier at the CPU frequency sample time.
+	 * Use the GPU thread view for legacy providers and DCVS residency. */
+	int32_t hot[2] = { -1000, -1000 }, channel[2] = { -1, -1 };
+	uint32_t valid[2] = { 0 };
+	bool have_tsens = false;
+	if (baldur_cpu_tsens_snapshot) {
+		s.cpu_dc = -1000;
+		s.cpu_tier = 0xffu;
+	}
 	if (baldur_cpu_freq_snapshot) {
-		for (unsigned i = 0; !at && i < 2; ++i)
+		for (unsigned i = 0; i < 2; ++i) {
 			mhz = baldur_cpu_freq_snapshot(&at, &reads, read_us, mhz_us, top_us);
+			if (!at) continue;
+			if (!baldur_cpu_tsens_snapshot) break;
+			have_tsens = baldur_cpu_tsens_snapshot(at, hot, channel, valid, &s.cpu_dc, &s.cpu_tier);
+			if (have_tsens) break;
+		}
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	if (at) absolutetime_to_nanoseconds(at, &cpu_ns);
@@ -4512,6 +4529,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    "cpu_req_mhz=%u/%u cpu_get_mhz=%u/%u cpu_get_count=%u/%u cpu_age_us=%lld "
 	    "cpu_read_us=%llu/%llu cpu_mhz_us=%llu/%llu cpu_top_us=%llu/%llu "
 	    "cpu_dC=%d cpu_tier=%u cpu_limit_us=%llu gpu_dC=%d gpu_src=%s gpu_tier=%u gpu_limit_us=%llu "
+	    "cpu_tsens_us=%llu cpu_hot_dC=%d/%d cpu_hot_ch=%d/%d cpu_valid=%u/%u "
 	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
 	    "gpu_vote_mhz=%u bw_vote=%u bw_vote_kBps=%u extra_bw_us=%llu vote_errors=%llu "
 	    "display_us=%llu panel_swaps=%llu dp_latches=%llu dp_under=%llu gpu_vote_us=",
@@ -4526,6 +4544,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    (unsigned long long)top_us[0], (unsigned long long)top_us[1],
 	    s.cpu_dc, s.cpu_tier, s.cpu_limit_ns / 1000ull, s.gpu_dc,
 	    s.source == 1 ? "gpuss" : s.source == 2 ? "cpu" : "none", s.gpu_tier, s.gpu_limit_ns / 1000ull,
+	    have_tsens ? cpu_ns / 1000ull : 0ull, hot[0], hot[1], channel[0], channel[1], valid[0], valid[1],
 	    baldur_vote_mhz(s.demand), baldur_vote_mhz(s.thermal_cap), baldur_vote_mhz(s.cap), s.clip_ns / 1000ull,
 	    baldur_vote_mhz(s.vote), s.bw, gpu_ddr_kbps[s.bw], s.extra_bw_ns / 1000ull, (unsigned long long)s.failures,
 	    now_ns / 1000ull, (unsigned long long)panel, (unsigned long long)dp, (unsigned long long)under);

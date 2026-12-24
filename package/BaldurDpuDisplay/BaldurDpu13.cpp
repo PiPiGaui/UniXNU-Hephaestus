@@ -113,6 +113,8 @@ struct BaldurVsyncIrqState {
 	uint64_t  attachRouter = 0ULL;
 	uint32_t  isrActive = 0U;
 	uint32_t  sleeping = 0U;
+	uint32_t  panelEpoch = 0U;
+	uint32_t  panelRawUr[2] = {};
 
 	/* Internal Dual-DSI CSOT NT36523 video-mode VSync (INTF_1 BIT(27)) */
 	void (*volatile intCb)(void *) = nullptr;
@@ -742,8 +744,18 @@ void baldurMdssVsyncIsr(void *)
 	const uint32_t en = rd(mdssVa, BALDUR_DPU_MDP_INTR_EN);
 	const uint32_t st = rd(mdssVa, BALDUR_DPU_MDP_INTR_STATUS);
 	const uint32_t handled = st & en;
-	if (st & BALDUR_DPU_IRQ_INTF0_UNDERRUN)
-		__atomic_fetch_add(&gIrq.dpRawUnderruns, 1U, __ATOMIC_RELAXED);
+	// Piggyback on the existing raw-status test before W1C. Do not arm
+	// additional IRQs. Sticky bits can coalesce and the SPI can be masked.
+	constexpr uint32_t anyUr = BALDUR_DPU_IRQ_INTF0_UNDERRUN |
+	    BALDUR_DPU_IRQ_INTF1_UNDERRUN | BALDUR_DPU_IRQ_INTF2_UNDERRUN;
+	if (__builtin_expect((st & anyUr) != 0U, 0)) {
+		if (st & BALDUR_DPU_IRQ_INTF0_UNDERRUN)
+			__atomic_fetch_add(&gIrq.dpRawUnderruns, 1U, __ATOMIC_RELAXED);
+		if (st & BALDUR_DPU_IRQ_INTF1_UNDERRUN)
+			__atomic_fetch_add(&gIrq.panelRawUr[0], 1U, __ATOMIC_RELAXED);
+		if (st & BALDUR_DPU_IRQ_INTF2_UNDERRUN)
+			__atomic_fetch_add(&gIrq.panelRawUr[1], 1U, __ATOMIC_RELAXED);
+	}
 	if (st != 0U) {
 		wr(mdssVa, BALDUR_DPU_MDP_INTR_CLEAR, st);
 	}
@@ -858,6 +870,12 @@ void ensureVsyncIrqAttached(void)
 	IOLockUnlock(gIrq.lock);
 	baldur_boot_log("baldur-dpu: video-mode VSync IRQ attached INTID=%u rb=0x%x router=0x%llx\r\n",
 	                BALDUR_DPU_MDSS_INTID, rb, (unsigned long long)router);
+}
+
+bool panelAwake(void)
+{
+	return !__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) &&
+	       !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U);
 }
 
 void probeLiveTimingAndRefresh(void)
@@ -1338,6 +1356,8 @@ sheng_display_standby_notify(bool off)
 	const uint32_t slp = off ? 1U : 0U;
 	__atomic_store_n(&gIrq.sleeping, slp, __ATOMIC_RELEASE);
 	const uint32_t prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
+	if (prior != slp)
+		__atomic_fetch_add(&gIrq.panelEpoch, 1U, __ATOMIC_RELEASE);
 	if (gIrq.lock && gIrq.spiAttached) {
 		IOLockLock(gIrq.lock);
 		updateMdssIrqMaskLocked();
@@ -1551,6 +1571,49 @@ baldur_dpu_format_overlay(char *buf, size_t cap)
 	    r.pipes, r.mixers, r.otherPipes, r.otherMixers, r.size[0], r.bg[0], r.used[0], r.src[0],
 	    r.size[1], r.bg[1], r.used[1], r.src[1], r.dst[0], r.dst[1], r.fmt[0], r.fmt[1], r.unpack,
 	    r.match, r.smr, r.s2cr, r.cbar, r.sctlr);
+	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+}
+
+// Called only by the primary display's periodic report. No extra polls,
+// interrupt votes or per-swap timestamps. The frame counters are pre-copy
+// samples, so report the observed window average, not a nominal mode.
+extern "C" size_t
+baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us, uint32_t left, uint32_t right, bool fresh)
+{
+	if (!buf || !cap) return 0U;
+	static uint32_t lastLeft, lastRight, lastEpoch;
+	static uint64_t lastIrq;
+	static bool baseline;
+	const uint32_t epoch = __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE);
+	const uint64_t irq = __atomic_load_n(&gIrq.stats.last_abs, __ATOMIC_ACQUIRE);
+	const bool awake = panelAwake();
+	const bool continuous = baseline && awake && lastEpoch == epoch && us != 0ULL;
+	const bool sampled = continuous && irq != 0 && irq != lastIrq;
+	// Reject stale snapshots, power transitions, counter resets and implausible
+	// rates. Subtraction is modulo 2^32 so a genuine single wrap is fine.
+	const uint32_t dl = left - lastLeft, dr = right - lastRight;
+	const bool window = continuous && fresh && us >= 1000000ULL && us <= 30000000ULL;
+	const auto milliHz = [=](uint32_t frames) -> uint64_t {
+		return window ? (frames * 1000000000ULL + us / 2U) / us : 0ULL;
+	};
+	const uint64_t l = milliHz(dl), r = milliHz(dr);
+	const bool valid = l >= 20000 && l <= 200000 && r >= 20000 && r <= 200000;
+	lastLeft = left;
+	lastRight = right;
+	lastIrq = irq;
+	lastEpoch = epoch;
+	baseline = awake && fresh;
+
+	const uint32_t lrate = valid ? (uint32_t)l : 0U;
+	const uint32_t rrate = valid ? (uint32_t)r : 0U;
+	// Raw cumulative observations only. A zero with no DSI VSync IRQ in
+	// this window gives no underrun coverage, even if DP shared the SPI.
+	int n = snprintf(buf, cap,
+	    "DPU13 panel hz=%u.%03u/%u.%03u valid=%u ur_raw_total=%u/%u ur_scope=%s",
+	    lrate / 1000U, lrate % 1000U, rrate / 1000U, rrate % 1000U, (unsigned)valid,
+	    __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED),
+	    sampled ? "partial" : (continuous ? "unknown-no-dsi-irq" : "unknown-no-window"));
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 

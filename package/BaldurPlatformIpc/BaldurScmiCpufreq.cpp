@@ -19,6 +19,8 @@ extern "C" {
 uint32_t baldur_a840_issued(void) __attribute__((weak_import));
 void baldur_a840_kick_touch(void) __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
+bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
+                               uint32_t valid[2], int32_t *dc, uint32_t *tier);
 uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
                                  uint64_t mhzUs[2], uint64_t topUs[2]);
 }
@@ -88,6 +90,10 @@ static uint32_t gCpuThermalSample = (uint16_t)WUJI_TSENS_INVALID_DC;
  * An unavailable or unrecognised readback stays zero, even after FC_SET. */
 static uint64_t gCpuFreqAt, gCpuFreqMHz, gCpuFreqReads;
 static uint64_t gCpuReadUs[2], gCpuMHzUs[2], gCpuTopUs[2];
+/* Published under gCpuFreqAt alongside the readbacks. The live thermal
+ * word above can advance before the current FC_SET transactions finish. */
+static uint32_t gCpuFreqThermal, gCpuValid[2];
+static int32_t gCpuHotDc[2], gCpuHotCh[2];
 
 bool mapFcReg(uint64_t pa, FcMap *out)
 {
@@ -295,12 +301,25 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	uint32_t tflags  = 0U;
 
 	static const uint32_t kTsensCnt[2] = { WUJI_TSENS1_COUNT, WUJI_TSENS3_COUNT };
+	int32_t hot[2] = { WUJI_TSENS_INVALID_DC, WUJI_TSENS_INVALID_DC };
+	int32_t channel[2] = { -1, -1 };
+	uint32_t valid[2] = {};
 	int32_t maxTemp = WUJI_TSENS_INVALID_DC;
 	for (uint32_t td = 0U; td < WUJI_SCMI_MAX_DOMAINS; td++) {
 		int32_t hottest = WUJI_TSENS_INVALID_DC;
 		if (gCf.tsensWin[td].va32) {
 			for (uint32_t s = 0U; s < kTsensCnt[td]; s++) {
-				int32_t dc = wuji_tsens_decode_status(gCf.tsensWin[td].va32[(WUJI_TSENS_STATUS_OFF / 4U) + s]);
+				const uint32_t raw = gCf.tsensWin[td].va32[(WUJI_TSENS_STATUS_OFF / 4U) + s];
+				const int32_t dc = wuji_tsens_decode_status(raw);
+				/* Track the actual VALID bit even when the signed reading
+				 * equals the governor's sentinel. Lowest channel wins ties. */
+				if (raw & WUJI_TSENS_VALID_BIT) {
+					if (!valid[td] || dc > hot[td]) {
+						hot[td] = dc;
+						channel[td] = (int32_t)s;
+					}
+					valid[td] |= 1U << s;
+				}
 				if (dc > hottest) hottest = dc;
 			}
 		}
@@ -345,8 +364,8 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	gCf.gov.tier1_c = (uint8_t)(baldur_thermal_settings() & 0xffU);
 	wuji_cpufreq_gov_step_ex(&gCf.gov, gCf.domains, gCf.numDomains, now,
 	                         touchEv, gpuSub, maxTemp, tflags, gCf.busy, want);
-	__atomic_store_n(&gCpuThermalSample, (uint16_t)maxTemp | ((uint32_t)gCf.gov.therm_tier << 16),
-	                 __ATOMIC_RELEASE);
+	const uint32_t thermal = (uint16_t)maxTemp | ((uint32_t)gCf.gov.therm_tier << 16);
+	__atomic_store_n(&gCpuThermalSample, thermal, __ATOMIC_RELEASE);
 	/* Weight the readbacks by time so the 8 ms polls do not double the
 	 * contribution of an interactive interval to the six-second report. */
 	const uint64_t elapsedUs = ns / 1000ULL;
@@ -406,9 +425,13 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	/* Use the monotonic sample time as a generation. A reader which sees
 	 * any new data word must also see the invalidation or the new time. */
 	__atomic_store_n(&gCpuFreqAt, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpuFreqThermal, thermal, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpuFreqMHz, freqMHz, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpuFreqReads, getCount[0] | ((uint64_t)getCount[1] << 32), __ATOMIC_RELEASE);
 	for (unsigned d = 0; d < 2; ++d) {
+		__atomic_store_n(&gCpuHotDc[d], hot[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuHotCh[d], channel[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuValid[d], valid[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuReadUs[d], readUs[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuMHzUs[d], mhzUs[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuTopUs[d], topUs[d], __ATOMIC_RELEASE);
@@ -466,6 +489,33 @@ baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
 	*at = stamp;
 	*reads = count;
 	return mhz;
+}
+
+/* Extend a successful frequency snapshot without changing its ABI.
+ * at is its exact mach_absolute_time(), before conversion to microseconds.
+ * On a concurrent publication leave every caller output untouched. */
+extern "C" bool
+baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
+                           uint32_t valid[2], int32_t *dc, uint32_t *tier)
+{
+	if (!at || at != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) return false;
+	const uint32_t thermal = __atomic_load_n(&gCpuFreqThermal, __ATOMIC_ACQUIRE);
+	int32_t values[2], indices[2];
+	uint32_t masks[2];
+	for (unsigned d = 0; d < 2; ++d) {
+		values[d] = __atomic_load_n(&gCpuHotDc[d], __ATOMIC_ACQUIRE);
+		indices[d] = __atomic_load_n(&gCpuHotCh[d], __ATOMIC_ACQUIRE);
+		masks[d] = __atomic_load_n(&gCpuValid[d], __ATOMIC_ACQUIRE);
+	}
+	if (at != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) return false;
+	for (unsigned d = 0; d < 2; ++d) {
+		hot[d] = values[d];
+		channel[d] = indices[d];
+		valid[d] = masks[d];
+	}
+	*dc = (int16_t)(thermal & 0xffffU);
+	*tier = thermal >> 16;
+	return true;
 }
 
 extern "C" int

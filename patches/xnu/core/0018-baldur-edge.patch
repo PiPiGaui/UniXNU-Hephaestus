@@ -119,13 +119,13 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  #endif /* CONFIG_SCHED_PERF_ISLANDS */
 +#if defined(BCM2837) && !SCHED_TEST_HARNESS
 +				/*
-+				 * Retain native weighted P -> E spill. An idle Prime may
-+				 * steal excess E work. The initial silo search checks the
-+				 * FIXPRI migration bit even for a timeshare steal.
++				 * Allow dispatch to idle Prime cores when the six-core
++				 * cluster fills. Higher buckets must admit the same edge.
++				 * Utility and background retain steal-only eligibility.
 +				 */
 +				if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
 +					edge_config = weighted_spill;
-+					edge_config.sce_migration_allowed = (bucket == PERMISSIVE_MIGRATION_BUCKET);
++					edge_config.sce_migration_allowed = (bucket <= TH_BUCKET_SHARE_DF);
 +				}
 +#endif
  				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
