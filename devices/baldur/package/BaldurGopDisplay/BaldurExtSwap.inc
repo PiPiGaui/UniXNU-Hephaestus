@@ -39,6 +39,19 @@ struct TbExtFrame {
     uint32_t stride, format;
 };
 
+// First ready attempt for this head. The family owns the descriptor;
+// compare its identity only, never follow the saved address on a retry.
+struct TbExtSource {
+    uintptr_t memory;
+    uint64_t base, bytes;
+    uint32_t stride, format;
+    bool matches(const TbExtFrame &f) const {
+        return memory==uintptr_t(f.memory) && base==f.base && bytes==f.bytes &&
+               stride==f.stride && format==f.format;
+    }
+};
+TbExtSource tbExtSource;
+
 // Keep the physical identity stable while reusing a sorted set. A CPU map
 // alone need not wire a pageable descriptor. Each cache entry follows one
 // of this display's source views and owns one successful prepare().
@@ -142,6 +155,11 @@ struct TbExtTicket {
     uintptr_t surface;
     uint32_t ready, src[4], dst[4];
     bool scaled;
+    bool sameLayer(const TbExtTicket &t) const {
+        // ready may advance between validation and the first attempt.
+        return surface==t.surface && scaled==t.scaled &&
+               !memcmp(src,t.src,sizeof(src)) && !memcmp(dst,t.dst,sizeof(dst));
+    }
 };
 TbExtTicket tbExtTickets[8];
 TbExtTicket *tbExtTicket(const OriginalLegacySwapRequest *r) {
@@ -213,6 +231,13 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
     // outstanding external request until the family releases it.
     if(tbExternal && tbExtConnected && !tbExtDraining && !tbExtDrainPending && tbExtTimer && &baldur_dp_external_present &&
        (isValidated(request) || validatedCount()<8) && tbExtFrame(request,f,ticket,false)) {
+        // A validated slot can be offered again before activation succeeds.
+        // Do not replace its source after taking a writer snapshot or copying.
+        if(request==tbExtHead && tbExtStage!=TbExtStage::New) {
+            auto *slot=tbExtTicket(request);
+            return slot && tbExtStage!=TbExtStage::Dropped &&
+                   slot->sameLayer(ticket) && tbExtSource.matches(f);
+        }
         addValidated(request);
         if(auto *slot=tbExtTicket(request)) {
             *slot=ticket;
@@ -406,7 +431,13 @@ void tbExtSubmit() {
         const uint32_t ready=tbPlaneWord(request,kRequestMasks+4);
         if(ready!=update && !tbPlaneWord(request,kRequestDropReasons) &&
            nowUs()-tbExtSince<250000u){++tbExtPerf.layer;++tbExtRetries;return;}
-        const bool valid=ready==update && tbExtFrame(request,f,*ticket,true);
+        bool valid=ready==update && tbExtFrame(request,f,*ticket,true);
+        if(valid) {
+            if(tbExtStage==TbExtStage::New)
+                tbExtSource={uintptr_t(f.memory),f.base,f.bytes,f.stride,f.format};
+            else if(!tbExtSource.matches(f))
+                valid=false; // a fence or cache operation on a different view cannot be reused
+        }
         if(tbExtStage==TbExtStage::New && (!tbExtFrames || !valid) && tbExtDrops<3)
             IOLog("BALDUR-EXTDISP: head update=%x ready=%x->%x drop=%x valid=%u blank=%u\n",
                   update,ticket->ready,ready,
