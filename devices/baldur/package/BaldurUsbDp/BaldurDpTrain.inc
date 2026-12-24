@@ -161,11 +161,81 @@
 		       !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff);
 	}
 
+	// The bootloader supplies PLL0 at 1596 MHz and MDP at 532 MHz.
+	// Leave PLL0, its other consumers and the DSI pixel clocks untouched.
+	// The Kaanapali MDP OPP table covers 650 MHz at MMCX TURBO. A HID-only
+	// change from /3 to /2.5 on this *measured* parent yields 638.4 MHz.
+	// Use the Linux clk_rcg2 shared-root force/update sequence and never
+	// drop the supply while a faster or unknown divider remains in flight.
+	bool mdpVote, mdpChanged, mdpReject;
+	uint32_t mdpOriginal;
+	bool mdpLive() const
+	{
+		return cc && (rd32(cc,0x9000U)&kPowerOn) &&
+		       !((rd32(cc,0x80c4U)|rd32(cc,0x8010U))&kClockOff);
+	}
+	bool mdpParent() const
+	{
+		return (rd32(cc,0x10U)&0xffffU)==0x53U && (rd32(cc,0x14U)&0xffffU)==0x2000U;
+	}
+	bool mdpSwitch(uint32_t from, uint32_t to)
+	{
+		constexpr unsigned cmd=0x8164U, cfg=0x8168U;
+		if (!mdpLive() || !mdpParent() || !waitMask(cc,cmd,1U,0U,500U,2U)) return false;
+		const unsigned old=rd32(cc,cmd);
+		if ((old&1U) || rd32(cc,cfg)!=from) return false;
+		if (!(old&2U)) wr32(cc,cmd,old|2U);
+		bool ok=waitMask(cc,cmd,kClockOff|3U,2U,500U,2U) && rd32(cc,cfg)==from;
+		if (ok) {
+			wr32(cc,cfg,to);
+			wr32(cc,cmd,rd32(cc,cmd)|1U);
+			ok=waitMask(cc,cmd,kClockOff|1U,0U,500U,2U) && rd32(cc,cfg)==to;
+		}
+		if (!(old&2U)) wr32(cc,cmd,rd32(cc,cmd)&~2U);
+		return ok && waitMask(cc,cmd,kClockOff|3U,old&2U,500U,2U);
+	}
+	bool mdpAcquire()
+	{
+		if (!external || !video().splitDesktop()) return true;
+		const unsigned need=(video().t.pclk_khz+1U)/2U;
+		if (need<=532000U) return true;
+		if (!mdpLive() || !mdpParent() || need>638400U) return false;
+		mdpOriginal=rd32(cc,0x8168U);
+		if (mdpOriginal!=0x100105U || (rd32(cc,0x8164U)&1U)) return false;
+		mdpVote=true;
+		if (!baldur_rpmh_mdp_boost(true) || !canScan()) return false;
+		mdpChanged=true;
+		if (!mdpSwitch(mdpOriginal,mdpOriginal-1U)) return false;
+		baldur_boot_log("BALDUR-DP: MDP raised=638400 pair=%u\n",need);
+		return true;
+	}
+	void mdpRelease()
+	{
+		if (!mdpVote) return;
+		bool ok=mdpLive() && mdpParent() && waitMask(cc,0x8164U,1U,0U,500U,2U);
+		// Even if the original transaction timed out, reissue the old
+		// configuration before releasing its power vote.
+		if (ok && mdpChanged) {
+			const unsigned cfg=rd32(cc,0x8168U);
+			ok=(cfg==mdpOriginal || cfg==mdpOriginal-1U) && mdpSwitch(cfg,mdpOriginal);
+		}
+		if (ok && rd32(cc,0x8168U)==mdpOriginal)
+			ok=baldur_rpmh_mdp_boost(false);
+		else ok=false;
+		baldur_boot_log("BALDUR-DP: MDP restored=%u\n",unsigned(ok));
+		mdpVote=false;
+	}
+
 	bool selectScanout(bool cold = false)
 	{
 		if (video().patternOnly() || !canScan() || hbrRate != video().rate() || hbrLanes != video().lanes() ||
 		    (video().largeDesktop() && !external) ||
 		    (!cold && !(rd32(link, 0x40) & 1U)) || !framesPrepare() || !canScan()) return false;
+		if (!mdpAcquire()) {
+			mdpReject = true;
+			baldur_boot_log("BALDUR-DP: MDP unavailable mode=%u\n",modeIndex);
+			return false;
+		}
 		dpuTouched = true;
 		if (!baldur_dpu_dp_begin(generation, modeIndex, &video()) || !canScan()) return false;
 		(void)patAck(1U);
@@ -241,7 +311,12 @@
 				    unsigned(pll * 2U / (div + 1U)) : 0U;
 				baldur_boot_log("BALDUR-DP: MDP cfg=%x pll=%x/%x kHz=%u pixelPair=%u\n",
 				                cfg, l, alpha, khz, video().t.pclk_khz / 2U);
-				return canScan() && baldur_dpu_dp_check_feed() && canScan();
+				if (!canScan()) return false;
+				if (!baldur_dpu_dp_check_feed()) {
+					mdpReject=true;
+					return false;
+				}
+				return canScan();
 			}
 			if (positive && !sync) firstRxFrame = next;
 			sync = positive;
@@ -333,6 +408,10 @@
 			IOLockUnlock(st->lock);
 			return;
 		}
+		if (!video().splitDesktop() || video().t.refresh_hz <= 60U) {
+			st->haveStable = true;
+			st->stableMode = modeIndex;
+		}
 		st->shownMode = modeIndex;
 		st->deskBase = dpFrames->getVirtualAddress();
 		st->backSlot = 1;
@@ -350,6 +429,24 @@
 			IOLockLock(st->lock);
 			if (!current() || !st->desktop || st->changing) {
 				IOLockUnlock(st->lock);
+				break;
+			}
+			// The worker alone owns the active scanout. Wait for two
+			// independent bad windows, including when the source is idle.
+			if (baldur_dpu_dp_feed_lost()) {
+				st->starved[modeIndex] = true;
+				st->reconnect = true;
+				const bool restore = st->haveStable && desktopSupported(st,st->stableMode);
+				if (restore) {
+					st->wantMode = st->stableMode;
+					st->changing = true;
+				} else {
+					st->desktop = false;
+				}
+				const unsigned target = restore ? st->wantMode : ~0U;
+				IOLockUnlock(st->lock);
+				baldur_boot_log("BALDUR-DP: persistent underrun gen=%u mode=%u restore=%u\n",
+				                generation,modeIndex,target);
 				break;
 			}
 			const unsigned notices = st->serviceIrqs;
@@ -571,6 +668,7 @@
 			}
 			stopPattern();
 			if (dpuTouched) baldur_dpu_dp_end();
+			mdpRelease();
 			// Check the restored route before dropping the DPU clocks.
 			if (nextRequest && (!canScan() || !baldur_dpu_dp_available())) nextRequest = 0;
 			framesRelease();

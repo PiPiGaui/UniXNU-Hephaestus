@@ -19,6 +19,7 @@
 #include "BaldurGccArbiter.h"
 #include "BaldurGeniI2c.h"
 #include "BaldurPlatformIpc.h"
+#include "BaldurQcomRpmh.h"
 #include "BaldurUfsFat.h"
 
 /* Read-only UFS partition exports from BaldurUfs (NativeUfs.cpp) */
@@ -255,17 +256,17 @@ void releaseDrv2Lock(void)
 	                                  false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas, uint32_t count)
+// The caller owns DRV2 across the entire read / change / verify operation.
+// One read uses CMD0 only (Linux drivers/soc/qcom/rpmh-rsc.c).
+bool rscTransferLocked(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas,
+                       uint32_t count, uint32_t *response = nullptr)
 {
-	if (!rsc || count == 0U || count > 4U) return false;
-	if (!acquireDrv2Lock(2000U)) {
-		baldur_boot_log("BALDUR-PWR: DRV2 lock timeout (owner=0x%08x)\n",
-		                __atomic_load_n(&baldur_rpmh_drv2_owner, __ATOMIC_RELAXED));
-		return false;
-	}
-
 	uint32_t rscVer = rd32(rsc, 0x00U);
 	uint32_t maj = (rscVer >> 16) & 0xFFU;
+	uint32_t minorVer = (rscVer >> 8) & 0xFFU;
+	if (response && (count != 1U || !maj || maj == 0xFFU)) return false;
+	const bool shortRead = maj > 4U || (maj == 4U && minorVer >= 5U);
+	const uint32_t msgId = response ? (shortRead ? 0x104U : 0x108U) : 0x10108U;
 	bool isV3 = (maj == 0U || maj >= 3U);
 
 	const uint32_t tcs        = BALDUR_APPS_RSC_TCS_OFF;
@@ -287,10 +288,7 @@ bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t 
 		if (rd32(rsc, tcs + offStat) == 1U) { idle = true; break; }
 		IODelay(2);
 	}
-	if (!idle) {
-		releaseDrv2Lock();
-		return false;
-	}
+	if (!idle) return false;
 
 	const uint32_t oldIrqEn = rd32(rsc, tcs + offIrqEn);
 	wr32(rsc, tcs + offIrqEn, oldIrqEn & ~1U);
@@ -302,9 +300,9 @@ bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t 
 		wr32(rsc, tcs + offCtrl, 0U);
 	}
 	for (uint32_t i = 0; i < count; ++i) {
-		wr32(rsc, tcs + offMsgId + i * cmdStride, 0x00010108U);
+		wr32(rsc, tcs + offMsgId + i * cmdStride, msgId);
 		wr32(rsc, tcs + offAddr  + i * cmdStride, addrs[i]);
-		wr32(rsc, tcs + offData  + i * cmdStride, datas[i]);
+		if (!response) wr32(rsc, tcs + offData  + i * cmdStride, datas[i]);
 	}
 	wr32(rsc, tcs + offWait, cmdMask);
 	wr32(rsc, tcs + offEnable, cmdMask);
@@ -325,6 +323,7 @@ bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t 
 	}
 
 	if (done) {
+		if (response) *response = rd32(rsc, tcs + offCmdStat + 4U);
 		wr32(rsc, tcs + offCtrl, 0x00010000U);
 		wr32(rsc, tcs + offCtrl, 0U);
 		wr32(rsc, tcs + offEnable, 0U);
@@ -334,8 +333,88 @@ bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t 
 		wr32(rsc, tcs + offIrqEn, (curIrq & ~1U) | (oldIrqEn & 1U));
 	}
 
+	return done;
+}
+
+bool rscSendActive(volatile uint8_t *rsc, const uint32_t *addrs, const uint32_t *datas, uint32_t count)
+{
+	if (!rsc || count == 0U || count > 4U) return false;
+	if (!acquireDrv2Lock(2000U)) {
+		baldur_boot_log("BALDUR-PWR: DRV2 lock timeout (owner=0x%08x)\n",
+		                __atomic_load_n(&baldur_rpmh_drv2_owner, __ATOMIC_RELAXED));
+		return false;
+	}
+	const bool done = rscTransferLocked(rsc, addrs, datas, count);
 	releaseDrv2Lock();
 	return done;
+}
+
+// Kaanapali mdp_opp_table: 532 MHz requires NOM, >600 through 650 MHz
+// requires TURBO. ARC accepts the cmd-db index of each level.
+struct MdpRail {
+	QcomRpmhResource arc;
+	uint32_t nom, turbo, restore;
+	bool held;
+};
+MdpRail gMdpRail = {};
+
+bool resolveMdpRail(MdpRail &m)
+{
+	if (m.arc.address) return true;
+	RegWin db = {};
+	if (!mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) return false;
+	auto *copy = static_cast<uint8_t *>(IOMallocData(BALDUR_CMD_DB_SIZE));
+	if (!copy) { unmapWin(db); return false; }
+	for (uint32_t i = 0; i < BALDUR_CMD_DB_SIZE; i += 4U) {
+		const uint32_t word = rd32(db.va, i);
+		memcpy(copy + i, &word, sizeof(word));
+	}
+	unmapWin(db);
+	QcomRpmhResource r = {};
+	const int rc = qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "mmcx.lvl", &r);
+	IOFreeData(copy, BALDUR_CMD_DB_SIZE);
+	if (rc || ((r.address >> 16) & 7U) != 3U || !r.level_count) return false;
+	for (unsigned i = 1; i < r.level_count; ++i)
+		if (r.levels[i] < r.levels[i - 1]) return false;
+	// qcom_rpmh_level_index clamps a missing high corner to the last entry.
+	if (qcom_rpmh_level_index(&r, 256U, &m.nom) || r.levels[m.nom] < 256U ||
+	    qcom_rpmh_level_index(&r, 384U, &m.turbo) || r.levels[m.turbo] < 384U) return false;
+	m.arc = r;
+	return true;
+}
+
+bool mdpVoteLocked(volatile uint8_t *rsc, MdpRail &m, bool enable)
+{
+	const auto &r = m.arc;
+	uint32_t cur = ~0U;
+	if (!rscTransferLocked(rsc, &r.address, nullptr, 1U, &cur) || cur >= r.level_count) {
+		baldur_boot_log("BALDUR-PWR: MDP mmcx read failed drv=%x addr=%x idx=%x count=%u\n",
+		                rd32(rsc, 0U), r.address, cur, r.level_count);
+		return false;
+	}
+	uint32_t want = cur;
+	if (enable && cur < m.turbo) {
+		if (!m.held) m.restore = m.nom;
+		if (cur > m.restore) m.restore = cur;
+		// A timed-out write may have taken effect. Keep the original vote
+		// available for cleanup even if its verification read fails.
+		m.held = true;
+		want = m.turbo;
+	} else if (!enable && (cur == m.turbo || cur < m.restore)) {
+		want = m.restore;
+	}
+	uint32_t ack = cur;
+	bool ok = true;
+	if (want != cur) {
+		ack = ~0U;
+		ok = rscTransferLocked(rsc, &r.address, &want, 1U) &&
+		     rscTransferLocked(rsc, &r.address, nullptr, 1U, &ack) && ack == want;
+	}
+	if (ok && !enable) m.held = false;
+	baldur_boot_log("BALDUR-PWR: MDP mmcx en=%u addr=%x old=%u target=%u idx=%u ack=%x ok=%u\n",
+	                unsigned(enable), r.address, unsigned(r.levels[cur]), unsigned(r.levels[want]),
+	                want, ack, unsigned(ok));
+	return ok;
 }
 
 bool voteOneVrm(volatile uint8_t *db, volatile uint8_t *rsc,
@@ -757,6 +836,30 @@ baldur_rpmh_vote_clk(const char *name, const char *alt_name, bool enable)
 	unmapWin(rscW); unmapWin(dbW);
 	IOLockUnlock(l);
 	return ok ? 0 : -EIO;
+}
+
+extern "C" bool
+baldur_rpmh_mdp_boost(bool enable)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return false;
+	IOLockLock(l);
+	RegWin rsc = {};
+	bool ok = !enable && !gMdpRail.held;
+	if (!ok) {
+		if (!resolveMdpRail(gMdpRail)) {
+			baldur_boot_log("BALDUR-PWR: MDP missing mmcx.lvl or TURBO corner\n");
+		} else if (mapWin(rsc, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE) &&
+		           acquireDrv2Lock(2000U)) {
+			ok = mdpVoteLocked(rsc.va, gMdpRail, enable);
+			releaseDrv2Lock();
+		} else {
+			baldur_boot_log("BALDUR-PWR: MDP DRV2 unavailable\n");
+		}
+		unmapWin(rsc);
+	}
+	IOLockUnlock(l);
+	return ok;
 }
 
 extern "C" int

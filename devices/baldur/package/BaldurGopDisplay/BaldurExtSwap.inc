@@ -8,11 +8,14 @@ uint64_t tbExtPoll, tbExtNext, tbExtInterval, tbExtAnchor;
 uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales;
 bool tbExtTicking, tbExtDraining, tbExtDrainPending, tbExtAdjusted;
 const OriginalLegacySwapRequest *tbExtHead;
-uint64_t tbExtSince;
+uint64_t tbExtSince, tbExtFenceStart, tbExtSlotStart;
+bool tbExtFirstRetry;
 uint32_t tbExtTarget;
 struct TbExtPerf {
     uint64_t flushUs, copyUs, headUs;
     unsigned layer, fence, busy, activate, missed, wakes, phased;
+    unsigned gpuFrames, gpuUs, gpuMax, depthMax, unavailable;
+    unsigned slotFrames, slotUs, slotMax;
 };
 TbExtPerf tbExtPerf;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
@@ -130,9 +133,29 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(tbExtStage==TbExtStage::New || tbExtStage==TbExtStage::Fence) {
         if(tbGopFenceWaitEnabled() && &native_adreno_fences) {
             uint32_t submitted=0,retired=0;
-            if(!native_adreno_fences(&submitted,&retired))return false;
-            if(tbExtStage==TbExtStage::New){tbExtTarget=submitted;tbExtStage=TbExtStage::Fence;}
-            if(int32_t(retired-tbExtTarget)<0)return false;
+            const bool first=tbExtStage==TbExtStage::New;
+            tbExtFirstRetry=false;
+            if(!native_adreno_fences(first?&submitted:nullptr,&retired)){
+                ++tbExtPerf.unavailable;
+                return false;
+            }
+            if(first){tbExtTarget=submitted;tbExtStage=TbExtStage::Fence;}
+            const int32_t pending=int32_t(tbExtTarget-retired);
+            if(pending>0) {
+                if(first) {
+                    tbExtFenceStart=nowUs();
+                    if(unsigned(pending)>tbExtPerf.depthMax)tbExtPerf.depthMax=unsigned(pending);
+                    tbExtFirstRetry=pending==1;
+                }
+                return false;
+            }
+            if(tbExtFenceStart) {
+                const unsigned waited=unsigned(nowUs()-tbExtFenceStart);
+                ++tbExtPerf.gpuFrames;
+                tbExtPerf.gpuUs+=waited;
+                if(waited>tbExtPerf.gpuMax)tbExtPerf.gpuMax=waited;
+                tbExtFenceStart=0;
+            }
         }
         tbExtStage=TbExtStage::Ready;
     }
@@ -154,8 +177,18 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     const bool ok=ticket.scaled ?
         baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
         baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
-    if(ok)tbExtPerf.copyUs+=nowUs()-startUs;
-    else ++tbExtPerf.busy;
+    if(ok) {
+        tbExtPerf.copyUs+=nowUs()-startUs;
+        if(tbExtSlotStart) {
+            const unsigned waited=unsigned(startUs-tbExtSlotStart);
+            ++tbExtPerf.slotFrames;
+            tbExtPerf.slotUs+=waited;
+            if(waited>tbExtPerf.slotMax)tbExtPerf.slotMax=waited;
+        }
+    } else {
+        ++tbExtPerf.busy;
+        if(!tbExtSlotStart)tbExtSlotStart=startUs;
+    }
     return ok;
 }
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
@@ -177,6 +210,7 @@ void tbExtSubmit() {
     if(!ticket){tbExtHead=nullptr;return;}
     if(request!=tbExtHead) {
         tbExtHead=request;tbExtSince=nowUs();tbExtStage=TbExtStage::New;
+        tbExtSlotStart=tbExtFenceStart=0;tbExtFirstRetry=false;
     }
     // A busy current-swap slot can defer completion after a successful copy.
     // In that case only retry activation, never copy this same head twice.
@@ -205,6 +239,9 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u wake=%u phase=%u\n",
                       tbExtFrames,unsigned(p.headUs/120U),unsigned(p.flushUs/120U),unsigned(p.copyUs/120U),
                       p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops,p.wakes,p.phased);
+                IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u total_us=%u max_us=%u depth=%u unavailable=%u slot_frames=%u total_us=%u max_us=%u\n",
+                      tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
+                      p.slotFrames,p.slotUs,p.slotMax);
                 tbExtPerf={};
             }
         } else if(nowUs()-tbExtSince<250000u){
@@ -317,7 +354,12 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             // A released slot wakes us immediately. Keep a bounded timer
             // retry as well, including during a failed mode change.
             if(head==tbExtHead && slot && tbExtWake)delay=tbExtInterval/2;
-            else nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:500000ULL,&delay);
+            else {
+                // Only one early recheck when a single fence is outstanding.
+                const bool first=tbExtStage==TbExtStage::Fence && tbExtFirstRetry;
+                tbExtFirstRetry=false;
+                nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:first?200000ULL:500000ULL,&delay);
+            }
             const uint64_t retry=mach_absolute_time()+delay;
             if(retry<wake)wake=retry;
         }

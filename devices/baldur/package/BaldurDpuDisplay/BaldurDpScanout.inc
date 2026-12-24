@@ -50,7 +50,31 @@ static_assert(baldurVideo::modes[baldurVideo::FHD].first() == BALDUR_DPU_OVERLAY
               "DP slot addresses must match both CPU mappings and fit in REC0");
 
 struct Word { uint32_t off, saved, value; };
+// Active and idle desktops both pass through this window. Never count a
+// repeated read in the same scan as another independent underrun.
+struct FeedWindow {
+    uint32_t frame, underruns, windows, faults;
+    bool primed, previous;
+    bool observe(uint32_t fc, uint32_t total) {
+        if (!primed || uint32_t(fc-frame) > 12U) {
+            frame=fc; underruns=total;
+            windows=faults=0; primed=true; previous=false;
+            return false;
+        }
+        if (fc==frame) return false;
+        frame=fc;
+        faults+=total!=underruns;
+        underruns=total;
+        if (++windows < 5U) return false;
+        const bool bad=faults>=4U;
+        const bool lost=bad && previous;
+        previous=bad;
+        windows=faults=0;
+        return lost;
+    }
+};
 struct Trial {
+    FeedWindow feed;
 	Word words[112];
 	baldurVideo::Mode plan;
 	unsigned count, mode;
@@ -326,6 +350,20 @@ baldur_dpu_dp_check_feed(void)
 	const bool accept = v.t.refresh_hz <= 60U || faults < 4U;
 	baldur_boot_log("BALDUR-DP: feed mode=%u under=%u/5 accept=%u\n", state.mode, faults, unsigned(accept));
 	return accept && panelReady() && active(b);
+}
+
+// Only called from the DP worker. Combine events collected on a real
+// flip with sticky status on an idle desktop. Never sleep on the hot path.
+extern "C" bool
+baldur_dpu_dp_feed_lost(void)
+{
+	using namespace dpTrial;
+	if (!state.split || state.plan.t.refresh_hz<=60U) return false;
+	uint32_t fc=0, line=0;
+	if (!baldur_dpu_dp_sample(&fc,&line)) return false;
+	if (state.feed.primed && fc==state.feed.frame) return false;
+	if (sampleUnderrun(gDpu.mdss.va)) ++state.underruns;
+	return state.feed.observe(fc,state.underruns);
 }
 
 extern "C" bool
