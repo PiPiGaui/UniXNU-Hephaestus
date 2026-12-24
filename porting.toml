@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R89 keeps cursor-only updates from changing primary blank and wake state. 61,440 combinations replayed offline. Hardware validation pending. See records/2026-12-25-r89.md.",
   "R88 adds optional A840 AIR hoist pruning. Offline compiler outputs and cache interoperability passed. Tablet validation pending. See records/2026-12-25-r88.md.",
   "R87 separates six rotation startup intervals and keeps one full worst frame. Historical replay and host pixels passed. Device test pending. See records/2026-12-25-r87.md.",
   "R86 encodes the internal 120 Hz comparison profile with DisplayID Type VII. Host-only, default scheduling and external EDID unchanged. See records/2026-12-25-r86.md.",

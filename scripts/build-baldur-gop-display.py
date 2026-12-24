@@ -1299,7 +1299,7 @@ def add_landscape_mode(text):
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
                '            if(!(word(kRequestMasks)&1u))surface=nullptr;\n'
                '            const bool pair=tbPlaneValidate(request,surfaces);\n'
-               '            if(tbPlane().cursor && word(kRequestMasks)==2u) {\n'
+               '            if(tbPlane().cursor && tbPlaneOnlySecond(word(kRequestMasks))) {\n'
                '                surface=nullptr;reason=6;accepted=pair;\n'
                '            } else if(pair && !surface && (word(kRequestMasks)&2u) && (surfaces[1] || !(word(kRequestMasks)&1u))) {\n'
                '                reason=surfaces[1]?0:6;accepted=true;\n'
