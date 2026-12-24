@@ -201,6 +201,8 @@ def main():
                         help="share A840 packet register checks across the PM4 writer")
     parser.add_argument("--ws-timeline", action="store_true",
                         help="record main-thread spans during the WindowServer CPU sample")
+    parser.add_argument("--ws-work", action="store_true",
+                        help="sample CPU-side WindowServer packet counts (includes --ws-timeline)")
     parser.add_argument("--submission-timing", action="store_true",
                         help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
     args = parser.parse_args()
@@ -236,8 +238,10 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-reloc-index.patch", cwd=src)
     if args.pm4_packets:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-packets.patch", cwd=src)
-    if args.ws_timeline:
+    if args.ws_timeline or args.ws_work:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
+    if args.ws_work:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-work.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "

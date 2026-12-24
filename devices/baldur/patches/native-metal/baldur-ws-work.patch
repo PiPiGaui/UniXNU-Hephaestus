@@ -1,0 +1,355 @@
+Baldur: correlate CPU-only WindowServer samples with emitted A840 work.
+No device profiling, timestamps, register reads or additional packets.
+Based on UniXNU/NativeMetal. Apply after baldur-ws-timeline.patch.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/baldur_work.hpp b/cpp/pm4-a740/include/pm4_a740/baldur_work.hpp
+new file mode 100644
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/baldur_work.hpp
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// Owned by one CPU-side FFI call. Never a GPU-visible resource.
++struct BaldurWsWork {
++    uint64_t area;
++    unsigned calls, passes, draws, clear, noDraw, clearOnly, scissor;
++    unsigned words, ib2, packets, dispatch, blit, event, idle, waitMem, bad;
++};
++extern "C" BaldurWsWork *baldur_ws_link(BaldurWsWork *work);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/fail_site.hpp"
++#include "pm4_a740/baldur_work.hpp"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
+@@ -20,7 +21,51 @@
+ #include <unordered_map>
+ #include <vector>
+
++static thread_local BaldurWsWork *baldur_ws_current;
++extern "C" BaldurWsWork *baldur_ws_link(BaldurWsWork *work) {
++    auto *old = baldur_ws_current;
++    baldur_ws_current = work;
++    return old;
++}
++
+ namespace {
++// Count only the first-level packet stream. IB2 can hold data as well
++// as instructions. Never follow an indirect address or infer executions.
++void baldur_ws_packets(BaldurWsWork &w, const nm::pm4::SegmentedBatch &batch) {
++    ++w.calls;
++    w.words += static_cast<unsigned>(batch.words.size());
++    w.ib2 += static_cast<unsigned>(batch.ib2_words.size());
++    for (const auto &seg : batch.segments) {
++        size_t i = seg.word_offset;
++        if (i > batch.words.size() || seg.word_count > batch.words.size() - i) {
++            ++w.bad;
++            return;
++        }
++        const size_t stop = i + seg.word_count;
++        while (i < stop) {
++            const uint32_t h = batch.words[i++];
++            const uint32_t type = h >> 28;
++            const size_t count = type == 4 ? h & 0x7fu : h & 0x7fffu;
++            if ((type != 4 && type != 7) || count > stop - i) {
++                ++w.bad;
++                return;
++            }
++            ++w.packets;
++            if (type == 7) {
++                switch ((h >> 16) & 0x7fu) {
++                    case CP_EXEC_CS:
++                    case CP_EXEC_CS_INDIRECT: ++w.dispatch; break;
++                    case CP_BLIT: ++w.blit; break;
++                    case CP_EVENT_WRITE7: ++w.event; break;
++                    case CP_WAIT_FOR_IDLE: ++w.idle; break;
++                    case CP_WAIT_MEM_WRITES: ++w.waitMem; break;
++                }
++            }
++            i += count;
++        }
++    }
++}
++
+ thread_local char g_pm4_err_detail[256] = "";
+ thread_local uint32_t g_pm4_last_ci = 0u;
+ thread_local uint32_t g_pm4_last_op = 0u;
+@@ -1201,6 +1246,7 @@
+                                             int verify_checksum, SegmentedBatch &out) {
+     // OPD2511 M2: active chip variant for the pack helpers below (A840 -> Mesa A8XX layout).
+     const bool nm_chip_a8xx = nm_is_adreno8xx(limits.chip_id);
++    auto *const ws_work = nm_chip_a8xx ? baldur_ws_current : nullptr;
+     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
+                                                      verify_checksum);
+     if (st != NM_EMIT_OK) {
+@@ -7537,6 +7583,21 @@
+                                                            raster_order_feedback, sep_stencil_ptr,
+                                                            sys_has_draws);
+                     if (st != NM_EMIT_OK) return st;
++                    if (__builtin_expect(ws_work != nullptr, 0)) {
++                        // One observation per real SYSMEM setup. A no-draw
++                        // pass can still resolve, synchronize or clear.
++                        bool color_clear = false;
++                        for (uint32_t i = 0; i < rp.color_count; ++i)
++                            color_clear |= rp.colors[i].pixel_format != NM_FMT_NONE &&
++                                           rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR;
++                        ++ws_work->passes;
++                        ws_work->draws += facts.draws;
++                        ws_work->clear += color_clear;
++                        ws_work->noDraw += !sys_has_draws;
++                        ws_work->clearOnly += !sys_has_draws && color_clear;
++                        ws_work->scissor += facts.scissor;
++                        ws_work->area += uint64_t(rp.render_width) * rp.render_height;
++                    }
+                     if (prof_is_armed() && prof_sys_start != UINT32_MAX && t_prof.entries.size() < 512u) {
+                         NmPm4PassProfileEntry pe{};
+                         pe.kind = 2u;
+@@ -11148,6 +11209,8 @@
+             config && ((config->flags & NM_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u);
+
+         if (borrow_tls) {
++            if (__builtin_expect(baldur_ws_current != nullptr, 0) && nm_is_adreno8xx(limits.chip_id))
++                baldur_ws_packets(*baldur_ws_current, batch);
+             auto borrow_vec = [](auto &vec, auto *&ptr, uint32_t &cnt) {
+                 cnt = static_cast<uint32_t>(vec.size());
+                 ptr = vec.empty() ? nullptr : vec.data();
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -165,6 +165,7 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
++#include "../../cpp/pm4-a740/include/pm4_a740/baldur_work.hpp"
+
+ struct NMV2Lock {
+     os_unfair_lock unfair;
+@@ -2831,7 +2832,7 @@
+ // the main thread may touch this history, even when a profile starts on
+ // a different queue. Emit once, after the existing CPU measurement stops.
+ struct BaldurWsTimeline {
+-    struct Span { const char *name; uint64_t start, end; };
++    struct Span { const char *name; uint64_t start, end, fence; int rc; };
+     Span rows[512];
+     uint64_t epoch;
+     unsigned count, lost;
+@@ -2840,7 +2841,7 @@
+         epoch = from;
+         count = lost = 0;
+     }
+-    void add(const char *name, uint64_t from, uint64_t to) {
++    void add(const char *name, uint64_t from, uint64_t to, uint64_t fence = 0, int rc = 0) {
+         if (!pthread_main_np() || !epoch || from < epoch ||
+             !gNmCpuProf.active.load(std::memory_order_acquire) ||
+             epoch != gNmCpuProf.startWallNs.load(std::memory_order_relaxed)) return;
+@@ -2848,7 +2849,7 @@
+             ++lost;
+             return;
+         }
+-        rows[count++] = {name, from, to};
++        rows[count++] = {name, from, to, fence, rc};
+     }
+     void dump(FILE *fp, uint64_t duration) {
+         if (!pthread_main_np() || !epoch ||
+@@ -2857,13 +2858,88 @@
+                 (unsigned long long)epoch, (unsigned long long)(epoch + duration), count, lost);
+         for (unsigned i = 0; i < count; ++i) {
+             const Span &s = rows[i];
+-            fprintf(fp, "WS_SPAN kind=%s start=%llu end=%llu\n", s.name,
+-                    (unsigned long long)s.start, (unsigned long long)s.end);
++            fprintf(fp, "WS_SPAN kind=%s start=%llu end=%llu fence=%llu rc=%d\n", s.name,
++                    (unsigned long long)s.start, (unsigned long long)s.end,
++                    (unsigned long long)s.fence, s.rc);
+         }
+         epoch = 0;
+     }
+ };
+ static BaldurWsTimeline gBaldurWs;
++
++// Main and background submissions are concurrent. Only store finished
++// calls inside the sample, never hold this mutex across GPU work or waits.
++struct BaldurWorkLog {
++    struct Row {
++        uint64_t start, end, fence;
++        int rc, main;
++        BaldurWsWork work;
++    };
++    std::mutex mutex;
++    Row rows[192];
++    std::atomic<uint64_t> generation{0};
++    uint64_t epoch;
++    unsigned count, lost;
++    void reset(uint64_t start) {
++        std::lock_guard<std::mutex> hold(mutex);
++        epoch = start;
++        count = lost = 0;
++        generation.fetch_add(1, std::memory_order_release);
++    }
++    void append(uint64_t tag, const Row &r) {
++        std::lock_guard<std::mutex> hold(mutex);
++        if (tag != generation.load(std::memory_order_relaxed)) return;
++        if (!epoch || r.start < epoch || !gNmCpuProf.active.load(std::memory_order_acquire)) return;
++        if (count == sizeof(rows) / sizeof(rows[0]) || r.start > r.end) {
++            ++lost;
++            return;
++        }
++        rows[count++] = r;
++    }
++    void dump(FILE *fp, uint64_t start, uint64_t duration) {
++        std::lock_guard<std::mutex> hold(mutex);
++        if (!epoch || epoch != start) return;
++        fprintf(fp, "WS_WORK v=1 start=%llu end=%llu n=%u lost=%u\n",
++                (unsigned long long)start, (unsigned long long)(start + duration), count, lost);
++        for (unsigned i = 0; i < count; ++i) {
++            const auto &r = rows[i];
++            const auto &w = r.work;
++            fprintf(fp, "WS_EMIT start=%llu end=%llu main=%d rc=%d fence=%llu calls=%u"
++                        " passes=%u draws=%u clear=%u no_draw=%u no_draw_clear=%u scissor=%u area=%llu"
++                        " words=%u ib2=%u packets=%u dispatch=%u blit=%u event=%u idle=%u memory=%u bad=%u\n",
++                    (unsigned long long)r.start, (unsigned long long)r.end, r.main, r.rc,
++                    (unsigned long long)r.fence, w.calls, w.passes, w.draws, w.clear, w.noDraw,
++                    w.clearOnly, w.scissor, (unsigned long long)w.area, w.words, w.ib2, w.packets,
++                    w.dispatch, w.blit, w.event, w.idle, w.waitMem, w.bad);
++        }
++        epoch = 0;
++    }
++};
++static BaldurWorkLog gBaldurWork;
++
++struct BaldurWorkScope {
++    uint64_t start, tag;
++    BaldurWsWork local;
++    BaldurWsWork *prev;
++    explicit BaldurWorkScope(uint64_t t) : start(t) {
++        if (__builtin_expect(t != 0, 0)) {
++            tag = gBaldurWork.generation.load(std::memory_order_acquire);
++            local = {};
++            prev = baldur_ws_link(&local);
++        }
++    }
++    BaldurWorkScope(const BaldurWorkScope &) = delete;
++    BaldurWorkScope &operator=(const BaldurWorkScope &) = delete;
++    void finish(int rc, const uint64_t *fence) {
++        if (__builtin_expect(start != 0, 0)) {
++            baldur_ws_link(prev);
++            const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            gBaldurWork.append(tag, {start, end, !rc && fence ? *fence : 0ULL, rc, pthread_main_np(), local});
++            start = 0;
++        }
++    }
++    ~BaldurWorkScope() { if (start) baldur_ws_link(prev); }
++};
+
+ struct NMV2WsStageScope {
+     const NMV2WsStage stage;
+@@ -3181,6 +3257,7 @@
+             gNmCpuProf.startWallNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+             gNmCpuProf.startCpuNs.store(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), std::memory_order_relaxed);
+             gBaldurWs.reset(gNmCpuProf.startWallNs.load(std::memory_order_relaxed));
++            gBaldurWork.reset(gNmCpuProf.startWallNs.load(std::memory_order_relaxed));
+             gNmCpuProf.active.store(true, std::memory_order_release);
+         }
+         return;
+@@ -3238,6 +3315,7 @@
+                 (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
+         nm_v2_ws_dump_stages(fp, denom);
+         gBaldurWs.dump(fp, totWallNs);
++        gBaldurWork.dump(fp, gNmCpuProf.startWallNs.load(std::memory_order_relaxed), totWallNs);
+         const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
+         if (capBtLen > 0) {
+             fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
+@@ -9695,7 +9773,9 @@
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+         NMV2WsStageScope wsFfi(kWsFfi);
++        BaldurWorkScope work(wsFfi.wall);
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        work.finish(crc, outFence);
+         wsFfi.stop(true); // No-seed early return is also included in ffi.
+         if (crc == NM_V2_OK) {
+             logPassEmitPeriodic();
+@@ -9777,7 +9857,9 @@
+         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
+     }
+     NMV2WsStageScope wsFfi(kWsFfi);
++    BaldurWorkScope work(wsFfi.wall);
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
++    work.finish(crc, outFence);
+     wsFfi.stop();
+     if (profCommitSub) {
+         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
+@@ -28216,13 +28298,13 @@
+             const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
+                 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+             NMV2WsStageScope wsFence(kWsSubmitFence);
+-            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            const int32_t capRc = nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+             wsFence.stop();
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+                 const uint64_t stopNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                 gNmCpuProf.capWaitNs.fetch_add(stopNs - t0, std::memory_order_relaxed);
+-                gBaldurWs.add("capture", t0, stopNs);
++                gBaldurWs.add("capture", t0, stopNs, capFence, capRc);
+             }
+         }
+     }

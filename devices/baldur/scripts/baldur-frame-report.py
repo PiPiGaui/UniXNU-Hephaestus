@@ -9,7 +9,9 @@ edge samples. Use --iomfb separately for a ktrace trace -f S0x3180
 --ndjson capture with the R75 internal screen only. --match-iomfb pairs
 one R83 window log with a shorter capture inside its measured interval
 on the same boot, using continuous ticks in the callback. With --match-iomfb,
---ws-profile accepts a R94 CPU sample from the same boot and test. No stream can
+--ws-profile accepts a R94 CPU sample from the same boot and test. Use it
+alone to summarize R101 packet counts, including the capture subset of the
+main and background calls. Only the first-level packets are decoded. No stream can
 measure the time a pixel reached the panel.
 """
 
@@ -313,6 +315,66 @@ def read_ws_profile(path):
     return pid, start, stop, parts
 
 
+def ws_work_report(path, profile):
+    pid, start, stop, parts = profile
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if not any(s.startswith(("WS_WORK ", "WS_EMIT ")) for s in lines):
+        return False  # R94 CPU-only timeline
+    head = one(lines, "WS_WORK ")
+    keys = ("start end main rc fence calls passes draws clear no_draw no_draw_clear scissor area "
+            "words ib2 packets dispatch blit event idle memory bad")
+    rows = samples(lines, "WS_EMIT ", keys)
+    if (head["v"] != "1" or head["lost"] != "0" or
+            int(head["start"]) != start or int(head["end"]) != stop or
+            not 0 < len(rows) == int(head["n"]) <= 192):
+        raise ValueError("incomplete WindowServer packet sample")
+    ffi = sorted(parts["ffi"])
+    main = sorted((r["start"], r["end"]) for r in rows if r["main"])
+    if len(ffi) != len(main) or any(a != x or y > b for (a, b), (x, y) in zip(ffi, main)):
+        raise ValueError("main-thread FFI calls do not match packet rows")
+    by_fence = {}
+    for i, row in enumerate(rows):
+        n, d, c, both = (row[k] for k in ("passes", "no_draw", "clear", "no_draw_clear"))
+        if (not start <= row["start"] <= row["end"] <= stop or
+                any(v < 0 for k, v in row.items() if k != "rc") or
+                row["main"] not in (0, 1) or row["bad"] or
+                max(d, c, row["scissor"]) > n or both > min(d, c) or d+c-both > n or
+                row["packets"] > row["words"] or
+                sum(row[k] for k in ("dispatch", "blit", "event", "idle", "memory")) > row["packets"]):
+            raise ValueError("invalid WindowServer work counters")
+        if not row["rc"] and row["fence"]:
+            by_fence.setdefault(row["fence"], []).append(i)
+    waits = {}
+    failed = unmatched = 0
+    for line in lines:
+        if not line.startswith("WS_SPAN "):
+            continue
+        r = fields(line)
+        if r["kind"] != "capture":
+            continue
+        if int(r["rc"]):
+            failed += 1
+            continue
+        ids = by_fence.get(int(r["fence"]), [])
+        if len(ids) != 1 or rows[ids[0]]["end"] > int(r["start"]):
+            unmatched += 1
+            continue
+        waits.setdefault(ids[0], []).append(int(r["end"])-int(r["start"]))
+    # Unmatched calls can straddle the sample. Never attribute the wait
+    # to a neighboring FFI just because its timestamp is closer.
+    print(f"ws-work pid={pid} calls={len(rows)} errors={sum(bool(r['rc']) for r in rows)}"
+          f" no_emit={sum(not r['calls'] for r in rows)} capture_calls={len(waits)}"
+          f" unmatched_waits={unmatched} failed_waits={failed}")
+    distribution("ws-work-wait", [t for group in waits.values() for t in group], show_mean=True)
+    for tag in ("main", "background", "capture"):
+        group = [r for i, r in enumerate(rows) if not r["rc"] and r["calls"] and
+                 (i in waits if tag == "capture" else r["main"] == (tag == "main"))]
+        if group:
+            totals = " ".join(f"{k}={sum(r[k] for r in group)}" for k in keys.split()[5:-1])
+            print(f"ws-work-{tag} ffi={len(group)} {totals}")
+    return True
+
+
 def union_length(intervals):
     end = total = 0
     for a, b in sorted(intervals):
@@ -545,10 +607,18 @@ def main():
     parser.add_argument("--match-iomfb", type=Path,
                         help="match one R83 window log and its own shorter R75 panel trace")
     parser.add_argument("--rotation", type=Path)
-    parser.add_argument("--ws-profile", type=Path, help="R94 WindowServer CPU timeline for this capture")
+    parser.add_argument("--ws-profile", type=Path, help="WindowServer CPU timeline or standalone R101 work sample")
     args = parser.parse_args()
     if args.ws_profile and not args.match_iomfb:
-        parser.error("--ws-profile requires --match-iomfb")
+        if args.windows or args.rotation or args.iomfb:
+            parser.error("standalone --ws-profile takes only the CPU sample")
+        try:
+            if not ws_work_report(args.ws_profile, read_ws_profile(args.ws_profile)):
+                raise ValueError("standalone report requires R101 packet counts")
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            print(f"frame report: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.match_iomfb and (args.iomfb or args.rotation or len(args.windows) != 1):
         parser.error("--match-iomfb requires exactly one window log and no other trace")
     if args.iomfb and (args.windows or args.rotation):
@@ -565,6 +635,8 @@ def main():
             if args.match_iomfb:
                 markers = iomfb_report(args.match_iomfb, match=True, ws_pid=profile[0] if profile else None)
             report(path, trace, markers, profile)
+            if profile:
+                ws_work_report(args.ws_profile, profile)
     except (KeyError, ValueError, TypeError, OSError) as exc:
         print(f"frame report: {exc}", file=sys.stderr)
         return 1
