@@ -623,8 +623,55 @@ static bool parseWindowRect(const char *arg, NSRect &rect) {
     return true;
 }
 
+// Fixed geometry for comparing the cost of stationary AppKit effects.
+// A single window holds eight strips over an opaque patterned backdrop.
+// No user preference changes, activation or actual Settings content.
+static void addMaterial(NSWindow *window, const char *material) {
+    NSView *host = window.contentView;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (@available(macOS 26.0, *)) {
+        if (!strcmp(material,"grouped")) {
+            NSGlassEffectContainerView *container = [[NSGlassEffectContainerView alloc] initWithFrame:host.bounds];
+            NSView *group = [[NSView alloc] initWithFrame:host.bounds];
+            container.spacing = 0;
+            container.contentView = group;
+            [host addSubview:container];
+            host = group;
+        }
+    }
+#endif
+    for (unsigned i=0;i<8;++i) {
+        const double row = NSHeight(host.bounds)/8;
+        NSRect r = NSInsetRect(NSMakeRect(0,round(row*i),NSWidth(host.bounds),floor(row)),6,6);
+        NSView *strip = nil;
+        if (!strcmp(material,"plain")) {
+            strip = [[NSView alloc] initWithFrame:r];
+            strip.wantsLayer = YES;
+            strip.layer.backgroundColor = [NSColor colorWithWhite:.82 alpha:.7].CGColor;
+        } else if (!strcmp(material,"active") || !strcmp(material,"inactive")) {
+            NSVisualEffectView *side = [[NSVisualEffectView alloc] initWithFrame:r];
+            side.material = NSVisualEffectMaterialSidebar;
+            side.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            side.state = !strcmp(material,"active") ? NSVisualEffectStateActive : NSVisualEffectStateInactive;
+            strip = side;
+        }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        else if (@available(macOS 26.0, *)) {
+            NSGlassEffectView *glass = [[NSGlassEffectView alloc] initWithFrame:r];
+            glass.cornerRadius = 12;
+            glass.contentView = [[NSView alloc] initWithFrame:glass.bounds];
+            strip = glass;
+        }
+#endif
+        strip.wantsLayer = YES;
+        strip.layer.cornerRadius = 12;
+        strip.layer.masksToBounds = YES;
+        [host addSubview:strip];
+    }
+}
+
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
-                      NSRect cover, NSRect region) {
+                      NSRect cover, NSRect region, const char *material, bool over, bool steps) {
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
@@ -667,11 +714,23 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     printf("window producer_hz=%.3f backdrop=%d cover=%.0f,%.0f,%.0f,%.0f region=%.0f,%.0f,%.0f,%.0f\n",
            hz,int(backdrop),cover.origin.x,cover.origin.y,cover.size.width,cover.size.height,
            NSMinX(area)-NSMinX(frame),NSMaxY(frame)-NSMaxY(area),area.size.width,area.size.height);
+    if (material) {
+        if (!partial || NSWidth(mask)<64 || NSHeight(mask)<256) return 2;
+        if (!strcmp(material,"glass") || !strcmp(material,"grouped")) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+            if (@available(macOS 26.0, *)) {} else return 2;
+#else
+            return 2;
+#endif
+        }
+        printf("material kind=%s over=%d reduced=%d\n",material,int(over),
+               int(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency));
+    }
     // Occlude existing windows without touching their layout or display mode.
     // Both trial windows leave the mouse and foreground application alone.
-    NSWindow *under = nil;
+    NSWindow *under = nil, *effect = nil;
     if (backdrop || partial) {
-        under = [[NSWindow alloc] initWithContentRect:mask
+        under = [[NSWindow alloc] initWithContentRect:(material ? frame : mask)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         under.releasedWhenClosed = NO;
         under.level = NSFloatingWindowLevel-1;
@@ -679,6 +738,29 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         under.ignoresMouseEvents = YES;
         under.hasShadow = NO;
         under.backgroundColor = [NSColor colorWithSRGBRed:.31 green:.41 blue:.45 alpha:1.];
+        if (material) {
+            under.level = NSFloatingWindowLevel-2;
+            const NSRect bounds = under.contentView.bounds;
+            for (int i=0; i<16; i+=2) {
+                NSView *band = [[NSView alloc] initWithFrame:
+                    NSMakeRect(i*NSWidth(bounds)/16,0,NSWidth(bounds)/16,NSHeight(bounds))];
+                band.wantsLayer = YES;
+                band.layer.backgroundColor = [NSColor colorWithSRGBRed:.81 green:.59 blue:.36 alpha:1].CGColor;
+                [under.contentView addSubview:band];
+            }
+            effect = [[NSWindow alloc] initWithContentRect:mask
+                styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+            effect.releasedWhenClosed = NO;
+            effect.level = NSFloatingWindowLevel+(over ? 1 : -1);
+            effect.opaque = NO;
+            effect.ignoresMouseEvents = YES;
+            effect.hasShadow = NO;
+            effect.backgroundColor = NSColor.clearColor;
+            [effect.contentView setWantsLayer:YES];
+            addMaterial(effect, material);
+            [effect orderFrontRegardless];
+            [effect displayIfNeeded];
+        }
         [under orderFrontRegardless];
         [under displayIfNeeded];
     }
@@ -709,6 +791,16 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     [w displayIfNeeded];
     [CATransaction flush];
     NSDictionary *first = nil, *firstFence = nil;
+    // Retain only timestamps, and print after collecting counters. The
+    // next loop includes event delivery and pacing outside both API calls.
+    struct Step {
+        double start, move, flush, done, due;
+        double pump = 0, send = 0, peak = 0;
+        unsigned calls = 0;
+        int type = -1, subtype = -1;
+    };
+    std::vector<Step> track;
+    if (steps) track.reserve(size_t((seconds+1)*hz)+1);
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
     const double begin=ms(),end=begin+(seconds+1)*1000.;
@@ -716,11 +808,27 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     unsigned moved=0,skips=0;
     bool valid=true;
     while (ms()<end) @autoreleasepool {
+        const double asking = steps ? ms() : 0;
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
             untilDate:[NSDate dateWithTimeIntervalSinceNow:std::max(0.,next-ms())/1000.]
             inMode:NSDefaultRunLoopMode dequeue:YES];
+        const double received = steps ? ms() : 0;
         if (e) [NSApp sendEvent:e];
         const double now = ms();
+        // Attribute every event-loop iteration to the preceding move.
+        // Pump includes the requested sleep and any run-loop callbacks.
+        if (!track.empty()) {
+            track.back().pump += received-asking;
+            track.back().send += now-received;
+            ++track.back().calls;
+            // Only the slowest event class, no key, pointer or text data.
+            if (e && now-received > track.back().peak) {
+                auto &q = track.back();
+                q.peak = now-received;
+                q.type = int(e.type);
+                q.subtype = e.type == NSEventTypeAppKitDefined ? int(e.subtype) : -1;
+            }
+        }
         if (now<next || now>=end) continue;
         if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
         const double t=(now-begin)/1000.;
@@ -742,6 +850,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
             last=now;
             moves.push_back(b-a);
             flushes.push_back(c-b);
+            if (steps) track.push_back({now,a,b,c,following});
         }
         next=following;
         ++moved;
@@ -752,6 +861,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     printf("window focus_same=%d\n",front>0 && after>0 ? int(front==after) : -1);
     [w orderOut:nil];
     [w close];
+    [effect orderOut:nil];
+    [effect close];
     [under orderOut:nil];
     [under close];
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
@@ -764,6 +875,11 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
+    for (const auto &q : track)
+        printf("window-step start=%.0f move=%.0f flush=%.0f done=%.0f due=%.0f "
+               "pump=%.0f send=%.0f calls=%u peak=%.0f type=%d subtype=%d\n",
+               q.start*1e6,q.move*1e6,q.flush*1e6,q.done*1e6,q.due*1e6,
+               q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype);
     return valid && !ticks.empty() ? 0 : 3;
 }
 
@@ -1367,11 +1483,23 @@ int main(int argc, char **argv) { @autoreleasepool {
             // Both window probes accept [--backdrop | --cover=x,y,w,h]
             // and [--region=x,y,w,h] in addition to timing and shadow flags.
             NSRect cover = NSZeroRect, region = NSZeroRect;
+            // --steps emits CLOCK_UPTIME_RAW ns for the timed moves.
+            // --material needs --cover. Optional --over puts the stationary
+            // effect in front so its source changes during movement.
+            const char *material = nullptr;
+            bool over = false, steps = false;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
             unsigned seconds = 12;
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
+                else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
+                else if (!over && !strcmp(argv[i],"--over")) over = true;
+                else if (!material && !strncmp(argv[i],"--material=",11)) {
+                    material = argv[i]+11;
+                    if (strcmp(material,"plain") && strcmp(material,"active") && strcmp(material,"inactive") &&
+                        strcmp(material,"glass") && strcmp(material,"grouped")) return 2;
+                }
                 else if (!backdrop && NSIsEmptyRect(cover) && !strcmp(argv[i],"--backdrop")) backdrop = true;
                 else if (!backdrop && NSIsEmptyRect(cover) && !strncmp(argv[i],"--cover=",8)) {
                     if (!parseWindowRect(argv[i]+8,cover)) return 2;
@@ -1390,7 +1518,9 @@ int main(int argc, char **argv) { @autoreleasepool {
                     timed = true;
                 } else return 2;
             }
-            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,cover,region);
+            if ((over && !material) || (material && NSIsEmptyRect(cover)) || (steps && seconds>120)) return 2;
+            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
+                              cover,region,material,over,steps);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
