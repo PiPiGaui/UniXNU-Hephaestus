@@ -5,8 +5,8 @@
  * after a valid HPD. tb-tpg=1 is isolated. tb-tpg=2 requires the HS
  * host on UTMI and a shared PHY lease. Only explicit UHD60/120 tests
  * can take all four lanes of a pin C plug. Default is an HBR2 x2
- * 1080p pattern. The independent DPU test additionally requires
- * an explicit request during a stable two-lane test stream.
+ * 1080p pattern. On the shared diagnostic route, follow that pattern
+ * with the external desktop. Manual tests remain available after dp-stop.
  *
  * Register sources: baldur-dp.dtsi, gcc-/dispcc-kaanapali.c, dp_reg.h,
  * dp_aux.c, qmp_v4_dp_aux_init, SM8850 IcelandDp.c S2. Board-specific
@@ -792,6 +792,10 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		st->profile = 0;
 		st->videoMode = baldurVideo::FHD;
 		st->halfBlank = false;
+		// Only a physical attachment starts automatic extension. A service
+		// IRQ or dp-stop must never rearm it. The normal menu is AUX-only.
+		st->desktop = ev->connected && st->shared && st->testPattern && st->scanout &&
+		              !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE);
 		st->online = st->changing = false;
 		IOLockWakeup(st->lock, &st->changing, false);
 		IOLockWakeup(st->lock, &st->queued, false);

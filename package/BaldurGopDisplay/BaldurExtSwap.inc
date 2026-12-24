@@ -21,21 +21,42 @@ bool tbExtMode() const {
     return (tbExtWidth==1920 && tbExtHeight==1080 && (tbExtHz==60 || tbExtHz==120)) ||
            (tbExtWidth==1280 && tbExtHeight==720 && tbExtHz==60);
 }
-bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f) const {
+// Index by the family's existing validated[] queue. Identity only: the
+// family owns the surface until completion. Never dereference a saved address.
+struct TbExtTicket {
+    uintptr_t surface;
+    uint32_t ready;
+};
+TbExtTicket tbExtTickets[8];
+TbExtTicket *tbExtTicket(const OriginalLegacySwapRequest *r) {
+    for(unsigned i=0;i<8;++i)if(validated[i]==r)return &tbExtTickets[i];
+    return nullptr;
+}
+bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTicket &ticket,bool pending) const {
     if(!request || !tbExtMode())return false;
     const auto *bytes=reinterpret_cast<const unsigned char *>(request);
     auto word=[&](unsigned off){uint32_t v;memcpy(&v,bytes+off,sizeof(v));return v;};
     OSObject *surfaces[4];memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
-    if(surfaces[1] || surfaces[2] || surfaces[3] || word(kRequestOptions) ||
-       word(kRequestOptions+4) || word(kRequestOptions+8) ||
-       word(kRequestDims)!=tbExtWidth || word(kRequestDims+4)!=tbExtHeight)return false;
-    const uint32_t update=word(kRequestMasks),disable=word(kRequestMasks+4),bg=word(kRequestMasks+8);
     OSObject *s=surfaces[0];
-    if(!s)return native_legacy_blank_state(update,disable,bg);
+    const uint32_t update=word(kRequestMasks),ready=word(kRequestMasks+4),bg=word(kRequestMasks+8);
+    if(surfaces[1] || surfaces[2] || surfaces[3] || word(kRequestDropReasons))return false;
+    if(!pending) {
+        if(word(kRequestOptions) || word(kRequestOptions+4) ||
+           word(kRequestDims)!=tbExtWidth || word(kRequestDims+4)!=tbExtHeight)return false;
+        ticket={uintptr_t(s),ready};
+        if(!s)return native_legacy_blank_state(update,ready,bg);
+        // With a real layer 0, bit 0 can also mean already completed.
+        if(!native_legacy_single_layer_state(update,ready&~1U,bg))return false;
+    } else {
+        // IOMFB ORs the completed layers into masks+4 before kickSwapQueue.
+        // A valid 1/0 becomes 1/1 while the IOSurface is still present.
+        // Replaying the original disable test here discarded every R49 frame.
+        if(uintptr_t(s)!=ticket.surface)return false;
+        if(!s)return true;
+    }
     uint32_t src[4],dst[4];
     memcpy(src,bytes+kRequestRect0,sizeof(src));memcpy(dst,bytes+kRequestRect1,sizeof(dst));
-    if(!native_legacy_single_layer_state(update,disable,bg) ||
-       !native_legacy_is_full_rect(src,tbExtWidth,tbExtHeight) ||
+    if(!native_legacy_is_full_rect(src,tbExtWidth,tbExtHeight) ||
        !native_legacy_is_full_rect(dst,tbExtWidth,tbExtHeight) ||
        !s->metaCast("IOSurface") ||
        !nativeBgra(native_legacy_surface_format(s),native_legacy_surface_planes(s)) ||
@@ -53,12 +74,16 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f) const {
 }
 bool tbExtValidate(const OriginalLegacySwapRequest *request) {
     TbExtFrame f={};
+    TbExtTicket ticket={};
     // addValidated normally evicts the first entry on overflow. Keep every
     // outstanding external request until the family releases it.
     if(tbExternal && tbExtConnected && !tbExtDraining && !tbExtDrainPending && tbExtTimer && &baldur_dp_external_present &&
-       (isValidated(request) || validatedCount()<8) && tbExtFrame(request,f)) {
+       (isValidated(request) || validatedCount()<8) && tbExtFrame(request,f,ticket,false)) {
         addValidated(request);
-        return true;
+        if(auto *slot=tbExtTicket(request)) {
+            *slot=ticket;
+            return true;
+        }
     }
     if(tbExtConnected && request && ++tbExtRejects<=3) {
         const auto *bytes=reinterpret_cast<const unsigned char *>(request);
@@ -112,7 +137,8 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
 }
 void tbExtSubmit() {
     const auto *request=pendingSwapRequest();
-    if(!request || !isValidated(request)){tbExtHead=nullptr;return;}
+    auto *ticket=request?tbExtTicket(request):nullptr;
+    if(!ticket){tbExtHead=nullptr;return;}
     if(request!=tbExtHead) {
         tbExtHead=request;tbExtSince=nowUs();tbExtStage=TbExtStage::New;
     }
@@ -120,7 +146,18 @@ void tbExtSubmit() {
     // In that case only retry activation, never copy this same head twice.
     if(tbExtStage!=TbExtStage::Copied && tbExtStage!=TbExtStage::Dropped) {
         TbExtFrame f={};
-        if(!tbExtFrame(request,f))tbExtStage=TbExtStage::Dropped;
+        // Match the family's queue readiness check before reading pixels.
+        // A signal can arrive after the first kick. Never copy on timeout.
+        const uint32_t update=tbPlaneWord(request,kRequestMasks);
+        const uint32_t ready=tbPlaneWord(request,kRequestMasks+4);
+        if(ready!=update && !tbPlaneWord(request,kRequestDropReasons) &&
+           nowUs()-tbExtSince<250000u){++tbExtRetries;return;}
+        const bool valid=ready==update && tbExtFrame(request,f,*ticket,true);
+        if(tbExtStage==TbExtStage::New && (!tbExtFrames || !valid) && tbExtDrops<3)
+            IOLog("BALDUR-EXTDISP: head update=%x ready=%x->%x drop=%x valid=%u blank=%u\n",
+                  update,ticket->ready,ready,
+                  tbPlaneWord(request,kRequestDropReasons),unsigned(valid),unsigned(!ticket->surface));
+        if(!valid)tbExtStage=TbExtStage::Dropped;
         else if(tbExtCopy(f)) {
             tbExtStage=TbExtStage::Copied;
             if(++tbExtFrames==1 || tbExtFrames==120)
