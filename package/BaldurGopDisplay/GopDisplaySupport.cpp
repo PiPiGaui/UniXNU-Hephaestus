@@ -829,6 +829,7 @@ struct GopTiming {
     unsigned retired, gaps[6];
     unsigned intfStep[2][4], idleGaps, unsampled;
     unsigned fast, votes, edges, raced, timeout, unavailable, polled;
+    unsigned rechecked, rejoined;
 } gTiming;
 uint64_t gRotationStart;
 bool gPacingRequested, gPacingActive;
@@ -909,6 +910,60 @@ extern "C" void baldur_pacing_set_irq(bool enabled)
     gPacingBackoff = 0;
     printf("BALDUR GopDisplay: tb-vbl requested=%u\n", unsigned(enabled));
 }
+// The two frame-counter reads can straddle one DSI boundary. When the
+// previous sample was aligned and this one differs by exactly one count,
+// reread only the lagging side once. Consume the newer pair only if both
+// now agree. Keep the original admission policy for independent or stalled
+// counters, including rollover. No additional wait or CTL write.
+static void readScanoutPair(volatile uint32_t *ctl, uint32_t &left, uint32_t &right)
+{
+    left = scanoutWord(ctl, kIntfFrameCounter[0]);
+    right = scanoutWord(ctl, kIntfFrameCounter[1]);
+    if (left == right || (gScanoutCounterValid && gScanoutCounter[0] != gScanoutCounter[1]))
+        return;
+    if (right - left == 1u) {
+        ++gTiming.rechecked;
+        if (scanoutWord(ctl, kIntfFrameCounter[0]) == right) {
+            left = right;
+            ++gTiming.rejoined;
+        }
+    } else if (left - right == 1u) {
+        ++gTiming.rechecked;
+        if (scanoutWord(ctl, kIntfFrameCounter[1]) == left) {
+            right = left;
+            ++gTiming.rejoined;
+        }
+    }
+}
+
+// One primary display gate publishes the last observation. Readers sample
+// RAM only. A zero stamp invalidates the pair during publication or a miss.
+extern "C" uint32_t baldur_dpu_panel_epoch(void);
+static uint64_t gScanoutStamp, gScanoutPair;
+static uint32_t gScanoutEpoch;
+static void publishScanout(uint64_t stamp, uint32_t epoch)
+{
+    __atomic_store_n(&gScanoutStamp, 0ULL, __ATOMIC_RELAXED);
+    if (!stamp || !epoch || epoch != baldur_dpu_panel_epoch()) return;
+    __atomic_store_n(&gScanoutEpoch, epoch, __ATOMIC_RELEASE);
+    const uint64_t pair = (uint64_t(gScanoutCounter[1]) << 32) | gScanoutCounter[0];
+    __atomic_store_n(&gScanoutPair, pair, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanoutStamp, stamp, __ATOMIC_RELEASE);
+}
+
+extern "C" uint64_t baldur_panel_counters(uint32_t *left, uint32_t *right, uint32_t *epoch)
+{
+    const uint64_t a = __atomic_load_n(&gScanoutStamp, __ATOMIC_ACQUIRE);
+    const uint64_t pair = __atomic_load_n(&gScanoutPair, __ATOMIC_ACQUIRE);
+    const uint32_t generation = __atomic_load_n(&gScanoutEpoch, __ATOMIC_ACQUIRE);
+    if (!a || !generation || a != __atomic_load_n(&gScanoutStamp, __ATOMIC_ACQUIRE) ||
+        generation != baldur_dpu_panel_epoch()) return 0;
+    *epoch = generation;
+    *left = uint32_t(pair);
+    *right = uint32_t(pair >> 32);
+    return a;
+}
+
 static bool prepareScanout(uint64_t start)
 {
     if (gScanoutDisabled) return true;
@@ -920,8 +975,8 @@ static bool prepareScanout(uint64_t start)
     const bool canVote = gPacingActive && !gPacingBackoff;
     if (gPacingBackoff) --gPacingBackoff;
     for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
-        const uint32_t left = scanoutWord(ctl, kIntfFrameCounter[0]);
-        const uint32_t right = scanoutWord(ctl, kIntfFrameCounter[1]);
+        uint32_t left, right;
+        readScanoutPair(ctl, left, right);
         const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
         if (gScanoutCounterValid && moved && !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
             if (!poll && gPacingActive) ++gTiming.fast;
@@ -956,9 +1011,12 @@ static bool prepareScanout(uint64_t start)
 extern "C" bool native_legacy_prepare_scanout(void)
 {
     const uint64_t start = mach_absolute_time();
+    const uint32_t epoch = baldur_dpu_panel_epoch();
     const bool ok = prepareScanout(start);
-    gTiming.wait.add(mach_absolute_time() - start);
+    const uint64_t stamp = mach_absolute_time();
+    gTiming.wait.add(stamp - start);
     gScanoutFresh = gScanoutCounterValid && !gScanoutDisabled;
+    publishScanout(gScanoutFresh && !gScanoutMisses ? stamp : 0, epoch);
     return ok;
 }
 
@@ -1594,10 +1652,10 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
                t.next.count, t.next.avgUs(), t.next.maxUs(), t.idle);
     }
     printf("BALDUR GopDisplay: intf_steps_0_1_2_3plus left=%u/%u/%u/%u right=%u/%u/%u/%u "
-           "submit_idle_gt100ms=%u unsampled=%u\n",
+           "submit_idle_gt100ms=%u unsampled=%u pair_retry=%u aligned=%u\n",
            t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],
            t.intfStep[1][0], t.intfStep[1][1], t.intfStep[1][2], t.intfStep[1][3],
-           t.idleGaps, t.unsampled);
+           t.idleGaps, t.unsampled, t.rechecked, t.rejoined);
     if (gPacingRequested)
         printf("BALDUR GopDisplay: tb-vbl active=%u fast=%u votes=%u edges=%u raced=%u "
                "timeouts=%u unavailable=%u polls=%u backoff=%u\n",

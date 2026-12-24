@@ -1574,6 +1574,15 @@ baldur_dpu_format_overlay(char *buf, size_t cap)
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
+// Used by the primary presenter and its passive counter reader. No MMIO.
+// Zero invalidates observations while sleeping. Never bridge a power cycle.
+extern "C" uint32_t
+baldur_dpu_panel_epoch(void)
+{
+	const uint32_t epoch = __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE);
+	return panelAwake() && epoch == __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE) ? epoch + 1U : 0U;
+}
+
 // Called only by the primary display's periodic report. No extra polls,
 // interrupt votes or per-swap timestamps. The frame counters are pre-copy
 // samples, so report the observed window average, not a nominal mode.
