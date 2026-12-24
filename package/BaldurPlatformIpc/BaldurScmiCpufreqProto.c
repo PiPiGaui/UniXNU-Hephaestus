@@ -372,6 +372,30 @@ find_opp_for_mhz(const struct wuji_scmi_domain *d, uint32_t flr, uint32_t top, u
 	return top;
 }
 
+/* A single idle update can leave two submits in the 250 ms rate window.
+ * Keep an independent rolling 40 ms test so that an animation starting
+ * later can qualify on its own first four submits. Use the preceding
+ * sample as the lower bound, including when one poll sees an entire batch. */
+static uint32_t
+cold_submit_rate(struct wuji_cpufreq_gov *g, uint64_t now_ms, uint32_t submits, bool cold)
+{
+	const uint64_t prev = g->gpu_sample_ms;
+	g->gpu_sample_ms = now_ms;
+	if (!cold || !prev || now_ms < prev) {
+		for (unsigned i = 0; i < 4U; ++i) g->gpu_recent_ms[i] = 0;
+		return 0;
+	}
+	const uint32_t posted = submits - g->last_gpu_hint;
+	if (!posted) return 0;
+	/* Fence numbers wrap naturally. Index by the low two bits so that
+	 * submits itself points to the oldest of four, even across wrap. */
+	for (uint32_t i = 0; i < posted && i < 4U; ++i)
+		g->gpu_recent_ms[(submits - 1U - i) & 3U] = prev;
+	const uint64_t oldest = g->gpu_recent_ms[submits & 3U];
+	if (!oldest || now_ms <= oldest || now_ms - oldest > 40ULL) return 0;
+	return (uint32_t)(4000ULL / (now_ms - oldest));
+}
+
 void
 wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
                          const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
@@ -403,10 +427,9 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		}
 	}
 
-	/* fix13: Sliding-window GPU submit rate detector.
-	 * Idle iPadOS Clock widget ticks at ~12-13 submits/sec; holding peak clocks on every submit
-	 * baked the SoC at 59 C idle and forced thermal throttling on scroll. Only boost on genuine
-	 * animation/rendering bursts (>= 8 submits immediately or >= 24 submits/sec over 250 ms). */
+	/* Preserve the eight-submit and sustained 24/s paths in every mode. */
+	const bool cold = adaptive && !screen_off && !gpu_was_active;
+	const uint32_t burst_rate = cold_submit_rate(g, now_ms, gpu_submits, cold);
 	if (g->gpu_win_start_ms == 0ULL || now_ms < g->gpu_win_start_ms) {
 		g->gpu_win_start_ms      = now_ms;
 		g->gpu_win_start_submits = gpu_submits;
@@ -415,15 +438,12 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		uint32_t delta = gpu_submits - g->gpu_win_start_submits;
 		uint64_t dt    = now_ms - g->gpu_win_start_ms;
 		g->last_gpu_hint = gpu_submits;
-		/* For a cold animation, measure from the most recent idle sample.
-		 * Four submissions in 40 ms exceed the existing 85/s threshold.
-		 * A lone WindowServer/rotation pair cannot take this shortcut. */
-		const bool cold = adaptive && !screen_off && !gpu_was_active;
 		if (cold && delta == 0U) {
 			g->gpu_win_start_ms = now_ms;
 			g->gpu_rate_hz = 0U;
-		} else if (delta >= 8U || (cold && delta >= 4U && dt && dt <= 40ULL)) {
+		} else if (delta >= 8U || burst_rate) {
 			uint64_t rate = (dt > 0ULL) ? ((uint64_t)delta * 1000ULL) / dt : ((uint64_t)delta * 4U);
+			if (rate < burst_rate) rate = burst_rate;
 			g->gpu_rate_hz = (rate > 10000ULL) ? 10000U : (uint32_t)rate;
 			if (!screen_off) {
 				g->gpu_hold_until_ms = now_ms + 250ULL;
@@ -532,9 +552,8 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			}
 
 			if (adaptive) {
-				/* Launch at full speed for six 16 ms samples. During a gesture,
-				 * keep each busy cluster at peak independently. Bridge three
-				 * samples across short waits for the GPU or compositor. */
+				/* Keep the 96 ms launch and 48 ms per-cluster bridge
+				 * independent of the governor's sampling period. */
 				if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
 					g->peak_until_ms[d] = now_ms + 96ULL;
 				} else if ((touch_active || gpu_heavy) && busy >= 500U &&

@@ -3,15 +3,16 @@
 // validated queue and source mappings. Only the DP worker owns scanout slots.
 // As with validatedAt, these instance fields are zeroed by the IOKit allocator.
 IOTimerEventSource *tbExtTimer;
-uint64_t tbExtPoll, tbExtNext, tbExtInterval;
+IOInterruptEventSource *tbExtWake;
+uint64_t tbExtPoll, tbExtNext, tbExtInterval, tbExtAnchor;
 uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales;
-bool tbExtTicking, tbExtDraining, tbExtDrainPending;
+bool tbExtTicking, tbExtDraining, tbExtDrainPending, tbExtAdjusted;
 const OriginalLegacySwapRequest *tbExtHead;
 uint64_t tbExtSince;
 uint32_t tbExtTarget;
 struct TbExtPerf {
     uint64_t flushUs, copyUs, headUs;
-    unsigned layer, fence, busy, activate, missed;
+    unsigned layer, fence, busy, activate, missed, wakes, phased;
 };
 TbExtPerf tbExtPerf;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
@@ -201,9 +202,9 @@ void tbExtSubmit() {
                       tbExtWidth,tbExtHeight,tbExtHz,tbExtFrames,!f.memory?1u:0u,tbExtRetries,tbExtDrops);
             if(!(tbExtFrames%120U)) {
                 const auto &p=tbExtPerf;
-                IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u\n",
+                IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u wake=%u phase=%u\n",
                       tbExtFrames,unsigned(p.headUs/120U),unsigned(p.flushUs/120U),unsigned(p.copyUs/120U),
-                      p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops);
+                      p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops,p.wakes,p.phased);
                 tbExtPerf={};
             }
         } else if(nowUs()-tbExtSince<250000u){
@@ -228,7 +229,7 @@ void tbExtDrain() {
     // Do not let those old surfaces through when the next display comes up.
     tbExtDrainPending=pendingSwapRequest()!=nullptr;
     for(auto r:validated)if(r)removeValidated(r);
-    tbExtHead=nullptr;tbExtNext=0;tbExtRate=0;
+    tbExtHead=nullptr;tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
     tbExtPerf={};
     tbClearSources();
@@ -243,8 +244,34 @@ void tbExtKick() {
     if(!tbExternal || !tbExtConnected || !tbExtTimer || tbExtTicking || tbExtDraining || tbExtDrainPending)return;
     tbExtTimer->setTimeoutUS(1);
 }
-void tbExtTick(IOTimerEventSource *timer) {
-    if(timer!=tbExtTimer || tbExtTicking || tbExtDraining)return;
+// A completed flip is an observation of the scan clock. Keep one deadline
+// even when the compositor is idle or a sample is missed. Steer that
+// deadline toward the nearest physical edge without issuing a second tick.
+void tbExtAlign(uint64_t now,uint64_t edge) {
+    if(edge>now)edge=0;
+    if(!tbExtNext) {
+        tbExtAdjusted=false;
+        tbExtNext=edge?now-(now-edge)%tbExtInterval:now;
+    }
+    if(!edge || edge==tbExtAnchor)return;
+    tbExtAnchor=edge;
+    ++tbExtPerf.phased;
+    // Two slot releases can straddle the same pending deadline.
+    if(tbExtAdjusted)return;
+    const int64_t period=int64_t(tbExtInterval);
+    int64_t error=(int64_t(edge)-int64_t(tbExtNext))%period;
+    if(error>period/2)error-=period;
+    if(error<-period/2)error+=period;
+    // Ignore sub-line/timestamp jitter. Limit a correction to 1/16 frame.
+    if(error>=-period/256 && error<=period/256)return;
+    const int64_t limit=period/16;
+    if(error>limit)error=limit;
+    if(error<-limit)error=-limit;
+    tbExtAdjusted=true;
+    tbExtNext=uint64_t(int64_t(tbExtNext)+error);
+}
+void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
+    if(!timer || timer!=tbExtTimer || tbExtTicking || tbExtDraining)return;
     tbExtTicking=true;
     if(tbExtDrainPending)tbExtDrain();
     if(mach_absolute_time()>=tbExtPoll) {
@@ -255,21 +282,26 @@ void tbExtTick(IOTimerEventSource *timer) {
     }
     uint64_t wake=tbExtPoll;
     if(tbExtConnected && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
-        const uint64_t now=mach_absolute_time();
         if(tbExtRate!=tbExtHz) {
             tbExtRate=tbExtHz;
-            nanoseconds_to_absolutetime(1000000000ull/tbExtRate,&tbExtInterval);
-            tbExtNext=0;
+            nanoseconds_to_absolutetime(tbExtPeriodNs(),&tbExtInterval);
+            tbExtNext=tbExtAnchor=0;
         }
+        if(latched)++tbExtPerf.wakes;
         if(vsyncWanted()) {
-            if(!tbExtNext)tbExtNext=now;
+            const uint64_t edge=tbExtWake && (latched || !tbExtNext) ?
+                baldur_gop_external_phase(tbExtModes[tbExtSelected].pclk_khz) : 0;
+            const uint64_t now=mach_absolute_time();
+            tbExtAlign(now,edge);
             if(now>=tbExtNext) {
                 const uint64_t skipped=(now-tbExtNext)/tbExtInterval;
                 tbExtPerf.missed+=unsigned(skipped);
-                tbExtNext+=(skipped+1u)*tbExtInterval;
-                native_legacy_vsync_notify(this,now,mach_continuous_time(),tbExtInterval);
+                const uint64_t stamp=tbExtNext+skipped*tbExtInterval;
+                tbExtNext=stamp+tbExtInterval;
+                tbExtAdjusted=false;
+                native_legacy_vsync_notify(this,stamp,mach_continuous_time()-(now-stamp),tbExtInterval);
             }
-        } else tbExtNext=0;
+        } else tbExtNext=tbExtAnchor=0;
         // One bounded attempt per wake. The worker still owns both scanout
         // slots until latch. A retry never fabricates a vsync or repeats
         // the cache flush and copy for an already submitted request.
@@ -280,14 +312,23 @@ void tbExtTick(IOTimerEventSource *timer) {
             uint64_t delay=0;
             // New head: consume on a fresh workloop turn. The slot can
             // stay busy across a blank, so don't spin while waiting for it.
-            const bool slot=tbExtStage==TbExtStage::Flushed || tbExtStage==TbExtStage::Copied;
-            nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:slot?900000ULL:500000ULL,&delay);
+            const bool slot=tbExtStage==TbExtStage::Flushed;
+            const bool busy=slot || tbExtStage==TbExtStage::Copied;
+            // A released slot wakes us immediately. Keep a bounded timer
+            // retry as well, including during a failed mode change.
+            if(head==tbExtHead && slot && tbExtWake)delay=tbExtInterval/2;
+            else nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:500000ULL,&delay);
             const uint64_t retry=mach_absolute_time()+delay;
             if(retry<wake)wake=retry;
         }
     } else tbExtNext=0;
     tbExtTicking=false;
     if(timer==tbExtTimer)timer->wakeAtTime(wake);
+}
+static void tbExtSlotFired(OSObject *owner,IOInterruptEventSource *source,int) {
+    // Already on this external display's gated work loop. No DP lock is held.
+    auto *d=static_cast<NativeLegacyDisplay *>(owner);
+    if(source==d->tbExtWake)d->tbExtTick(d->tbExtTimer,true);
 }
 static void tbExtFired(OSObject *owner,IOTimerEventSource *timer) {
     auto *d=static_cast<NativeLegacyDisplay *>(owner);
@@ -305,6 +346,11 @@ bool tbExtStartTimer() {
     tbExtTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::tbExtFired);
     if(!tbExtTimer)return false;
     if(loop->addEventSource(tbExtTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(tbExtTimer);return false;}
+    tbExtWake=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::tbExtSlotFired);
+    if(tbExtWake && loop->addEventSource(tbExtWake)==kIOReturnSuccess) {
+        if(baldur_gop_external_wake(tbExtWake,true))tbExtWake->enable();
+        else {loop->removeEventSource(tbExtWake);OSSafeReleaseNULL(tbExtWake);}
+    } else OSSafeReleaseNULL(tbExtWake);
     // The initial connection is announced by start(). Leave the first poll
     // until after that announcement. A swap or vsync registration wakes us.
     uint64_t span=0;
@@ -319,6 +365,12 @@ void tbExtStopTimer() {
     if(!timer)return;
     tbExtTimer=nullptr;
     timer->cancelTimeout();
+    if(tbExtWake) {
+        baldur_gop_external_wake(tbExtWake,false);
+        tbExtWake->disable();
+        if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(tbExtWake);
+        OSSafeReleaseNULL(tbExtWake);
+    }
     if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(timer);
     timer->release();
 }

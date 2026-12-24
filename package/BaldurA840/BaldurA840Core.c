@@ -4194,6 +4194,11 @@ gpu_thermal_limit(const struct gpu_thermal_state *s)
 #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
 #define DCVS_WAKE_HZ        826000000u
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
+#define DCVS_ACTIVE_MS      8u
+#define DCVS_QUIET_MS       24u
+#define DCVS_UI_GAP_NS      (45ull * NSEC_PER_MSEC)
+#define DCVS_UI_HOLD_NS     (96ull * NSEC_PER_MSEC)
+#define DCVS_UI_HZ          902000000u
 
 enum gpu_boost_reason {
 	GPU_BOOST_NONE, GPU_BOOST_WAKE, GPU_BOOST_TOUCH, GPU_BOOST_QUEUE, GPU_BOOST_BUSY, GPU_BOOST_BURST,
@@ -4215,6 +4220,38 @@ gpu_pick_boost(uint32_t kicks, uint32_t submitted, uint32_t depth, uint64_t busy
 }
 
 static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+
+/* As in iceland's IcelandGpuPower.cpp, distinguish an isolated desktop
+ * update from continuous mouse/touch compositing. Use our own OPP table:
+ * the initial WindowServer + rotation pair counts as one quiet update. */
+struct gpu_ui_window {
+	uint64_t last_submit, ui_until, wake_until, peak_until;
+	uint32_t streak;
+};
+
+static uint32_t
+gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
+    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t peak_hz)
+{
+	if (submitted) {
+		const bool repeat = ui->last_submit && now - ui->last_submit <= DCVS_UI_GAP_NS &&
+		    !(kicks & GPU_KICK_RESUME);
+		if (!repeat) ui->streak = 0;
+		ui->streak = MIN(ui->streak + MIN(submitted, 3u), 3u);
+		if (repeat && ui->streak == 3u) ui->ui_until = now + DCVS_UI_HOLD_NS;
+		ui->last_submit = now;
+		ui->wake_until = now + DCVS_WAKE_NS;
+	}
+	if (kicks & GPU_KICK_TOUCH) ui->ui_until = now + DCVS_UI_HOLD_NS;
+	/* Watch the same outstanding fence, not a new single fence in each
+	 * sample. Keep a short peak for a backlog or a missed frame budget. */
+	const bool backlog = depth > ((kicks & GPU_KICK_RESUME) ? 2u : 1u);
+	if (heavy || backlog || head_ns >= 5500ull * NSEC_PER_USEC)
+		ui->peak_until = now + DCVS_WAKE_NS;
+	if (now < ui->peak_until) return peak_hz;
+	if (now < ui->ui_until) return DCVS_UI_HZ;
+	return now < ui->wake_until ? DCVS_WAKE_HZ : 0;
+}
 
 #define UCHE_CLIENT_PF_A8XX 0x0e11u
 static uint32_t gpu_fault_fsr, gpu_fault_far;
@@ -4257,12 +4294,12 @@ gpu_busy_ticks(void)
 }
 
 static bool
-gpu_vote(uint32_t perf)
+gpu_vote(uint32_t perf, uint32_t bw)
 {
 	static uint32_t vote[4];
 	vote[1] = 1;
 	vote[2] = perf;
-	vote[3] = gpu_opp_bw[perf - 1];
+	vote[3] = bw;
 	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
 }
 
@@ -4314,17 +4351,23 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
 	const uint32_t start_level = MIN(initial, start_cap);
-	if (gpu_vote(start_level)) {
+	uint32_t cur_bw = gpu_opp_bw[0];
+	if (gpu_vote(start_level, gpu_opp_bw[start_level - 1])) {
 		cur = start_level;
+		cur_bw = gpu_opp_bw[cur - 1];
 	}
+	const bool interactive = performance == 1u;
+	uint32_t tick_ms = interactive ? DCVS_ACTIVE_MS : DCVS_TICK_MS;
 	const bool observe = baldur_a840_writers_enabled();
 	if (observe) __atomic_store_n(&gpu_post_mhz, gpu_opps[cur - 1].hz / 1000000, __ATOMIC_RELAXED);
-	printf("[BALDUR-A840] DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz\n", top,
-	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS,
-	    gpu_opps[cur - 1].hz / 1000000);
+	printf("[BALDUR-A840] DCVS: on, levels 1..%u (%u..%u MHz), active/idle=%u/%u ms, from %u MHz\n", top,
+	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, tick_ms,
+	    interactive ? DCVS_QUIET_MS : DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
-	bool light_wake = false;
+	struct gpu_ui_window ui = { 0 };
+	uint64_t ui_ns = 0, extra_bw_ns = 0;
+	uint32_t bw_only = 0;
 	uint32_t reasons[GPU_BOOST_COUNT] = { 0 }, max_depth = 0, long_heads = 0;
 	uint64_t clipped_ns = 0;
 	uint32_t last_issued = baldur_a840_issued();
@@ -4336,10 +4379,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t stage = 0, n16 = 0, n48 = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = { 0 };
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
-	__atomic_store_n(&gpu_touch_enabled, performance == 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_touch_enabled, interactive, __ATOMIC_RELEASE);
 	for (;;) {
 		uint64_t deadline;
-		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(tick_ms, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
 		/* Pick up a kick arriving while we were issuing the previous vote. */
 		if (__atomic_load_n(&gpu_dcvs_kick, __ATOMIC_ACQUIRE)) {
@@ -4441,24 +4484,30 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const enum gpu_boost_reason reason = gpu_pick_boost(kicks, submitted, depth, busy_ns, ns);
 		reasons[reason]++;
 		if (kicks & GPU_KICK_RESUME) boosts++;
-		if (performance == 1u && reason == GPU_BOOST_WAKE) {
-			/* Do not shorten an overlapping interaction or queue boost. */
-			if (since >= boost_until || light_wake) {
-				light_wake = true;
-				boost_hz = DCVS_WAKE_HZ;
-				boost_until = since + DCVS_WAKE_NS;
+		/* A kick can arrive just after a sample. A few microseconds of
+		 * busy time must not be extrapolated into a full-speed frame. */
+		const uint64_t span = interactive ? MAX(ns, (uint64_t)NSEC_PER_MSEC) : ns;
+		const uint64_t need = busy_ns * gpu_opps[cur - 1].hz * 2 / span;
+		uint32_t floor;
+		if (interactive) {
+			run_ns = busy_ns * 100 >= span * 45 ? run_ns + ns : 0;
+			const bool heavy = busy_ns * 100 >= span * 60 || run_ns >= 16ull * NSEC_PER_MSEC;
+			if (since - ns < ui.ui_until) ui_ns += ns;
+			if (cur_bw > gpu_opp_bw[cur - 1]) extra_bw_ns += ns;
+			const uint32_t hz = gpu_ui_floor(&ui, since, kicks, submitted, depth, head_ns, heavy,
+			    gpu_opps[top - 1].hz);
+			floor = gpu_level_for(hz, top);
+			tick_ms = hz || active ? DCVS_ACTIVE_MS : DCVS_QUIET_MS;
+		} else {
+			if (kicks & GPU_KICK_RESUME) {
+				boost_hz = MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
+				boost_until = since + DCVS_BOOST_NS;
 			}
-		} else if (performance == 1u ? reason != GPU_BOOST_NONE : (kicks & GPU_KICK_RESUME) != 0) {
-			light_wake = false;
-			boost_hz = performance == 1u ? gpu_opps[top - 1].hz :
-			    MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
-			boost_until = since + DCVS_BOOST_NS;
+			floor = since < boost_until ? gpu_level_for(boost_hz, top) : 1;
+			run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
 		}
-		const uint32_t floor = since < boost_until ? gpu_level_for(boost_hz, top) : 1;
-		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 2 / ns;
-		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
 		uint32_t want = cur;
-		if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
+		if (!interactive && (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS)) {
 			want = top;
 		} else if (gpu_level_for(need * 11 / 10, top) > cur) {
 			want = gpu_level_for(need * 11 / 10, top);
@@ -4470,15 +4519,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			} else {
 				down = 0;
 			}
+		} else if (interactive) {
+			want = initial;
 		} else {
 			uint64_t idle;
 			absolutetime_to_nanoseconds(t - idle_since, &idle);
-			if (light_wake && since >= boost_until) {
-				light_wake = false;
-				want = initial;
-			} else if (idle >= DCVS_IDLE_NS && cur != initial) {
-				want = initial;
-			}
+			if (idle >= DCVS_IDLE_NS) want = initial;
 		}
 		if (active) {
 			idle_since = t;
@@ -4489,16 +4535,26 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		want = MAX(want, floor);
 		if (want > cap) clipped_ns += ns;
 		want = MIN(want, cap);
-		if (want != cur) {
-			if (gpu_vote(want)) {
-				hold = want > cur ? 1 : 0;
-				cur = want;
-				if (observe) __atomic_store_n(&gpu_post_mhz, gpu_opps[cur - 1].hz / 1000000, __ATOMIC_RELAXED);
-				changes++;
+		/* Keep the normal paired DDR vote as the minimum. During a UI
+		 * burst allow BW11, bounded by the same thermal/body/user cap
+		 * as GX. Do not resend an unchanged acknowledged pair. */
+		uint32_t bw = gpu_opp_bw[want - 1];
+		if (interactive && since < ui.ui_until && thermal.source)
+			bw = gpu_opp_bw[cap - 1];
+		if (want != cur || bw != cur_bw) {
+			const bool freq_change = want != cur;
+			if (gpu_vote(want, bw)) {
+				cur_bw = bw;
+				if (freq_change) {
+					hold = want > cur ? 1 : 0;
+					cur = want;
+					if (observe) __atomic_store_n(&gpu_post_mhz, gpu_opps[cur - 1].hz / 1000000, __ATOMIC_RELAXED);
+					changes++;
+				} else bw_only++;
 			} else {
 				failed++;
 			}
-			down = 0;
+			if (freq_change) down = 0;
 		}
 		if (win_ns >= 10ull * NSEC_PER_SEC) {
 			char used[200];
@@ -4512,15 +4568,17 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				}
 				at_level[l] = 0;
 			}
-			if (dcvs_logs < 3u || changes || boosts || failed || win_busy > 0 || long_heads || reasons[GPU_BOOST_TOUCH]) {
+			if (dcvs_logs < 3u || changes || bw_only || boosts || failed || win_busy > 0 || long_heads || reasons[GPU_BOOST_TOUCH]) {
 				dcvs_logs++;
 				printf("[BALDUR-A840] DCVS: busy %llu%%, MHz:time%s, %u changes, %u boosts, %u failed, now %u MHz\n",
 				    (unsigned long long)(win_busy * 100 / win_ns), used, changes, boosts, failed,
 				    gpu_opps[cur - 1].hz / 1000000);
-				printf("[BALDUR-A840] DCVS: sample_wake/touch/queue/busy/burst=%u/%u/%u/%u/%u max_depth=%u head48=%u clip_pm=%u\n",
+				printf("[BALDUR-A840] DCVS: sample_wake/touch/queue/busy/burst=%u/%u/%u/%u/%u max_depth=%u head48=%u clip_pm=%u "
+				    "ui_ms=%u extra_bw_ms=%u bw_only=%u bw=%u\n",
 				    reasons[GPU_BOOST_WAKE], reasons[GPU_BOOST_TOUCH], reasons[GPU_BOOST_QUEUE],
 				    reasons[GPU_BOOST_BUSY], reasons[GPU_BOOST_BURST], max_depth, long_heads,
-				    (unsigned)(clipped_ns * 1000 / win_ns));
+				    (unsigned)(clipped_ns * 1000 / win_ns), (unsigned)(ui_ns / NSEC_PER_MSEC),
+				    (unsigned)(extra_bw_ns / NSEC_PER_MSEC), bw_only, cur_bw);
 				if (gpu_client_limit >= GPU_R8_CLIENTS && lck_mtx_try_lock(&gpu_lock)) {
 					unsigned active_clients = 0, ws_count = 0, ws_fence = 0;
 					for (unsigned i = 0; i < gpu_client_limit; ++i) {
@@ -4538,7 +4596,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				}
 			}
 			win_busy = win_ns = 0;
-			clipped_ns = 0;
+			clipped_ns = ui_ns = extra_bw_ns = 0;
+			bw_only = 0;
 			max_depth = long_heads = 0;
 			memset(reasons, 0, sizeof(reasons));
 			changes = failed = boosts = 0;

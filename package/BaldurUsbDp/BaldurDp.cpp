@@ -97,6 +97,14 @@ struct DpState {
 	DpRxCaps receiver;
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
+	// Only the serial DP worker builds or retires this catalog. A
+	// modeset and its rollback always address the same frozen entries.
+	uint32_t planGeneration;
+	unsigned extraCount;
+	baldurVideo::Mode extra[BALDUR_DP_MAX_MODES];
+	const baldurVideo::Mode &plan(unsigned index) const {
+		return index < baldurVideo::Count ? baldurVideo::modes[index] : extra[index - baldurVideo::Count];
+	}
 };
 
 // The lower BootShim destination ends before this pool, the upper one
@@ -155,12 +163,12 @@ static IOMemoryMap *mapDesktopSlots()
 
 static bool desktopSupported(const DpState *st, unsigned index)
 {
-	const auto &v = baldurVideo::modes[index];
+	const auto &v = st->plan(index);
 	if (!v.largeDesktop()) return true;
 	if (!st->desktopSlots || !st->shared || !st->testPattern ||
 	    st->receiver.rate < v.rate() || st->receiver.lanes < v.lanes()) return false;
-	return !v.uhdDesktop() || (st->alt.mux_mode == 2U && st->alt.pin_assign == 3U &&
-	                           (v.depth() == 8U || st->receiver.revision >= 0x14U));
+	return !v.splitDesktop() || (st->alt.mux_mode == 2U && st->alt.pin_assign == 3U &&
+	                           (v.rate() != 0x1eU || st->receiver.revision >= 0x14U));
 }
 
 DpState *volatile gDp = nullptr;
@@ -326,7 +334,7 @@ struct AuxProbe {
 	uint8_t caps[16];
 	uint32_t hostRails, modeIndex;
 	bool quad, halfBlank, external;
-	const baldurVideo::Mode &video() const { return baldurVideo::modes[modeIndex]; }
+	const baldurVideo::Mode &video() const { return st->plan(modeIndex); }
 	uint32_t oldCfg, oldAux, oldPd, oldBias, oldMask, oldAuxCfg[10], oldCom[6];
 	uint32_t oldCtrl, oldTimeout, oldLimits, oldPhy, oldReset;
 	uint8_t fsaEn, fsaSel;
@@ -630,6 +638,15 @@ struct AuxProbe {
 void parseEdidModes(DpState *st)
 {
 	st->modeCount = parseDpTimings(st->edid, st->edidLen, st->modes, BALDUR_DP_MAX_MODES);
+	// Freeze per-attachment indices across DPCD retries and rollback. Only
+	// this worker can parse a fresh EDID after the last scan has stopped.
+	const uint32_t gen = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+	if (st->desktop && st->modeCount && gen != st->planGeneration) {
+		st->extraCount = 0;
+		for (unsigned i = 0; i < st->modeCount; ++i)
+			if (dpPlan::build(st->modes[i], st->extra[st->extraCount])) ++st->extraCount;
+		st->planGeneration = gen;
+	}
 	const unsigned maxPair = st->alt.mux_mode == 2U ? 4U : 2U;
 	const unsigned lanes = st->receiver.lanes < maxPair ? st->receiver.lanes : maxPair;
 	const unsigned code = st->receiver.rate;
@@ -708,6 +725,36 @@ void dpWorkerThread(void *arg, wait_result_t)
 				st->edidLen = bytes;
 				st->receiver = probe.receiver;
 				parseEdidModes(st);
+				// Some monitors never advertise CTA 1080p60. Start only
+				// with a timing the attached receiver actually supplied.
+				if (probe.external && !st->changing && !st->online &&
+				    probe.modeIndex == baldurVideo::FHD && !probe.directRequest) {
+					unsigned best = ~0U, cost = ~0U;
+					auto consider = [&](unsigned id) {
+						if (!desktopSupported(st,id)) return;
+						const auto &v = st->plan(id);
+						if (v.wide() && !pinC) return;
+						for (unsigned i = 0; i < st->modeCount; ++i) {
+							if (!v.matches(st->modes[i])) continue;
+							const unsigned rank = id == baldurVideo::FHD ? 0U :
+							    (v.t.refresh_hz == 60U ? 0U : 4000000U) +
+							    (v.wide() ? 2000000U : 0U) + v.t.pclk_khz;
+							if (rank < cost) { best = id; cost = rank; }
+							break;
+						}
+					};
+					for (unsigned id : baldurVideo::DesktopModes) consider(id);
+					for (unsigned i = 0; i < st->extraCount; ++i) consider(baldurVideo::Count+i);
+					if (best != ~0U) {
+						probe.modeIndex = st->videoMode = best;
+						probe.quad = probe.video().wide();
+						if (probe.quad && probe.receiver.extended) {
+							probe.caps[0] = probe.receiver.revision;
+							probe.caps[1] = probe.receiver.rate;
+							probe.caps[2] = (probe.caps[2] & 0xe0U) | probe.receiver.lanes;
+						}
+					}
+				}
 				reportSink(st, "edid-valid");
 			}
 			const unsigned count = valid ? st->modeCount : 0U;
@@ -993,15 +1040,25 @@ extern "C" unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *modes, unsigned *
 	unsigned count = 0;
 	if (st->desktop && st->online && st->alt.connected && st->edidLen >= 128U && st->edidLen <= 512U) {
 		*active = baldurVideo::DesktopCount;
-		for (unsigned id : baldurVideo::DesktopModes) {
-			if (!desktopSupported(st,id)) continue;
+		auto add = [&](unsigned id) {
+			if (!desktopSupported(st,id) || count == baldurVideo::DesktopCount) return;
+			// Two timings can have the same active resolution and rate.
+			// Keep the first exact EDID match (CTA 594 MHz before UHD60 RB).
+			const auto &t = st->plan(id).t;
+			bool duplicate = false;
+			for (unsigned k = 0; k < count; ++k)
+				if (modes[k].width == t.width && modes[k].height == t.height &&
+				    modes[k].refresh_hz == t.refresh_hz) duplicate = true;
+			if (duplicate) return;
 			for (unsigned i = 0; i < st->modeCount; ++i) {
-				if (!baldurVideo::modes[id].matches(st->modes[i])) continue;
+				if (!st->plan(id).matches(st->modes[i])) continue;
 				if (id == st->shownMode) *active = count;
 				modes[count++] = st->modes[i];
 				break;
 			}
-		}
+		};
+		for (unsigned id : baldurVideo::DesktopModes) add(id);
+		for (unsigned i = 0; i < st->extraCount; ++i) add(baldurVideo::Count+i);
 		if (*active >= count) count = 0;
 		*bytes = st->edidLen;
 		memcpy(edid, st->edid, *bytes);
@@ -1016,7 +1073,7 @@ extern "C" bool baldur_dp_get_active_mode(BaldurDpTiming *mode)
 	if (!st) return false;
 	IOLockLock(st->lock);
 	const bool live = st->desktop && st->online && st->alt.connected;
-	if (live && mode) *mode = baldurVideo::modes[st->shownMode].t;
+	if (live && mode) *mode = st->plan(st->shownMode).t;
 	IOLockUnlock(st->lock);
 	return live;
 }
@@ -1038,14 +1095,16 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !mode || enable_tpg) return false;
-	unsigned index = baldurVideo::Count;
+	unsigned index = ~0U;
 	for (unsigned i : baldurVideo::DesktopModes)
 		if (baldurVideo::modes[i].matches(*mode)) index = i;
-	if (index == baldurVideo::Count) return false;
 	IOLockLock(st->lock);
+	for (unsigned i = 0; i < st->extraCount; ++i)
+		if (st->extra[i].matches(*mode)) index = baldurVideo::Count+i;
+	if (index == ~0U) { IOLockUnlock(st->lock); return false; }
 	bool listed = false;
 	for (unsigned i = 0; i < st->modeCount; ++i)
-		if (baldurVideo::modes[index].matches(st->modes[i])) listed = true;
+		if (st->plan(index).matches(st->modes[i])) listed = true;
 	if (!listed || !desktopSupported(st,index) || !st->desktop || !st->online || st->changing) {
 		IOLockUnlock(st->lock);
 		return false;
@@ -1055,7 +1114,7 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 		st->changing = true;
 		IOLockWakeup(st->lock, &st->queued, false);
 		uint64_t dl = 0;
-		clock_interval_to_deadline(baldurVideo::modes[index].uhdDesktop() ? 8500U : 5000U, NSEC_PER_MSEC, &dl);
+		clock_interval_to_deadline(st->plan(index).splitDesktop() ? 8500U : 5000U, NSEC_PER_MSEC, &dl);
 		while (st->changing) {
 			if (IOLockSleepDeadline(st->lock, &st->changing, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
 				if (st->changing) st->wantMode = st->shownMode;
@@ -1083,7 +1142,7 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 		    uint64_t(crop[1]+crop[3])*stride > bytes) return false;
 	} else if (src && (stride < 4U*width || bytes < uint64_t(height-1U)*stride + 4U*width)) return false;
 	IOLockLock(st->lock);
-	const auto &v = baldurVideo::modes[st->shownMode];
+	const auto &v = st->plan(st->shownMode);
 	if (!st->desktop || !st->online || st->changing || st->writing || st->queued ||
 	    !st->deskBase || st->backSlot > 1U || !v.valid(v.slotBytes()) ||
 	    v.t.width != width || v.t.height != height || v.pitch() != width * 4U) {

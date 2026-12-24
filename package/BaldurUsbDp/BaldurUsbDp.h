@@ -81,6 +81,11 @@ bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t);
 bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *);
 bool baldur_external_attach(void);
+/* DP worker only, after releasing the slot lock. NULL ends the stream. */
+void baldur_external_latched(const struct BaldurDpTiming *mode);
+/* The external IOMFB can always use its timer without this wake source. */
+bool baldur_gop_external_wake(void *source, bool install);
+uint64_t baldur_gop_external_phase(uint32_t pclk_khz);
 
 #ifdef __cplusplus
 }

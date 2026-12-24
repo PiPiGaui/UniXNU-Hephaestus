@@ -128,6 +128,9 @@ struct BaldurVsyncIrqState {
 	volatile uint32_t extWanted = 0U;
 	volatile uint32_t extVblankCount = 0U;
 	volatile uint32_t extUnderrunCount = 0U;
+	// The shared handler acknowledges raw bits even when only DSI IRQs
+	// are enabled. Count a DP fault here before that evidence is lost.
+	volatile uint32_t dpRawUnderruns = 0U;
 	volatile uint64_t extLastAbs = 0ULL;
 } gIrq;
 
@@ -739,6 +742,8 @@ void baldurMdssVsyncIsr(void *)
 	const uint32_t en = rd(mdssVa, BALDUR_DPU_MDP_INTR_EN);
 	const uint32_t st = rd(mdssVa, BALDUR_DPU_MDP_INTR_STATUS);
 	const uint32_t handled = st & en;
+	if (st & BALDUR_DPU_IRQ_INTF0_UNDERRUN)
+		__atomic_fetch_add(&gIrq.dpRawUnderruns, 1U, __ATOMIC_RELAXED);
 	if (st != 0U) {
 		wr(mdssVa, BALDUR_DPU_MDP_INTR_CLEAR, st);
 	}
