@@ -772,17 +772,22 @@ static void cpu(unsigned count, unsigned loops=1) {
 
 // Sample the executing thread, not other processes. These counts are per
 // fixed amount of work, not a time-weighted CPU residency or thread affinity.
-struct Placement {
+struct alignas(128) Placement {
     std::array<unsigned,8> samples{};
     unsigned missed = 0, changes = 0;
     qos_class_t actual = QOS_CLASS_UNSPECIFIED;
     uint32_t checksum = 0;
-    double elapsed = 0;
-    dispatch_semaphore_t done;
+    double elapsed = 0, finish = 0;
+    dispatch_semaphore_t done, ready;
+    dispatch_group_t gate;
 };
 
 static void *samplePlacement(void *arg) {
     auto &p=*static_cast<Placement *>(arg);
+    if (p.gate) {
+        dispatch_semaphore_signal(p.ready);
+        dispatch_group_wait(p.gate,DISPATCH_TIME_FOREVER);
+    }
     p.actual=qos_class_self();
     size_t last=p.samples.size();
     uint32_t v=17;
@@ -802,10 +807,16 @@ static void *samplePlacement(void *arg) {
         if (last!=p.samples.size() && index!=last) ++p.changes;
         last=index;
     }
-    p.elapsed=ms()-begin;
+    p.finish=ms();
+    p.elapsed=p.finish-begin;
     p.checksum=v;
     dispatch_semaphore_signal(p.done);
     return nullptr;
+}
+
+static void printPlacement(const Placement &p) {
+    for (size_t i=0; i<p.samples.size(); ++i) printf("%s%u",i?"/":"",p.samples[i]);
+    printf(" missed=%u changes=%u\n",p.missed,p.changes);
 }
 
 static int cpuQos() {
@@ -828,11 +839,72 @@ static int cpuQos() {
         if (pthread_join(thread,nullptr)) return 4;
         printf("qos=%s requested=%u actual=%u ms=%.2f Msteps/s=%.1f checksum=%08x samples=",
             job.name,unsigned(job.qos),unsigned(p.actual),p.elapsed,600000./p.elapsed,p.checksum);
-        for (size_t i=0; i<p.samples.size(); ++i) printf("%s%u",i?"/":"",p.samples[i]);
-        printf(" missed=%u changes=%u\n",p.missed,p.changes);
+        printPlacement(p);
         if (p.checksum!=0x6e0b532fu || p.missed || p.elapsed<=0) return 5;
     }
     return 0;
+}
+
+// Release all eight pthreads together. Measure through the final work block,
+// excluding thread creation, wakeup of the coordinator and thread teardown.
+static int cpuQos8() {
+    constexpr unsigned count=8;
+    const struct { qos_class_t qos; const char *name; } jobs[] = {
+        {QOS_CLASS_DEFAULT,"default"}, {QOS_CLASS_USER_INITIATED,"initiated"}
+    };
+    int status=0;
+    for (const auto &job : jobs) @autoreleasepool {
+        Placement workers[count]{}, total{};
+        pthread_t threads[count];
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr)) return 2;
+        int rc=pthread_attr_set_qos_class_np(&attr,job.qos,0);
+        auto ready=dispatch_semaphore_create(0), done=dispatch_semaphore_create(0);
+        auto gate=dispatch_group_create();
+        dispatch_group_enter(gate);
+        unsigned n=0;
+        while (!rc && n<count) {
+            auto &p=workers[n];
+            p.ready=ready;
+            p.gate=gate;
+            p.done=done;
+            rc=pthread_create(&threads[n],&attr,samplePlacement,&p);
+            if (!rc) ++n;
+        }
+        pthread_attr_destroy(&attr);
+        // Drain even a partial launch. Join only once all work is complete
+        // so a waiting caller cannot donate priority to a measured worker.
+        for (unsigned i=0; i<n; ++i) dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
+        const double start=ms();
+        dispatch_group_leave(gate);
+        for (unsigned i=0; i<n; ++i) dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+        for (unsigned i=0; i<n; ++i) {
+            int err=pthread_join(threads[i],nullptr);
+            if (!rc) rc=err;
+        }
+        if (rc) { fprintf(stderr,"cpu-qos8 %s pthread error %d\n",job.name,rc); return 3; }
+
+        unsigned verified=0;
+        double end=start;
+        for (unsigned i=0; i<count; ++i) {
+            const auto &p=workers[i];
+            end=std::max(end,p.finish);
+            for (size_t j=0; j<p.samples.size(); ++j) total.samples[j]+=p.samples[j];
+            total.missed+=p.missed;
+            total.changes+=p.changes;
+            if (p.actual==job.qos && p.checksum==0x6e0b532fu && !p.missed && p.elapsed>0) ++verified;
+            printf("worker=%u job=%s actual=%u start_ms=%.3f ms=%.2f checksum=%08x samples=",
+                i,job.name,unsigned(p.actual),p.finish-p.elapsed-start,p.elapsed,p.checksum);
+            printPlacement(p);
+        }
+        const double elapsed=end-start;
+        const bool ok=verified==count && elapsed>0;
+        printf("qos8=%s threads=%u requested=%u verified=%u ms=%.2f Msteps/s=%.1f samples=",
+            job.name,count,unsigned(job.qos),verified,elapsed,ok ? 600000.*count/elapsed : 0.);
+        printPlacement(total);
+        if (!ok) status=5;
+    }
+    return status;
 }
 
 // Measure completion-handler API behavior independently of the source compiler.
@@ -975,26 +1047,30 @@ static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
 }
 
 // Observe existing governor samples without making additional firmware calls.
-// stamp_us dates the governor sample. display_us is the time of this read.
-// Keep repeated samples so consumers can detect missed or stale updates.
+// display_us is the read time, stamp_us the GPU sample, cpu_tsens_us the CPU
+// sample. Keep repeats. Missing keys are blank on older kernels. A zero CPU
+// timestamp means no matching snapshot. Pairs are TSENS1 (six cores) / TSENS3 (Prime).
+// A channel is local and zero-based. Check its bit in the decimal cpu_valid
+// mask. Preserve -1 (no channel) and raw tenths of a degree C, including -1000.
 static int traceThermal(unsigned seconds) {
     if (!readPerf()) return 2;
+    NSArray<NSString *> *baseKeys=@[@"display_us",@"stamp_us",@"cpu_age_us",@"cpu_dC",@"cpu_tier",
+        @"cpu_req_mhz",@"cpu_get_mhz",@"cpu_limit_us",@"gpu_src",@"gpu_dC",@"gpu_tier",
+        @"gpu_vote_mhz",@"gpu_cap_mhz",@"gpu_clip_us",@"gpu_limit_us",@"gpu_demand_mhz",@"elapsed_us"];
+    NSArray<NSString *> *keys=[baseKeys arrayByAddingObjectsFromArray:
+        @[@"cpu_tsens_us",@"cpu_hot_dC",@"cpu_hot_ch",@"cpu_valid"]];
+    printf("wall_ms,%s\n",[keys componentsJoinedByString:@","].UTF8String);
     const double start=ms(), stop=start + seconds*1000.;
-    puts("wall_ms,display_us,stamp_us,cpu_age_us,cpu_dC,cpu_tier,cpu_req_mhz,cpu_get_mhz,"
-         "cpu_limit_us,gpu_src,gpu_dC,gpu_tier,gpu_vote_mhz,gpu_cap_mhz,gpu_clip_us,gpu_limit_us,gpu_demand_mhz,elapsed_us");
     for (double next=start; next<stop; next+=20.) @autoreleasepool {
         const double wait=next-ms();
         if (wait>0.) [NSThread sleepForTimeInterval:wait/1000.];
         if (ms()>=stop) break;
         NSDictionary *d=readPerf();
         if (!d) return 2;
+        for (NSString *key in baseKeys) if (!d[key]) return 2;
         printf("%.3f",ms()-start);
-        for (NSString *key in @[@"display_us",@"stamp_us",@"cpu_age_us",@"cpu_dC",@"cpu_tier",
-             @"cpu_req_mhz",@"cpu_get_mhz",@"cpu_limit_us",@"gpu_src",@"gpu_dC",@"gpu_tier",
-             @"gpu_vote_mhz",@"gpu_cap_mhz",@"gpu_clip_us",
-             @"gpu_limit_us",@"gpu_demand_mhz",@"elapsed_us"]) {
-            NSString *value=d[key];
-            if (!value) return 2;
+        for (NSString *key in keys) {
+            NSString *value=d[key] ?: @"";
             printf(",%s",value.UTF8String);
         }
         putchar('\n');
@@ -1147,6 +1223,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     if (argc>1 && !strcmp(argv[1],"tables")) return tables();
     if (argc==2 && !strcmp(argv[1],"cpu-qos")) return cpuQos();
+    if (argc==2 && !strcmp(argv[1],"cpu-qos8")) return cpuQos8();
     if (argc==2 && !strcmp(argv[1],"cpu-placement")) {
         // Longer samples than "cpu" for the relatively coarse scheduler tick.
         for (unsigned n : {1,8,1,8,1,8}) cpu(n,12);

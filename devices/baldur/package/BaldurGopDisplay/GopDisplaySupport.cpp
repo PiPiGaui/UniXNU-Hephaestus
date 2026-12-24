@@ -1496,6 +1496,7 @@ extern "C" bool native_legacy_set_refresh_properties(void *display)
 }
 
 extern "C" size_t baldur_dpu_format_diag(char *, size_t);
+extern "C" size_t baldur_dpu_format_panel(char *, size_t, uint64_t, uint32_t, uint32_t, bool);
 extern "C" size_t baldur_dpu_format_route(char *, size_t);
 extern "C" size_t baldur_dpu_format_overlay(char *, size_t);
 static unsigned gVsyncEvents[7];
@@ -1577,6 +1578,9 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
     printf("BALDUR GopDisplay: %s BGRA=%u &BGA=%u RGhA=%u direct=%u gpu8=%u cpu8=%u\n",
            status, native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
            native_legacy_formats[5], native_legacy_formats[6], native_legacy_formats[8]);
+    if (baldur_dpu_format_panel(status, sizeof(status), window ? GopDuration::us(now - window) : 0ULL,
+                                prevIntf[0], prevIntf[1], prevFresh))
+        printf("BALDUR GopDisplay: %s\n", status);
     if (baldur_dpu_format_route(status, sizeof(status)))
         printf("BALDUR GopDisplay: %s extra_requests=%u\n", status,
                __atomic_load_n(&gExtraLayerRequests, __ATOMIC_RELAXED));

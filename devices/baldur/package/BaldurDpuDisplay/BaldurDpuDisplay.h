@@ -34,6 +34,9 @@ uint32_t baldur_dpu_live_hz(void);
 bool     baldur_dpu_set_refresh_hz(uint32_t target_hz);
 void     baldur_dpu_display_init(void);
 size_t   baldur_dpu_format_diag(char *buf, size_t cap);
+/* Primary work loop only. Uses existing scanout and IRQ samples. */
+size_t   baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us,
+                                 uint32_t left, uint32_t right, bool fresh);
 /* Boot-time VIG/CTL snapshot, up to 220 bytes including NUL. No live MMIO. */
 size_t   baldur_dpu_format_route(char *buf, size_t cap);
 size_t   baldur_dpu_format_overlay(char *buf, size_t cap);
