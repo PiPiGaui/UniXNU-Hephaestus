@@ -12,14 +12,30 @@
 #include <utility>
 #include <vector>
 
+// Read the layout tag only from the experiment's own NMV2Texture objects.
+// Never infer a layout from the requested flags or inspect Apple textures.
+static int nativeLayout(id<MTLTexture> tex) {
+    Class cls = objc_lookUpClass("NMV2Texture");
+    if (!cls || object_getClass(tex) != cls) return -1;
+    Ivar field = class_getInstanceVariable(cls, "_layout");
+    if (!field || !ivar_getTypeEncoding(field) ||
+        strcmp(ivar_getTypeEncoding(field), @encode(uint16_t))) return -1;
+    const ptrdiff_t off = ivar_getOffset(field);
+    if (off < 0 || size_t(off) + sizeof(uint16_t) > class_getInstanceSize(cls)) return -1;
+    uint16_t layout = 0;
+    memcpy(&layout, static_cast<const uint8_t *>((__bridge const void *)tex) + off, sizeof layout);
+    return layout;
+}
+
 // Exercise rasterization and CPU readback without creating a layer or presenting.
-enum class Scene { Squares, Strips, Layers, Textures12, Buffers };
+enum class Scene { Squares, Strips, Layers, Textures12, Buffers, Private };
 static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                   Scene scene = Scene::Squares, unsigned widePasses = 156) {
     const bool buffers = scene == Scene::Buffers;
     const bool wide = scene == Scene::Textures12;
     const bool layers = wide || scene == Scene::Layers;
-    const bool strips = scene != Scene::Squares;
+    const bool offscreen = scene == Scene::Private;
+    const bool strips = scene != Scene::Squares && !offscreen;
     NSString *source = @R"msl(
         #include <metal_stdlib>
         using namespace metal;
@@ -34,7 +50,19 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     )msl";
     // A wider resource working set exercises the batch planner separately
     // from the two-texture desktop probe. Each byte depends on three slots.
-    if (buffers) source = [source stringByAppendingString:@R"msl(
+    if (offscreen) source = [source stringByAppendingString:@R"msl(
+        fragment float4 paint(float4 p [[position]], constant uint& frame [[buffer(0)]]) {
+            const uint2 xy = uint2(p.xy);
+            uint3 v = uint3(xy.x + 17u * frame, xy.y + 7u * frame,
+                            (xy.x >> 4) ^ (xy.y >> 3) ^ frame);
+            return float4(float3(v & 255u) / 255.f, 1.f);
+        }
+        fragment float4 readBack(float4 p [[position]], texture2d<float, access::read> image [[texture(0)]]) {
+            const uint2 xy = uint2(p.xy);
+            return image.read(uint2(image.get_width() - 1u - xy.x, xy.y));
+        }
+    )msl"];
+    else if (buffers) source = [source stringByAppendingString:@R"msl(
         struct Out { float4 position [[position]]; float2 key; };
         vertex Out bufferedCorner(uint id [[vertex_id]], constant uint2& a [[buffer(0)]]) {
             Out result;
@@ -77,7 +105,7 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:(buffers ? @"bufferedCorner" : @"corner")];
     d.fragmentFunction = [lib newFunctionWithName:(buffers ? @"bufferedPixel" :
-        wide ? @"sampleTwelve" : layers ? @"samplePair" : @"squares")];
+        wide ? @"sampleTwelve" : layers ? @"samplePair" : offscreen ? @"paint" : @"squares")];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     auto pipeline = [gpu newRenderPipelineStateWithDescriptor:d error:&error];
     if (!pipeline) return baldurNativeError(22, "render-pipeline", error.description.UTF8String);
@@ -88,6 +116,22 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     auto target = [gpu newTextureWithDescriptor:td];
     auto q = [gpu newCommandQueue];
     if (!target || !q) return baldurNativeError(23, "texture-queue");
+    id<MTLTexture> intermediate = nil;
+    id<MTLRenderPipelineState> samplePipeline = nil;
+    if (offscreen) {
+        td.storageMode = MTLStorageModePrivate;
+        intermediate = [gpu newTextureWithDescriptor:td];
+        d.fragmentFunction = [lib newFunctionWithName:@"readBack"];
+        samplePipeline = [gpu newRenderPipelineStateWithDescriptor:d error:&error];
+        if (!intermediate || !samplePipeline)
+            return baldurNativeError(22, "private-target", error.description.UTF8String);
+        const int priv = nativeLayout(intermediate), shared = nativeLayout(target);
+        const char *expect = getenv("BALDUR_EXPECT_TEX");
+        printf("stage=private-rt private_layout=%d shared_layout=%d size=%ux%u\n",priv,shared,w,h);
+        if (expect && ((!strcmp(expect,"0") && priv != 0) || (!strcmp(expect,"3") && priv != 3) ||
+                       (strcmp(expect,"0") && strcmp(expect,"3")) || shared != 0))
+            return baldurNativeError(30, "texture-layout", "expected private 0 or 3 and shared 0");
+    }
     // Four sweeps of 92 sources with different partners. Change both bindings
     // across frames so a stale tile fails even if it came from the same draw.
     constexpr unsigned pool = 192;
@@ -146,10 +190,18 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
         printf("stage=layers textures=%u passes=%u draws=%u samples=%u\n",count,passes,draws,wide ? 12 : 2);
     }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].texture = intermediate ?: target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    MTLRenderPassDescriptor *samplePass = nil;
+    if (offscreen) {
+        samplePass = [MTLRenderPassDescriptor renderPassDescriptor];
+        samplePass.colorAttachments[0].texture = target;
+        samplePass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        samplePass.colorAttachments[0].clearColor = MTLClearColorMake(1,0,1,1);
+        samplePass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    }
     std::vector<uint32_t> pixels(w*h);
     std::vector<uint64_t> times, encode, commit, wait;
     std::vector<uint64_t> dispatch, worker, completion, wake;
@@ -193,11 +245,21 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                     }
                 } else {
                     if (strips) [enc setScissorRect:MTLScissorRect{col*64u,band*4u,64u,4u}];
+                    // Alternate the clear-only edge, including non-tile-aligned corners.
+                    if (offscreen) [enc setScissorRect:MTLScissorRect{1u+(i&1u),2u,w-4u,h-5u}];
                     const unsigned phase = i + band + col;
                     [enc setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
                 }
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
+            [enc endEncoding];
+        }
+        if (offscreen) {
+            auto enc = [cb renderCommandEncoderWithDescriptor:samplePass];
+            if (!enc) return baldurNativeError(24, "private-read-encoder");
+            [enc setRenderPipelineState:samplePipeline];
+            [enc setFragmentTexture:intermediate atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
         }
         const auto encoded = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -233,12 +295,20 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                 }
             }
         }
-        if (strips || i < 2 || i+1 == frames+warmup) {
+        if (offscreen || strips || i < 2 || i+1 == frames+warmup) {
             [target getBytes:pixels.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
             unsigned mismatches = 0;
             for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
                 const unsigned phase = strips ? i + y/4 + x/64 : i;
                 uint32_t wanted = (((x>>4) ^ (y>>4) ^ phase) & 1) ? 0xffff0000u : 0xff00ff00u;
+                if (offscreen) {
+                    const unsigned sx = w-1-x, first = 1+(i&1);
+                    const bool painted = sx >= first && sx < first+w-4 && y >= 2 && y < h-3;
+                    wanted = painted ? 0xff000000u | (((sx+17*i)&255u)<<16) |
+                                       (((y+7*i)&255u)<<8) | (((sx>>4)^(y>>3)^i)&255u) : 0xff0000ffu;
+                    if (pixels[y*w+x] != wanted && !mismatches)
+                        printf("private-first i=%u x=%u y=%u wanted=%08x got=%08x\n",i,x,y,wanted,pixels[y*w+x]);
+                }
                 if (layers || buffers) {
                     const unsigned draw = (y/4)*8 + x/64;
                     if (buffers) {
@@ -262,7 +332,7 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                 }
                 if (pixels[y*w+x] != wanted) ++mismatches;
             }
-            if (!strips || mismatches || i+1 == frames+warmup)
+            if ((!strips && !offscreen) || mismatches || i+1 == frames+warmup)
                 printf("stage=render-readback i=%u pixels=%u mismatches=%u first=%08x\n",
                        i,w*h,mismatches,pixels[0]);
             if (mismatches) return baldurNativeError(26, "render-readback");
@@ -565,7 +635,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -582,6 +652,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);
             else if (!strcmp(argv[2], "indexed")) rc = maskChain(gpu,0,false,true);
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
+            else if (!strcmp(argv[2], "rt-private")) rc = render(gpu,1027,577,120,Scene::Private);
+            else if (!strcmp(argv[2], "rt-panel")) rc = render(gpu,3040,1904,120,Scene::Private);
             else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,Scene::Strips);
             else if (!strcmp(argv[2], "layers")) rc = render(gpu,512,184,120,Scene::Layers);
             else if (!strcmp(argv[2], "buffers")) rc = render(gpu,512,360,120,Scene::Buffers);

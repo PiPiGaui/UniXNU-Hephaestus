@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **私有纹理布局**　[R107](records/2026-12-25-r107.md) 分开验证私有渲染目标与共享读回，保留原系统配置。
 - **旋转进程退出**　[R106](records/2026-12-25-r106.md) 增加资源释放和提前退出诊断。构建机回放通过，平板待测。
 - **内屏双路扫描**　[R105](records/2026-12-25-r105.md) 可短时核对两侧地址。未切换主层缓冲，待实测。
 - **稀疏任务调频**　[R104](records/2026-12-25-r104.md) 增加按需复查开关。已编译，尚未实测功耗与帧间隔。
@@ -211,9 +212,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R106 的实测索引与早期移植结果</summary>
+<summary>R38 至 R107 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R107 私有纹理](records/2026-12-25-r107.md)。新增非压缩分块试验，构建机两组图像通过，A840 待测。
 
 [R106 旋转退出](records/2026-12-25-r106.md)。新增可选阶段记录，未部署。
 
@@ -383,6 +386,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R107](records/2026-12-25-r107.md) adds an opt-in private BGRA8 tiling experiment and two-pass pixel checks. Device verification is pending.
 - [R106](records/2026-12-25-r106.md) traces rotation service teardown and early exit. Host tests only.
 - [R105](records/2026-12-25-r105.md) checks both panel sources on request. No primary buffer switch has been tested.
 - [R104](records/2026-12-25-r104.md) adds a default-off GPU governor recheck. Kernel built, hardware tests pending.

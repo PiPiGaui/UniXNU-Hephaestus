@@ -201,6 +201,8 @@ def main():
                         help="share A840 packet register checks across the PM4 writer")
     parser.add_argument("--scissor-only", action="store_true",
                         help="reuse unchanged A840 viewport state for SYSMEM scissor updates")
+    parser.add_argument("--private-bgra", action="store_true",
+                        help="try uncompressed tiling on selected A840 private BGRA8 render targets")
     parser.add_argument("--ws-timeline", action="store_true",
                         help="record main-thread spans during the WindowServer CPU sample")
     parser.add_argument("--ws-work", action="store_true",
@@ -242,6 +244,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-packets.patch", cwd=src)
     if args.scissor_only:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-scissor.patch", cwd=src)
+    if args.private_bgra:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-private-bgra.patch", cwd=src)
     if args.ws_timeline or args.ws_work:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
     if args.ws_work:
