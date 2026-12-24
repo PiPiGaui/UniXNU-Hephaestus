@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R100 adds optional PM4 packet indexing. Host differential and sanitizer tests passed. Tablet results pending. See records/2026-12-25-r100.md.",
   "R99 binds external retries to their source. Host replay and a signed candidate with R98 passed offline checks. Not deployed. See records/2026-12-25-r99.md.",
   "R98 adds optional lazy A840 relocation indexing. 240 host cases matched byte for byte. No tablet rollout. See records/2026-12-25-r98.md.",
   "R97 Optional ext-flush 2 cleans pinned external frame runs while retaining virtual fallback. Compiled and replayed, not deployed. See records/2026-12-25-r97.md.",

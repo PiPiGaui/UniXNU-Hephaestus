@@ -1,0 +1,260 @@
+Baldur A840: share register lookups across packet writers.
+Retain the full Iceland block list and the original mixed-packet behavior.
+Based on UniXNU/NativeMetal cpp/pm4-a740.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -44,7 +44,32 @@
+ // Entry encoding: base = e & 0x3ffff, mask_len = (e >> 18) & 0x1fff; protected inclusive range
+ // [base, base + mask_len]. CP_PROTECT blocks every write to such registers (test17 prot=0x600e04
+ // = UCHE_CACHE_WAYS 0x0e04). A8XX emitters drop these writes; kernel initializes them via MMIO.
+-[[nodiscard]] bool a8xx_reg_cp_protected(uint32_t reg);
++namespace detail {
++struct A8xxRegIndex {
++    static constexpr uint32_t end = (1u << 18) + (1u << 13);
++    uint64_t words[end / 64];
++};
++extern const A8xxRegIndex a8xx_blocked;
++} // namespace detail
++
++[[nodiscard]] inline bool a8xx_reg_cp_protected(uint32_t reg) {
++    return reg < detail::A8xxRegIndex::end &&
++           ((detail::a8xx_blocked.words[reg >> 6] >> (reg & 63u)) & 1u);
++}
++
++// After PKT4 bounds checks a packet intersects at most three words.
++// Shift the queried bits to bit zero without shifting by 64.
++inline bool a8xx_pkt4_protected(uint32_t reg, uint32_t count) {
++    while (count && reg < detail::A8xxRegIndex::end) {
++        const unsigned offset = reg & 63u;
++        const unsigned n = count < 64u - offset ? count : 64u - offset;
++        const uint64_t bits = detail::a8xx_blocked.words[reg >> 6] >> offset;
++        if (bits & (~uint64_t{0} >> (64u - n))) return true;
++        reg += n;
++        count -= n;
++    }
++    return false;
++}
+
+ struct IbLimits {
+     uint32_t max_dwords_per_ib = 16384;
+@@ -346,11 +371,7 @@
+         // OPD2511 M2.1: on A8XX drop A8XX CP_PROTECT-covered register dwords. If a block straddles a
+         // protected range, emit unprotected dwords individually (no partial/bogus PKT4 headers).
+         if (is_a8xx()) {
+-            bool any_blocked = false;
+-            for (uint32_t i = 0; i < count; ++i) {
+-                if (a8xx_reg_cp_protected(reg + i)) { any_blocked = true; break; }
+-            }
+-            if (any_blocked) {
++            if (a8xx_pkt4_protected(reg, count)) {
+                 for (uint32_t i = 0; i < count; ++i) {
+                     if (a8xx_reg_cp_protected(reg + i)) continue;
+                     const NmEmitStatus st = emit_pkt4(reg + i, values + i, 1u);
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -11,9 +11,9 @@
+
+ namespace nm::pm4 {
+
+-bool a8xx_reg_cp_protected(uint32_t reg) {
++constexpr detail::A8xxRegIndex detail::a8xx_blocked = [] {
+     // IcelandA840Protect[54] verbatim from IcelandA840HwInit.h (CP_PROTECT_GLOBAL values).
+-    static constexpr uint32_t kIcelandA840Protect[54] = {
++    constexpr uint32_t kIcelandA840Protect[54] = {
+         0x0e6c0008u, 0x022c03b4u, 0x807c0440u, 0x017c0580u, 0x847c05e0u, 0x0014074au,
+         0x006c0759u, 0x80280775u, 0x00000789u, 0x004c078cu, 0x80a40800u, 0x82bc0837u,
+         0x032408e7u, 0x830c08ecu, 0x894009b1u, 0x80200c07u, 0x00040ce0u, 0x00000df0u,
+@@ -27,20 +27,15 @@
+     // PM4 packets query the same offsets during sizing, validation and
+     // emission. Index the original inclusive ranges at compile time. The
+     // largest possible offset is an 18-bit base plus a 13-bit length.
+-    static constexpr uint32_t end = (1u << 18) + (1u << 13);
+-    struct Index { uint64_t words[end / 64]; };
+-    static constexpr Index blocked = [] {
+-        Index result{};
+-        for (uint32_t e : kIcelandA840Protect) {
+-            const uint32_t base = e & 0x3FFFFu;
+-            const uint32_t last = base + ((e >> 18u) & 0x1FFFu);
+-            for (uint32_t r = base; r <= last; ++r)
+-                result.words[r >> 6] |= uint64_t{1} << (r & 63u);
+-        }
+-        return result;
+-    }();
+-    return reg < end && ((blocked.words[reg >> 6] >> (reg & 63u)) & 1u);
+-}
++    detail::A8xxRegIndex result{};
++    for (uint32_t e : kIcelandA840Protect) {
++        const uint32_t base = e & 0x3FFFFu;
++        const uint32_t last = base + ((e >> 18u) & 0x1FFFu);
++        for (uint32_t r = base; r <= last; ++r)
++            result.words[r >> 6] |= uint64_t{1} << (r & 63u);
++    }
++    return result;
++}();
+
+
+ namespace {
+@@ -910,36 +905,32 @@
+ // `emit_pkt7` and `emit_raw_words` are inlined in `ib_writer.hpp` so constant opcodes fold at compile time.
+
+ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
+-    if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
++    if (!reg_vals || count == 0 || count > 0x3FFFu / 2u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (!segment_open_ || batch_.segments.empty()) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     // OPD2511 M2.1: on A8XX skip pairs whose register is covered by IcelandA840Protect[].
+-    size_t kept_count = count;
+-    if (is_a8xx()) {
+-        kept_count = 0;
+-        for (size_t i = 0; i < count; ++i) {
+-            if (!a8xx_reg_cp_protected(reg_vals[i].first)) ++kept_count;
+-        }
+-        if (kept_count == 0) return NM_EMIT_OK;
+-    }
++    const bool filter = is_a8xx();
++    size_t kept_count = 0;
++    bool invalid = false;
++    for (size_t i = 0; i < count; ++i) {
++        const uint32_t reg = reg_vals[i].first;
++        if (filter && a8xx_reg_cp_protected(reg)) continue;
++        ++kept_count;
++        // Only context registers in 0x8000..0xbfff, excluding A2D banks.
++        invalid |= reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u;
++    }
++    if (!kept_count) return NM_EMIT_OK;
+     const uint32_t total_dwords = 1u + static_cast<uint32_t>(kept_count * 2u);
+     auto &seg = batch_.segments.back();
+     if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
+                           current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
+         return NM_EMIT_ERR_OUT_OF_CAPACITY;
+     }
+-    for (size_t i = 0; i < count; ++i) {
+-        const uint32_t reg = reg_vals[i].first;
+-        if (is_a8xx() && a8xx_reg_cp_protected(reg)) continue;
+-        // A6xx/A7xx CP_CONTEXT_REG_BUNCH strictly forbids non-context & A2D registers:
+-        // hardware context register banks are exclusively 0x8000..0xBFFF with bit 10 (0x0400) == 0.
+-        if (reg < 0x8000u || reg >= 0xC000u || (reg & 0x0400u) != 0u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+-        }
+-    }
++    // Preserve the original capacity-before-invalid error priority.
++    if (invalid) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
+                                       static_cast<uint16_t>(kept_count * 2u));
+     break_sds_coalesce();
+@@ -947,10 +938,17 @@
+     batch_.words.resize(base + total_dwords);
+     uint32_t *dst = batch_.words.data() + base;
+     *dst++ = hdr;
+-    for (size_t i = 0; i < count; ++i) {
+-        if (is_a8xx() && a8xx_reg_cp_protected(reg_vals[i].first)) continue;
+-        *dst++ = reg_vals[i].first;
+-        *dst++ = reg_vals[i].second;
++    if (kept_count == count) {
++        for (size_t i = 0; i < count; ++i) {
++            *dst++ = reg_vals[i].first;
++            *dst++ = reg_vals[i].second;
++        }
++    } else {
++        for (size_t i = 0; i < count; ++i) {
++            if (a8xx_reg_cp_protected(reg_vals[i].first)) continue;
++            *dst++ = reg_vals[i].first;
++            *dst++ = reg_vals[i].second;
++        }
+     }
+     seg.word_count += total_dwords;
+     last_pkt_was_wfi_ = false;
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -654,6 +654,32 @@
+     }
+     if (nm::pm4::a8xx_reg_cp_protected(UINT32_MAX)) return 1;
+     std::puts("PASS: A840 register filter matches all 270338 reference queries");
++    for (uint32_t reg = 1; reg <= 0xffffu; ++reg) {
++        bool blocked = false;
++        for (uint32_t n = 1; n < 0x7fu; ++n) {
++            blocked |= nm::pm4::a8xx_reg_cp_protected(reg + n - 1);
++            assert(nm::pm4::a8xx_pkt4_protected(reg, n) == blocked);
++        }
++    }
++    {
++        nm::pm4::IbLimits limits{};
++        limits.chip_id = NM_ADRENO840_CHIP_ID;
++        limits.emit_ib1_preamble = false;
++        nm::pm4::IbWriter mixed(limits), plain(limits);
++        assert(mixed.ensure_budget(1024, 0, 0, 0) == NM_EMIT_OK);
++        assert(plain.ensure_budget(1024, 0, 0, 0) == NM_EMIT_OK);
++        using Pair = std::pair<uint32_t, uint32_t>;
++        const Pair regs[] = {{0x8000u, 1}, {0x8600u, 2}, {0x8001u, 3}};
++        const Pair valid[] = {regs[0], regs[2]};
++        assert(mixed.emit_context_reg_bunch(regs, 3) == NM_EMIT_OK);
++        assert(mixed.emit_context_reg_bunch(regs + 1, 1) == NM_EMIT_OK);
++        assert(mixed.emit_context_reg_bunch(regs, SIZE_MAX) == NM_EMIT_ERR_INVALID_ARGUMENT);
++        assert(plain.emit_context_reg_bunch(valid, 2) == NM_EMIT_OK);
++        nm::pm4::SegmentedBatch a{}, b{};
++        assert(mixed.finish(a) == NM_EMIT_OK && plain.finish(b) == NM_EMIT_OK);
++        assert(a.words == b.words);
++    }
++    std::puts("PASS: all A840 PKT4 spans and filtered context words");
+     // ---------- A8XX sampler descriptor layout (a8xx_descriptors.xml) ----------
+     NmA740SamplerDescParams sp{};
+     sp.min_filter = NM_A740_FILTER_LINEAR;
