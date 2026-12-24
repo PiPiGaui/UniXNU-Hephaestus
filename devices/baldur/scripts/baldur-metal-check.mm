@@ -16,6 +16,7 @@
 #include <time.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 
@@ -305,6 +306,28 @@ static DisplayCounts displayCounts(NSDictionary *v = readPerf()) {
              [v[@"dp_latches"] longLongValue], [v[@"dp_under"] longLongValue] };
 }
 
+// The R75 internal swap callback records continuous ticks (event 0x40).
+// Bound the conversion to the uptime clock used by window-step on both sides
+// of the trial. Do not sample a second clock in the animation loop.
+struct WindowClock {
+    uint64_t before, ticks, after;
+};
+static WindowClock windowClock() {
+    WindowClock c;
+    c.before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    c.ticks = mach_continuous_time();
+    c.after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return c;
+}
+
+static void reportWindowClocks(WindowClock first, WindowClock last) {
+    mach_timebase_info_data_t tb{};
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer || !tb.denom) return;
+    printf("window-clock numer=%u denom=%u first=%llu/%llu/%llu last=%llu/%llu/%llu\n",
+           tb.numer,tb.denom,first.before,first.ticks,first.after,
+           last.before,last.ticks,last.after);
+}
+
 // The A840 worker samples the global GMU busy counter asynchronously. Use
 // the exact same two snapshots as display-delta and expose the edge skew.
 // No extra polling or GPU synchronization in the window animation loop.
@@ -333,6 +356,12 @@ static void reportWindowGPU(NSDictionary *a, NSDictionary *b) {
                " backlog=%lld head16=%lld head48=%lld gpu_clip_us=%lld",
                busy,100.*busy/elapsed,delta(@"issued"),delta(@"retired"),samples,queued,
                delta(@"head16"),delta(@"head48"),delta(@"gpu_clip_us"));
+        // Both residency counters use the same worker intervals as busy_us.
+        // A nonzero thermal tier need not reduce the requested frequency.
+        for (NSString *key in @[@"cpu_limit_us", @"gpu_limit_us"]) {
+            if (a[key] && b[key] && delta(key)>=0 && delta(key)<=elapsed+1)
+                printf(" %s=%lld",key.UTF8String,delta(key));
+        }
     }
     putchar('\n');
 }
@@ -795,7 +824,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     // next loop includes event delivery and pacing outside both API calls.
     struct Step {
         double start, move, flush, done, due;
-        double pump = 0, send = 0, peak = 0;
+        double pump = 0, send = 0, peak = 0, peakBegin = 0, peakEnd = 0;
         unsigned calls = 0;
         int type = -1, subtype = -1;
     };
@@ -803,6 +832,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (steps) track.reserve(size_t((seconds+1)*hz)+1);
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
+    const WindowClock startClock = steps ? windowClock() : WindowClock{};
     const double begin=ms(),end=begin+(seconds+1)*1000.;
     double next=begin,last=0;
     unsigned moved=0,skips=0;
@@ -825,6 +855,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
             if (e && now-received > track.back().peak) {
                 auto &q = track.back();
                 q.peak = now-received;
+                q.peakBegin = received;
+                q.peakEnd = now;
                 q.type = int(e.type);
                 q.subtype = e.type == NSEventTypeAppKitDefined ? int(e.subtype) : -1;
             }
@@ -856,6 +888,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         ++moved;
     }
     NSDictionary *finalCounts = readPerf();
+    const WindowClock stopClock = steps ? windowClock() : WindowClock{};
     NSDictionary *lastFence = readCounters("hw.baldur_gpu_irq");
     const pid_t after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     printf("window focus_same=%d\n",front>0 && after>0 ? int(front==after) : -1);
@@ -870,6 +903,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (valid && !ticks.empty()) {
         reportCounts("window-loop",displayCounts(first),displayCounts(finalCounts));
         reportWindowGPU(first,finalCounts);
+        if (steps) reportWindowClocks(startClock,stopClock);
         NSString *line = fenceSummary(firstFence,lastFence,true);
         if (line) puts(line.UTF8String);
     }
@@ -877,9 +911,10 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     distribution("CATransaction",flushes,period);
     for (const auto &q : track)
         printf("window-step start=%.0f move=%.0f flush=%.0f done=%.0f due=%.0f "
-               "pump=%.0f send=%.0f calls=%u peak=%.0f type=%d subtype=%d\n",
+               "pump=%.0f send=%.0f calls=%u peak=%.0f type=%d subtype=%d "
+               "peak_begin=%.0f peak_end=%.0f\n",
                q.start*1e6,q.move*1e6,q.flush*1e6,q.done*1e6,q.due*1e6,
-               q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype);
+               q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype,q.peakBegin*1e6,q.peakEnd*1e6);
     return valid && !ticks.empty() ? 0 : 3;
 }
 
