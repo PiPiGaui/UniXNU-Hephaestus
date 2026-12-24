@@ -66,7 +66,10 @@ int baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse);
 void baldur_dp_notify_altmode(const struct BaldurDpAltEvent *ev);
 
 /* DisplayPort 1.4 & DPU v13.0 INTF_0 external scanout API */
-void     baldur_dp_start(void);
+void     baldur_dp_start(bool shared_usb2);
+/* Serialize a shared AUX transaction with the combo PHY owner. */
+bool     baldur_usb_aux_acquire(uint32_t *rail_mask);
+void     baldur_usb_aux_release(void);
 bool     baldur_dp_is_ready(void);
 unsigned baldur_dp_get_edid(uint8_t *out, unsigned max_bytes);
 unsigned baldur_dp_get_modes(struct BaldurDpTiming *out, unsigned max_modes);

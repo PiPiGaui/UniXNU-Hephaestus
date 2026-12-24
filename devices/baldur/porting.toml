@@ -4,7 +4,7 @@ schema_version = 1
 name = "baldur"
 soc = "SM8850P"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. Local macOS 27.3 build R35 reached the interactive 3040x1904 landscape desktop. R34 displayed and removed an independent test layer. Automatic layer assignment remains unconfirmed. R19 reported 12.98 GiB of RAM, a 430 GiB Data volume, battery status and USB keyboard and mouse input on either port, one dock at a time. R18 read the external display's EDID without producing an image. R37 adds isolated external link training diagnostics."
+summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. Local macOS 27.3 build R35 reached the interactive 3040x1904 landscape desktop. R34 displayed and removed an independent test layer. Automatic layer assignment remains unconfirmed. R19 reported 12.98 GiB of RAM, a 430 GiB Data volume, battery status and USB keyboard and mouse input on either port, one dock at a time. R18 read the external display's EDID without producing an image. R37 adds isolated external link training diagnostics. R38 combines hotplug detection and EDID with the USB 2 host, pending hardware verification."
 
 [[area]]
 id = "configuration"
@@ -220,6 +220,7 @@ findings = [
   "R33 matched CTL0 and LM0/1 with two 952-pixel VIGs at stage 5. The compositor reported MaxNumLayers=2. An explicit DMA test latched once after wake, followed by a disconnect without a confirmed detach. After reboot into the same profile, all 403 foreground Metal submissions finished and the user saw the moving foreground over a static background. The extra request counter was still zero.",
   "R34 tested an independent 384x256 cyan/orange layer twice. DMA0/1 on stage 6 crossed the dual-DSI boundary above a moving card. Both tests restored the original mixers and passed readback in 7.039 and 7.033 ms. The user confirmed visual stacking and removal. In two 5000 ms samples each link advanced exactly once per swap for 600 swaps.",
   "With MaxNumLayers=2 the fullscreen Space ran 624 base and 368 foreground submissions. An edge-to-edge 3040x1904 borderless case ran 523 and 314. Both completed, but neither produced an additional display surface. The boot default and the final running declaration are one layer.",
+  "Optional dpu-overlay=3 requests cursor support after a transparent split-plane attach and checked restore before display registration. The driver uses the update mask for cursor-only swaps and clips unscaled BGRA rectangles before rotation. Automatic cursor submission is pending hardware verification.",
   "R35 entry 1 reached the interactive landscape desktop with one published layer and on-demand display interrupts. The GPU observer sampled pending writes before offering frames to the rotation service. These samples did not change buffer retention or swap retirement.",
 ]
 completion = [
@@ -229,6 +230,7 @@ limits = [
   "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips and external output remain unverified. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
 ]
 next_action = [
+  "Compare mode 2 and mode 3 with a physical USB mouse. Check both DSI counters, the first accepted slot 1 request and DMA latch and restore logs. Check all four edges, the seam, cursor hide, sleep and fallback.",
   "Match the pre-rotation samples to the submitted frame and completion on both interfaces. Verify two-sided latch and rollback before reusing a scanout buffer. Keep MDSS reads gated on active display clocks.",
 ]
 evidence = [
@@ -319,7 +321,7 @@ findings = [
   "R31 queried 3040x1904 BGRA8 optimal images in two independent Turnip processes. FDL reported 94208 bytes of metadata by default and zero with noubwc. This check did not bind or submit either image. An earlier R30 comparison lost connectivity and did not establish compressed rendering performance or stability.",
   "R34 repeated the unbound image query. Physical 1904x3040 needs 7680-byte UBWC pitch with a 0x18000 pixel offset. The 3392x2400 reference uses 13568 and 0x26000. Current Y700 linear scanout uses pitch 7616. No compression workload was submitted.",
   "R34 compared polling with on-demand MDSS interrupts. A 600-swap interval took 5007 ms polling and 5000 ms with interrupts. The latter observed 600 edges for 600 requests without timeout. The display-link callback P95 was 8.37 ms in that run.",
-  "R35 booted with tb-wr=1. Of the first 13500 GPU submissions, 13499 included a manifest and 13479 passed the completeness checks. Of the first 5400 pre-rotation samples, 5044 were idle, 310 had a pending write candidate on matching sampled pages, 41 only had other work, and 5 were lock-busy. R37 adds 16 and 48 ms queue-head observations with BR and BV progress and sampled frequency votes. Two steady R35 600-swap intervals had no pending candidates. In each, both DSI links advanced one count per swap in 5000 ms.",
+  "R35 booted with tb-wr=1. Of the first 13500 GPU submissions, 13499 included a manifest and 13479 passed the completeness checks. Of the first 5400 pre-rotation samples, 5044 were idle, 310 had a pending write candidate on matching sampled pages, 41 only had other work, and 5 were lock-busy. R37 adds 16 and 48 ms queue-head observations with BR and BV progress and sampled frequency votes. R38 also tags pending work with the first observed source offer, newest potential writer and queue tail. Three page samples cannot exclude aliasing and never authorize early retirement. Two steady R35 600-swap intervals had no pending candidates. In each, both DSI links advanced one count per swap in 5000 ms.",
   "The R30 native panel exposed MaxNumLayers=1 and census-only, direct=0. The isolated Turnip BGRA test ran 73 passes per case. Automatic mode used sysmem for all single-draw passes and GMEM for 71 of 73 passes with 24 blended draws. All tested images matched, including the first and last readbacks in forced sysmem and forced GMEM modes.",
 ]
 completion = [
@@ -420,7 +422,7 @@ inputs = [
 ]
 configuration = [
   "The board sets vmm-present=1 and sleep-disabled=1. macOS 27.3 (26C5035r) includes BaldurPlatformIpc. The iPadOS 27 archive list omits it.",
-  "Hephaestus Thermal is a separate macOS application. It checks the backlight service for version 1 of the thermal interface before requesting a change. The GPU policy uses the CPU temperature as a fallback when GPU sensor readings are unavailable.",
+  "Hephaestus Thermal is a separate macOS application. It checks the backlight service for version 1 of the thermal interface before requesting a change. The GPU policy uses the CPU temperature as a fallback when GPU sensor readings are unavailable. The client verifies its service version before updating either threshold.",
 ]
 procedure = [
   "Compare usb=0 with usb=1 on the macOS override. Leave the eUSB2 repeater in its inherited state unless explicitly testing usb-repeater=1.",
@@ -431,7 +433,7 @@ findings = [
   "board.toml supplies cpufreq=1. The board governor reads baldur-cpufreq and initializes its mode to 2 before parsing that argument.",
   "The v8 SPMI owner window is per bus. Use the bus-local index to check EE0 and the global APID for the channel address. The 4be16839 panic occurred after DWC3 ready. The faulting instruction was not logged.",
   "On R18, pmset -g batt showed the internal battery switching between charging and discharging. R19 reported a drop from 94% to 90% on battery power. At sample 165 all 825 requests had replies with zero timeouts.",
-  "The R35 CPU governor reported tier 2 during startup. The subsequent thermal-control changes add separate first-tier settings for CPU and GPU. The source bounds these values to 55–73 °C, defaults both to 70 °C and restores the defaults when both inputs are zero. Hephaestus Thermal saves the two thresholds in a one-shot LaunchDaemon and removes it on reset. Persistence and independent sensor readings await device testing.",
+  "The R35 CPU governor reported tier 2 during startup. The installed R38 thermal app rejected the older kernel without sending any temperature changes. The subsequent thermal-control changes add separate first-tier settings for CPU and GPU. The source bounds these values to 55–73 °C, defaults both to 70 °C and restores the defaults when both inputs are zero. Hephaestus Thermal saves the two thresholds in a one-shot LaunchDaemon and removes it on reset. Persistence and independent sensor readings await device testing.",
 ]
 completion = [
   "Confirm regulator requests and CPU frequency changes, validate battery units and charger state, and record each supported sleep transition.",
@@ -463,15 +465,17 @@ inputs = [
   "DWC3 at 0x0a600000, SPI 133, SMMU SID 0x40, GPIO 30 USB 2.0 port mux, dual FSA4480 switches and PMIC UCSI.",
 ]
 configuration = [
+  "R38 development entry 1 uses usb=2 baldur-usb-cdc=0 and omits dp to share the USB 2 host with port 0 AUX. An explicit dp=0 keeps USB only. Only the isolated log entry (dp=2 tb-tpg=1 with no host) requests a 1080p pattern.",
   "Both profiles include early USB CDC. macOS 27.3 (26C5035r) also selects BaldurUsbDp with usb=1 and dp=3.",
   "For continuous CDC use baldur-usb-cdc=2 usb=0 dp=0 and check the inherited USB port selection. Use a separate entry with baldur-usb-cdc=0 usb=1 for a dock or mouse.",
   "For an explicit CDC route on macOS add cdc-port=1 for the side connector or cdc-port=0 for the bottom connector. The board enables clocks and selects GPIO 30 after early log capture starts.",
 ]
 procedure = [
-  "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. Test DisplayPort separately on the long edge (port 0).",
+  "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
   "A docked mouse produced no pointer response on either USB-C port in local image b1051d1ff14ed438. Image 4be16839ccac55da logged DWC3 ready before a panic. Both identifiers are boot image SHA-256 prefixes.",
+  "R38 compiles with a shared USB 2 and AUX worker. The host-ready flag, UTMI clock and rail checks guard the AUX transaction. Monitor detection depends on HPD on port 0 and distinct UCSI/PAN notices. An HDMI HPD drop clears the EDID without stopping the USB host. This design has not yet been verified on the board.",
   "The usb argument controls the USB worker independently of early CDC and DisplayPort startup.",
   "The Windows receiver saw 05c6:9008 in download mode. R2 and R3 desktop boots using the inherited route did not enumerate as 1209:323f. Check the explicit port modes separately.",
   "The 4be16839 menu disabled CDC in every entry. With CDC=1 the host worker would otherwise quiesce the console. The device transmits buffered data only after SET_CONTROL_LINE_STATE asserts DTR.",

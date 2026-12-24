@@ -1269,11 +1269,19 @@ def add_landscape_mode(text):
     a = text.index('        return true;\n    }\n    // CoreAnimation reads how many layers')
     b = text.index('    bool startDisplay(IOService *provider)', a)
     text = text[:a] + '        tbPlaneStart();\n        return true;\n    }\n#include "BaldurOverlay.inc"\n' + text[b:]
+    # NativeLegacyDisplay::note can run with GPU tracing enabled. The
+    # primary pointer on a cursor-only request is not an updated IOSurface.
+    board_hook('            if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));',
+               '            if(request && !(tbPlane().cursor && tbPlaneWord(request,kRequestMasks)==2u))'
+               'memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));')
     board_hook('        if(presentNotDue(request))return;\n',
                '        if(presentNotDue(request) || tbPlaneKick(request))return;\n')
     board_hook('if(early==1 && retireSwap(request,true,0))', 'if(early==1 && !tbPlane().pending && retireSwap(request,true,0))')
     board_hook('        if(!retireSwap(request,force,confirmedTime)) {',
-               '        tbPlaneCommit(request);\n        if(!retireSwap(request,force,confirmedTime)) {')
+               '        const bool cursorCommit=tbPlane().cursor && tbPlane().pending==request;\n'
+               '        tbPlaneCommit(request);\n'
+               '        if(cursorCommit && tbPlane().enabled)confirmedTime=mach_absolute_time();\n'
+               '        if(!retireSwap(request,force,confirmedTime)) {')
     board_hook('            d->clearStaged();', '            d->tbPlaneStop();\n            d->clearStaged();')
     board_hook('stopVsync();tbClearSources();if(logicalPM)', 'stopVsync();tbPlaneStop();tbClearSources();if(logicalPM)')
     board_hook('    bool cancelSwapsAfterTimeout() override {\n',
@@ -1284,7 +1292,9 @@ def add_landscape_mode(text):
     board_hook('            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
                '            const bool pair=tbPlaneValidate(request,surfaces);\n'
-               '            if(pair && !surface && (word(kRequestMasks)&2u) && (surfaces[1] || !(word(kRequestMasks)&1u))) {\n'
+               '            if(tbPlane().cursor && word(kRequestMasks)==2u) {\n'
+               '                surface=nullptr;reason=6;accepted=pair;\n'
+               '            } else if(pair && !surface && (word(kRequestMasks)&2u) && (surfaces[1] || !(word(kRequestMasks)&1u))) {\n'
                '                reason=surfaces[1]?0:6;accepted=true;\n'
                '            } else if(surface && surface->metaCast("IOSurface") && (pair || (!surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))))) {')

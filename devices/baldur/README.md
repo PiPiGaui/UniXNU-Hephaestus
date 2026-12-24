@@ -16,6 +16,24 @@
 | 接口与电源 | 两个 USB-C 口分别通过扩展坞键鼠及换口测试。Wi-Fi、亮度和电池读数可用 | 长边 DP 曾读取显示器信息，桌面输出未打通。蓝牙仍有通信超时 |
 | 内存与存储 | macOS 报告约 13 GiB，测试机 Data 卷 430 GiB | 固件和设备保留区不能分配给应用。分区边界因设备而异 |
 
+### USB-C 与外屏
+
+正常启动项沿用 `usb=2 baldur-usb-cdc=0`，省略 `dp` 时自动检测长边口的 DP Alt Mode。USB 2.0 主机负责键鼠。收到有效的 HPD 后，驱动核对 PHY 状态，再读取显示器的基础 EDID。带 HDMI 的扩展坞可以同时提供 USB 设备和视频转接，拔掉 HDMI 时只清理显示器信息。该路径仍需实测，不能保证两个物理口同时承载独立的 USB 数据流。
+
+在 macOS 中核对热插拔代次和显示器状态。
+
+```sh
+ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|BaldurSoCCPPan'
+```
+
+`edid-valid` 只表示读到了显示器信息。R38 日志项暂时单独测试四通道 HBR2 链路和 1080p60 棋盘图，测试期间 USB 键鼠不可用。外接桌面的像素传输仍在开发。
+
+### 显示诊断
+
+R38 开发镜像的正常启动项使用 `dpu-overlay=3`。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。
+
+在 GPU 日志中，`source_offer/writer/tail` 记录首次观测到的旋转请求编号、最近的候选写入序号和当时的队尾。三处物理页采样只用于关联事件，不能证明两个缓冲区完全独立。频率字段是请求值。
+
 ### Hephaestus Thermal
 
 新内核提供独立的 CPU、GPU 第一档温度设置，范围 55–73 °C。没有安装客户端或保存过策略时，内核使用 70、76、82 °C 三档，降温 3 °C 解除对应档位。后两档和硬件保护常驻。GPU 独立测温尚需验证，默认按 CPU 最高温调节 GPU 上限。应用会标明温度来源。

@@ -101,7 +101,7 @@ struct BaldurDpuState {
 	uint32_t  baseHz = 120U;
 	uint32_t  liveHz = 120U;
 	char      status[256] = "not-started";
-	char      census[220] = "";
+	char      census[248] = "";
 	uint32_t  censusLen = 0U;
 } gDpu;
 
@@ -221,9 +221,12 @@ void sampleOverlay(const baldur_dpu_ctl_regs *ctls, bool pair,
                    const uint32_t *sctlrs, uint32_t ncb, uint32_t cbBase, uint32_t scanout)
 {
 	uint32_t mode = 0;
-	if (!PE_parse_boot_argn("dpu-overlay", &mode, sizeof(mode)) || (mode != 1U && mode != 2U)) {
+	if (!PE_parse_boot_argn("dpu-overlay", &mode, sizeof(mode)) || mode < 1U || mode > 3U) {
 		return;
 	}
+	/* Mode 3 opts in to the GOP cursor contract. It has exactly the
+	 * same DMA permissions and register gates as the manual test. */
+	if (mode == 3U) mode = 2U;
 	auto &r = gRoute;
 	r.pair = pair;
 	const uintptr_t b = gDpu.mdss.va;
@@ -964,14 +967,19 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 		gDpu.ctlOff = BALDUR_DPU_CTL_BASE + (uint32_t)gDpu.ctlIdx * BALDUR_DPU_CTL_STEP;
 	}
 
-	/* Publish the inherited route once, including in census-only mode. */
+	/* Capture both sides at boot. A programmed address alone is not evidence
+	 * that a dual-DSI flip has reached scanout. Read only the inherited
+	 * VIG blocks here while the panel clocks are known to be running. */
+	const uint32_t current0 = rd(gDpu.mdss.va, kVigRec0[0] + BALDUR_DPU_REC_CURRENT_ADDR);
+	const uint32_t current1 = rd(gDpu.mdss.va, kVigRec0[1] + BALDUR_DPU_REC_CURRENT_ADDR);
 	const bool pair = baldur_dpu_validate_vig_pair(width, height, stride, gDpu.panel, vig);
 	const struct baldur_dpu_ctl_regs none = {};
 	const auto &ctl = gDpu.ctlIdx >= 0 ? ctls[gDpu.ctlIdx] : none;
 	snprintf(gDpu.census, sizeof(gDpu.census),
-	         "DPU13 route pair=%u ctl=%d size=%x/%x xy=%x/%x stride=%x/%x layer=%x/%x fetch=%x intf=%x top=%x",
+	         "DPU13 route pair=%u ctl=%d size=%x/%x xy=%x/%x stride=%x/%x layer=%x/%x fetch=%x intf=%x top=%x boot=%x/%x current=%x/%x",
 	         (unsigned)pair, gDpu.ctlIdx, vig[0].size, vig[1].size, vig[0].xy, vig[1].xy,
-	         vig[0].stride, vig[1].stride, ctl.layer0, ctl.layer1, ctl.fetch_active, ctl.intf_active, ctl.top);
+	         vig[0].stride, vig[1].stride, ctl.layer0, ctl.layer1, ctl.fetch_active, ctl.intf_active, ctl.top,
+	         vig[0].addr, vig[1].addr, current0, current1);
 	__atomic_store_n(&gDpu.censusLen, (uint32_t)strlen(gDpu.census), __ATOMIC_RELEASE);
 
 	probeLiveTimingAndRefresh();

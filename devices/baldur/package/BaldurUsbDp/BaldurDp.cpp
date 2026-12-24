@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * TB323FU: DP Alt Mode on the long edge (SoCCP port 0).
- * dp=1 logs PAN/HPD only. dp=2 probes the sink over AUX after a valid
- * HPD notification. Only the separate dp=2 tb-tpg=1 experiment drives
+ * dp=1 logs PAN/HPD only. dp=2 (default on the USB2-only host) probes
+ * after a valid HPD. Only the isolated usb=0 dp=2 tb-tpg=1 test drives
  * a 1080p pattern. Neither path programs the DPU or a framebuffer.
  *
  * Register sources: baldur-dp.dtsi, gcc-/dispcc-kaanapali.c, dp_reg.h,
@@ -15,6 +15,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -65,7 +66,7 @@ struct DpState {
 	MmioWin gcc, qmp, dispCc, dp, tcsr, link, p0;
 	BaldurDpAltEvent alt;
 	uint32_t generation;
-	bool dirty, testPattern;
+	bool dirty, testPattern, shared, retry;
 	uint8_t edid[128];
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
@@ -73,6 +74,24 @@ struct DpState {
 
 DpState *volatile gDp = nullptr;
 volatile uint32_t gDpStarted = 0U;
+
+/* Under st->lock, or before the state is published. A new HPD generation
+ * invalidates the previous EDID immediately, including a change on a dock
+ * that stays connected to USB. These are probe results, not a framebuffer. */
+void reportSink(DpState *st, const char *status)
+{
+	auto *r = IOService::getResourceService();
+	if (!r) return;
+	if (!st->edidLen) r->removeProperty("BaldurDPBaseEDID");
+	r->setProperty("BaldurDPGeneration", __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE), 32);
+	r->setProperty("BaldurDPHPD", st->alt.connected);
+	r->setProperty("BaldurDPMux", st->alt.mux_mode, 32);
+	r->setProperty("BaldurDPPin", st->alt.pin_assign, 32);
+	r->setProperty("BaldurDPReverse", st->alt.reverse);
+	r->setProperty("BaldurDPModeCount", st->modeCount, 32);
+	if (st->edidLen) r->setProperty("BaldurDPBaseEDID", st->edid, st->edidLen);
+	r->setProperty("BaldurDPState", status);
+}
 
 inline uint32_t rd32(uintptr_t b, uint32_t off)
 {
@@ -112,6 +131,7 @@ struct AuxProbe {
 	uint32_t generation;
 	uintptr_t gcc, cc, dp, qmp, link, p0;
 	uint8_t caps[16];
+	uint32_t hostRails;
 	uint32_t oldCfg, oldAux, oldPd, oldBias, oldMask, oldAuxCfg[10], oldCom[6];
 	uint32_t oldCtrl, oldTimeout, oldLimits, oldPhy, oldReset;
 	uint8_t fsaEn, fsaSel;
@@ -151,13 +171,14 @@ struct AuxProbe {
 		if (!(oldAux & 1U)) wr32(cc, kDispCcDptx0AuxCbcr, oldAux | 1U);
 		if (!waitMask(cc, kDispCcDptx0AuxCbcr, kClockOff, 0U, 200U, 10U)) return false;
 
-		uint32_t rails = 0;
-		(void)baldur_rpmh_vote_usb_rails(&rails);
+		uint32_t rails = hostRails;
+		if (!st->shared) (void)baldur_rpmh_vote_usb_rails(&rails);
 		uint32_t gdsc = rd32(gcc, 0x50018U);
 		baldur_boot_log("BALDUR-DP: rpmh=%x USB3_PHY_GDSC=%08x AUX=%08x\n",
 		                rails, gdsc, rd32(cc, kDispCcDptx0AuxCbcr));
 		if (rails != 0xfU || !current()) return false;
 		if (!(gdsc & kPowerOn)) {
+			if (st->shared) return false; /* Never resume or collapse the host's PHY. */
 			acquiredGdsc = (gdsc & 1U) != 0;
 			wr32(gcc, 0x50018U, gdsc & ~1U);
 			if (!waitMask(gcc, 0x50018U, kPowerOn, kPowerOn, 2000U, 10U)) return false;
@@ -219,7 +240,7 @@ struct AuxProbe {
 		savedPhy = true;
 		wr32(qmp, BALDUR_QMP_COM_POWER_DOWN_CTRL, oldCom[2] | 1U);
 		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | 3U);
-		wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, 2U | (reverse ? 1U : 0U));
+		wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, (st->shared ? oldCom[4] & ~3U : 0U) | 2U | (reverse ? 1U : 0U));
 		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, oldCom[0] | 2U);
 		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] & ~3U);
 		wr32(qmp, BALDUR_QMP_COM_SWI_CTRL, oldCom[3] & ~3U);
@@ -433,6 +454,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		while (!st->dirty) IOLockSleep(st->lock, &st->dirty, THREAD_UNINT);
 		st->dirty = false;
 		const BaldurDpAltEvent ev = st->alt;
+		const bool retry = st->retry;
 		AuxProbe probe = {};
 		probe.st = st;
 		probe.generation = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
@@ -441,17 +463,20 @@ void dpWorkerThread(void *arg, wait_result_t)
 		                probe.generation, (unsigned)ev.connected, (unsigned)ev.hpd_irq,
 		                (unsigned)ev.mux_mode, (unsigned)ev.pin_assign, (unsigned)ev.reverse);
 		if (!ev.connected) continue;
-		IOSleep(100U);
+		IOSleep(retry ? 500U : 100U);
 		if (!probe.current()) continue;
 		uint8_t edid[128] = {};
-		const char *step = "clocks";
-		bool ok = false;
-		if (probe.clocks() && probe.current()) {
+		const bool held = st->shared && baldur_usb_aux_acquire(&probe.hostRails);
+		const bool allowed = !st->shared || held;
+		const char *step = allowed ? "clocks" : "USB2";
+		bool ok = false, triedSink = false;
+		if (allowed && probe.current() && probe.clocks() && probe.current()) {
 			step = "FSA4480";
 			if (probe.routeSbu(ev.reverse) && probe.current()) {
 				step = "PHY";
 				if (probe.init(ev.reverse) && probe.current()) {
 					step = "DPCD/EDID";
+					triedSink = true;
 					ok = probe.sink(edid);
 				}
 			}
@@ -465,6 +490,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 				memcpy(st->edid, edid, sizeof(edid));
 				st->edidLen = sizeof(edid);
 				parseEdidModes(st);
+				reportSink(st, "edid-valid");
 			}
 			const unsigned count = valid ? st->modeCount : 0U;
 			const BaldurDpTiming m = count ? st->modes[0] : BaldurDpTiming{};
@@ -479,10 +505,22 @@ void dpWorkerThread(void *arg, wait_result_t)
 			}
 		}
 		probe.restore();
+		if (held) baldur_usb_aux_release();
 		if (!probe.current())
 			baldur_boot_log("BALDUR-DP: gen=%u superseded at %s, probe released\n", probe.generation, step);
-		else if (!ok)
+		else if (!ok) {
 			baldur_boot_log("BALDUR-DP: AUX probe stopped at %s\n", step);
+			/* Some HDMI bridges assert HPD before DDC is ready. Retry once
+			 * after releasing the PHY. A newer event cancels the retry. */
+			IOLockLock(st->lock);
+			if (probe.current()) {
+				if (st->shared && triedSink && !retry) {
+					st->dirty = st->retry = true;
+					reportSink(st, "edid-retry");
+				} else reportSink(st, step);
+			}
+			IOLockUnlock(st->lock);
+		}
 	}
 }
 
@@ -500,6 +538,8 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		st->alt = *ev;
 		st->edidLen = st->modeCount = 0U;
 		__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);
+		st->retry = false;
+		reportSink(st, ev->connected ? "probing" : (ev->pin_assign ? "hpd-low" : "disconnected"));
 		st->dirty = true;
 		IOLockWakeup(st->lock, &st->dirty, false);
 	}
@@ -507,10 +547,8 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 }
 
 extern "C" void
-baldur_dp_start(void)
+baldur_dp_start(bool shared_usb2)
 {
-	uint32_t lvl = 0U;
-	if (!PE_parse_boot_argn("dp", &lvl, sizeof(lvl)) || lvl != 2U) return;
 	if (__atomic_exchange_n(&gDpStarted, 1U, __ATOMIC_ACQ_REL)) return;
 	auto *st = static_cast<DpState *>(IOMallocZeroData(sizeof(DpState)));
 	if (!st) {
@@ -518,14 +556,16 @@ baldur_dp_start(void)
 		return;
 	}
 	uint32_t tpg = 0U;
-	st->testPattern = PE_parse_boot_argn("tb-tpg", &tpg, sizeof(tpg)) && tpg == 1U;
+	st->shared = shared_usb2;
+	st->testPattern = !st->shared && PE_parse_boot_argn("tb-tpg", &tpg, sizeof(tpg)) && tpg == 1U;
 	st->lock = IOLockAlloc();
 	thread_t th = nullptr;
 	if (st->lock && kernel_thread_start(dpWorkerThread, st, &th) == KERN_SUCCESS) {
+		reportSink(st, "disconnected");
 		__atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
 		thread_deallocate(th);
-		baldur_boot_log("BALDUR-DP: AUX worker ready dp=2 tb-tpg=%u, waiting for port0 HPD\n",
-		                (unsigned)st->testPattern);
+		baldur_boot_log("BALDUR-DP: AUX worker ready dp=2 tb-tpg=%u shared=%u, waiting for port0 HPD\n",
+		                (unsigned)st->testPattern, (unsigned)st->shared);
 		return;
 	}
 	if (st->lock) IOLockFree(st->lock);
