@@ -1,0 +1,133 @@
+Subject: [PATCH] baldur: enable XNU Edge and seed foreground preference on Prime
+
+Apply last in the Baldur macOS xnu-12377 core series. Requires the ArmCpu
+completion callback (armcpu-edge=1). Adapted from UniXNU-wuji 0008, 0020
+and 0023 and UniXNU-caihong opd2404-edge-scheduler. Preserve the native
+matrix validator, real-time configuration and latency weights.
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -6,7 +6,8 @@
+ #define _PEXPERT_ARM_BCM2837_H
+
+ #define NO_MONITOR 1
+-#define NO_ECORE 1
++/* Baldur SM8850P: six Oryon cores and a two-core Prime cluster. */
++#define __ARM_AMP__ 1
+
+ #define BCM2837
+ #define ARM_ARCH_TIMER
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1380,6 +1380,32 @@
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+
++#if CONFIG_SCHED_EDGE && defined(BCM2837) && !SCHED_TEST_HARNESS
++/*
++ * Baldur has no Apple performance controller to seed per-QoS preferences.
++ * Start foreground and user-initiated work on Prime. Keep system, efficient
++ * and lower-QoS work on the six-core boot cluster. These are preferences:
++ * explicit bindings, later perfcontrol recommendations and Edge spill win.
++ */
++static pset_id_t
++baldur_edge_preferred_pset(struct thread_group *tg, sched_bucket_t bucket)
++{
++	const pset_id_t boot = sched_boot_pset->pset_id;
++	if ((bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) ||
++	    tg == NULL || (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_EFFICIENT) != 0) {
++		return boot;
++	}
++	/* A cluster's primary pset takes its cluster ID, even before CPU registration. */
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		if (topology->clusters[i].cluster_type == CLUSTER_TYPE_P) {
++			return (pset_id_t)topology->clusters[i].cluster_id;
++		}
++	}
++	return boot;
++}
++#endif
++
+ /*
+  * sched_clutch_bucket_group_init()
+  *
+@@ -1402,7 +1428,12 @@
+
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE && defined(BCM2837) && !SCHED_TEST_HARNESS
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset,
++	    baldur_edge_preferred_pset(clutch->sc_tg, bucket), relaxed);
++#else
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, sched_boot_pset->pset_id, relaxed);
++#endif
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -1433,13 +1464,11 @@
+ {
+ 	os_atomic_store(&clutch->sc_thr_count, 0, relaxed);
+
+-	/* Initialize all the clutch buckets */
++	/* Initialize the group before choosing each bucket's preferred pset. */
++	clutch->sc_tg = tg;
+ 	for (uint32_t i = 0; i < TH_BUCKET_SCHED_MAX; i++) {
+ 		sched_clutch_bucket_group_init(&(clutch->sc_clutch_groups[i]), clutch, i);
+ 	}
+-
+-	/* Grouping specific fields */
+-	clutch->sc_tg = tg;
+ }
+
+ /*
+@@ -1474,7 +1503,28 @@
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	pset_id_t id = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++#if defined(BCM2837) && !SCHED_TEST_HARNESS
++	/* tg_id is assigned *after* sched_clutch_init_with_thread_group.
++	 * Testing it in the initializer would classify every group as SYSTEM. */
++	if (id != sched_boot_pset->pset_id) {
++		struct thread_group *tg = clutch_bucket_group->scbg_clutch->sc_tg;
++		if (tg == NULL) {
++			return sched_boot_pset->pset_id;
++		}
++		const uint64_t gid = thread_group_get_id(tg);
++		if (gid == THREAD_GROUP_SYSTEM || gid == THREAD_GROUP_BACKGROUND ||
++		    gid == THREAD_GROUP_VM || gid == THREAD_GROUP_IO_STORAGE) {
++			return sched_boot_pset->pset_id;
++		}
++	}
++	/* Keep the stored preference intact until the first Prime CPU registers. */
++	if (__improbable(id >= sched_num_psets ||
++	    os_atomic_load(&pset_array[id], acquire) == PROCESSOR_SET_NULL)) {
++		return sched_boot_pset->pset_id;
++	}
++#endif
++	return id;
+ }
+
+ static pset_id_t
+@@ -6581,6 +6631,17 @@
+ 				 * values when deciding to enforce performance islands for certain buckets.
+ 				 */
+ #endif /* CONFIG_SCHED_PERF_ISLANDS */
++#if defined(BCM2837) && !SCHED_TEST_HARNESS
++				/*
++				 * Retain native weighted P -> E spill. An idle Prime may
++				 * steal excess E work. The initial silo search checks the
++				 * FIXPRI migration bit even for a timeshare steal.
++				 */
++				if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
++					edge_config = weighted_spill;
++					edge_config.sce_migration_allowed = (bucket == PERMISSIVE_MIGRATION_BUCKET);
++				}
++#endif
+ 				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
+ 				if (edge_config.sce_migration_allowed) {
+ 					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;

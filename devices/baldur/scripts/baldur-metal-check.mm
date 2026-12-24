@@ -15,6 +15,8 @@
 #include <time.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -768,6 +770,71 @@ static void cpu(unsigned count, unsigned loops=1) {
     putchar('\n');
 }
 
+// Sample the executing thread, not other processes. These counts are per
+// fixed amount of work, not a time-weighted CPU residency or thread affinity.
+struct Placement {
+    std::array<unsigned,8> samples{};
+    unsigned missed = 0, changes = 0;
+    qos_class_t actual = QOS_CLASS_UNSPECIFIED;
+    uint32_t checksum = 0;
+    double elapsed = 0;
+    dispatch_semaphore_t done;
+};
+
+static void *samplePlacement(void *arg) {
+    auto &p=*static_cast<Placement *>(arg);
+    p.actual=qos_class_self();
+    size_t last=p.samples.size();
+    uint32_t v=17;
+    const double begin=ms();
+    for (unsigned block=0; block<300; ++block) {
+        for (unsigned j=0; j<2000000; ++j) {
+            v^=v<<13;
+            v^=v>>17;
+            v^=v<<5;
+        }
+        size_t index;
+        if (pthread_cpu_number_np(&index) || index>=p.samples.size()) {
+            ++p.missed;
+            continue;
+        }
+        ++p.samples[index];
+        if (last!=p.samples.size() && index!=last) ++p.changes;
+        last=index;
+    }
+    p.elapsed=ms()-begin;
+    p.checksum=v;
+    dispatch_semaphore_signal(p.done);
+    return nullptr;
+}
+
+static int cpuQos() {
+    const struct { qos_class_t qos; const char *name; } jobs[] = {
+        {QOS_CLASS_USER_INTERACTIVE,"interactive"}, {QOS_CLASS_USER_INITIATED,"initiated"},
+        {QOS_CLASS_DEFAULT,"default"}, {QOS_CLASS_UTILITY,"utility"}, {QOS_CLASS_BACKGROUND,"background"}
+    };
+    for (const auto &job : jobs) @autoreleasepool {
+        Placement p{};
+        p.done=dispatch_semaphore_create(0);
+        pthread_t thread;
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr)) return 2;
+        int rc=pthread_attr_set_qos_class_np(&attr,job.qos,0);
+        if (!rc) rc=pthread_create(&thread,&attr,samplePlacement,&p);
+        pthread_attr_destroy(&attr);
+        if (rc) { fprintf(stderr,"pthread QoS error %d\n",rc); return 3; }
+        // Do not donate the waiting thread's priority via an early join.
+        dispatch_semaphore_wait(p.done,DISPATCH_TIME_FOREVER);
+        if (pthread_join(thread,nullptr)) return 4;
+        printf("qos=%s requested=%u actual=%u ms=%.2f Msteps/s=%.1f checksum=%08x samples=",
+            job.name,unsigned(job.qos),unsigned(p.actual),p.elapsed,600000./p.elapsed,p.checksum);
+        for (size_t i=0; i<p.samples.size(); ++i) printf("%s%u",i?"/":"",p.samples[i]);
+        printf(" missed=%u changes=%u\n",p.missed,p.changes);
+        if (p.checksum!=0x6e0b532fu || p.missed || p.elapsed<=0) return 5;
+    }
+    return 0;
+}
+
 // Measure completion-handler API behavior independently of the source compiler.
 static int pipelines(id<MTLDevice> gpu) {
     const unsigned jobs = 12;
@@ -1079,6 +1146,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
     }
     if (argc>1 && !strcmp(argv[1],"tables")) return tables();
+    if (argc==2 && !strcmp(argv[1],"cpu-qos")) return cpuQos();
     if (argc==2 && !strcmp(argv[1],"cpu-placement")) {
         // Longer samples than "cpu" for the relatively coarse scheduler tick.
         for (unsigned n : {1,8,1,8,1,8}) cpu(n,12);

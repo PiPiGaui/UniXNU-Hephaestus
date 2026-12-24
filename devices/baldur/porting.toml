@@ -101,6 +101,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R65b runs XNU Edge with 6 + 2 active CPUs. Foreground and initiated pthread samples moved to Prime. Eight-thread CoreMark regressed 6.22% versus R64. Restored 13941866496 bytes with window-auto=0. See records/2026-12-24-r65.md.",
   "R46 adaptive CPU, five fixed-work samples per case. Median single-thread 600.6 Msteps/s and eight-thread 4738.0 Msteps/s with consistent checksums. This short test does not establish sustained clocks.",
   "R46 counts a cold rendering burst after four submissions within 40 ms in adaptive mode. Test touch-to-vote latency and sustained frequency per cluster under the existing thermal limits.",
   "The architecture series already includes the AFF2 mask change. Reapplying the original SoC patch caused a context conflict in machine_routines.c. The two remaining SoC patches are specific to the iPadOS build plan.",
