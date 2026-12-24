@@ -867,8 +867,22 @@ static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
     NSString *busy = fresh ? [NSString stringWithFormat:@"%.1f%%",100.*delta(@"busy_us")/elapsed] : @"--";
     NSString *vote = fresh ? now[@"gpu_vote_mhz"] : @"--";
     NSString *q = fresh ? now[@"depth"] : @"--";
-    NSString *temp = fresh && ![now[@"gpu_src"] isEqual:@"none"] ?
-        [NSString stringWithFormat:@"%@ %.1f °C",now[@"gpu_src"],[now[@"gpu_dC"] doubleValue]/10.] : @"--";
+    auto share = [&](NSString *key) -> NSString * {
+        const double us = delta(key);
+        if (!fresh || !now[key] || !prev[key] || us < 0 || us > elapsed + 1.) return @"--";
+        return [NSString stringWithFormat:@"%.1f%%",100.*us/elapsed];
+    };
+    auto thermal = [&](NSString *temperature, NSString *tier) -> NSString * {
+        if (!fresh || !now[temperature] || !now[tier] ||
+            [now[temperature] intValue]==-1000 || (unsigned)[now[tier] intValue]>3) return @"--";
+        return [NSString stringWithFormat:@"%.1f°C T%@",[now[temperature] doubleValue]/10.,now[tier]];
+    };
+    const bool cpuFresh = now[@"cpu_age_us"] && [now[@"cpu_age_us"] doubleValue]>=0 &&
+        [now[@"cpu_age_us"] doubleValue]<500000;
+    NSString *source = fresh ? now[@"gpu_src"] : nil;
+    NSString *sensor = [source isEqual:@"gpuss"] ? @"GPUSS" :
+        [source isEqual:@"cpu"] && cpuFresh ? @"CPU proxy" : @"--";
+    NSString *gpuThermal = [sensor isEqual:@"--"] ? @"--" : thermal(@"gpu_dC",@"gpu_tier");
     auto cpu = [&](unsigned domain) -> NSString * {
         auto change = [&](NSString *key) -> double {
             NSArray *a=[prev[key] componentsSeparatedByString:@"/"], *b=[now[key] componentsSeparatedByString:@"/"];
@@ -881,10 +895,46 @@ static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
     return [NSString stringWithFormat:
         @"Panel swaps/s %5.1f    DP latches/s %5.1f\n"
          "GPU busy %@    vote %@ MHz    Q %@\n"
-         "CPU avg %@ / %@ MHz     %@\n"
+         "CPU avg 6C %@ / 2P %@ MHz\n"
+         "CPU hot %@    tier time %@\n"
+         "GPU %@ %@    cap %@ MHz\n"
+         "GPU tier time %@    demand > cap %@\n"
          "DP under +%.0f    GPU head ≥48 ms +%.0f",
-        delta(@"panel_swaps")/dt,delta(@"dp_latches")/dt,busy,vote,q,cpu(0),cpu(1),temp,
+        delta(@"panel_swaps")/dt,delta(@"dp_latches")/dt,busy,vote,q,cpu(0),cpu(1),
+        cpuFresh ? thermal(@"cpu_dC",@"cpu_tier") : @"--",share(@"cpu_limit_us"),
+        sensor,gpuThermal,(fresh && now[@"gpu_cap_mhz"]) ? now[@"gpu_cap_mhz"] : @"--",
+        share(@"gpu_limit_us"),share(@"gpu_clip_us"),
         delta(@"dp_under"),delta(@"head48")];
+}
+
+// Observe existing governor samples without making additional firmware calls.
+// stamp_us dates the governor sample. display_us is the time of this read.
+// Keep repeated samples so consumers can detect missed or stale updates.
+static int traceThermal(unsigned seconds) {
+    if (!readPerf()) return 2;
+    const double start=ms(), stop=start + seconds*1000.;
+    puts("wall_ms,display_us,stamp_us,cpu_age_us,cpu_dC,cpu_tier,cpu_req_mhz,cpu_get_mhz,"
+         "cpu_limit_us,gpu_src,gpu_dC,gpu_tier,gpu_vote_mhz,gpu_cap_mhz,gpu_clip_us,gpu_limit_us,gpu_demand_mhz,elapsed_us");
+    for (double next=start; next<stop; next+=20.) @autoreleasepool {
+        const double wait=next-ms();
+        if (wait>0.) [NSThread sleepForTimeInterval:wait/1000.];
+        if (ms()>=stop) break;
+        NSDictionary *d=readPerf();
+        if (!d) return 2;
+        printf("%.3f",ms()-start);
+        for (NSString *key in @[@"display_us",@"stamp_us",@"cpu_age_us",@"cpu_dC",@"cpu_tier",
+             @"cpu_req_mhz",@"cpu_get_mhz",@"cpu_limit_us",@"gpu_src",@"gpu_dC",@"gpu_tier",
+             @"gpu_vote_mhz",@"gpu_cap_mhz",@"gpu_clip_us",
+             @"gpu_limit_us",@"gpu_demand_mhz",@"elapsed_us"]) {
+            NSString *value=d[key];
+            if (!value) return 2;
+            printf(",%s",value.UTF8String);
+        }
+        putchar('\n');
+        const double lag=ms()-next;
+        if (lag>=20.) next+=floor(lag/20.)*20.;
+    }
+    return ferror(stdout) ? 1 : 0;
 }
 
 static int monitor(bool show, unsigned seconds) {
@@ -899,7 +949,7 @@ static int monitor(bool show, unsigned seconds) {
         NSScreen *screen=NSScreen.mainScreen;
         if (!screen) return 2;
         const NSRect f=screen.visibleFrame;
-        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-424,NSMaxY(f)-124,408,108)
+        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-186,420,170)
             styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
         hud.releasedWhenClosed=NO;
@@ -910,7 +960,7 @@ static int monitor(bool show, unsigned seconds) {
         hud.level=NSFloatingWindowLevel;
         hud.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
         label=[NSTextField wrappingLabelWithString:@"Y700    Sampling…"];
-        label.frame=NSMakeRect(14,8,384,88);
+        label.frame=NSMakeRect(14,8,392,154);
         label.font=[NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightMedium];
         label.textColor=NSColor.whiteColor;
         [hud.contentView addSubview:label];
@@ -1006,10 +1056,11 @@ static int ciPattern(id<MTLDevice> gpu, const char *output) {
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc>1) {
-        if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics")) {
+        if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics") || !strcmp(argv[1],"thermal-trace")) {
             char *end=nullptr;
             const long seconds=argc>2 ? strtol(argv[2],&end,10) : 30;
             if (argc>3 || (end && *end) || seconds<1 || seconds>3600) return 2;
+            if (!strcmp(argv[1],"thermal-trace")) return traceThermal(unsigned(seconds));
             return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
         }
         if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
