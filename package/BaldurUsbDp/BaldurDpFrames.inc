@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* AuxProbe members. The diagnostic log entry leaves both overlay slots free.
+/* AuxProbe members. DisplayPort entries reserve both legacy slots.
  * Fill once before INTF0 starts. Never draw into an active scanout. */
 	IOMemoryMap *dpFrames;
 

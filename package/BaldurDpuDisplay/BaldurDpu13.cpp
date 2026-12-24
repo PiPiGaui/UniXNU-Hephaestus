@@ -1330,12 +1330,14 @@ baldur_dpu_pacing_vote(void (*cb)(void))
 	return ok;
 }
 
+extern "C" void baldur_dp_display_power(void) __attribute__((weak_import));
+
 extern "C" void
 sheng_display_standby_notify(bool off)
 {
 	const uint32_t slp = off ? 1U : 0U;
 	__atomic_store_n(&gIrq.sleeping, slp, __ATOMIC_RELEASE);
-	__atomic_store_n(&baldur_screen_state, slp, __ATOMIC_RELEASE);
+	const uint32_t prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
 	if (gIrq.lock && gIrq.spiAttached) {
 		IOLockLock(gIrq.lock);
 		updateMdssIrqMaskLocked();
@@ -1345,6 +1347,8 @@ sheng_display_standby_notify(bool off)
 		baldur_cpufreq_wake_now();
 	}
 	(void)baldur_backlight_power(!off);
+	// The connector owns a separate lock. Drop the IRQ lock before notifying it.
+	if (prior != slp && baldur_dp_display_power) baldur_dp_display_power();
 }
 
 extern "C" bool

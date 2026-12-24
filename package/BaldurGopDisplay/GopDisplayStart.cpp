@@ -792,8 +792,8 @@ extern "C" void native_baldur_gop_display_start(void)
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
         // Publish the connector before the first WindowServer enumeration.
-        // The log entry owns the two scanout slots. Never register on the
-        // daily entry, which uses those slots for the internal overlay.
+        // DP entries own both legacy scanout slots. Keep the manual DPU
+        // overlay test separate because it uses the same physical buffers.
         unsigned test = 0, overlay = 0;
         if (baldur_external_attach &&
             PE_parse_boot_argn("tb-tpg", &test, sizeof(test)) && test == 2U &&

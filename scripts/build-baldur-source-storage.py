@@ -10,6 +10,8 @@ Environment:
   BALDUR_POLICY_DIR                 owner root-policy dir (default scripts/policies/26C5035r)
   BALDUR_REQUIRE_VERIFIED_POLICY=1  refuse the compile-only placeholder VROOTKEY
   BALDUR_ROOT_PARTITION             root GPT partition name (default "unixnu")
+  BALDUR_BOOT_GPT                   local LUN4 primary.bin (6 x 4096 bytes) to
+                                    enable boot_b updates for this tablet only
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +37,42 @@ from baldur_archive_util import (
 STORAGE_PIN = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 ARCHIVE_DIR = Path("build/baldur-source-storage")
 ARCHIVE_NAME = "libBaldurSourceStorage.a"
+
+
+def boot_update_flags(output: Path) -> list[str]:
+    """Bind NativeUfs to the owner's LUN4 disk and boot_b unique GUIDs."""
+    header = output / "BaldurBootGpt.h"
+    source = os.environ.get("BALDUR_BOOT_GPT")
+    if not source:
+        header.unlink(missing_ok=True)
+        print("boot_b update disabled (BALDUR_BOOT_GPT unset)")
+        return []
+
+    with Path(source).expanduser().open("rb") as stream:
+        raw = stream.read(6 * 4096 + 1)
+    h, table = raw[4096:4096 + 92], raw[8192:]
+    if (len(raw) != 6 * 4096 or h[:8] != b"EFI PART" or
+            struct.unpack_from("<II", h, 8) != (0x10000, 92) or
+            struct.unpack_from("<4Q", h, 24) != (1, 1048575, 6, 1048570) or
+            struct.unpack_from("<QII", h, 72) != (2, 128, 128) or
+            zlib.crc32(h[:16] + bytes(4) + h[20:]) != struct.unpack_from("<I", h, 16)[0] or
+            zlib.crc32(table) != struct.unpack_from("<I", h, 88)[0]):
+        raise SystemExit("BALDUR_BOOT_GPT requires a valid TB323FU LUN4 primary GPT (LBA 0..5)")
+
+    disk = h[56:72]
+    entries = (table[i:i + 128] for i in range(0, len(table), 128))
+    boot = [e for e in entries if any(e[:16]) and e[56:70] == "boot_b\0".encode("utf-16le")]
+    if (len(boot) != 1 or struct.unpack_from("<QQ", boot[0], 32) != (489006, 513581) or
+            not any(disk) or not any(boot[0][16:32])):
+        raise SystemExit("BALDUR_BOOT_GPT requires unique boot_b at LBA 489006..513581 and nonzero GUIDs")
+
+    # Keep raw GPT byte order and avoid recording GUID values in command.json.
+    header.write_text("".join(
+        f"#define BALDUR_BOOT_{key}_GUID {{" + ",".join(f"0x{b:02x}" for b in guid) + "}\n"
+        for key, guid in (("DISK", disk), ("PARTITION", boot[0][16:32]))
+    ), encoding="ascii")
+    print("boot_b update bound to local LUN4 primary GPT")
+    return ["-DBALDUR_BOOT_GPT_BOUND=1", "-include", str(header)]
 
 
 def prepare_root_anchor(device: Path, tree: Path, output: Path) -> Path:
@@ -96,6 +135,7 @@ def main() -> None:
 
     output = tree / ARCHIVE_DIR
     output.mkdir(parents=True, exist_ok=True)
+    update_flags = boot_update_flags(output)
 
     storage = tree / "refer/IOStorageFamily"
     headers.prepare(storage, STORAGE_PIN, output / "headers")
@@ -186,6 +226,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         extra = list(flags)
         if path.name == "NativeUfs.cpp":
             extra.append("-Oz")
+            extra.extend(update_flags)
         cmd = build_compile_cmd(rec, path, obj, includes, extra, c_only=(path.suffix == ".c"))
         if path.name == "BootWatchdogPolicy.c":
             # The kern_exec record carries -include owner-data-volume.h; the policy code
