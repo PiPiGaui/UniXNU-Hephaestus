@@ -2421,7 +2421,7 @@ gpu_bo_release(struct gpu_bo *b)
 		smmu_unmap(&gpu_smmu, b->iova, b->bytes);
 	}
 	if (b->pages) {
-		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
+		baldur_a840_io_free_data(b->pages, (uint32_t)(b->bytes >> 12) * sizeof(uint64_t));
 		baldur_a840_release_ref(b->ref, b->scanout);
 	} else {
 		gpu_pool_free(b->off, b->bytes);
@@ -3263,38 +3263,29 @@ baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, ui
 }
 
 int
-baldur_a840_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, bool readonly,
+baldur_a840_bo_import(int client, uint64_t *pages, uint32_t n, void *ref, bool readonly,
     bool scanout, uint64_t *handle)
 {
-	if (client < 0 || client >= (int)GPU_MAX_CLIENTS || !n || n > (256u << 20) >> 12) {
+	if (client < 0 || client >= (int)GPU_MAX_CLIENTS || !pages || !handle || !n || n > (256u << 20) >> 12) {
 		return EINVAL;
 	}
-	uint64_t *copy = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
-	if (!copy) {
-		return ENOMEM;
-	}
-	memcpy(copy, pages, n * sizeof(uint64_t));
 	int err = ENOMEM;
 	lck_mtx_lock(&gpu_lock);
 	if (!gpu_client_open_locked(client)) {
 		lck_mtx_unlock(&gpu_lock);
-		kfree_data(copy, n * sizeof(uint64_t));
 		return ENXIO;
 	}
 	const unsigned i = gpu_bo_free_slot();
 	if (i < GPU_MAX_BOS) {
 		struct gpu_bo *b = &gpu_bos[i];
 		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen,
-			              .bytes = (uint64_t)n << 12, .pages = copy, .ref = ref,
+			              .bytes = (uint64_t)n << 12, .pages = pages, .ref = ref,
 			              .readonly = readonly, .scanout = scanout };
 		*handle = ((uint64_t)b->gen << 32) | (i + 1);
 		err = 0;
 		gpu_clients[client].imports++;
 	}
 	lck_mtx_unlock(&gpu_lock);
-	if (err) {
-		kfree_data(copy, n * sizeof(uint64_t));
-	}
 	return err;
 }
 
