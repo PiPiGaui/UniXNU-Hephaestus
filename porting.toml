@@ -323,6 +323,7 @@ procedure = [
 ]
 findings = [
   "R60 one-boot A840 NativeMetal trial. WindowServer and baldur-rotate both loaded BaldurNativeMetal. Rotation sampled 33536 pixels with zero mismatches. The fallback bundle remains installed. A successful command alone does not validate the displayed image.",
+  "R62 refreshes A840 shader immediates on regular draws. Run mask, mask62 and mask-fixed in separate processes after idle. Inspect Safari and login separately for render-pipeline rejection. Indexed batching still needs coverage.",
   "R61 adds a padded premultiplied BGRA Core Image readback and cumulative CPU firmware readback, GMU busy time, vote residency, thermal and display counters. Requested GPU levels are not measured clocks.",
   "R47 temporary GPU client delivered 1870 and 2873 frames at 1080p120 and 1418 frames at 1440p60 with zero CPU scaling copies. These windows had different motion and idle durations. The original rotation service was restored.",
   "R46 on device. WindowServer queue head 6377 was observed for 51.063 to 68.843 ms with depth three, GPU at 1000 MHz and first-tier CPU/GPU caps. Two Metal runs verified 262144 floats each. Core Image and 10782720 anonymous mirror pixels had no mismatches.",
