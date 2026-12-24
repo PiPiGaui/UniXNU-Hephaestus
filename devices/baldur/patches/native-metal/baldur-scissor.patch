@@ -1,0 +1,228 @@
+Baldur A840: emit the screen rectangle alone on a scissor-only change.
+Reuse viewport geometry only within a live single-viewport SYSMEM segment.
+Based on UniXNU/NativeMetal cpp/pm4-a740.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -1069,7 +1069,8 @@
+     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+-                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
++                                           uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0,
++                                           const uint8_t *previous_single = nullptr);
+ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayload &pl);
+ NmEmitStatus emit_vertex_input_buffers_only(IbWriter &writer, const NmVertexInputPayload &pl);
+ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1427,6 +1427,7 @@
+         bool last_vp_valid = false;
+         uint32_t last_vp_off = 0u;
+         uint32_t last_vp_len = 0u;
++        uint32_t last_vp_segment = 0u;
+         bool last_ds_valid = false;
+         NmDepthStencilPayload last_ds{};
+         bool last_blend_valid = false;
+@@ -2632,12 +2633,21 @@
+                     rs = dst_writer.ensure_budget(28u * count + 16u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h);
++                // ensure_budget can move us to a new IB. Never use a different
++                // segment, a previous pass, or a recorded GMEM body as a seed.
++                const uint8_t *prior = nullptr;
++                if (!record_only && nm_chip_a8xx && count == 1u && pstate.last_vp_valid &&
++                    pstate.rt_w && pstate.rt_h && pstate.last_vp_len == sizeof(NmViewportScissorPayload) &&
++                    pstate.last_vp_segment == dst_writer.segment_count()) {
++                    prior = batch_bytes + hdr.payload_offset + pstate.last_vp_off;
++                }
++                rs = emit_viewports_scissors_state(dst_writer, vps, count, pstate.rt_w, pstate.rt_h, prior);
+                 if (rs == NM_EMIT_OK) {
+                     if (prof_is_armed()) pstate.dstat.vp_emitted++;
+                     pstate.last_vp_valid = true;
+                     pstate.last_vp_off = c.payload_offset;
+                     pstate.last_vp_len = c.payload_bytes;
++                    pstate.last_vp_segment = dst_writer.segment_count();
+                 }
+                 return rs;
+             }
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -13,6 +13,7 @@
+ #include <bit>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstddef>
+ #include <cstring>
+ #include <vector>
+
+@@ -3808,13 +3809,17 @@
+
+ } // namespace
+
++static NmEmitStatus emit_screen_scissors(IbWriter &writer, const NmViewportScissorPayload *pls,
++                                         uint32_t count, bool contiguous_from_zero);
++
+ // Phase 3 Layer 5: Multi-Viewport + Multi-Scissor (1..16) matching golden silicon capture
+ // `07_api_boundary__pid2909__sub3.txt:3340-3545` and Mesa `tu6_emit_viewport` + `tu6_emit_scissor`:
+ //   1. Single CP_CONTEXT_REG_BUNCH: GRAS_CL_VIEWPORT[idx] + GRAS_SC_VIEWPORT_SCISSOR[idx]
+ //      + GRAS_CL_VIEWPORT_ZCLAMP[idx] + RB_VIEWPORT_ZCLAMP_{MIN,MAX} + GRAS_CL_GUARDBAND_CLIP_ADJ
+ //   2. Contiguous PKT4 (or per-slot PKT4): GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR}
+ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+-                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h) {
++                                           uint32_t count, uint32_t max_rt_w, uint32_t max_rt_h,
++                                           const uint8_t *previous_single) {
+     if (!pls || count == 0u || count > 16u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -3879,6 +3884,22 @@
+                 rb_zmin = std::min(rb_zmin, zmin);
+                 rb_zmax = std::max(rb_zmax, zmax);
+             }
++        }
++    }
++
++    // Compare the original payload by bytes (possibly unaligned). Only the
++    // four screen coordinates are independent of the context register bunch.
++    // Keep all validation above, including render target and 14-bit limits.
++    if (previous_single && writer.is_a8xx() && count == 1u && contiguous_from_zero &&
++        pls[0].viewport_count == 1u) {
++        using VP = NmViewportScissorPayload;
++        constexpr size_t start = offsetof(VP, scissor_x);
++        constexpr size_t end = offsetof(VP, viewport_index);
++        static_assert(end - start == 4 * sizeof(uint32_t));
++        const auto *cur = reinterpret_cast<const uint8_t *>(pls);
++        if (std::memcmp(previous_single, cur, start) == 0 &&
++            std::memcmp(previous_single + end, cur + end, sizeof(VP) - end) == 0) {
++            return emit_screen_scissors(writer, pls, 1u, true);
+         }
+     }
+
+@@ -3987,6 +4008,11 @@
+     NmEmitStatus st = writer.emit_context_reg_bunch(bunch, bunch_n);
+     if (st != NM_EMIT_OK) return st;
+
++    return emit_screen_scissors(writer, pls, count, contiguous_from_zero);
++}
++
++static NmEmitStatus emit_screen_scissors(IbWriter &writer, const NmViewportScissorPayload *pls,
++                                         uint32_t count, bool contiguous_from_zero) {
+     // 4. GRAS_SC_SCREEN_SCISSOR[idx].{TL,BR} via PKT4 (matching golden sub3.txt:3511 and
+     //    Mesa tu6_emit_scissor empty scissor encoding TL=(1,1), BR=(0,0)).
+     auto encode_screen_scissor = [&](const NmViewportScissorPayload &pl, uint32_t idx,
+@@ -4015,7 +4041,7 @@
+         uint32_t reg = 0u;
+         uint32_t pair[2] = {};
+         encode_screen_scissor(pls[i], pls[i].viewport_index, reg, pair[0], pair[1]);
+-        st = writer.emit_pkt4(reg, pair, 2u);
++        const NmEmitStatus st = writer.emit_pkt4(reg, pair, 2u);
+         if (st != NM_EMIT_OK) return st;
+     }
+     return NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -644,7 +644,47 @@
+     std::printf("PASS: M4.2 mip pitch alignment + A8XX CCU config-once/clean-before-invalidate/submit-end-clean\n");
+ }
+
++static void test_scissor_only_a840() {
++    using namespace nm::pm4;
++    IbLimits limits{};
++    limits.chip_id = NM_ADRENO840_CHIP_ID;
++    limits.emit_ib1_preamble = false;
++    NmViewportScissorPayload vp{};
++    vp.viewport_count = 1;
++    vp.width = vp.height = 1024;
++    vp.zfar = 1;
++    vp.scissor_w = vp.scissor_h = 16;
++    uint8_t seed[sizeof(vp) + 1]{};
++    std::memcpy(seed + 1, &vp, sizeof(vp));
++    auto run = [&](const uint8_t *prior, NmEmitStatus expected = NM_EMIT_OK) {
++        IbWriter w(limits);
++        assert(w.ensure_budget(256, 0, 0, 0) == NM_EMIT_OK);
++        assert(emit_viewports_scissors_state(w, &vp, 1, 1024, 1024, prior) == expected);
++        SegmentedBatch b{};
++        assert(w.finish(b) == NM_EMIT_OK);
++        return b.words;
++    };
++    vp.scissor_x = 17;
++    for (uint32_t width : {20u, 0u}) {
++        vp.scissor_w = width;
++        const auto full = run(nullptr);
++        const auto rect = run(seed + 1);
++        assert(full.size() == 30 && rect.size() == 3);
++        assert(std::equal(rect.begin(), rect.end(), full.end() - 3));
++    }
++    vp.scissor_w = 1024;
++    run(seed + 1, NM_EMIT_ERR_INVALID_ARGUMENT);
++    vp.scissor_w = 4;
++    vp.flags = NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1;
++    assert(run(seed + 1) == run(nullptr));
++    vp.flags = 0;
++    vp.origin_y = -0.0f;
++    assert(run(seed + 1) == run(nullptr));
++    std::puts("PASS: A840 validated scissor-only packets");
++}
++
+ int main(int argc, char **argv) {
++    test_scissor_only_a840();
+     // Compare the production index against the independent linear reference.
+     for (uint32_t r = 0; r <= 0x42000u; ++r) {
+         if (nm::pm4::a8xx_reg_cp_protected(r) != a8xx_cp_protect_hit(r, nullptr)) {
