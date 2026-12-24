@@ -25,7 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-- **内屏调度**　[R71](records/2026-12-24-r71.md) 在系统设置前台移窗时，对旋转线程单独启用交互优先级。关闭逐帧追踪后，内屏由 96.00–96.25 次交换/秒提高到 101.67–101.84 次/秒。慢帧仍存在，系统默认策略保持不变。
+- **内屏调度**　[R71](records/2026-12-24-r71.md) 在系统设置前台移窗时，单独提高旋转线程的调度优先级。R71b 由系统服务启动，四轮各 36 秒，内屏交换率均值从 93.39 提高到 96.54 次/秒。慢帧仍存在，系统默认策略保持不变。
 - **旋转与缓存**　[R70](records/2026-12-24-r70.md) 在独立进程中将离屏旋转耗时降低约 9.6%。前台移窗的交换速率尚未显示稳定提升。该轮保留 R69 系统插件。
 - **命令编码**　[R69](records/2026-12-24-r69.md) 将 A840 的寄存器范围检查改为编译期生成的位图索引。270338 项对照结果一致。在设置窗口可见的移窗测试中，每帧后台命令提交阶段的耗时从约 3.8–4.0 ms 降至 1.7–1.9 ms。
 - **桌面**　[原生 Metal 试验](records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
@@ -280,7 +280,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-- [R71](records/2026-12-24-r71.md) measured ten stages of internal display delivery. Requesting interactive QoS for the rotation thread raised the swap rate from 96.00–96.25 to 101.67–101.84 swaps/s with tracing off in a short window movement test. Slow frames remain. The setting is opt-in.
+- [R71](records/2026-12-24-r71.md) measured ten stages of internal display delivery. In four 36-second window movement tests under launchd, interactive QoS for the rotation thread raised the mean from 93.39 to 96.54 swaps/s. Slow frames remain. The setting is opt-in.
 - [R70](records/2026-12-24-r70.md) reduced offscreen rotation time by 9.6% in a separate process. Window movement showed no consistent throughput improvement. WindowServer remained on R69.
 - [R69](records/2026-12-24-r69.md) reduced CPU time spent encoding A840 commands. Moving a window over System Settings reached 88.84–89.67 internal buffer swaps/s, up from 78.00 on R68b. An initial Safari Canvas 2D readback failed once and passed on subsequent launches.
 - [R60](records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.

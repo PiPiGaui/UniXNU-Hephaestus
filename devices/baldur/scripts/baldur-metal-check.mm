@@ -574,8 +574,9 @@ static void distribution(const char *kind, std::vector<double> &v, double period
     } else puts("");
 }
 
-static int moveWindow(bool external, bool shadow) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,18*NSEC_PER_SEC),
+static int moveWindow(bool external, bool shadow, unsigned seconds) {
+    // One warm-up second and five seconds for launch and cleanup.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -629,8 +630,8 @@ static int moveWindow(bool external, bool shadow) {
     [CATransaction flush];
     NSDictionary *first = nil;
     std::vector<double> ticks,moves,flushes;
-    for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t(13*hz)+1);
-    const double begin=ms(),end=begin+13000.;
+    for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
+    const double begin=ms(),end=begin+(seconds+1)*1000.;
     double next=begin,last=0;
     unsigned moved=0,skips=0;
     bool valid=true;
@@ -1258,8 +1259,20 @@ int main(int argc, char **argv) { @autoreleasepool {
             return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
         }
         if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
-            if (argc>3 || (argc==3 && strcmp(argv[2],"no-shadow"))) return 2;
-            return moveWindow(!strcmp(argv[1],"external-window"),argc==2);
+            // panel-window [no-shadow] [--seconds=N], likewise external-window.
+            bool shadow = true, timed = false;
+            unsigned seconds = 12;
+            for (int i=2; i<argc; ++i) {
+                if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
+                else if (!timed && !strncmp(argv[i],"--seconds=",10)) {
+                    char *end = nullptr;
+                    long value = strtol(argv[i]+10,&end,10);
+                    if (*end || value<1 || value>3600) return 2;
+                    seconds = unsigned(value);
+                    timed = true;
+                } else return 2;
+            }
+            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));

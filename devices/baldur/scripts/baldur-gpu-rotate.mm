@@ -9,6 +9,7 @@
 // thread only. The service inherits its launch policy by default.
 // BALDUR_ROTATE_TRACE=1 samples the receiving CPU and reports timing after
 // COMPLETE_SWAP and cumulative device counters every 120 offers if available.
+// BALDUR_ROTATE_TRACE=summary adds statistics for every 600 intervals.
 // --test-mirror verifies both DP layouts on anonymous memory. --mirror opts
 // into the board's per-swap slot grant when the DP mapping is available.
 #import <Foundation/Foundation.h>
@@ -241,6 +242,56 @@ bool validPlane(uint64_t address, uint64_t bytes, uint64_t pitch, uint32_t w, ui
     return address && !(address % getpagesize()) && pitch >= uint64_t(w) * 4 && !(pitch & 3) &&
            bytes <= UINT32_MAX && pitch <= bytes / h;
 }
+
+// Report intervals between receiving rotation requests, not hardware scanout.
+// Keep idle and failed periods visible so callers can isolate steady runs.
+// No extra waits or per-command profiling when only "summary" is selected.
+struct OfferIntervals {
+    static constexpr unsigned count = 600;
+    struct Sample { uint64_t time, sequence; size_t core; bool ok, audit, dp; } prev{};
+    uint64_t gaps[count], start = 0;
+    unsigned n = 0, jumps = 0, idle = 0, over16 = 0, over48 = 0;
+    unsigned prime = 0, unknown = 0, failed = 0, audited = 0, dp = 0;
+
+    void reset(uint64_t t) {
+        start = t;
+        n = jumps = idle = over16 = over48 = 0;
+        prime = unknown = failed = audited = dp = 0;
+    }
+
+    void add(uint64_t t, const MirrorSwap &frame, size_t core, bool ok, bool audit) {
+        // Each interval [from,to) starts with the request that did the work.
+        const Sample a = prev;
+        prev = {t, frame.swap.sequence, core, ok, audit, frame.layout != 0};
+        if (!a.time || t <= a.time) { reset(t); return; }
+        const uint64_t gap = t - a.time;
+        gaps[n++] = gap;
+        jumps += prev.sequence != a.sequence + 1;
+        idle += gap > 100000000;
+        over16 += gap > 16700000;
+        over48 += gap >= 48000000;
+        prime += a.core == 6 || a.core == 7;
+        unknown += a.core >= 8;
+        failed += !a.ok;
+        audited += a.audit;
+        dp += a.dp;
+        if (n != count) return;
+        qsort(gaps, count, sizeof(gaps[0]), [](const void *a, const void *b) {
+            const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+            return (x > y) - (x < y);
+        });
+        uint64_t slow = 0;
+        for (unsigned i = count - count/100; i < count; ++i) slow += gaps[i];
+        fprintf(stderr, "rotate: intervals n=%u from=%llu to=%llu seq=%llu rate=%.2f low1=%.2f "
+                "p50_us=%llu p95_us=%llu p99_us=%llu max_us=%llu over16_7ms=%u over48ms=%u "
+                "idle100=%u jumps=%u failed=%u audited=%u dp=%u prime=%u unknown=%u\n",
+                n, start, t, prev.sequence, 1.e9*n/(t-start), 1.e9*(count/100)/slow,
+                gaps[count/2-1]/1000, gaps[count*95/100-1]/1000,
+                gaps[count*99/100-1]/1000, gaps[count-1]/1000,
+                over16, over48, idle, jumps, failed, audited, dp, prime, unknown);
+        reset(t);
+    }
+};
 
 // Wall times in CLOCK_UPTIME_RAW ns, CPU deltas in thread ns.
 // NativeMetal's timestamps describe host-side submit and completion events,
@@ -662,7 +713,9 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     }
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
-    if (profile) fprintf(stderr, "rotate: thread qos=%u\n", unsigned(qos_class_self()));
+    const bool summarize = profile || (trace && !strcmp(trace, "summary"));
+    OfferIntervals intervals;
+    if (summarize) fprintf(stderr, "rotate: thread qos=%u\n", unsigned(qos_class_self()));
     uint64_t checked = 0, different = 0, badFrames = 0;
     bool mirror = false;
     if (dpAddress) {
@@ -696,7 +749,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         if (kr) return failed("wait", kr);
         if (size != expected) return failed("swap size", kIOReturnBadArgument);
         const uint64_t begin = now();
-        if (profile && pthread_cpu_number_np(&timing.core)) timing.core = SIZE_MAX;
+        if (summarize && pthread_cpu_number_np(&timing.core)) timing.core = SIZE_MAX;
         bool ok = false;
         @try {
             ok = gpu.run(frame, profile ? &timing : nullptr);
@@ -737,6 +790,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             timing.doneCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
             timing.report(frame, ok, audited, begin, notify, returned);
         }
+        if (summarize) intervals.add(begin, frame, timing.core, ok, audited);
         if (wroteDP) {
             if (++mirrored == 1 || mirrored % interval == 0)
                 fprintf(stderr, "rotate: DP writes=%llu seq=%llu layout=%u slot=%u\n",
