@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 
 #include "BaldurA840.h"
+#include "../BaldurHardware.h"
 #include "NativeAdrenoABI.h"
 
 static_assert(sizeof(baldur_a840_ib) == sizeof(NativeAdrenoAbiSubmitBuffer) &&
@@ -46,6 +47,15 @@ extern "C" void proc_selfname(char *, int);
 #endif
 #endif
 
+/* NativeGOPPresenter describes only visible pixels. A GPU BO is a whole
+ * number of 4 KiB pages. The last 2048 bytes of the panel's last page
+ * are padding inside the reserved splash aperture, before the first DP slot.
+ * Do not round any other descriptor, subrange or arbitrary host allocation. */
+static constexpr uint64_t kPanelBytes = uint64_t(BALDUR_PANEL_STRIDE) * BALDUR_PANEL_HEIGHT;
+static constexpr uint64_t kPanelSpan = (kPanelBytes + 4095) & ~4095ULL;
+static_assert(kPanelSpan <= BALDUR_SPLASH_FB_SIZE && BALDUR_SPLASH_FB_PA + kPanelSpan <= 0xfdf00000ULL,
+    "panel import must stay inside splash memory below the DP slots");
+
 #if BALDUR_A840_GOP_PRESENTER
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
 extern "C" IOMemoryDescriptor *baldur_dp_scanout_memory(void) __attribute__((weak_import));
@@ -54,7 +64,7 @@ extern "C" IOMemoryDescriptor *baldur_dp_scanout_memory(void) __attribute__((wea
  * here, or let a partially overlapping range reach the VM wiring path. */
 static IOReturn
 baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, uint64_t bytes,
-    IOMemoryDescriptor **out, IOByteCount *offset)
+    IOMemoryDescriptor **out, IOByteCount *offset, bool *panelTail)
 {
 	if (!memory) {
 		return kIOReturnSuccess;
@@ -70,11 +80,15 @@ baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, 
 		memory->release();
 		return kIOReturnSuccess;
 	}
+	const bool padded = panelTail && address == base && length == kPanelBytes &&
+	    memory->getLength() == kPanelBytes && bytes == kPanelSpan &&
+	    kPanelSpan != kPanelBytes;
 	if (owner != current_task() || address < base || (base & 0xfff) ||
-	    length > memory->getLength() || bytes > length - (address - base)) {
+	    length > memory->getLength() || (!padded && bytes > length - (address - base))) {
 		memory->release();
 		return kIOReturnBadArgument;
 	}
+	if (panelTail) *panelTail = padded;
 	*offset = address - base;
 	*out = memory; /* Transfer the presenter's retained reference to the BO. */
 	return kIOReturnSuccess;
@@ -389,11 +403,12 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			return kIOReturnBadArgument;
 		}
 		IOByteCount offset = 0;
+		bool panelTail = false;
 		IOMemoryDescriptor *md = nullptr;
 #if BALDUR_A840_GOP_PRESENTER
-		IOReturn lookup = baldur_find_scanout(native_gop_handoff_memory(), task_, a.address, a.bytes, &md, &offset);
+		IOReturn lookup = baldur_find_scanout(native_gop_handoff_memory(), task_, a.address, a.bytes, &md, &offset, &panelTail);
 		if (lookup == kIOReturnSuccess && !md && &baldur_dp_scanout_memory) {
-			lookup = baldur_find_scanout(baldur_dp_scanout_memory(), task_, a.address, a.bytes, &md, &offset);
+			lookup = baldur_find_scanout(baldur_dp_scanout_memory(), task_, a.address, a.bytes, &md, &offset, nullptr);
 		}
 		if (lookup != kIOReturnSuccess) {
 			return lookup;
@@ -429,7 +444,13 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		for (uint32_t i = 0; whole && i < n; i++) {
 			IOByteCount len = 0;
 			pages[i] = md->getPhysicalSegment(offset + ((IOByteCount)i << 12), &len, kIOMemoryMapperNone);
-			whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
+			if (panelTail) {
+				const uint64_t pos = (uint64_t)i << 12;
+				const uint64_t needed = i + 1 == n ? kPanelBytes - pos : 4096;
+				whole = pages[i] == BALDUR_SPLASH_FB_PA + pos && len >= needed;
+			} else {
+				whole = pages[i] && !(pages[i] & 0xfff) && len >= 0x1000;
+			}
 		}
 		int err = whole ? baldur_a840_bo_import(client_, pages, n, md, readonly, scanout, &r.handle) : EINVAL;
 		if (pages != nullptr) {
@@ -439,7 +460,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			baldur_a840_release_ref(md, scanout);
 		}
 		if (scanout) {
-			uc_log("[BALDUR-A840-UC] client %d scanout import pages=%u err=%d\n", client_, n, err);
+			uc_log("[BALDUR-A840-UC] client %d scanout import pages=%u err=%d panelTail=%u\n", client_, n, err, (unsigned)panelTail);
 		}
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);

@@ -16,6 +16,8 @@ struct TbExtPerf {
     unsigned layer, fence, busy, activate, missed, wakes, phased;
     unsigned gpuFrames, gpuUs, gpuMax, depthMax, unavailable;
     unsigned slotFrames, slotUs, slotMax;
+    unsigned samples, sampleUs, sampleMax, contended, pagesHit, pagesMiss, pagesFailed;
+    unsigned unknown, writer, clear, trimmed;
 };
 TbExtPerf tbExtPerf;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
@@ -26,6 +28,99 @@ struct TbExtFrame {
     uint64_t base, bytes;
     uint32_t stride, format;
 };
+
+// Keep the physical identity stable while reusing a sorted set. A CPU map
+// alone need not wire a pageable descriptor. Each cache entry follows one
+// of this display's source views and owns one successful prepare().
+static constexpr unsigned kTbExtMaxPages=16384;
+struct TbExtPages {
+    IOMemoryDescriptor *memory;
+    uint64_t base, bytes;
+    uint32_t *pfns;
+    unsigned count;
+};
+TbExtPages tbExtPages[kTbSources]={};
+struct TbExtRadix {
+    uint32_t offsets[256], tmp[kTbExtMaxPages];
+};
+TbExtRadix *tbExtRadix=nullptr;
+static void tbExtUnpin(TbExtPages &p) {
+    if(p.memory) {
+        p.memory->complete();
+        OSSafeReleaseNULL(p.memory);
+    }
+    p.count=0;
+}
+void tbExtClearPages() {
+    for(auto &p:tbExtPages) {
+        tbExtUnpin(p);
+        if(p.pfns)IOFreeData(p.pfns,kTbExtMaxPages*sizeof(uint32_t));
+        p={};
+    }
+    if(tbExtRadix){IOFreeData(tbExtRadix,sizeof(TbExtRadix));tbExtRadix=nullptr;}
+}
+IOMemoryMap *tbExtMap(const TbExtFrame &f,TbExtPages **pages=nullptr) {
+    IOMemoryMap *map=tbMapSource(f.memory);
+    if(!map || !map->getVirtualAddress() || f.base>map->getLength() ||
+       f.bytes>map->getLength()-f.base)return nullptr;
+    for(unsigned i=0;i<kTbSources;++i)if(tbSources[i].view==map) {
+        auto &p=tbExtPages[i];
+        if(p.memory && (p.memory!=f.memory || p.base!=f.base || p.bytes!=f.bytes))tbExtUnpin(p);
+        if(pages)*pages=&p;
+        break;
+    }
+    return map;
+}
+// Four byte passes, stable and nonrecursive. Both the per-map page sets
+// and the shared sorting workspace live off the kernel stack.
+bool tbExtSortPages(uint32_t *pfns,unsigned count) {
+    if(!tbExtRadix)tbExtRadix=static_cast<TbExtRadix *>(IOMallocData(sizeof(TbExtRadix)));
+    if(!tbExtRadix)return false;
+    auto *bins=tbExtRadix->offsets;
+    auto *src=pfns,*dst=tbExtRadix->tmp;
+    for(unsigned shift=0;shift<32;shift+=8) {
+        memset(bins,0,sizeof(tbExtRadix->offsets));
+        for(unsigned i=0;i<count;++i)++bins[(src[i]>>shift)&255u];
+        unsigned next=0;
+        for(unsigned i=0;i<256;++i){const unsigned n=bins[i];bins[i]=next;next+=n;}
+        for(unsigned i=0;i<count;++i)dst[bins[(src[i]>>shift)&255u]++]=src[i];
+        auto *swap=src;src=dst;dst=swap;
+    }
+    return true;
+}
+unsigned tbExtReadPages(const TbExtFrame &f,uint32_t *pfns) {
+    uint64_t off=f.base,left=f.bytes;
+    unsigned count=0;
+    bool sorted=true;
+    while(left) {
+        IOByteCount len=0;
+        const uint64_t pa=f.memory->getPhysicalSegment(off,&len,kIOMemoryMapperNone);
+        const uint64_t n=len<left?len:left;
+        // Include both partial edge pages. Never pass a truncated list or
+        // silently wrap a physical address into a 32-bit 4 KiB PFN.
+        if(!n || pa<4096 || pa>(1ULL<<44)-n)return 0;
+        const uint64_t first=pa>>12,end=((pa+n-1)>>12)+1;
+        if(end-first>kTbExtMaxPages-count)return 0;
+        if(count && first<pfns[count-1])sorted=false;
+        for(uint64_t page=first;page<end;++page)pfns[count++]=uint32_t(page);
+        off+=n;
+        left-=n;
+    }
+    return sorted || tbExtSortPages(pfns,count)?count:0;
+}
+const TbExtPages *tbExtSourcePages(const TbExtFrame &f) {
+    TbExtPages *p=nullptr;
+    if(!f.bytes || f.bytes>4096ULL*kTbExtMaxPages || !tbExtMap(f,&p) || !p)return nullptr;
+    if(p->memory){++tbExtPerf.pagesHit;return p;}
+    ++tbExtPerf.pagesMiss;
+    if(!p->pfns)p->pfns=static_cast<uint32_t *>(IOMallocData(kTbExtMaxPages*sizeof(uint32_t)));
+    if(!p->pfns || f.memory->prepare()!=kIOReturnSuccess)return nullptr;
+    p->count=tbExtReadPages(f,p->pfns);
+    if(!p->count){f.memory->complete();return nullptr;}
+    f.memory->retain();
+    p->memory=f.memory;p->base=f.base;p->bytes=f.bytes;
+    return p;
+}
 bool tbExtMode() const {
     if(tbExtSelected>=tbExtCount || tbExtCount>baldurVideo::DesktopCount)return false;
     const auto &mode=tbExtModes[tbExtSelected]; // already matched against desktop timings
@@ -126,6 +221,31 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
     return false;
 }
 
+bool tbExtSnapshot(const TbExtFrame &f,uint32_t &submitted,uint32_t &retired) {
+    if(!&baldur_a840_frame_fences_enabled || !&baldur_a840_frame_fence ||
+       !baldur_a840_frame_fences_enabled())return true;
+    const uint64_t begin=nowUs();
+    // The first lockless read is only a hint for whether to collect PFNs.
+    // Even an apparently idle ring can be between its doorbell and sequence
+    // publication. Take the authoritative snapshot under the GPU lock, after
+    // all mapping and descriptor work. Missing pages select the global tail.
+    const bool pending=int32_t(submitted-retired)>0;
+    const auto *pages=pending?tbExtSourcePages(f):nullptr;
+    auto &p=tbExtPerf;
+    if(pending && !pages)++p.pagesFailed;
+    uint32_t tail=0;
+    const int rc=baldur_a840_frame_fence(pages?pages->pfns:nullptr,pages?pages->count:0,
+                                          &submitted,&retired,&tail);
+    const unsigned us=unsigned(nowUs()-begin);
+    ++p.samples;p.sampleUs+=us;
+    if(us>p.sampleMax)p.sampleMax=us;
+    if(rc<0){++p.contended;return false;}
+    if(rc==1)++p.writer;
+    else if(rc==2)++p.clear;
+    else ++p.unknown;
+    if(submitted!=tail)++p.trimmed;
+    return true;
+}
 bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(!f.memory)return baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
     // Capture one A840 sequence number. Waiting on newer submissions (including
@@ -139,7 +259,13 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
                 ++tbExtPerf.unavailable;
                 return false;
             }
-            if(first){tbExtTarget=submitted;tbExtStage=TbExtStage::Fence;}
+            if(first) {
+                // A busy GPU lock leaves this head New. Once captured, even
+                // a conservative result is final. Poll only retirement.
+                if(!tbExtSnapshot(f,submitted,retired))return false;
+                tbExtTarget=submitted;
+                tbExtStage=TbExtStage::Fence;
+            }
             const int32_t pending=int32_t(tbExtTarget-retired);
             if(pending>0) {
                 if(first) {
@@ -159,9 +285,8 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         }
         tbExtStage=TbExtStage::Ready;
     }
-    IOMemoryMap *map=tbMapSource(f.memory);
-    if(!map || !map->getVirtualAddress() || f.base>map->getLength() ||
-       f.bytes>map->getLength()-f.base)return false;
+    IOMemoryMap *map=tbExtMap(f);
+    if(!map)return false;
     const uintptr_t start=map->getVirtualAddress();
     if(start>UINTPTR_MAX-f.base || start+f.base>UINTPTR_MAX-f.bytes)return false;
     const void *pixels=reinterpret_cast<const void *>(start+f.base);
@@ -242,6 +367,10 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u total_us=%u max_us=%u depth=%u unavailable=%u slot_frames=%u total_us=%u max_us=%u\n",
                       tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
                       p.slotFrames,p.slotUs,p.slotMax);
+                if(p.samples)
+                    IOLog("BALDUR-EXTDISP: fences=%u samples=%u trim=%u writer=%u clear=%u unknown=%u busy=%u hit=%u miss=%u fail=%u avg_us=%u max_us=%u\n",
+                          tbExtFrames,p.samples,p.trimmed,p.writer,p.clear,p.unknown,p.contended,
+                          p.pagesHit,p.pagesMiss,p.pagesFailed,p.sampleUs/p.samples,p.sampleMax);
                 tbExtPerf={};
             }
         } else if(nowUs()-tbExtSince<250000u){
@@ -269,6 +398,7 @@ void tbExtDrain() {
     tbExtHead=nullptr;tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
     tbExtPerf={};
+    tbExtClearPages();
     tbClearSources();
     tbExtDraining=false;
 }
@@ -415,4 +545,5 @@ void tbExtStopTimer() {
     }
     if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(timer);
     timer->release();
+    tbExtClearPages();
 }

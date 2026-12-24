@@ -3232,21 +3232,35 @@ gpu_stale_handle(int client, const struct baldur_a840_ib *rec, unsigned i, unsig
 	    (unsigned long long)rec->handle, what, now, freed, (unsigned long long)gpu_stale_count);
 }
 
-/* The presenter gets the landscape surface before the CPU fallback waits.
- * Observe the jobs still on the single ring at that point. Never treat a
- * missing list, stale generation or a partial page match as a completed job.
- * These samples are diagnostic only. They do not hold a BO or unlock a frame. */
-bool
-baldur_a840_writers_enabled(void)
+/* Boot-time choice: 0 global fence only, 1 pre-rotation diagnostics,
+ * 2 physical page fences for the independent desktop. Both active modes
+ * advertise the same legacy method-19 ABI. */
+static int
+gpu_writer_mode(void)
 {
 	static int cached = -1;
 	int mode = __atomic_load_n(&cached, __ATOMIC_RELAXED);
 	if (mode < 0) {
 		int arg = 0;
-		mode = PE_parse_boot_argn("tb-wr", &arg, sizeof(arg)) && arg == 1;
+		if (PE_parse_boot_argn("tb-wr", &arg, sizeof(arg)))
+			mode = (arg == 1 || arg == 2) ? arg : 0;
+		else
+			mode = PE_parse_boot_argn("tb-tpg", &arg, sizeof(arg)) && arg == 2 ? 2 : 0;
 		__atomic_store_n(&cached, mode, __ATOMIC_RELAXED);
 	}
-	return mode != 0;
+	return mode;
+}
+
+bool
+baldur_a840_writers_enabled(void)
+{
+	return gpu_writer_mode() != 0;
+}
+
+bool
+baldur_a840_frame_fences_enabled(void)
+{
+	return gpu_writer_mode() == 2;
 }
 
 struct gpu_surface_key {
@@ -3254,33 +3268,44 @@ struct gpu_surface_key {
 };
 struct gpu_write_sample {
 	uint32_t seq, n;
+	int client;
 	bool complete;
-	struct gpu_surface_key imported[8];
+	/* Modes never change at runtime. Keep handles with their generations,
+	 * never BO pointers. Three diagnostic pages cannot disprove an alias. */
+	union {
+		struct gpu_surface_key imported[8];     /* mode 1 */
+		struct baldur_a840_access ranges[60];   /* mode 2 */
+	};
 };
 static struct gpu_write_sample gpu_writes[GPU_HIST];
 static uint32_t gpu_write_traced, gpu_write_complete, gpu_write_imports;
 
 static void
-gpu_note_writes(int client, uint32_t seq, const void *accesses, unsigned count, bool complete)
+gpu_note_writes(int client, uint32_t seq, const void *accesses, unsigned count, bool complete, bool observe)
 {
 	struct gpu_write_sample *s = &gpu_writes[seq % GPU_HIST];
 	s->seq = seq;
 	s->n = 0;
 	s->complete = false;
+	s->client = client;
 	if (!accesses) return;
-	gpu_write_traced++;
-	if (!complete || !count || count > 60) return;
+	if (observe) gpu_write_traced++;
+	if (!complete || !count || count > sizeof(s->ranges) / sizeof(s->ranges[0])) return;
 	for (unsigned i = 0; i < count; i++) {
 		struct baldur_a840_access a;
 		memcpy(&a, (const uint8_t *)accesses + i * sizeof(a), sizeof(a));
 		const struct gpu_bo *b = gpu_bo_get(client, a.handle);
 		const unsigned pages = a.pages_and_flags & 0x3fffffffu;
-		if (!b || !pages || !(a.pages_and_flags >> 30) ||
+		if (!b || (!observe && !b->iova) || !pages || !(a.pages_and_flags >> 30) ||
 		    (uint64_t)a.offset_pages + pages > (b->bytes >> 12)) return;
 		if (!(a.pages_and_flags & 0x80000000u)) continue;
 		if (b->readonly || !(b->perm & 2u)) return;
 		if (!b->pages) continue;
-		/* Partial imports and aliases cannot prove the absence of a writer. */
+		if (!observe) {
+			s->ranges[s->n++] = a;
+			continue;
+		}
+		/* The existing pre-rotation statistics only sample whole imports. */
 		if (a.offset_pages || pages != (b->bytes >> 12) ||
 		    s->n >= sizeof(s->imported) / sizeof(s->imported[0])) return;
 		s->imported[s->n++] = (struct gpu_surface_key){
@@ -3288,8 +3313,92 @@ gpu_note_writes(int client, uint32_t seq, const void *accesses, unsigned count, 
 		};
 	}
 	s->complete = true;
+	if (!observe) return;
 	gpu_write_complete++;
 	gpu_write_imports += s->n;
+}
+
+/* Sorted physical 4 KiB page numbers are shared across task and GPU address
+ * spaces. Search once per contiguous run, including both end pages. */
+static bool
+gpu_frame_overlaps(const uint32_t *pfns, unsigned count, uint64_t first, uint64_t last)
+{
+	if (first > pfns[count - 1] || last < pfns[0]) return false;
+	unsigned lo = 0, hi = count;
+	while (lo < hi) {
+		const unsigned mid = lo + (hi - lo) / 2;
+		if (pfns[mid] < first) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo < count && pfns[lo] <= last;
+}
+
+/* Under gpu_lock, each result applies to just one ring submission.
+ * 0: unknown, 1: source writer, 2: proved disjoint. */
+static int
+gpu_frame_job(uint32_t seq, const uint32_t *pfns, unsigned count, unsigned *budget)
+{
+	const struct gpu_write_sample *s = &gpu_writes[seq % GPU_HIST];
+	if (s->seq != seq || !s->complete || !gpu_client_open_locked(s->client)) return 0;
+	for (unsigned j = 0; j < s->n; ++j) {
+		const struct baldur_a840_access *a = &s->ranges[j];
+		const struct gpu_bo *b = gpu_bo_get(s->client, a->handle);
+		const unsigned pages = a->pages_and_flags & 0x3fffffffu;
+		if (!b || !b->pages || !b->iova || b->readonly || !(b->perm & 2u) ||
+		    (uint64_t)a->offset_pages + pages > (b->bytes >> 12) || pages > *budget) return 0;
+		*budget -= pages;
+		const uint64_t *pa = b->pages + a->offset_pages;
+		for (unsigned i = 0; i < pages;) {
+			const uint64_t first = pa[i++];
+			if (!first || (first & 4095u) || (first >> 12) > UINT32_MAX) return 0;
+			uint64_t last = first;
+			while (i < pages && pa[i] == last + 4096u) last = pa[i++];
+			if (gpu_frame_overlaps(pfns, count, first >> 12, last >> 12)) return 1;
+		}
+	}
+	return 2;
+}
+
+/* The display owns a stable page list for this call. Capture the published
+ * tail and real completion together, excluding submit's doorbell-to-publish
+ * window. A busy scheduler means retry, never permission to copy.
+ *
+ * Drop only a contiguous suffix of proved disjoint jobs. An unknown job
+ * and every earlier job must still retire, even after a partial reduction. */
+int
+baldur_a840_frame_fence(const uint32_t *sorted_pfns, unsigned count,
+    uint32_t *target, uint32_t *retired, uint32_t *tail)
+{
+	if (!target || !retired || !tail || !baldur_a840_ready()) return -1;
+	bool indexed = sorted_pfns && count && count <= 16384 && sorted_pfns[0] && baldur_a840_frame_fences_enabled();
+	for (unsigned i = 1; indexed && i < count; ++i)
+		indexed = sorted_pfns[i - 1] <= sorted_pfns[i];
+	if (!lck_mtx_try_lock(&gpu_lock)) return -1;
+	const uint32_t submitted = baldur_a840_issued(), done = gpu_retired();
+	uint32_t fence = submitted;
+	int result = 0;
+	if ((int32_t)(submitted - done) <= 0) {
+		result = 2;
+	} else if (indexed && gpu_pool_bytes && gpu_pool_bytes - 1 <= UINT64_MAX - gpu_pool_pa &&
+	    !gpu_frame_overlaps(sorted_pfns, count, gpu_pool_pa >> 12, (gpu_pool_pa + gpu_pool_bytes - 1) >> 12)) {
+		/* Manifests describe host imports only. A source touching the
+		 * private BO pool must always wait for the global tail. */
+		unsigned budget = 16384; /* At most 64 MiB of page identities per snapshot. */
+		while (fence != done && submitted - fence < GPU_HIST) {
+			const int job = gpu_frame_job(fence, sorted_pfns, count, &budget);
+			if (job != 2) {
+				result = job;
+				break;
+			}
+			--fence;
+		}
+		if (fence == done) result = 2;
+	}
+	lck_mtx_unlock(&gpu_lock);
+	*tail = submitted;
+	*retired = done;
+	*target = fence;
+	return result;
 }
 
 enum gpu_writer_result {
@@ -3324,7 +3433,7 @@ gpu_check_writes(struct gpu_surface_key k, uint32_t submitted, uint32_t retired,
 void
 baldur_a840_observe_source(uint64_t first, uint64_t mid, uint64_t last)
 {
-	if (!baldur_a840_writers_enabled() || !baldur_a840_ready()) return;
+	if (gpu_writer_mode() != 1 || !baldur_a840_ready()) return;
 	static uint32_t offers, samples, buckets[GPU_WRITER_RESULTS];
 	const uint32_t offer = __atomic_add_fetch(&offers, 1u, __ATOMIC_RELAXED);
 	enum gpu_writer_result result = GPU_WRITER_BUSY;
@@ -3447,10 +3556,12 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
 		last = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
-		const bool observe = baldur_a840_writers_enabled();
+		const int writers = gpu_writer_mode();
+		const bool observe = writers == 1;
 		const uint64_t posted = mach_absolute_time();
-		if (observe) {
-			gpu_note_writes(client, (uint32_t)*fence, accesses, count, complete);
+		if (writers) {
+			/* IB lookup by IOVA after a stale handle cannot certify its manifest. */
+			gpu_note_writes(client, (uint32_t)*fence, accesses, count, complete && !fallback, observe);
 		}
 		__atomic_store_n(&gpu_submitted_seqno, (uint32_t)*fence, __ATOMIC_RELEASE);
 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
@@ -3502,7 +3613,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			    (unsigned long long)gpu_stat_fallback, (unsigned long long)waits,
 			    (unsigned long long)(wait_ns / 1000), (unsigned long long)(peak_ns / 1000),
 			    (unsigned long long)timeouts);
-			if (baldur_a840_writers_enabled()) {
+			if (observe) {
 				printf("[BALDUR-A840] writers last500 manifest=%u complete=%u imported_writes=%u\n",
 				    gpu_write_traced, gpu_write_complete, gpu_write_imports);
 				gpu_write_traced = gpu_write_complete = gpu_write_imports = 0;
@@ -4358,7 +4469,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	}
 	const bool interactive = performance == 1u;
 	uint32_t tick_ms = interactive ? DCVS_ACTIVE_MS : DCVS_TICK_MS;
-	const bool observe = baldur_a840_writers_enabled();
+	const bool observe = gpu_writer_mode() == 1;
 	if (observe) __atomic_store_n(&gpu_post_mhz, gpu_opps[cur - 1].hz / 1000000, __ATOMIC_RELAXED);
 	printf("[BALDUR-A840] DCVS: on, levels 1..%u (%u..%u MHz), active/idle=%u/%u ms, from %u MHz\n", top,
 	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, tick_ms,

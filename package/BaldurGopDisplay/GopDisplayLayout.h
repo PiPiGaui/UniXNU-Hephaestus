@@ -4,6 +4,13 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+/* Optional A840 hooks. The display backend also links without the GPU. */
+extern "C" bool baldur_a840_frame_fences_enabled(void) __attribute__((weak_import));
+extern "C" int baldur_a840_frame_fence(const uint32_t *sorted_pfns, unsigned count,
+    uint32_t *target, uint32_t *retired, uint32_t *tail) __attribute__((weak_import));
+#endif
+
 /* SM8850P (TB323FU) GOP panel contract.
  * The UEFI SimpleFbDxe console is left scanning out this range; the
  * IOMobileFramebufferLegacy backend maps it Write-Combine and copies each

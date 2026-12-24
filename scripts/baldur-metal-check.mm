@@ -9,6 +9,7 @@
 #include "NativeAdrenoABI.h"
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <time.h>
@@ -256,7 +257,9 @@ static int layers(id<MTLDevice> gpu) {
 - (void)windowWillClose:(NSNotification *)note { self.closed = YES; }
 @end
 
-static int fullscreen(id<MTLDevice> gpu, bool panel) {
+// Keep the historical 60 Hz workload for comparisons. The *-rate modes
+// follow the active display without changing its resolution or refresh rate.
+static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool external=false) {
     const double start = ms();
     // A stuck AppKit transition or drawable must not leave a full-screen test
     // covering the desktop. Normal exit below closes both windows first.
@@ -269,6 +272,29 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
     NSScreen *screen = NSScreen.mainScreen;
+    double hz = 60;
+    std::vector<double> intervals[4];
+    if (paced) {
+        screen = nil;
+        for (NSScreen *candidate in NSScreen.screens) {
+            const CGDirectDisplayID did = [candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if (!did || bool(CGDisplayIsBuiltin(did)) == external) continue;
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+            if (!mode) continue;
+            hz = CGDisplayModeGetRefreshRate(mode);
+            const bool nominal = !std::isfinite(hz) || hz <= 0;
+            if (nominal) hz = candidate.maximumFramesPerSecond;
+            printf("pace display=%u builtin=%d pixels=%zux%zu target_hz=%.3f source=%s\n",
+                   did,int(!external),CGDisplayModeGetPixelWidth(mode),CGDisplayModeGetPixelHeight(mode),
+                   hz,nominal ? "screen-maximum" : "active-mode");
+            CGDisplayModeRelease(mode);
+            if (!std::isfinite(hz) || hz <= 0 || hz > 1000) return 2;
+            screen = candidate;
+            break;
+        }
+        if (!screen) { fprintf(stderr,"pace: requested display not found\n"); return 2; }
+        for (auto &samples : intervals) samples.reserve(size_t(5*hz)+1);
+    }
     id<MTLCommandQueue> queue = [gpu newCommandQueue];
     if (!screen || !queue) return 1;
     FullscreenState *state = [FullscreenState new];
@@ -378,7 +404,8 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
     };
     const char *names[] = {"base","two-fixed","two-moving","base-restored"};
     const double begin = ms(), end = std::min(begin+12000.,start+14900.);
-    double next = begin;
+    const double period = 1000. / hz;
+    double next = begin, lastTick = 0;
     int previous = -1;
     const bool sized = panel && NSEqualSizes(base.frame.size, screen.frame.size);
     printf("fullscreen borderless=%d covers_screen=%d\n", int(panel),int(sized));
@@ -386,9 +413,13 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
         if ((escaped = pump(std::min(next,end)-ms())) || state.closed || state.leaving) break;
         const double now = ms();
         if (now < next || now >= end) continue;
-        next = now+1000./60;
+        // Keep an absolute cadence and skip expired deadlines. Re-basing on
+        // every late wake-up would accumulate drift even on an idle desktop.
+        next = paced ? begin + (std::floor((now-begin)/period)+1)*period : now+period;
         const double t = (now-begin)/1000.;
         const int phase = t < 3 ? 0 : t < 6 ? 1 : t < 10 ? 2 : 3;
+        if (paced && phase == previous) intervals[phase].push_back(now-lastTick);
+        lastTick = now;
         const bool two = phase == 1 || phase == 2;
         if (two && (phase == 2 || previous != phase)) {
             // Travel across both center lines and return to center with zero
@@ -432,6 +463,16 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
         printf("fullscreen phase=%s base_submitted=%u base_done=%u card_submitted=%u card_done=%u\n",
                names[p],counts.sent[p][0],a,counts.sent[p][1],b);
         complete &= a && a==counts.sent[p][0] && b==counts.sent[p][1] && (p==0 || p==3 || b);
+        auto &dt = intervals[p];
+        if (paced && !dt.empty()) {
+            double sum = 0;
+            unsigned late = 0, over48 = 0;
+            for (double t : dt) { sum += t; late += t > period*1.5; over48 += t >= 48.; }
+            std::sort(dt.begin(),dt.end());
+            const size_t n = dt.size();
+            printf("app-pacing phase=%s intervals=%zu rate=%.2f p50_ms=%.2f p95_ms=%.2f p99_ms=%.2f max_ms=%.2f late=%u over48ms=%u\n",
+                   names[p],n,n*1000./sum,dt[(n-1)/2],dt[(n*95-1)/100],dt[(n*99-1)/100],dt.back(),late,over48);
+        }
     }
     const unsigned errors = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
     printf("fullscreen elapsed_ms=%.1f esc=%d missed=%u/%u gpu_errors=%u\n",
@@ -626,6 +667,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc>1 && !strcmp(argv[1],"layers")) return layers(gpu);
     if (argc>1 && !strcmp(argv[1],"fullscreen")) return fullscreen(gpu,false);
     if (argc>1 && !strcmp(argv[1],"panel")) return fullscreen(gpu,true);
+    if (argc>1 && !strcmp(argv[1],"panel-rate")) return fullscreen(gpu,true,true);
+    if (argc>1 && !strcmp(argv[1],"external-rate")) return fullscreen(gpu,true,true,true);
 
     if (argc>1 && !strcmp(argv[1],"pipelines")) return pipelines(gpu);
     bool pass = probe(gpu,false);

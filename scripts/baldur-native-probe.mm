@@ -45,7 +45,8 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     std::vector<uint32_t> pixels(w*h);
-    std::vector<uint64_t> times;
+    std::vector<uint64_t> times, encode, commit, wait;
+    for (auto samples : {&times, &encode, &commit, &wait}) samples->reserve(frames);
     printf("stage=draw device=%s width=%u height=%u frames=%u\n", gpu.name.UTF8String,w,h,frames);
     const unsigned warmup = frames > 1 ? 6 : 0;
     for (unsigned i = 0; i < warmup + frames; i++) @autoreleasepool {
@@ -57,11 +58,19 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
         [enc setFragmentBytes:&i length:sizeof(i) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        const auto encoded = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cb commit];
+        const auto submitted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cb waitUntilCompleted];
+        const auto finished = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error)
             return baldurNativeError(25, "render-completion", cb.error.description.UTF8String);
-        if (i >= warmup) times.push_back(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start);
+        if (i >= warmup) {
+            times.push_back(finished - start);
+            encode.push_back(encoded - start);
+            commit.push_back(submitted - encoded);
+            wait.push_back(finished - submitted);
+        }
         if (i < 2 || i+1 == frames+warmup) {
             [target getBytes:pixels.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
             unsigned mismatches = 0;
@@ -74,7 +83,18 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
             if (mismatches) return baldurNativeError(26, "render-readback");
         }
     }
-    std::sort(times.begin(),times.end());
+    // Host wall time only. A backend may complete commands inside commit,
+    // and waitUntilCompleted may include CPU work or unrelated queueing.
+    auto describe = [](const char *name, std::vector<uint64_t> &ns) {
+        std::sort(ns.begin(), ns.end());
+        printf("host %s p50_us=%.1f p95_us=%.1f p99_us=%.1f max_us=%.1f\n", name,
+               ns[(ns.size()-1)/2]/1000., ns[(ns.size()*95+99)/100-1]/1000.,
+               ns[(ns.size()*99+99)/100-1]/1000., ns.back()/1000.);
+    };
+    describe("encode", encode);
+    describe("commit", commit);
+    describe("wait", wait);
+    describe("total", times);
     printf("draw %ux%u n=%u p50_us=%.1f p95_us=%.1f\n",w,h,frames,
            times[(frames-1)/2]/1000.,times[(frames*95+99)/100-1]/1000.);
     return 0;

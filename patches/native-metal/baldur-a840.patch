@@ -147,10 +147,21 @@ index cd08206..5b1718a 100644
      rv = must_reg(0xab08u); assert(rv == 0xFFu);
      rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d31201e..4df4ccc 100644
+index d31201e..bf29343 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -48745,7 +48745,7 @@ static Class nm_v2_metal_device_class(void) {
+@@ -28980,6 +28980,9 @@
+         static const BOOL sDisableLoadingPace = []() -> BOOL {
+             const char *e = getenv("NATIVE_METAL_DISABLE_LOADING_PACE");
+-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            // On Baldur the process-wide loading heuristic serializes even
++            // independent desktop layers. Let the active display set cadence.
++            // Explicit "0" restores upstream pacing for an individual client.
++            return (e && e[0] == '0') ? NO : YES;
+         }();
+         if (!sDisableLoadingPace && !nm_v2_is_window_server_proc()) {
+             static std::atomic<uint64_t> sLastHeavyWorkNs{0};
+@@ -48745,7 +48748,7 @@ static Class nm_v2_metal_device_class(void) {
      state->_device = deviceObj;
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
