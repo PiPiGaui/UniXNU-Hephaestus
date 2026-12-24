@@ -6,6 +6,9 @@
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <CoreGraphics/CGSession.h>
+#include <unistd.h>
 #include "NativeAdrenoABI.h"
 #include "BaldurRotationStats.h"
 #include <algorithm>
@@ -874,8 +877,12 @@ static void addMaterial(NSWindow *window, const char *material) {
     }
 }
 
+static int desktopSession(unsigned seconds);
+
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
-                      NSRect cover, NSRect region, const char *material, bool over, bool steps) {
+                      NSRect cover, NSRect region, const char *material, bool over, bool steps,
+                      bool checkSession) {
+    if (checkSession && desktopSession(0)) return 75;
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
@@ -1082,6 +1089,12 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     [effect close];
     [under orderOut:nil];
     [under close];
+    // Keep registry queries out of the timed event loop. Reject data if
+    // the login or display disappeared while we were moving the window.
+    if (checkSession && desktopSession(0)) {
+        printf("window calls=%u missed_deadlines=%u valid=0\n",moved,skips);
+        return 75;
+    }
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
     distribution("window-loop",ticks,period);
     if (valid && !ticks.empty()) {
@@ -1752,8 +1765,106 @@ static int poolBatches(id<MTLDevice> gpu) {
     return 0;
 }
 
+// Remote tests need an active local desktop even when ssh itself has no
+// WindowServer session. Check the console first, before asking CoreGraphics.
+// Do not wake sleeping displays, synthesize activity or change login policy.
+enum class TestDesktop { Ready, Unknown, Locked, NoOwner, NoDisplay };
+static const char *desktopReason(TestDesktop state) {
+    switch (state) {
+        case TestDesktop::Ready: return "ready";
+        case TestDesktop::Locked: return "locked";
+        case TestDesktop::NoOwner: return "no-local-login";
+        case TestDesktop::NoDisplay: return "no-awake-display";
+        default: return "unavailable";
+    }
+}
+static TestDesktop consoleState(id locked, id users, uid_t uid) {
+    if (locked == (__bridge id)kCFBooleanTrue) return TestDesktop::Locked;
+    if (locked != (__bridge id)kCFBooleanFalse || ![users isKindOfClass:NSArray.class])
+        return TestDesktop::Unknown;
+    for (id row in (NSArray *)users) {
+        if (![row isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *entry = row;
+        if (entry[(__bridge NSString *)kCGSessionOnConsoleKey] != (__bridge id)kCFBooleanTrue ||
+            entry[(__bridge NSString *)kCGSessionLoginDoneKey] != (__bridge id)kCFBooleanTrue) continue;
+        id owner = entry[(__bridge NSString *)kCGSessionUserIDKey];
+        if ([owner isKindOfClass:NSNumber.class] && [owner longLongValue] == uid && uid != 0)
+            return TestDesktop::Ready;
+    }
+    return TestDesktop::NoOwner;
+}
+static TestDesktop testDesktop() {
+    @autoreleasepool {
+        io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+        if (!root) return TestDesktop::Unknown;
+        id users = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0));
+        id locked = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, 0));
+        IOObjectRelease(root);
+        const TestDesktop state = consoleState(locked, users, getuid());
+        if (state != TestDesktop::Ready) return state;
+        CGDirectDisplayID displays[16];
+        uint32_t n = 0;
+        if (CGGetActiveDisplayList(16, displays, &n) != kCGErrorSuccess) return TestDesktop::Unknown;
+        for (uint32_t i = 0; i < n; ++i)
+            if (CGDisplayIsOnline(displays[i]) && !CGDisplayIsAsleep(displays[i]))
+                return TestDesktop::Ready;
+        return TestDesktop::NoDisplay;
+    }
+}
+static int desktopSession(unsigned seconds) {
+    auto report = [](TestDesktop s, unsigned holding) {
+        printf("session ready=%d state=%s hold_s=%u\n", int(s == TestDesktop::Ready), desktopReason(s), holding);
+        return s == TestDesktop::Ready ? 0 : 75;
+    };
+    TestDesktop state = testDesktop();
+    if (state != TestDesktop::Ready || !seconds) return report(state,0);
+    // Process-scoped, with an OS timeout in case a subsequent display query stalls.
+    IOPMAssertionID ids[2]{};
+    const CFStringRef types[] = {kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                 kIOPMAssertionTypePreventUserIdleDisplaySleep};
+    unsigned count = 0;
+    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + seconds * 1000000000ULL;
+    int rc = 75;
+    for (; count < 2; ++count) {
+        const IOReturn kr = IOPMAssertionCreateWithDescription(types[count],CFSTR("Baldur display test"),
+            nullptr,nullptr,nullptr,seconds,kIOPMAssertionTimeoutActionTurnOff,&ids[count]);
+        if (kr != kIOReturnSuccess) {
+            fprintf(stderr,"session ready=0 state=assertion-failed index=%u kr=%#x\n",count,unsigned(kr));
+            break;
+        }
+    }
+    if (count == 2) {
+        state = testDesktop();
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline) state = TestDesktop::Unknown;
+        rc = report(state, state == TestDesktop::Ready ? seconds : 0);
+        while (!rc && now < deadline) {
+            const auto delay = std::min<uint64_t>(deadline-now, 1000000000);
+            timespec t{time_t(delay/1000000000),long(delay%1000000000)};
+            while (nanosleep(&t,&t) && errno == EINTR) {}
+            state = testDesktop();
+            if (state != TestDesktop::Ready) rc = report(state,0);
+            now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        }
+    }
+    while (count) IOPMAssertionRelease(ids[--count]);
+    if (!rc) puts("session hold=ended");
+    return rc;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
+    if (argc>1 && !strcmp(argv[1],"session")) {
+        if (argc==2) return desktopSession(0);
+        if (argc!=3 || strncmp(argv[2],"--hold=",7)) return 2;
+        const char *s=argv[2]+7;
+        if (!*s || s[strspn(s,"0123456789")]) return 2;
+        const long seconds=strtol(s,nullptr,10);
+        if (seconds<1 || seconds>3600) return 2;
+        return desktopSession(unsigned(seconds));
+    }
     if (argc>1) {
         if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics") || !strcmp(argv[1],"thermal-trace")) {
             char *end=nullptr;
@@ -1770,13 +1881,14 @@ int main(int argc, char **argv) { @autoreleasepool {
             // --material needs --cover. Optional --over puts the stationary
             // effect in front so its source changes during movement.
             const char *material = nullptr;
-            bool over = false, steps = false;
+            bool over = false, steps = false, checkSession = false;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
             unsigned seconds = 12;
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
                 else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
+                else if (!checkSession && !strcmp(argv[i],"--check-session")) checkSession = true;
                 else if (!over && !strcmp(argv[i],"--over")) over = true;
                 else if (!material && !strncmp(argv[i],"--material=",11)) {
                     material = argv[i]+11;
@@ -1803,7 +1915,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
             if ((over && !material) || (material && NSIsEmptyRect(cover)) || (steps && seconds>120)) return 2;
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
-                              cover,region,material,over,steps);
+                              cover,region,material,over,steps,checkSession);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1") || !strcmp(argv[2],"2")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
