@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #include "NativeAdrenoABI.h"
+#include "BaldurRotationStats.h"
 #include <algorithm>
 #include <array>
 #include <vector>
@@ -1135,6 +1136,7 @@ static int traceThermal(unsigned seconds) {
 static int monitor(bool show, unsigned seconds) {
     NSDictionary *prev=readPerf();
     if (!prev) { fputs("hw.baldur_dvfs unavailable or not ready (requires R61)\n",stderr); return 2; }
+    BaldurRotationStats rotation(false);
     NSPanel *hud=nil;
     NSTextField *label=nil;
     if (show) {
@@ -1144,7 +1146,7 @@ static int monitor(bool show, unsigned seconds) {
         NSScreen *screen=NSScreen.mainScreen;
         if (!screen) return 2;
         const NSRect f=screen.visibleFrame;
-        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-186,420,170)
+        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-207,420,191)
             styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
         hud.releasedWhenClosed=NO;
@@ -1152,10 +1154,11 @@ static int monitor(bool show, unsigned seconds) {
         hud.hidesOnDeactivate=NO;
         hud.hasShadow=NO;
         hud.backgroundColor=[NSColor colorWithSRGBRed:.04 green:.10 blue:.14 alpha:1.];
-        hud.level=NSFloatingWindowLevel;
+        // Stay above the floating window used by the motion benchmark.
+        hud.level=NSFloatingWindowLevel+1;
         hud.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
         label=[NSTextField wrappingLabelWithString:@"Y700    Sampling…"];
-        label.frame=NSMakeRect(14,8,392,154);
+        label.frame=NSMakeRect(14,8,392,175);
         label.font=[NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightMedium];
         label.textColor=NSColor.whiteColor;
         [hud.contentView addSubview:label];
@@ -1168,6 +1171,13 @@ static int monitor(bool show, unsigned seconds) {
         NSDictionary *now=readPerf();
         if (!now) { [hud close]; return 3; }
         NSString *info=perfText(prev,now);
+        unsigned mean = 0, p95 = 0;
+        bool high = false;
+        NSString *line = rotation.read(mean, p95, high)
+            ? [NSString stringWithFormat:@"Rotate avg/p95 %.2f/%.2f ms  QoS %@",
+               mean/1000.,p95/1000.,high ? @"UI" : @"other"]
+            : @"Rotate avg/p95 --";
+        info=[info stringByAppendingFormat:@"\n%@",line];
         label.stringValue=info;
         if (show) [hud displayIfNeeded];
         printf("%u  %s",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);

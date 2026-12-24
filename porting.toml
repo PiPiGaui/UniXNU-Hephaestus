@@ -314,7 +314,7 @@ evidence = [
 id = "gpu"
 status = "implemented"
 components = ["ArmSmmu4K", "AdrenoPM4", "AdrenoMetal", "Adreno740", "AdrenoFirmware", "Sm8550Platform"]
-paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py", "scripts/baldur-gpu-rotate.mm", "scripts/baldur-metal-check.mm", "patches/adreno-metal/**", "patches/native-metal/**", "scripts/build-baldur-native-metal.py", "scripts/baldur-native-probe.mm", "scripts/BaldurNativeDevice.h"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py", "scripts/baldur-gpu-rotate.mm", "scripts/baldur-metal-check.mm", "patches/adreno-metal/**", "patches/native-metal/**", "scripts/build-baldur-native-metal.py", "scripts/baldur-native-probe.mm", "scripts/BaldurNativeDevice.h", "scripts/BaldurRotationStats.h"]
 inputs = [
   "SM8850P with Adreno 840v2 (gen80200). The four board-specific GMU, SQE, AQE and ZAP firmware inputs are identified by SHA-256 in proprietary-files.txt.",
 ]
@@ -326,6 +326,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R72 deployed a user-space adaptive rotation thread policy for Adreno 840 NativeMetal V2 and 120-request host latency telemetry. Four 36-second window tests averaged 90.33 and 92.61 panel swaps/s with inherited and adaptive QoS. Retained the R71 kernel and R69 system plugin. See records/2026-12-25-r72.md.",
   "R71b user-space trials under launchd. Four 36-second tests averaged 93.39 internal swaps/s with inherited QoS and 96.54 with interactive QoS. Added 600-interval summary and selectable window benchmark duration. Boot image and installed policy unchanged. See records/2026-12-24-r71.md.",
   "R71 internal display timing on the R69 NativeMetal plugin. Four 600-swap windows show 1.66-1.68 ms to the queue head and about 0.72 ms in parent completion. A temporary interactive rotation thread reached 101.67-101.84 vs 96.00-96.25 swaps/s with tracing off. Default policy unchanged. See records/2026-12-24-r71.md.",
   "R70 process-only trial on R69. A840 cache maintenance covers the same 64-byte lines in groups of eight. Median per-run offscreen rotation mean fell from 1178.05 to 1065.00 us. No consistent panel swap improvement with System Settings in front. The system driver and boot image remain R69. See records/2026-12-24-r70.md.",

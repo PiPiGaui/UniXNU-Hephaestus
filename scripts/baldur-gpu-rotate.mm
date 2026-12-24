@@ -5,8 +5,9 @@
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_ROTATE=tile4 opts in to vectorized tiling. Explicit CLI choices win.
 // Live scanout always serializes completion against its one physical buffer.
-// BALDUR_ROTATE_QOS=interactive requests interactive QoS on the serving
-// thread only. The service inherits its launch policy by default.
+// The tested A840 NativeMetal V2 device uses adaptive QoS. All other devices
+// inherit launch policy. BALDUR_ROTATE_QOS=default, auto or interactive
+// explicitly selects inherited, motion-sensitive or continuous interactive QoS.
 // BALDUR_ROTATE_TRACE=1 samples the receiving CPU and reports timing after
 // COMPLETE_SWAP and cumulative device counters every 120 offers if available.
 // BALDUR_ROTATE_TRACE=summary adds statistics for every 600 intervals.
@@ -26,6 +27,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "NativeGOPWire.h"
+#include "BaldurRotationStats.h"
 #ifdef BALDUR_NATIVE_STANDALONE
 #import "BaldurNativeDevice.h"
 #endif
@@ -696,6 +698,70 @@ int failed(const char *operation, kern_return_t kr) {
     return 1;
 }
 
+// The presenter wakes for both desktop motion and occasional idle updates.
+// Promote only after a short burst. Never bind a core or raise a clock floor.
+// Count intervals between accepted requests and restore the caller's own QoS
+// on a pause, sustained slow cadence or a failed rotation.
+struct RotationQoS {
+    qos_class_t inherited = QOS_CLASS_UNSPECIFIED;
+    int relative = 0;
+    bool enabled = false, active = false, trace = false;
+    uint64_t previous = 0, retryAfter = 0;
+    unsigned streak = 0, boosts = 0;
+
+    void start(bool requested, bool verbose) {
+        trace = verbose;
+        if (!requested) return;
+        int rc = pthread_get_qos_class_np(pthread_self(), &inherited, &relative);
+        enabled = !rc && inherited != QOS_CLASS_UNSPECIFIED &&
+                  inherited != QOS_CLASS_USER_INTERACTIVE;
+        if (trace || !enabled)
+            fprintf(stderr, "rotate: adaptive enabled=%d inherited=%u rel=%d rc=%d\n",
+                    int(enabled), unsigned(inherited), relative, rc);
+    }
+    void set(bool high) {
+        if (active == high) return;
+        qos_class_t target = high ? QOS_CLASS_USER_INTERACTIVE : inherited;
+        int rc = pthread_set_qos_class_self_np(target, high ? 0 : relative);
+        if (rc) {
+            // Stop promoting on error. A failed demotion still needs a
+            // retry, even when there are no more frames after the failure.
+            if (enabled) fprintf(stderr, "rotate: cannot change QoS to %u (%d)\n",
+                                 unsigned(target), rc);
+            enabled = false;
+            retryAfter = now() + 1000000000ULL;
+            return;
+        }
+        active = high;
+        boosts += high;
+        if (trace)
+            fprintf(stderr, "rotate: adaptive high=%u qos=%u boosts=%u\n",
+                    unsigned(active), unsigned(qos_class_self()), boosts);
+    }
+    void idle() {
+        previous = streak = 0;
+        if (active && (enabled || now() >= retryAfter)) set(false);
+    }
+    void accepted(uint64_t start) {
+        if (!enabled) {
+            if (active && start >= retryAfter) set(false);
+            return;
+        }
+        const uint64_t gap = start - previous;
+        if (!previous || gap >= 100000000) {
+            idle();
+        } else {
+            const bool candidate = active ? gap > 33000000 : gap <= 20000000;
+            streak = candidate ? streak + 1 : 0;
+            if (streak >= (active ? 3u : 5u)) {
+                streak = 0;
+                set(!active);
+            }
+        }
+        previous = start;
+    }
+};
+
 int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t address, Kernel kernel,
           mach_vm_address_t dpAddress) {
     Rotator gpu{};
@@ -714,6 +780,10 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
     const bool summarize = profile || (trace && !strcmp(trace, "summary"));
+    RotationQoS policy;
+    const bool adaptive = qos ? !strcmp(qos, "auto") :
+        [gpu.device.name isEqualToString:@"Qualcomm Adreno 840 (NativeMetal V2)"];
+    policy.start(adaptive, summarize);
     OfferIntervals intervals;
     if (summarize) fprintf(stderr, "rotate: thread qos=%u\n", unsigned(qos_class_self()));
     uint64_t checked = 0, different = 0, badFrames = 0;
@@ -729,6 +799,9 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     uint64_t frames = 0, errors = 0, total = 0, peak = 0, timeouts = 0;
     uint64_t mirrored = 0;
     uint64_t latency[interval] = {};
+    static_assert(interval == 120, "update the rotation HUD protocol for a new sample size");
+    BaldurRotationStats stats(true);
+    uint64_t windowStart = 0, previousErrors = 0;
     const NGPWait wait = {500};
     fprintf(stderr, "rotate: waiting for %ux%u BGRX frames\n", W, H);
     while (!stopping) @autoreleasepool {
@@ -740,7 +813,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         RotationTrace timing{};
         if (profile) timing.poll = now();
         kern_return_t kr = IOConnectCallStructMethod(connection, selector, &wait, sizeof wait, &frame, &size);
-        if (kr == kIOReturnTimeout) { ++timeouts; continue; }
+        if (kr == kIOReturnTimeout) { ++timeouts; policy.idle(); continue; }
         if (mirror && (kr == kIOReturnUnsupported || kr == kIOReturnBadArgument)) {
             fprintf(stderr, "rotate: DP wait unavailable (0x%08x), using ordinary swaps\n", unsigned(kr));
             mirror = false;
@@ -790,6 +863,10 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             timing.doneCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
             timing.report(frame, ok, audited, begin, notify, returned);
         }
+        const bool lastHigh = (frames + 1) % interval == 0 &&
+                              qos_class_self() == QOS_CLASS_USER_INTERACTIVE;
+        if (ok) policy.accepted(begin);
+        else policy.idle();
         if (summarize) intervals.add(begin, frame, timing.core, ok, audited);
         if (wroteDP) {
             if (++mirrored == 1 || mirrored % interval == 0)
@@ -800,6 +877,8 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             fprintf(stderr, "rotate: DP submission failed, using ordinary swaps\n");
         }
         const uint64_t ns = returned - begin;
+        if (frames % interval == 0)
+            windowStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         latency[frames % interval] = ns;
         total += ns;
         if (ns > peak) peak = ns;
@@ -818,6 +897,12 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             fprintf(stderr, "rotate: frames=%llu failed=%llu imports=%llu idle=%llu avg_us=%llu max_us=%llu p50_us=%llu p95_us=%llu\n",
                     frames, errors, gpu.imports, timeouts, total / interval / 1000, peak / 1000,
                     latency[(interval-1)/2] / 1000, latency[(interval*95-1)/100] / 1000);
+            // Publish only after returning ownership. A window spanning a
+            // long pause or a failed handoff is not current latency data.
+            stats.update(total / interval / 1000, latency[(interval*95-1)/100] / 1000,
+                         lastHigh, errors == previousErrors &&
+                         clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - windowStart <= 5000000000ULL);
+            previousErrors = errors;
             total = peak = 0;
         }
     }
