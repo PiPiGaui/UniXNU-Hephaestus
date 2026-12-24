@@ -1,0 +1,142 @@
+Baldur A840 CPU-side submit timing for isolated diagnostics.
+BALDUR_NATIVE_PHASES=1 prints host elapsed times to stderr per successful
+submission. Keep off during performance acceptance. No GPU counter access.
+Based on UniXNU/NativeMetal rust/native-metal-v2-ffi/src/lib.rs.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index a83710d..703bfdd 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10782,6 +10782,13 @@ fn batch_commit_impl(
+         if b.owner_device_id != d.device_id {
+             return NM_V2_ERR_INVALID_ARG;
+         }
++        // Optional CPU-only phase tracing. No CP packets, extra fence
++        // waits, perf-counter access or changes to the batch payload.
++        static BALDUR_PHASES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let phase_start = (*BALDUR_PHASES.get_or_init(|| {
++            std::env::var("BALDUR_NATIVE_PHASES").as_deref() == Ok("1")
++        })).then(std::time::Instant::now);
++        let mark_ns = || phase_start.map_or(0, |s| s.elapsed().as_nanos() as u64);
+         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
+         let mut replacement = CommandPlan::empty_for_retired(
+             next_id,
+@@ -11651,6 +11658,7 @@ fn batch_commit_impl(
+             recycled_vecs: None,
+             deferred_cache_prep: Vec::new(),
+         };
++        let m1 = mark_ns();
+         let prof_p1a_us = if prof_ts_va != 0 {
+             prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+         } else {
+@@ -11765,6 +11773,7 @@ fn batch_commit_impl(
+             build_nm_pm4_oq_config(oq_scratch),
+         );
+
++        let m2 = mark_ns();
+         let prof_p1b_us = if prof_ts_va != 0 {
+             prof_t_p1b.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+         } else {
+@@ -11783,6 +11792,7 @@ fn batch_commit_impl(
+             });
+             drop(bl_cpu_ptrs);
+         }
++        let m3 = mark_ns();
+         let prof_dedup_us = if prof_ts_va != 0 {
+             prof_t_dedup.map_or(0u64, |t| t.elapsed().as_micros() as u64)
+         } else {
+@@ -11820,6 +11830,7 @@ fn batch_commit_impl(
+                 return NM_V2_ERR_PLAN;
+             }
+         };
++        let m4 = mark_ns();
+         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
+
+@@ -12031,6 +12042,7 @@ fn batch_commit_impl(
+                 d.checkin_prepare_scratch(s);
+             }
+         }
++        let m5 = mark_ns();
+         let prof_emit_us = prof_t1.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+         let prof_t2 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
+         // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
+@@ -12404,6 +12416,7 @@ fn batch_commit_impl(
+                     g.telemetry.cache_clean_bytes.saturating_add(len as u64);
+             }
+         }
++        let m6 = mark_ns();
+         let prof_clean_us = prof_t2.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+         let prof_t3 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
+         let prof_lease_cnt = frozen.leases.len();
+@@ -12953,6 +12966,7 @@ fn batch_commit_impl(
+         lrz_commit_pin.disarm_locked(&mut g);
+         vsc_commit_pin.disarm_locked(&mut g);
+         let prof_submit_id = g.telemetry.submit_count;
++        let m7 = mark_ns();
+         let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
+         let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_p1a_us, prof_p1b_us, prof_dedup_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
+@@ -13236,6 +13250,10 @@ fn batch_commit_impl(
+                 }
+             }
+         }
++        if phase_start.is_some() {
++            eprintln!("[baldur-phases] id={} setup_ns={} plan_ns={} dedup_ns={} serialize_ns={} emit_ns={} clean_ns={} submit_ns={} cmd={} leases={}",
++                prof_submit_id, m1, m2-m1, m3-m2, m4-m3, m5-m4, m6-m5, m7-m6, prof_cmd_cnt, prof_lease_cnt);
++        }
+         NM_V2_OK
+     })
+ }

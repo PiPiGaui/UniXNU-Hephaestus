@@ -187,6 +187,10 @@ def main():
                         help="test generation-stamped resource and read caches from NativeMetal PR 100")
     parser.add_argument("--texture-key-cache", action="store_true",
                         help="test reuse of the private texture shape in the render descriptor key")
+    parser.add_argument("--pass-index", action="store_true",
+                        help="test indexed pre-pass resource lookup with exact-key collision handling")
+    parser.add_argument("--submission-timing", action="store_true",
+                        help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
     args = parser.parse_args()
     if (args.dual or args.edge) and not args.r54:
         parser.error("--dual and --edge require --r54")
@@ -207,6 +211,10 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-planner.patch", cwd=src)
     if args.texture_key_cache:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-texture.patch", cwd=src)
+    if args.pass_index:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-index.patch", cwd=src)
+    if args.submission_timing:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
         "run_pm4_a8xx_tests; run_pm4_a8xx_tests(Path.cwd())", cwd=src)
     bundle = out / "NativeAdrenoMetal.bundle"
