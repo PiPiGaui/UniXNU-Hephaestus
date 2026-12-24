@@ -1,0 +1,243 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 335e1fd..900dd42 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -570,6 +570,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_u32(buf, NM_AIR_CABI_VERSION);
+     put_u32(buf, chip_id);
+     put_lstr(buf, nm_air_compiler_revision());
++    if (chip_id == NM_AIR_CHIP_ADRENO_840) put_lstr(buf, "baldur-a840-single-wave-v1");
+     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index a9f979b..bc230b7 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -11558,7 +11558,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         return 0ULL;
+     }();
+     struct ir3_shader_options sh_opts{};
+-    if ((entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
++    // Match Mesa 85fda3b36405 tu_shader.cc: A840 only exposes single waves.
++    if (!compiler->info->props.supports_double_threadsize ||
++        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups) ||
+         (s_small_tpg_single && tpg_total >= 1ULL && tpg_total <= 64ULL)) {
+         // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
+         // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3480ec9..f14c5ee 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -11559,12 +11559,7 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
+ } // extern "C"
+
+
+-// OPD2511 M2.4: A840 per-submit diagnostic line. launchd redirects MenuBarAgent/WindowServer
+-// stderr away from the serial console, so a plain fprintf(stderr) never reaches the rawdump.
+-// Every line is therefore written to three sinks: stderr (best effort), the XNU console
+-// (/dev/console -> sda11 rawdump) and a persistent file on the data volume.
+-// `op_tail` carries the last four Type-7 opcodes of the submitted IB1 so a hang can be
+-// attributed at a glance (0x2c CP_BLIT, 0x46 CP_EVENT_WRITE7, 0x26 CP_WAIT_FOR_IDLE, ...).
++// Probe diagnostics go to this process only.
+ extern "C" void nm_a840_commit_log(uint32_t sub, size_t words, uint32_t draws, uint32_t cs,
+                                    uint32_t blits, uint32_t clears, uint32_t tex, uint32_t ssbo,
+                                    uint32_t op_tail) {
+@@ -11585,26 +11580,4 @@ extern "C" void nm_a840_commit_log(uint32_t sub, size_t words, uint32_t draws, u
+     // 1. stderr (may be redirected by launchd; harmless when it works).
+     (void)fwrite(line, 1u, len, stderr);
+     fflush(stderr);
+-    // 2. XNU console: /dev/console lands in the sda11 rawdump even for launchd jobs.
+-    const int con = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+-    if (con >= 0) {
+-        ssize_t wr = 0;
+-        while (wr < static_cast<ssize_t>(len)) {
+-            const ssize_t r = write(con, line + wr, len - static_cast<size_t>(wr));
+-            if (r <= 0) break;
+-            wr += r;
+-        }
+-        close(con);
+-    }
+-    // 3. Persistent copy on the data volume (survives reboot, readable offline).
+-    const int fd = open("/private/var/tmp/nm_a840.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+-    if (fd >= 0) {
+-        ssize_t wr = 0;
+-        while (wr < static_cast<ssize_t>(len)) {
+-            const ssize_t r = write(fd, line + wr, len - static_cast<size_t>(wr));
+-            if (r <= 0) break;
+-            wr += r;
+-        }
+-        close(fd);
+-    }
+ }
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 31e58e1..1626310 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -346,15 +346,16 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     // TPL1_DBG_ECO_CNTL*/RB_CCU_CNTL), then switch to CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE.
+     if (limits_.emit_ib1_preamble) {
+         const uint32_t mode0 = 0u;
+-        NmEmitStatus st = emit_pkt7(CP_SET_MODE, &mode0, 1);
+-        if (st != NM_EMIT_OK) {
+-            return st;
+-        }
+         const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+-        st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+-        if (st != NM_EMIT_OK) {
+-            return st;
+-        }
++        // BaldurA840Core.c selects BOTH for an IB1 starting in THREAD_CONTROL.
++        // Otherwise only BR enters the IB and BV misses the shared preamble.
++        const bool thread_first = is_a8xx();
++        NmEmitStatus st = thread_first ? emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1)
++                                       : emit_pkt7(CP_SET_MODE, &mode0, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = thread_first ? emit_pkt7(CP_SET_MODE, &mode0, 1)
++                          : emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
++        if (st != NM_EMIT_OK) return st;
+         st = ensure_a740_3d_static_init();
+         if (st != NM_EMIT_OK) {
+             return st;
+@@ -2920,7 +2921,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+     }
+-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
++    // Gen8 uses a fixed wave size of 64. As in tu_shader.cc, the
++    // three CS control registers must encode THREAD128 even for wave64.
++    const enum a6xx_threadsize ts = (is_a8xx() || state.thread128) ? THREAD128 : THREAD64;
+     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
+     if (state.constlen_vec4s > 256) {
+         ram_mode = CONSTLEN_512;
+@@ -3069,7 +3072,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
+     compute_state_.thread128 = thread128;
+     compute_state_.wg_tile_height = want_h;
+     compute_state_.wg_rast_z_first = want_z_first;
+-    const enum a6xx_threadsize ts = compute_state_.thread128 ? THREAD128 : THREAD64;
++    const enum a6xx_threadsize ts = (is_a8xx() || compute_state_.thread128) ? THREAD128 : THREAD64;
+     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
+         .threadmode = MULTI,
+         .halfregfootprint = compute_state_.half_regs,
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+index cd08206..5b1718a 100644
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -830,6 +830,8 @@ int main(int argc, char **argv) {
+     }
+     st = w.sync_compute_threadsize(true, 4u);
+     if (st != NM_EMIT_OK) return 5;
++    st = w.sync_compute_threadsize(false, 3u);
++    if (st != NM_EMIT_OK) return 5;
+     nm::pm4::SegmentedBatch seg{};
+     st = w.finish(seg);
+     if (st != NM_EMIT_OK) return 6;
+@@ -866,6 +868,13 @@ int main(int argc, char **argv) {
+         return v;
+     };
+     uint32_t rv = 0;
++    // Same first-word routing check as the Y700 kernel. A single wave
++    // still needs the 128 encoding on all three Gen8 CS controls.
++    assert(seg.words.size() >= 4 && seg.words[0] == 0x70970001u && seg.words[1] == 3u);
++    assert(must_reg(0xa9b0u) & (1u << 20));
++    assert(must_reg(0xa9dbu) & (1u << 9));
++    assert(must_reg(0xa9c3u) & (1u << 8));
++    assert(must_reg(0xa9c6u) == 0);
+     // Bindless invalidate (M2.2 bug fix): SP_GFX_BINDLESS_INVALIDATE 0xab08 + SP_CS_BINDLESS_INVALIDATE 0xa9c0
+     rv = must_reg(0xab08u); assert(rv == 0xFFu);
+     rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d31201e..4df4ccc 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -48745,7 +48745,7 @@ static Class nm_v2_metal_device_class(void) {
+     state->_device = deviceObj;
+     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+-    [state _startGopScanout];
++    // Baldur uses the persistent rotation client. Keep GOP ownership there.
+     nm_v2_fill_base_limits(deviceObj);
+     return (NativeAdrenoMetalDevice *)deviceObj;
+ }
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 745fc7d..826d406 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -624,9 +624,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+
+         let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
+
+-        let q_req = NativeAdrenoAbiQueue { queue: 0 };
++        // BaldurA840Uc ABI v2: each open client already owns its serial
++        // queue. Methods 11/12 are absent and every submit requires queue 0.
++        // Keep explicit queues on the other A840 backend and on A7xx.
++        let baldur_serial = dev_info.chip_id == native_metal_schema::ADRENO840_CHIP_ID
++            && params.output_bits == 36
++            && params.max_bo_bytes == 256 << 20
++            && params.flags & !params_flags::SUBMIT_MANIFEST == params_flags::HOST_IMPORT
++            && dev_info.flags == abi::device_flags::CLIENT_IOVA;
+         let mut q_rep = NativeAdrenoAbiQueueReply::default();
+-        transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;
++        if !baldur_serial {
++            let q_req = NativeAdrenoAbiQueue { queue: 0 };
++            transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;
++        }
+
+         // M4.9 R2-1: Map RO shared status page and read initial snapshot strictly BEFORE initial
+         // GET_STATUS so `cached_fault_epoch <= observed kernel epoch` (never misses a fault!).
+@@ -642,8 +652,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             if let Some(sp) = status_page {
+                 transport.unmap_status_page(sp.0);
+             }
+-            let close_q = NativeAdrenoAbiQueue { queue: q_rep.queue };
+-            let _ = transport.call_tunnel(method::CLOSE_QUEUE, as_bytes(&close_q), &mut []);
++            if q_rep.queue != 0 {
++                let close_q = NativeAdrenoAbiQueue { queue: q_rep.queue };
++                let _ = transport.call_tunnel(method::CLOSE_QUEUE, as_bytes(&close_q), &mut []);
++            }
+             return Err(e);
+         }
+
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 0789f67..a83710d 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -12010,6 +12010,14 @@ fn batch_commit_impl(
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+
++        // Inspect the encoded batch before its backing Vec returns to the pool.
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        if { static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++             *TRACE.get_or_init(|| std::env::var_os("NATIVE_METAL_DUMP_COMMIT").is_some()) } && seg_res.word_count != 0 && !seg_res.words.is_null() {
++            let emitted = unsafe { core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize) };
++            nm_a840_log_submit_if_needed(d.chip_id, emitted.len(), &frozen.batch_bytes, nm_a840_op_tail(emitted));
++        }
++
+         // Return `wire_buf` right after emission; `recycled_vecs` & `scratch` are returned by
+         // `scratch_guard` once Phase 3a finishes (after `d.inner` drops) to reuse `pending_cache_prep`
+         // capacity and read `written_view_roots` with zero allocations.
+@@ -12572,23 +12580,6 @@ fn batch_commit_impl(
+
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let fence = {
+-            // OPD2511 M2.3: log immediately before the real kernel submit (empty-batch elision
+-            // above has already returned; both NOP and PM4-segment branches submit from here).
+-            // OPD2511 M2.4: op_tail needs the emitted PM4 words; they are already validated
+-            // for null/zero above, and an empty batch submits a 2-word CP_NOP.
+-            let nm_op_tail = if seg_res.segment_count == 0 || seg_res.word_count == 0 {
+-                nm_a840_op_tail(&[0x7010_0001u32, 0u32])
+-            } else {
+-                nm_a840_op_tail(unsafe {
+-                    core::slice::from_raw_parts(seg_res.words, seg_res.word_count as usize)
+-                })
+-            };
+-            nm_a840_log_submit_if_needed(
+-                d.chip_id,
+-                if seg_res.segment_count == 0 { 2 } else { seg_res.word_count as usize },
+-                &frozen.batch_bytes,
+-                nm_op_tail,
+-            );
+             let submit_res = if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];

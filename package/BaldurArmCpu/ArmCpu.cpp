@@ -22,6 +22,7 @@
 //   * boot-args armcpu-spi-ipi=1 (Gunyah SPI-IPIs 1008..1015) and
 //     armcpu-self-ipi=1 are parsed the same way as upstream.
 #include <IOKit/IOCPU.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
@@ -132,6 +133,7 @@ static const struct armcpu_sleep_board *volatile gSleepBoard = nullptr;
 static const uint32_t kVirtualTimerPpi = 27;
 static bool psciConduit (bool *hvc);
 static void armcpuPlatformSleep (boolean_t bootCpu);
+static void installBaldurRestart (void);
 
 class ArmCpu : public IOCPU {
   OSDeclareDefaultStructors (ArmCpu)
@@ -560,7 +562,15 @@ bool ArmCpu::wakeRedistributor (bool local)
 
 bool ArmCpu::prepareGic (void)
 {
-  if (!mapGic () || !initDistributor () || !wakeRedistributor (true)) { return false; }
+  bool mg = mapGic ();
+  printf ("[ArmCpu] mapGic=%d dist=0x%lx rd=0x%lx\n", mg, (unsigned long)dist, (unsigned long)redistBase);
+  if (!mg) { return false; }
+  bool id = initDistributor ();
+  printf ("[ArmCpu] initDistributor=%d\n", id);
+  if (!id) { return false; }
+  bool wr = wakeRedistributor (true);
+  printf ("[ArmCpu] wakeRedistributor=%d rd=0x%lx\n", wr, (unsigned long)redist);
+  if (!wr) { return false; }
   gGicShared = 1;
   return true;
 }
@@ -635,6 +645,7 @@ bool ArmCpu::start (IOService *provider)
   memcpy (&physical, reg->getBytesNoCopy (), sizeof (physical));
   logicalId = static_cast<uint32_t> (ml_get_cpu_number (physical));
   secondary = logicalId != static_cast<uint32_t> (ml_get_boot_cpu_number ());
+  printf ("[ArmCpu] start cpu=%u phys=0x%x sec=%d\n", logicalId, physical, secondary);
   if (secondary) {
     if (!IOCPU::start (provider)) { return false; }
     armcpu_smp_step[logicalId] = 1;
@@ -699,8 +710,10 @@ bool ArmCpu::start (IOService *provider)
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
   armcpu_registered = 1;
+  printf ("[ArmCpu] registered cpu=%u bootInit=%d\n", logicalId, bootInitialized);
   if (!bootInitialized) { initCPU (true); }
   registerService ();
+  installBaldurRestart ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
   return true;
@@ -769,6 +782,39 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
     __asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
   }
   return static_cast<int64_t> (x0);
+}
+
+// halt_all_cpus() spins if the platform returns. The firmware call belongs
+// at the end of XNU's normal shutdown sequence, never in the request path.
+// Resolve the conduit while the registry is available. No locks, I/O or
+// sleeps in the callback. Preserve the existing halt and panic behaviour.
+static bool gRestartHvc;
+static constexpr uint32_t kBaldurSystemReset = 0x84000009U;
+
+static int baldurRestart (unsigned type)
+{
+  if (type != kPERestartCPU) { return -1; }
+  __asm__ volatile ("dsb sy" ::: "memory");
+  (void)psciCall (gRestartHvc, kBaldurSystemReset, 0, 0, 0);
+  return -1; // PSCI SYSTEM_RESET must not return on success.
+}
+
+static void installBaldurRestart (void)
+{
+  if (PE_halt_restart || !psciConduit (&gRestartHvc)) { return; }
+  const int32_t version = static_cast<int32_t> (psciCall (gRestartHvc, 0x84000000U, 0, 0, 0));
+  if (version < 2) { return; } // 0.2 introduced SYSTEM_RESET
+  if (version >= 0x10000 &&
+      static_cast<int32_t> (psciCall (gRestartHvc, 0x8400000aU, kBaldurSystemReset, 0, 0)) < 0) {
+    printf ("[Baldur] PSCI SYSTEM_RESET unavailable\n");
+    return;
+  }
+  int (*empty) (unsigned) = nullptr;
+  if (__atomic_compare_exchange_n (&PE_halt_restart, &empty, &baldurRestart, false,
+                                   __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    printf ("[Baldur] PSCI SYSTEM_RESET installed via %s version=%x\n",
+            gRestartHvc ? "hvc" : "smc", static_cast<unsigned> (version));
+  }
 }
 
 void ArmCpu::startThread (void *argument, wait_result_t)

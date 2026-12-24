@@ -19,6 +19,9 @@
 #include <time.h>
 #include <unistd.h>
 #include "NativeGOPWire.h"
+#ifdef BALDUR_NATIVE_STANDALONE
+#import "BaldurNativeDevice.h"
+#endif
 
 namespace {
 constexpr uint32_t W = 3040, H = 1904;
@@ -245,6 +248,14 @@ struct Rotator {
     bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
         kernel = chosen;
         if (!validPlane(address, bytes, stride, H, W) || (vectorPitch(kernel) && (stride & 15))) return false;
+#ifdef BALDUR_NATIVE_STANDALONE
+        // Test one frontend in a fresh process, never replace the system driver.
+        if (const char *path = getenv("BALDUR_NATIVE_BUNDLE")) {
+            id<MTLDevice> native = nil;
+            if (baldurOpenNative([NSString stringWithUTF8String:path], &native)) return false;
+            device = native;
+        } else
+#endif
         device = MTLCreateSystemDefaultDevice();
         if (!device) { fprintf(stderr, "rotate: no Metal device\n"); return false; }
         fprintf(stderr, "rotate: %s kernel=%s page=%d panel=%ux%u stride=%llu direction=%s\n",
@@ -726,6 +737,9 @@ int main(int argc, char **argv) {
             }
             return result;
         }
+#ifdef BALDUR_NATIVE_STANDALONE
+        if (getenv("BALDUR_NATIVE_BUNDLE")) return usage();
+#endif
         if (compare || depth) return usage();
         signal(SIGINT, stop);
         signal(SIGTERM, stop);
