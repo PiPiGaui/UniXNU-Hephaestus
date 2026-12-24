@@ -175,6 +175,99 @@ static void checkCut() {
     printf("PASS blanking, deadline, cancellation and %u high-rate row pairs\n",cases);
 }
 
+// Replay interruptions at the lock boundary inside the real mode setter.
+constexpr unsigned NSEC_PER_MSEC=1000000, THREAD_UNINT=0, THREAD_TIMED_OUT=1;
+static void IOLockWakeup(IOLock *, bool *, bool) {}
+static void clock_interval_to_deadline(unsigned ms, unsigned, uint64_t *dl) { *dl=ms; }
+enum class During { Retire, Probe, Rollback, Success, Replug, Replaced, SameIndexAfterHPD };
+static During during;
+static unsigned IOLockSleepDeadline(IOLock *, bool *, uint64_t dl, unsigned) {
+    DpState *s=gDp;
+    assert(dl==(s->plan(s->wantMode).splitDesktop()?8500U:5000U));
+    switch (during) {
+        case During::Retire: break;
+        case During::Probe: s->online=false; s->videoMode=s->wantMode; break;
+        case During::Rollback:
+            s->online=false; s->wantMode=s->shownMode; s->reconnect=true; break;
+        case During::Success:
+            s->changing=false; s->shownMode=s->wantMode; break;
+        case During::Replug: ++s->generation; break;
+        case During::Replaced: ++s->changeID; break;
+        case During::SameIndexAfterHPD:
+            ++s->generation; s->changing=false; s->shownMode=s->wantMode; break;
+    }
+    return THREAD_TIMED_OUT; // the lock can be reacquired after a successful wake
+}
+@control@
+@continued@
+static unsigned startQueued(DpState *st, unsigned pending) {
+    @revoke@
+    return pending;
+}
+
+static void checkModeset(DpState input) {
+    using namespace baldurVideo;
+    unsigned cases=0;
+    for (unsigned old : {unsigned(FHD),unsigned(UHD60Desktop)}) {
+        const unsigned target=old==FHD?UHD60Desktop:FHD;
+        for (During d : {During::Retire,During::Probe,During::Rollback,During::Success,
+                         During::Replug,During::Replaced,During::SameIndexAfterHPD}) {
+            DpState s=input; gDp=&s; during=d;
+            s.shownMode=s.videoMode=old;
+            assert(baldur_dp_is_ready());
+            bool ok=baldur_dp_set_mode(&s.plan(target).t,false);
+            assert(ok==(d==During::Success));
+            ++cases;
+            if (d==During::Replug || d==During::Replaced || d==During::SameIndexAfterHPD ||
+                d==During::Success) {
+                assert(s.wantMode==target && !s.reconnect);
+                continue;
+            }
+            assert(s.changing && s.wantMode==old && s.reconnect);
+            assert(!baldur_dp_is_ready() && !baldur_dp_is_ready());
+            if (d==During::Rollback) {
+                // Failed restoration is terminal. Do not loop on this index.
+                continueModesetLocked(&s,old,false,false);
+                assert(!s.dirty);
+                continue;
+            }
+            if (d==During::Probe) {
+                DpState cold=s;
+                assert(startQueued(&cold,11)==0 && cold.videoMode==old);
+                assert(startQueued(&cold,11)==11);
+            }
+            s.online=false;
+            continueModesetLocked(&s,s.videoMode,d==During::Retire,false);
+            assert(s.dirty && s.videoMode==old && !s.starved[target]);
+            s.changing=s.dirty=false; s.online=true;
+            assert(!baldur_dp_is_ready());
+            assert(baldur_dp_is_ready() && baldur_dp_is_ready());
+        }
+        for (bool rejected : {false,true}) for (bool timeout : {false,true}) {
+            DpState s=input;
+            s.shownMode=old; s.wantMode=target;
+            s.online=false; s.changing=true;
+            continueModesetLocked(&s,old,true,false);
+            assert(s.dirty && s.videoMode==target && !s.reconnect);
+            s.dirty=false;
+            if (timeout) { s.wantMode=old; s.reconnect=true; }
+            continueModesetLocked(&s,target,false,rejected);
+            assert(s.dirty && s.videoMode==old && s.reconnect && s.starved[target]==rejected);
+            s.dirty=false;
+            continueModesetLocked(&s,old,false,false);
+            assert(!s.dirty);
+            ++cases;
+        }
+        DpState blocked=input;
+        blocked.shownMode=blocked.wantMode=old;
+        blocked.starved[old]=true;
+        continueModesetLocked(&blocked,old,true,false);
+        assert(!blocked.dirty); ++cases;
+    }
+    gDp=nullptr;
+    printf("PASS %u modeset timeout, completion, recovery, replacement and HPD cases\n",cases);
+}
+
 int main(int argc,char **argv) {
     checkCut();
     using namespace baldurVideo;
@@ -198,6 +291,7 @@ int main(int argc,char **argv) {
     assert(!probeOnce(&s,edid,256,true) && s.videoMode==FHD);
     assert(snapshot(s,FHD)==2 && rows[1].pclk_khz==594000);
     assert(snapshot(s,UHD60RB)==2 && rows[1].pclk_khz==533250);
+    checkModeset(s);
     s.alt.pin_assign=4; s.alt.mux_mode=3;
     assert(snapshot(s,FHD)==1 && !snapshot(s,UHD60RB));
     s.alt.connected=false;
@@ -262,7 +356,10 @@ def main():
     for name, snippet in {
         "state": section("struct DpRxCaps {", "// A single call") + section("struct DpState {", "// The lower BootShim"),
         "filter": section("static bool desktopSupported(", "DpState *volatile gDp"),
-        "parse": section("void parseEdidModes(", "void dpWorkerThread("),
+        "parse": section("void parseEdidModes(", "// Called with the DP lock"),
+        "continued": section("static void continueModesetLocked(", "void dpWorkerThread("),
+        "revoke": section("if (st->desktop && st->changing && st->videoMode", "probe.modeIndex = st->videoMode;"),
+        "control": section('extern "C" bool baldur_dp_is_ready(', 'extern "C" bool baldur_dp_set_external_flush('),
         "snapshot": section('extern "C" unsigned baldur_dp_desktop_snapshot(', 'extern "C" bool baldur_dp_get_active_mode('),
         "receiver": section("DpRxCaps receiver;\n\tbool dualHbr2, quadTps4;\n\tvoid readFec", "void readFec"),
         "read": section("void readReceiver()", "\n\tDpState *st;"),
