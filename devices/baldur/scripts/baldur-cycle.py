@@ -93,6 +93,32 @@ def fastboot_return(binary):
     print(fb("-s", serials[0], "continue").strip(), flush=True)
 
 
+TRIAL = "/private/var/db/baldur-native-once"
+
+
+def request_native(run):
+    # Same filesystem and one rename. No changes to either bundle or to the
+    # normal boot selection. The kernel synchronously consumes the marker.
+    run(f"set -e; umask 077; p=$(mktemp {TRIAL}.XXXXXXXX); "
+        f"printf 'native1\\n' > \"$p\"; mv -f \"$p\" {TRIAL}; sync")
+
+
+def native_clients(client, password):
+    path = "/Library/GPUBundles/BaldurNativeMetal.bundle/Contents/MacOS/BaldurNativeMetal"
+    status = remote(client, f'test "$(cat {TRIAL})" = native0 && '
+                    "ioreg -r -c AGXAccelerator -l -d 1 | grep -F '\"BaldurNativeTrial\" = Yes' && "
+                    "for proc in WindowServer baldur-rotate; do "
+                    "pid=$(pgrep -x \"$proc\" | head -1); test -n \"$pid\" || exit 1; "
+                    "echo \"$proc $pid\"; /usr/sbin/lsof -nP -p \"$pid\" 2>/dev/null | "
+                    "awk '/GPUBundles\\/.*\\/Contents\\/MacOS\\/|libvulkan_freedreno/ {print $NF}'; "
+                    "done", password)
+    pieces = re.split(rb"^(?:WindowServer|baldur-rotate) [0-9]+\r?$", status, flags=re.M)
+    if len(pieces) != 3 or any(path.encode() not in part.splitlines() or
+          b"/NativeAdrenoMetal.bundle/" in part or b"libvulkan_freedreno" in part for part in pieces[1:]):
+        raise RuntimeError("NativeMetal is not the sole driver in both display clients")
+    print(status.decode().strip(), flush=True)
+
+
 def return_to_desktop(args, old_session):
     until = time.monotonic() + 210
     while time.monotonic() < until:
@@ -105,11 +131,29 @@ def return_to_desktop(args, old_session):
                 status = remote(c, "pgrep -x WindowServer && ioreg -r -c ArmCpu -d 1 -l | "
                                 "grep -m1 'BaldurBootResetReady' && tail -1 /var/log/baldur-rotate.log")
                 if b'BaldurBootResetReady" = 1' in status and b"failed=0 " in status:
+                    if args.native_once:
+                        native_clients(c, args.password)
                     print("New macOS session, WindowServer and GPU rotation online")
                     print(status.decode().strip())
                     return
         except (OSError, EOFError, RuntimeError, paramiko.SSHException):
             pass
+    if args.native_once:
+        # Only roll back a consumed trial on a *different* boot with no usable
+        # desktop. Missing lsof evidence alone is not a reason to restart.
+        with connect(args) as c:
+            session = remote(c, "sysctl -n kern.bootsessionuuid").strip()
+            if session and session != old_session:
+                check = remote(c, f'test "$(cat {TRIAL})" = native0 && '
+                               "ioreg -r -c AGXAccelerator -l -d 1 | grep BaldurNativeTrial && "
+                               "if ! pgrep -x WindowServer || ! pgrep -x baldur-rotate; then echo offline; fi",
+                               args.password)
+                if b"offline" in check:
+                    print("Native display clients missing, returning to normal boot", flush=True)
+                    remote(c, "/sbin/shutdown -r now", args.password, restart=True)
+                    args.native_once = False
+                    return_to_desktop(args, session)
+                    raise RuntimeError("Native trial failed, normal desktop restored")
     raise RuntimeError("No healthy macOS session confirmed after restart")
 
 
@@ -164,6 +208,8 @@ def cycle(args):
                     raise RuntimeError("Unconfirmed image, leaving the tablet running")
         if args.restart == "none":
             return
+        if args.native_once:
+            request_native(run)
         print("Requesting", args.restart, flush=True)
         run("./update bootloader" if args.restart == "fastboot" else "/sbin/shutdown -r now", restart=True)
     if args.restart == "fastboot":
@@ -182,7 +228,11 @@ def main():
     p.add_argument("--backups", type=Path)
     p.add_argument("--restart", choices=("none", "reboot", "fastboot"), default="none")
     p.add_argument("--fastboot", default="fastboot")
+    p.add_argument("--native-once", action="store_true",
+                   help="R58+ only: try NativeMetal for the next boot and verify both display clients")
     args = p.parse_args()
+    if args.native_once and args.restart == "none":
+        p.error("--native-once requires --restart reboot or fastboot")
     if args.image and not (args.backups and args.sha256):
         p.error("--image requires --sha256 and --backups")
     logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)

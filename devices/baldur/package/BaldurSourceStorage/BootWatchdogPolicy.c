@@ -173,9 +173,49 @@ probe_path(proc_t p, user_addr_t scratch, const char *path)
     printf("BALDUR boot-policy: open %s -> %d\n", path, err);
 }
 
+extern void baldur_a840_try_native_once(void) __attribute__((weak_import));
+
+/* Consume an administrator's single-boot request after mounting Data, before
+ * any GUI process starts. Leave the normal plugin and the boot menu intact.
+ * A failed write/close must not select an untested driver for repeated boots. */
+static void
+baldur_native_trial(void)
+{
+    if (!&baldur_a840_try_native_once) return;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    const int mode = FREAD | FWRITE;
+    if (vnode_open("/private/var/db/baldur-native-once", mode | O_NOFOLLOW,
+                   0, 0, &vp, ctx)) return;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_nlink);
+    char request[8];
+    int resid = 0;
+    int ok = vnode_isreg(vp) && !vnode_getattr(vp, &va, ctx) &&
+        va.va_uid == 0 && !(va.va_mode & 022) && va.va_nlink == 1 &&
+        va.va_data_size == sizeof(request) &&
+        !vn_rdwr(UIO_READ, vp, request, sizeof(request), 0, UIO_SYSSPACE, 0,
+                 vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) &&
+        !resid && !memcmp(request, "native1\n", sizeof(request));
+    if (ok) {
+        request[6] = '0';
+        ok = !vn_rdwr(UIO_WRITE, vp, request, sizeof(request), 0, UIO_SYSSPACE, IO_SYNC,
+                      vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) && !resid;
+    }
+    if (!vnode_close(vp, mode, ctx) && ok) {
+        baldur_a840_try_native_once();
+        printf("BALDUR A840: consumed one-boot NativeMetal request\n");
+    }
+}
+
 int
 native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 {
+    baldur_native_trial();
     unsigned enabled = 0;
     char jobs[256] = { 0 };
     PE_parse_boot_argn("disable-watchdogd", &enabled, sizeof(enabled));

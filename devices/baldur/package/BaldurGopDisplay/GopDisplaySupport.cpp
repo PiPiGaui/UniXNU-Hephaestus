@@ -29,6 +29,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
+#include "GopDisplayLayout.h"
 #include "GopDisplayTraits.h"
 #include "NativeGOPWire.h"
 
@@ -1396,7 +1397,8 @@ extern "C" void baldur_a840_observe_source(uint64_t, uint64_t, uint64_t) __attri
 static void sampleRotationSource(IOMemoryDescriptor *memory)
 {
     if (!memory || !&baldur_a840_writers_enabled || !&baldur_a840_observe_source ||
-        !baldur_a840_writers_enabled()) return;
+        !baldur_a840_writers_enabled() ||
+        (&baldur_a840_frame_fences_enabled && baldur_a840_frame_fences_enabled())) return;
     const uint64_t bytes = memory->getLength();
     const uint64_t pages = (bytes + 4095u) >> 12;
     if (!pages || pages > 65536) return;

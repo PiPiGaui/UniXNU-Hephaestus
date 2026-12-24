@@ -66,6 +66,24 @@ extern "C" uint32_t baldur_a840_accel_instance_size(void)
     return (uint32_t)sizeof(AGXAccelerator);
 }
 
+// Registration can race Data mounting. The accelerator retains its startup
+// reference for the lifetime of this kernel. Publish before re-reading the
+// flag so either the mount hook or start() sees the other side.
+static IOService *bootAccel;
+static bool nativeTrial;
+
+static void applyNativeTrial(IOService *accel)
+{
+    if (accel && accel->setProperty("MetalPluginName", "BaldurNativeMetal"))
+        accel->setProperty("BaldurNativeTrial", true);
+}
+
+extern "C" void baldur_a840_try_native_once(void)
+{
+    __atomic_store_n(&nativeTrial, true, __ATOMIC_SEQ_CST);
+    applyNativeTrial(__atomic_load_n(&bootAccel, __ATOMIC_SEQ_CST));
+}
+
 bool AGXAccelerator::start(IOService *provider)
 {
     if (!provider || !IOService::start(provider)) {
@@ -87,6 +105,11 @@ bool AGXAccelerator::start(IOService *provider)
                 "WindowServer,loginwindow,Dock,Finder,WallpaperAgent,ControlCenter,"
                 "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"
                 "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal,baldur-rotate");
+    __atomic_store_n(&bootAccel, static_cast<IOService *>(this), __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&nativeTrial, __ATOMIC_SEQ_CST)) {
+        applyNativeTrial(this);
+        plugin = "BaldurNativeMetal";
+    }
     registerService();
     printf("BALDUR A840: registered AGXAccelerator on %s (MetalPluginName=%s)\n",
            provider->getName(), plugin);

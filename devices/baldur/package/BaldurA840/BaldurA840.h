@@ -54,13 +54,16 @@ struct baldur_a840_ib {
 	uint64_t handle, iova, bytes;
 };
 int baldur_a840_submit(int client, const void *records, unsigned n, uint64_t *fence);
-/* tb-wr=1 observes complete legacy method-19 manifests. This never
- * authorizes retirement, changes mappings or skips an existing fence. */
+/* tb-wr=1 observes legacy method-19 manifests. Mode 2 permits trimming
+ * unrelated work for an external copy, never BO reclamation or retirement. */
 struct baldur_a840_access {
 	uint64_t handle;
 	uint32_t offset_pages, pages_and_flags;
 };
 bool baldur_a840_writers_enabled(void);
+bool baldur_a840_frame_fences_enabled(void);
+int baldur_a840_frame_fence(const uint32_t *sorted_pfns, unsigned count,
+    uint32_t *target, uint32_t *retired, uint32_t *tail);
 void baldur_a840_observe_source(uint64_t first, uint64_t mid, uint64_t last);
 int baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t *fence,
     const void *accesses, unsigned count, bool complete);

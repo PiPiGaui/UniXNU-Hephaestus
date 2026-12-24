@@ -33,7 +33,8 @@ static bool sameFile(const char *a, const char *b) {
 
 static int baldurOpenNative(NSString *path, id<MTLDevice> *out) {
     if ([path.pathExtension isEqualToString:@"bundle"])
-        path = [path stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+        path = [[path stringByAppendingPathComponent:@"Contents/MacOS"]
+                stringByAppendingPathComponent:path.lastPathComponent.stringByDeletingPathExtension];
     static id<MTLDevice> cached;
     static NSString *openedPath;
     if (cached) {

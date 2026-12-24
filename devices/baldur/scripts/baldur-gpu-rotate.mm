@@ -548,7 +548,14 @@ int failed(const char *operation, kern_return_t kr) {
 int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t address, Kernel kernel,
           mach_vm_address_t dpAddress) {
     Rotator gpu{};
-    if (!gpu.start(address, mode.bytes, mode.stride, reverseBoot(), kernel)) return 1;
+    const bool reverse = reverseBoot();
+    if (!gpu.start(address, mode.bytes, mode.stride, reverse, kernel)) return 1;
+    // Opt-in readback before returning ownership. Log only counts, never
+    // pixels. CPU-visible source data can itself be stale on a noncoherent
+    // import. This is a rotation check, not verification of panel scanout.
+    const char *audit = getenv("BALDUR_ROTATE_AUDIT");
+    const bool sample = audit && !strcmp(audit, "1");
+    uint64_t checked = 0, different = 0, badFrames = 0;
     bool mirror = false;
     if (dpAddress) {
         @try {
@@ -584,6 +591,24 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             ok = gpu.run(frame);
         } @catch (NSException *exception) {
             fprintf(stderr, "rotate: Metal exception: %s\n", exception.reason.UTF8String);
+        }
+        if (sample && ok && frames % 12 == 0 && swap.width == W && swap.height == H &&
+            validPlane(swap.address, swap.bytes, swap.stride, W, H)) {
+            const auto *in = reinterpret_cast<const volatile uint32_t *>(swap.address);
+            const auto *out = reinterpret_cast<const volatile uint32_t *>(address);
+            unsigned bad = 0;
+            for (uint32_t i = 0; i < 256; ++i) {
+                const uint32_t x = i == 255 ? H-1 : (i * 607 + frames / 12) % H;
+                const uint32_t y = i == 255 ? W-1 : (i * 997 + frames / 12) % W;
+                const uint32_t sx = reverse ? y : W-1-y, sy = reverse ? H-1-x : x;
+                bad += in[sy*(swap.stride/4)+sx] != out[y*(mode.stride/4)+x];
+            }
+            checked += 256;
+            different += bad;
+            badFrames += bad != 0;
+            if (!frames || frames % interval == 0 || (bad && badFrames <= 3))
+                fprintf(stderr, "rotate: audit samples=%llu different=%llu bad_frames=%llu last=%u\n",
+                        checked, different, badFrames, bad);
         }
         // Even rejected frames must be completed. Nonzero status requests the
         // display driver's CPU fallback, with no software copy by this client.
