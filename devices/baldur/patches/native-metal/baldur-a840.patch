@@ -71,7 +71,7 @@ index 3480ec9..f14c5ee 100644
 -    }
  }
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 31e58e1..1626310 100644
+index 31e58e1..8e03c8e 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -346,15 +346,16 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
@@ -147,10 +147,307 @@ index cd08206..5b1718a 100644
      rv = must_reg(0xab08u); assert(rv == 0xFFu);
      rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d31201e..bf29343 100644
+index d31201e..798da17 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -28980,6 +28980,9 @@
+@@ -2795,6 +2795,72 @@
+ static NMV2CpuProfState gNmCpuProf;
+ static thread_local uint32_t gNmCpuProfDepth = 0u;
+
++// The original API buckets and COMMIT_SUB follow the trigger thread only.
++// These additional scopes include other submit threads. Stages overlap:
++// e.g. execute contains seeds/ffi, while completionFence runs separately.
++enum NMV2WsStage : unsigned {
++    kWsQueue, kWsExecute, kWsReserve, kWsGate, kWsSeeds, kWsFfi, kWsPlain,
++    kWsShadowWait, kWsEventWait, kWsSubmitFence, kWsCompletionFence,
++    kWsDrainWait, kWsSubmittedWait, kWsStageCount
++};
++static const char *const kWsStageNames[] = {
++    "queue", "execute", "reserve", "gate", "seeds", "ffi", "plain",
++    "shadowWait", "eventWait", "submitFence", "completionFence",
++    "drainWait", "submittedWait"
++};
++static_assert(sizeof(kWsStageNames) / sizeof(kWsStageNames[0]) == kWsStageCount);
++struct NMV2WsStageTotals {
++    std::atomic<uint64_t> calls{0}, wallNs{0}, cpuNs{0};
++};
++static NMV2WsStageTotals gNmWsStages[kWsStageCount][2];
++
++static inline uint64_t nm_v2_ws_profile_time() noexcept {
++    return __builtin_expect(gNmCpuProf.active.load(std::memory_order_acquire), 0)
++        ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++}
++
++struct NMV2WsStageScope {
++    const NMV2WsStage stage;
++    uint64_t wall;
++    const uint64_t cpu;
++    explicit NMV2WsStageScope(NMV2WsStage s) noexcept
++        : stage(s), wall(nm_v2_ws_profile_time()),
++          cpu(wall ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0ULL) {}
++    static inline void record(NMV2WsStage s, uint64_t from, uint64_t to, uint64_t cpuNs) noexcept {
++        if (!from || from > to || !gNmCpuProf.active.load(std::memory_order_acquire) ||
++            from < gNmCpuProf.startWallNs.load(std::memory_order_relaxed)) return;
++        auto &sum = gNmWsStages[s][pthread_main_np() ? 0 : 1];
++        sum.calls.fetch_add(1, std::memory_order_relaxed);
++        sum.wallNs.fetch_add(to - from, std::memory_order_relaxed);
++        sum.cpuNs.fetch_add(cpuNs, std::memory_order_relaxed);
++    }
++    inline void stop(bool plain = false) noexcept {
++        if (__builtin_expect(wall != 0ULL, 0)) {
++            const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            const uint64_t c = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++            const uint64_t elapsed = c >= cpu ? c - cpu : 0ULL;
++            record(stage, wall, t, elapsed);
++            if (plain) record(kWsPlain, wall, t, elapsed);
++            wall = 0;
++        }
++    }
++    ~NMV2WsStageScope() noexcept { stop(); }
++};
++
++static void nm_v2_ws_dump_stages(FILE *fp, double denom) {
++    for (unsigned i = 0; i < kWsStageCount; ++i) {
++        const auto &main = gNmWsStages[i][0];
++        const auto &bg = gNmWsStages[i][1];
++        const double mainUs = main.wallNs.load(std::memory_order_relaxed) / 1e3 / denom;
++        const double bgUs = bg.wallNs.load(std::memory_order_relaxed) / 1e3 / denom;
++        const double cpuUs = (main.cpuNs.load(std::memory_order_relaxed) +
++                              bg.cpuNs.load(std::memory_order_relaxed)) / 1e3 / denom;
++        fprintf(fp, "  WS_STAGE: name=%s main=%llu bg=%llu wall_us/f=%.1f main_us/f=%.1f bg_us/f=%.1f cpu_us/f=%.1f\n",
++                kWsStageNames[i], (unsigned long long)main.calls.load(std::memory_order_relaxed),
++                (unsigned long long)bg.calls.load(std::memory_order_relaxed), mainUs + bgUs, mainUs, bgUs, cpuUs);
++    }
++}
++
+ struct NMV2CpuProfScope {
+     uint32_t bucket;
+     uint64_t tWall;
+@@ -3039,6 +3105,13 @@
+             }
+             gNmCpuProf.commits.store(0, std::memory_order_relaxed);
+             gNmCpuProf.wsFrames.store(0, std::memory_order_relaxed);
++            for (auto &pair : gNmWsStages) {
++                for (auto &sum : pair) {
++                    sum.calls.store(0, std::memory_order_relaxed);
++                    sum.wallNs.store(0, std::memory_order_relaxed);
++                    sum.cpuNs.store(0, std::memory_order_relaxed);
++                }
++            }
+             gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
+             gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
+             gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
+@@ -3114,6 +3187,7 @@
+                 (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom,
+                 (unsigned long long)gNmCpuProf.capWaitCount.load(std::memory_order_relaxed),
+                 (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
++        nm_v2_ws_dump_stages(fp, denom);
+         const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
+         if (capBtLen > 0) {
+             fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
+@@ -9313,6 +9387,7 @@
+                             outMergedEntries:(NSArray<NMV2ShadowSyncEntry *> *__autoreleasing *)outMergedEntries
+                             outDirectLeaseId:(uint64_t *)outDirectLeaseId
+                                   outFaulted:(BOOL *)outFaulted {
++    NMV2WsStageScope wsReserve(kWsReserve);
+     if (outMergedEntries) *outMergedEntries = nil;
+     if (outDirectLeaseId) *outDirectLeaseId = 0ULL;
+     if (outFaulted) *outFaulted = NO;
+@@ -9362,6 +9437,7 @@
+             }
+         }
+         if (waitCreating) {
++            NMV2WsStageScope wsShadowWait(kWsShadowWait);
+             [_shadowCond wait];
+             continue;
+         }
+@@ -9450,6 +9526,7 @@
+             }
+         }
+         if (anyBusy) {
++            NMV2WsStageScope wsShadowWait(kWsShadowWait);
+             [_shadowCond wait];
+             continue;
+         }
+@@ -9564,7 +9641,9 @@
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
++        NMV2WsStageScope wsFfi(kWsFfi);
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        wsFfi.stop(true); // No-seed early return is also included in ffi.
+         if (crc == NM_V2_OK) {
+             logPassEmitPeriodic();
+             const uint64_t nowNs = nm_v2_uptime_ns();
+@@ -9577,6 +9656,7 @@
+     const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+                                pthread_equal(pthread_self(), gNmCpuProf.mainTid);
+     const uint64_t tSeeds0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++    NMV2WsStageScope wsSeeds(kWsSeeds);
+     uint64_t usedRoots[128];
+     const uint32_t nRoots = nm_v2_batch_import_roots(_dev, batch, usedRoots, 128);
+     if (nRoots > 1 && nRoots <= 128) std::sort(usedRoots, usedRoots + nRoots);
+@@ -9637,12 +9717,15 @@
+     [_ioSurfaceRootCond unlock];
+     const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
++    wsSeeds.stop();
+     const uint64_t tFfi0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+     if (profCommitSub) {
+         gNmCpuProf.commitSeedsNs.fetch_add(tFfi0 - tSeeds0, std::memory_order_relaxed);
+         gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
+     }
++    NMV2WsStageScope wsFfi(kWsFfi);
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
++    wsFfi.stop();
+     if (profCommitSub) {
+         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
+     }
+@@ -9688,11 +9771,13 @@
+                                  batch:(NmV2CommandBatch *)batch
+                               outFence:(uint64_t *)outFence
+                             outFaulted:(BOOL *)outFaulted {
++    NMV2WsStageScope wsGate(kWsGate);
+     if (outFence) *outFence = 0ULL;
+     if (outFaulted) *outFaulted = NO;
+     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
+     if (leaseId == 0ULL || !_shadowCond || !_directCommitLock) {
+         if (_directCommitLock) [_directCommitLock lock];
++        wsGate.stop();
+         const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+         if (_directCommitLock) [_directCommitLock unlock];
+         [self _maybeTrimOnKernelPressure];
+@@ -9778,6 +9863,7 @@
+                         break;
+                     }
+                     if (stillBlocked) {
++                        NMV2WsStageScope wsShadowWait(kWsShadowWait);
+                         [_shadowCond wait];
+                     }
+                 }
+@@ -9787,6 +9873,7 @@
+             mine->gpuSubmitted = YES;
+         }
+         [_shadowCond unlock];
++        wsGate.stop();
+         const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+         [_directCommitLock unlock];
+         [self _maybeTrimOnKernelPressure];
+@@ -13413,6 +13500,7 @@
+     uint32_t _gpuUboStageCacheLen[16];
+     NmV2ResourceInfo _gpuUboStageCacheRes[16];
+     uint64_t _gpuUboStageCacheDstOff[16];
++    uint64_t _wsProfileReadyNs; // Set under _queueCond before publishing a ready CB.
+     uint64_t _submitSeq;
+     BOOL _completing;
+     BOOL _finished;
+@@ -25122,6 +25210,8 @@
+         if (!head->_queuedForSubmit) {
+             head->_queuedForSubmit = YES;
+             head->_submitSeq = ++_issuedSubmitSeq;
++            if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_acquire), 0))
++                head->_wsProfileReadyNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+             [_readyToSubmit addObject:head];
+             _pendingSubmitCount += 1u;
+             if (head->_waitFlagAtCommit) {
+@@ -25444,6 +25534,7 @@
+     [_queueCond lock];
+     while (_submitExecuting || _readyToSubmit.count > 0) {
+         _queueCondWaiters += 1u;
++        NMV2WsStageScope wsDrainWait(kWsDrainWait);
+         [_queueCond wait];
+         _queueCondWaiters -= 1u;
+     }
+@@ -27434,6 +27525,11 @@
+ }
+ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
+     NM_CPUPROF_SCOPE(kNmProfCommit);
++    NMV2WsStageScope wsExecute(kWsExecute);
++    if (__builtin_expect(wsExecute.wall != 0ULL, 0)) {
++        // Only the leader executes. Queue includes dispatch and coalescing delay.
++        NMV2WsStageScope::record(kWsQueue, _wsProfileReadyNs, wsExecute.wall, 0);
++    }
+     NSArray<NMV2PendingEventOp *> *waits = nil;
+     NSArray<NMV2CmdSegment *> *segs = nil;
+     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
+@@ -27505,6 +27601,7 @@
+     if (!hasExistingError && waits.count > 0) {
+         nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
+         for (NMV2PendingEventOp *w in waits) {
++            NMV2WsStageScope wsEventWait(kWsEventWait);
+             if (w->_event && ![w->_event _waitForValue:w->_value timeoutSeconds:10.0]) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(NM_V2_ERR_TIMEOUT, @"encodeWaitForEvent timed out waiting for signal");
+@@ -27623,7 +27720,9 @@
+                     int32_t segWaitRc = NM_V2_OK;
+                     if (segFence != 0) {
+                         if (needSyncSegWait) {
++                            NMV2WsStageScope wsFence(kWsSubmitFence);
+                             segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());
++                            wsFence.stop();
+                             if (segWaitRc != NM_V2_OK) {
+                                 segRetired = NO;
+                                 allSubmittedFencesRetired = NO;
+@@ -27700,6 +27799,7 @@
+                     }
+                 } else if (seg->_kind == kNMV2SegWaitEvent && seg->_waitEvent) {
+                     nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
++                    NMV2WsStageScope wsEventWait(kWsEventWait);
+                     if (![seg->_waitEvent _waitForValue:seg->_waitValue timeoutSeconds:10.0]) {
+                         commitRc = NM_V2_ERR_TIMEOUT;
+                         hasExistingError = YES;
+@@ -27944,7 +28044,9 @@
+         if ((sSyncSubmit || sSlowSubmitMs > 0.0) &&
+             commitRc == NM_V2_OK && submittedFence != 0ULL) {
+             const double tWait0 = nm_v2_uptime_sec();
++            NMV2WsStageScope wsFence(kWsSubmitFence);
+             const int32_t swrc = nm_v2_wait_fence(st->_dev, submittedFence, nm_v2_fence_wait_timeout_ns());
++            wsFence.stop();
+             const double waitMs = (nm_v2_uptime_sec() - tWait0) * 1000.0;
+             if (sLogAllSubmits || (sSlowSubmitMs > 0.0 && waitMs >= sSlowSubmitMs)) {
+                 nm_v2_diag_logf("FENCE-DONE #%llu fence=%llu wrc=%d ms=%.2f draws=%u dispatches=%u segs=%lu rp=%ux%u(mrt=%u,lay=%u) cs=(%ux%u@%ux%u,pvt=%u,reg=%u)",
+@@ -28025,7 +28127,9 @@
+         if (capFence != 0ULL) {
+             const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
+                 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++            NMV2WsStageScope wsFence(kWsSubmitFence);
+             (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            wsFence.stop();
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+                 gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
+@@ -28165,7 +28269,9 @@
+         int32_t finalRc = commitRc;
+         BOOL allRetired = allSubmittedFencesRetired;
+         if (submittedFence != 0 && st && st->_dev) {
++            NMV2WsStageScope wsFence(kWsSubmitFence);
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            wsFence.stop();
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             allRetired = (allSubmittedFencesRetired && tailRetired);
+             finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+@@ -28284,7 +28390,9 @@
+                         return;
+                     }
+                 }
++                NMV2WsStageScope wsFence(kWsCompletionFence);
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++                wsFence.stop();
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT
+@@ -28307,7 +28415,9 @@
+                 }
+             }];
+         } else {
++            NMV2WsStageScope wsFence(kWsSubmitFence);
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            wsFence.stop();
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                 ? NM_V2_ERR_TIMEOUT
+@@ -28979,7 +29089,10 @@
+         // PadDisplayBench) and adding zero overhead to 3D/compute workloads or WindowServer.
          static const BOOL sDisableLoadingPace = []() -> BOOL {
              const char *e = getenv("NATIVE_METAL_DISABLE_LOADING_PACE");
 -            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
@@ -161,7 +458,55 @@ index d31201e..bf29343 100644
          }();
          if (!sDisableLoadingPace && !nm_v2_is_window_server_proc()) {
              static std::atomic<uint64_t> sLastHeavyWorkNs{0};
-@@ -48745,7 +48748,7 @@ static Class nm_v2_metal_device_class(void) {
+@@ -29151,6 +29264,7 @@
+         [_waitCond lock];
+         while (!_submitDone) {
+             _waitCondWaiters += 1u;
++            NMV2WsStageScope wsSubmittedWait(kWsSubmittedWait);
+             [_waitCond wait];
+             _waitCondWaiters -= 1u;
+         }
+@@ -38224,7 +38338,18 @@
+     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
+     NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
+     const BOOL isGen3Plus = constDevSt && nm_v2_chip_has_ubwc_coherency_quirk(constDevSt->_devInfo.chip_id);
+-    if (pipelineJustChanged || (sReemitConstsOnBindless && isGen3Plus && emittedBindless)) {
++    // TB323FU: after idle, a changed scissor alone can expose stale VS/FS
++    // constants even with a fixed descriptor set. Rebind the compiler's
++    // immediate payload on A840 on each draw. The mask is for process-local
++    // comparisons: bit 0 VS, bit 1 FS, bit 2 constant UBOs, 0 original.
++    static const unsigned sBaldurDrawConsts = []() -> unsigned {
++        const char *v = getenv("BALDUR_A840_DRAW_CONSTS");
++        return v && v[0] >= '0' && v[0] <= '7' && !v[1] ? unsigned(v[0] - '0') : 3u;
++    }();
++    const BOOL refresh = pipelineJustChanged || (sReemitConstsOnBindless && isGen3Plus && emittedBindless);
++    const unsigned repeat = !refresh && sBaldurDrawConsts &&
++        nm_v2_is_a840_chip(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf))) ? sBaldurDrawConsts : 0u;
++    if (refresh || (repeat & 4u)) {
+         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
+             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
+             bnd.vs_ubo_idx = (uint32_t)_pipeline->_vsConstsUboIdx;
+@@ -38245,7 +38370,9 @@
+             bnd.fs_ubo_offset = (uint64_t)_pipeline->_fsConstantDataOffset;
+             bnd.fs_ubo_size = (uint64_t)_pipeline->_fsConstantDataSize;
+         }
+-        if (_pipeline->_vsImmWords.length > 0) {
++    }
++    if (refresh || (repeat & 3u)) {
++        if ((refresh || (repeat & 1u)) && _pipeline->_vsImmWords.length > 0) {
+             bnd.vs_consts_dst_off_vec4s = _pipeline->_vsImmConstOffsetVec4;
+             if (!nm_v2_disable_ss6_indirect_consts() &&
+                 _pipeline->_vsImmWordsVec4s > 0 &&
+@@ -38263,7 +38390,7 @@
+                 bnd.vs_consts_data = (const uint8_t *)_pipeline->_vsImmWords.bytes;
+             }
+         }
+-        if (_pipeline->_fsImmWords.length > 0) {
++        if ((refresh || (repeat & 2u)) && _pipeline->_fsImmWords.length > 0) {
+             bnd.fs_consts_dst_off_vec4s = _pipeline->_fsImmConstOffsetVec4;
+             if (!nm_v2_disable_ss6_indirect_consts() &&
+                 _pipeline->_fsImmWordsVec4s > 0 &&
+@@ -48745,7 +48872,7 @@
      state->_device = deviceObj;
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);

@@ -6,6 +6,7 @@
 #import "BaldurNativeDevice.h"
 
 #include <algorithm>
+#include <cmath>
 #include <time.h>
 #include <vector>
 
@@ -172,11 +173,146 @@ static int probe(id<MTLDevice> gpu) {
     return mismatches ? baldurNativeError(18, "readback") : 0;
 }
 
+// Approximate the small single-channel masks and half-float intermediates
+// observed in NotificationCenter. Exercise 63 scissored draws, swapping
+// mask, constants and clear contents without changing pipeline. A second
+// pass immediately samples the result. No Apple glyphs or screenshots.
+static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false) {
+    constexpr unsigned w=576, h=224, side=64;
+    NSString *source = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 corner(uint id [[vertex_id]]) {
+            return float4(id==1?3.f:-1.f, id==2?3.f:-1.f, 0, 1);
+        }
+        fragment float4 mask(float4 pos [[position]], texture2d<float> tex [[texture(0)]],
+                             constant uint& phase [[buffer(0)]]) {
+            constexpr sampler point(coord::normalized, address::clamp_to_edge, filter::nearest);
+            float2 uv=(float2(uint2(pos.xy) & 63u)+0.5f)/64.f;
+            float a=tex.sample(point,uv).r;
+            return float4(a, phase & 1u ? 1.f-a : a, phase & 2u ? 0.25f : 0.75f, 1.f);
+        }
+        fragment float4 flatten(float4 pos [[position]], texture2d<float> tex [[texture(0)]]) {
+            constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);
+            return tex.sample(linear,pos.xy/float2(576,224));
+        }
+    )msl";
+    NSError *err=nil;
+    auto lib=[gpu newLibraryWithSource:source options:nil error:&err];
+    if (!lib) return baldurNativeError(31,"mask-library",err.description.UTF8String);
+    auto makePipeline = [&](NSString *fn, MTLPixelFormat fmt) {
+        auto desc=[MTLRenderPipelineDescriptor new];
+        desc.vertexFunction=[lib newFunctionWithName:@"corner"];
+        desc.fragmentFunction=[lib newFunctionWithName:fn];
+        desc.colorAttachments[0].pixelFormat=fmt;
+        NSError *error=nil;
+        auto ps=[gpu newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!ps) baldurNativeError(32,"mask-pipeline",error.description.UTF8String);
+        return ps;
+    };
+    auto makeTex = [&](MTLPixelFormat fmt, unsigned width, unsigned height, bool render) {
+        auto td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:height mipmapped:NO];
+        td.storageMode=MTLStorageModeShared;
+        td.usage=render ? (MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead) : MTLTextureUsageShaderRead;
+        return [gpu newTextureWithDescriptor:td];
+    };
+    auto q=[gpu newCommandQueue];
+    auto compose=makePipeline(@"mask",MTLPixelFormatRGBA16Float);
+    auto final=makePipeline(@"flatten",MTLPixelFormatBGRA8Unorm);
+    auto half=makeTex(MTLPixelFormatRGBA16Float,w,h,true);
+    auto dst=makeTex(MTLPixelFormatBGRA8Unorm,w,h,true);
+    if (!q || !compose || !final || !half || !dst) return 32;
+    id<MTLTexture> masks[4];
+    auto pattern = [](unsigned x,unsigned y,unsigned m,unsigned frame) {
+        return ((x*5u+y*3u+frame*11u+(x>>2)*m)^(m*13u+y/8u))&7u;
+    };
+    for (unsigned i=0;i<4;++i) {
+        masks[i]=makeTex(MTLPixelFormatR16Float,side,side,false);
+        if (!masks[i]) return 33;
+    }
+    auto encoder = [](id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLRenderPipelineState> ps) {
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(1,0,1,0);
+        auto enc=[cb renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:ps];
+        return enc;
+    };
+    std::vector<uint8_t> out(w*h*4);
+    std::vector<__fp16> values(side*side),mid(w*h*4);
+    unsigned failures=0;
+    for (unsigned frame=0;frame<12;++frame) @autoreleasepool {
+        for (unsigned m=0;m<4;++m) {
+            for (unsigned y=0;y<side;++y) for (unsigned x=0;x<side;++x)
+                values[y*side+x]=pattern(x,y,m,frame)*0.125f;
+            [masks[m] replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0
+                         withBytes:values.data() bytesPerRow:side*2];
+        }
+        auto cb=[q commandBuffer];
+        auto enc=encoder(cb,half,compose);
+        if (!cb || !enc) return 34;
+        for (unsigned i=0;i<tiles;++i) {
+            const uint32_t phase=(fixed?0:i)+frame*3;
+            const MTLScissorRect r={(i%9)*64,(i/9)*32,64,32};
+            [enc setScissorRect:r];
+            if (!fixed || !i) {
+                [enc setFragmentTexture:masks[phase&3] atIndex:0];
+                [enc setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [enc endEncoding];
+        enc=encoder(cb,dst,final);
+        if (!enc) return 35;
+        [enc setFragmentTexture:half atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status!=MTLCommandBufferStatusCompleted)
+            return baldurNativeError(36,"mask-command",cb.error.description.UTF8String);
+        [half getBytes:mid.data() bytesPerRow:w*8 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+        [dst getBytes:out.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
+        unsigned midBad=0,bad=0,clear=0;
+        uint64_t missing=0;
+        for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
+            unsigned i=4*(y*w+x),phase=(fixed?0:(y/32)*9+x/64)+frame*3;
+            // The 62-tile variant deliberately leaves the final rectangle
+            // untouched. Check the clear value there as well.
+            bool drawn=(y/32)*9+x/64<tiles;
+            float a=pattern(x%side,y%side,phase&3,frame)*0.125f;
+            float rgba[]={a,(phase&1)?1.f-a:a,(phase&2)?.25f:.75f,1.f};
+            if (!drawn) { rgba[0]=rgba[2]=1.f; rgba[1]=rgba[3]=0.f; }
+            bool broken=false,mismatch=false;
+            for (unsigned c=0;c<4;++c) {
+                float v=mid[i+c];
+                broken |= !std::isfinite(v) || std::fabs(v-rgba[c])>0.001f;
+                mismatch |= std::abs(int(out[i+(c==3?3:2-c)])-int(rgba[c]*255.f+0.5f))>1;
+            }
+            if ((broken || mismatch) && !midBad && !bad)
+                printf("mask-first x=%u y=%u R=%.3f/%.3f bgra=%u,%u,%u,%u\n",x,y,float(mid[i]),a,
+                       out[i],out[i+1],out[i+2],out[i+3]);
+            if (broken) {
+                missing |= uint64_t(1)<<((y/32)*9+x/64);
+                clear+=mid[i]==1 && mid[i+1]==0 && mid[i+2]==1 && mid[i+3]==0;
+            }
+            midBad+=broken;
+            bad+=mismatch;
+        }
+        printf("mask frame=%u pixels=%u half_bad=%u bgra_bad=%u clear=%u tiles=%016llx\n",
+               frame,w*h,midBad,bad,clear,(unsigned long long)missing);
+        failures+=midBad+bad;
+    }
+    return failures?37:0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|1080p|4k]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|1080p|4k|mask|mask62|mask-fixed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -188,6 +324,9 @@ int main(int argc, char **argv) {
             if (!gpu) return baldurNativeError(8,"device");
             int rc;
             if (argc == 2) rc = probe(gpu);
+            else if (!strcmp(argv[2], "mask")) rc = maskChain(gpu,63);
+            else if (!strcmp(argv[2], "mask62")) rc = maskChain(gpu,62);
+            else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
             else if (!strcmp(argv[2], "1080p")) rc = render(gpu,1920,1080,120);
             else if (!strcmp(argv[2], "4k")) rc = render(gpu,3840,2160,120);
