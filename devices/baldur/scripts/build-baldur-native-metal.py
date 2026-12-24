@@ -209,6 +209,7 @@ def main():
     test = src / "cpp/pm4-a740/tests/pm4_a8xx_test.cpp"
     test.write_bytes(test.read_bytes().replace(b"\r\n", b"\n"))
     run("git", "apply", DEVICE / "patches/native-metal/baldur-a840.patch", cwd=src)
+    run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-timing.patch", cwd=src)
     if args.planner_cache:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-planner.patch", cwd=src)
     if args.texture_key_cache:
