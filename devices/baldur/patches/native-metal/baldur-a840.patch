@@ -343,10 +343,10 @@ index 31e58e1..8e03c8e 100644
          .threadmode = MULTI,
          .halfregfootprint = compute_state_.half_regs,
 diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
-index cd08206..5b1718a 100644
+index 34486f5..73d5edf 100644
 --- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
-@@ -830,6 +830,8 @@ int main(int argc, char **argv) {
+@@ -830,6 +830,8 @@
      }
      st = w.sync_compute_threadsize(true, 4u);
      if (st != NM_EMIT_OK) return 5;
@@ -355,7 +355,7 @@ index cd08206..5b1718a 100644
      nm::pm4::SegmentedBatch seg{};
      st = w.finish(seg);
      if (st != NM_EMIT_OK) return 6;
-@@ -866,6 +868,13 @@ int main(int argc, char **argv) {
+@@ -866,6 +868,13 @@
          return v;
      };
      uint32_t rv = 0;
@@ -369,12 +369,57 @@ index cd08206..5b1718a 100644
      // Bindless invalidate (M2.2 bug fix): SP_GFX_BINDLESS_INVALIDATE 0xab08 + SP_CS_BINDLESS_INVALIDATE 0xa9c0
      rv = must_reg(0xab08u); assert(rv == 0xFFu);
      rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
+@@ -1239,6 +1248,34 @@
+         check_pso("immutable", false);
+         check_pso("binning", true);
+
++        // Baldur: WebKit and WindowServer both build a 48-register FS with
++        // 384 vec4s and a branch stack of 64. Check the actual encoded field.
++        {
++            NmRenderPipelinePayload p = pso_pl;
++            p.fs_full_regs = 48u;
++            p.fs_half_regs = 0u;
++            p.fs_constlen_vec4s = 384u;
++            uint32_t words[1024] = {}, n = 0;
++            auto bake = [&](uint32_t chip, uint32_t depth) {
++                p.fs_branchstack = depth;
++                n = 0u;
++                return nm_pm4_a740_compile_pso_draw_state_for_chip(
++                    chip, &p, nullptr, nullptr, nullptr, words, 1024u, &n);
++            };
++            for (uint32_t depth : {63u, 64u}) {
++                assert(bake(NM_ADRENO840_CHIP_ID, depth) == NM_EMIT_OK);
++                const std::vector<uint32_t> v(words, words + n);
++                uint32_t cntl = 0u;
++                assert(last_reg_value_m22(v, 0xa980u, &cntl));
++                assert(((cntl >> 13) & 0x7fu) == depth);
++            }
++            assert(bake(NM_ADRENO840_CHIP_ID, 65u) != NM_EMIT_OK);
++            assert(bake(NM_ADRENO740_CHIP_ID, 64u) != NM_EMIT_OK);
++            p.fs_full_regs = 64u;
++            assert(bake(NM_ADRENO840_CHIP_ID, 64u) != NM_EMIT_OK);
++            std::printf("PASS: A840 PS branchstack 63/64, reject 65 and GPR 64\n");
++        }
++
+         // 4) the legacy entry point must stay byte-identical to A740 (zero regression)
+         {
+             uint32_t w740[1024] = {};
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 5b26150..6a2eb7f 100644
+index 5b26150..463dd8d 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2385,7 +2385,7 @@
-         pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+@@ -2380,12 +2380,15 @@
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
++    // IR3 rounds branchstack up to an even value, capped at 64. SP_*_CNTL_0
++    // encodes it in bits [19:13], independently of the six-bit GPR counts.
++    const uint32_t branch_limit = writer.chip_id() == NM_ADRENO840_CHIP_ID ? 64u : 63u;
+     if (pl.vs_constlen_vec4s > 512u || pl.fs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
+-        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > branch_limit ||
++        pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > branch_limit ||
          pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
          pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
 -        return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -382,7 +427,7 @@ index 5b26150..6a2eb7f 100644
      }
      const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
      const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
-@@ -2393,14 +2393,14 @@
+@@ -2393,14 +2396,14 @@
      if (link_ext) {
          if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u ||
              link_ext->fs_fragcoord_compmask > 0xFu) {
@@ -400,7 +445,7 @@ index 5b26150..6a2eb7f 100644
      }
      auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
          if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
-@@ -2414,13 +2414,13 @@
+@@ -2414,13 +2417,13 @@
      if (ext2) {
          if (!validate_pvtmem(ext2->vs_pvtmem_va, ext2->vs_pvtmem_size_per_item, ext2->vs_pvtmem_total_size) ||
              !validate_pvtmem(ext2->fs_pvtmem_va, ext2->fs_pvtmem_size_per_item, ext2->fs_pvtmem_total_size)) {
@@ -417,6 +462,17 @@ index 5b26150..6a2eb7f 100644
          }
      }
 
+@@ -3396,8 +3399,9 @@
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
++    const uint32_t branch_limit = writer.chip_id() == NM_ADRENO840_CHIP_ID ? 64u : 63u;
+     if (pl.vs_constlen_vec4s > 512u ||
+-        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > 63u ||
++        pl.vs_full_regs > 63u || pl.vs_half_regs > 63u || pl.vs_branchstack > branch_limit ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 index d31201e..e93dc7e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
