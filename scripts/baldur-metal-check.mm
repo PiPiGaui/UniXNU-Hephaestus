@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <time.h>
 #include <sys/sysctl.h>
+#include <mach/mach.h>
 
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -258,6 +259,38 @@ static int layers(id<MTLDevice> gpu) {
 - (void)windowWillClose:(NSNotification *)note { self.closed = YES; }
 @end
 
+// Read the existing R61 counters only at measurement boundaries. A missing
+// sysctl leaves the app timing usable on earlier builds.
+static NSDictionary *readPerf();
+struct DisplayCounts {
+    long long us, panel, dp, under;
+};
+static DisplayCounts displayCounts() {
+    NSDictionary *v = readPerf();
+    return { [v[@"display_us"] longLongValue], [v[@"panel_swaps"] longLongValue],
+             [v[@"dp_latches"] longLongValue], [v[@"dp_under"] longLongValue] };
+}
+static void reportCounts(const char *phase, DisplayCounts a, DisplayCounts b) {
+    if (!a.us || b.us<=a.us || b.panel<a.panel || b.dp<a.dp || b.under<a.under) {
+        printf("display-delta phase=%s valid=0\n",phase);
+        return;
+    }
+    const double sec=(b.us-a.us)*1e-6;
+    printf("display-delta phase=%s valid=1 elapsed_us=%lld panel_swaps=%lld panel_per_s=%.2f "
+           "dp_latches=%lld dp_per_s=%.2f dp_under=%lld\n",
+           phase,b.us-a.us,b.panel-a.panel,(b.panel-a.panel)/sec,b.dp-a.dp,(b.dp-a.dp)/sec,b.under-a.under);
+}
+
+// Loop intervals only. Cumulative display counters do not carry individual timestamps.
+static void reportAppTail(const std::vector<double> &sorted) {
+    const size_t n=sorted.size(), tail=(n+99)/100;
+    double worst=0;
+    for (size_t i=n-tail; i<n; ++i) worst+=sorted[i];
+    const auto over = [&](double ms) { return size_t(sorted.end()-std::upper_bound(sorted.begin(),sorted.end(),ms)); };
+    if (worst>0) printf(" low1=%.2f low1_n=%zu",tail*1000./worst,tail);
+    printf(" over16_7ms=%zu over33_3ms=%zu\n",over(16.7),over(33.3));
+}
+
 // Keep the historical 60 Hz workload for comparisons. The *-rate modes
 // follow the active display without changing its resolution or refresh rate.
 static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool external=false) {
@@ -406,6 +439,7 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
     const char *names[] = {"base","two-fixed","two-moving","base-restored"};
     const double begin = ms(), end = std::min(begin+12000.,start+14900.);
     const double period = 1000. / hz;
+    DisplayCounts snapshots[5] = {};
     double next = begin, lastTick = 0;
     int previous = -1;
     const bool sized = panel && NSEqualSizes(base.frame.size, screen.frame.size);
@@ -419,6 +453,7 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
         next = paced ? begin + (std::floor((now-begin)/period)+1)*period : now+period;
         const double t = (now-begin)/1000.;
         const int phase = t < 3 ? 0 : t < 6 ? 1 : t < 10 ? 2 : 3;
+        if (paced && phase != previous) snapshots[phase] = displayCounts();
         if (paced && phase == previous) intervals[phase].push_back(now-lastTick);
         lastTick = now;
         const bool two = phase == 1 || phase == 2;
@@ -449,6 +484,7 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
         if (two) draw(amber,phase,1,MTLClearColorMake(0.88,0.66-tint,0.36,1));
         [CATransaction flush];
     }
+    if (paced) snapshots[4] = displayCounts();
     hideCard();
     if (state.entered && !state.leaving && !state.closed) [base toggleFullScreen:nil];
     const double until = std::min(ms()+700.,start+15600.);
@@ -471,8 +507,10 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
             for (double t : dt) { sum += t; late += t > period*1.5; over48 += t >= 48.; }
             std::sort(dt.begin(),dt.end());
             const size_t n = dt.size();
-            printf("app-pacing phase=%s intervals=%zu rate=%.2f p50_ms=%.2f p95_ms=%.2f p99_ms=%.2f max_ms=%.2f late=%u over48ms=%u\n",
+            printf("app-pacing phase=%s intervals=%zu rate=%.2f p50_ms=%.2f p95_ms=%.2f p99_ms=%.2f max_ms=%.2f late=%u over48ms=%u",
                    names[p],n,n*1000./sum,dt[(n-1)/2],dt[(n*95-1)/100],dt[(n*99-1)/100],dt.back(),late,over48);
+            reportAppTail(dt);
+            reportCounts(names[p],snapshots[p],snapshots[p+1]);
         }
     }
     const unsigned errors = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
@@ -487,20 +525,20 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
 static void distribution(const char *kind, std::vector<double> &v, double period) {
     if (v.empty()) return;
     std::sort(v.begin(),v.end());
-    const size_t n = v.size(), tail = (n+99)/100;
-    double sum = 0, worst = 0;
+    const size_t n = v.size();
+    double sum = 0;
     unsigned late = 0, over48 = 0;
     for (size_t i=0; i<n; ++i) {
         sum += v[i];
-        if (i >= n-tail) worst += v[i];
         late += v[i] > period*1.5;
         over48 += v[i] >= 48.;
     }
     printf("%s n=%zu mean_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f late=%u over48ms=%u",
            kind,n,sum/n,v[(n-1)/2],v[(n*95-1)/100],v[(n*99-1)/100],v.back(),late,over48);
-    if (!strcmp(kind,"window-loop") && worst>0)
-        printf(" rate=%.2f low1=%.2f",n*1000./sum,tail*1000./worst);
-    puts("");
+    if (!strcmp(kind,"window-loop")) {
+        printf(" rate=%.2f",n*1000./sum);
+        reportAppTail(v);
+    } else puts("");
 }
 
 static int moveWindow(bool external, bool shadow) {
@@ -556,6 +594,7 @@ static int moveWindow(bool external, bool shadow) {
     [w orderFrontRegardless];
     [w displayIfNeeded];
     [CATransaction flush];
+    DisplayCounts first = {};
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t(13*hz)+1);
     const double begin=ms(),end=begin+13000.;
@@ -571,6 +610,7 @@ static int moveWindow(bool external, bool shadow) {
         if (now<next || now>=end) continue;
         if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
         const double t=(now-begin)/1000.;
+        if (t>=1 && !last) first = displayCounts();
         const double following=begin+(std::floor((now-begin)/period)+1)*period;
         const double a=ms();
         [w setFrameOrigin:NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)))];
@@ -589,10 +629,12 @@ static int moveWindow(bool external, bool shadow) {
         next=following;
         ++moved;
     }
+    DisplayCounts finalCounts = displayCounts();
     [w orderOut:nil];
     [w close];
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
     distribution("window-loop",ticks,period);
+    if (valid && !ticks.empty()) reportCounts("window-loop",first,finalCounts);
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
     return valid && !ticks.empty() ? 0 : 3;
@@ -667,14 +709,49 @@ static int tables() {
 
 // A fixed integer workload with no memory or I/O contention. Check the result
 // across runs. The absolute score is specific to this build and instruction mix.
-static void cpu(unsigned count) {
+// Per-CPU system load, not per-thread attribution. Read only at the two
+// measurement boundaries so the probe does not poll during the workload.
+using CpuTicks = std::vector<processor_cpu_load_info_data_t>;
+static CpuTicks readCpuTicks() {
+    natural_t count=0;
+    processor_info_array_t data=nullptr;
+    mach_msg_type_number_t words=0;
+    const mach_port_t h=mach_host_self();
+    const auto rc=host_processor_info(h,PROCESSOR_CPU_LOAD_INFO,&count,&data,&words);
+    mach_port_deallocate(mach_task_self(),h);
+    if (rc!=KERN_SUCCESS || !data) return {};
+    auto *ticks=reinterpret_cast<processor_cpu_load_info_t>(data);
+    CpuTicks out;
+    if (count && count<=words/PROCESSOR_CPU_LOAD_INFO_COUNT) out.assign(ticks,ticks+count);
+    vm_deallocate(mach_task_self(),reinterpret_cast<vm_address_t>(data),words*sizeof(*data));
+    return out;
+}
+
+static void printCpuLoads(const CpuTicks &a, const CpuTicks &b) {
+    if (a.empty() || a.size()!=b.size()) { printf(" cpu_busy_pct=unavailable"); return; }
+    printf(" cpu_busy_pct=");
+    for (size_t i=0;i<a.size();++i) {
+        uint64_t total=0, idle=0;
+        for (int j=0;j<CPU_STATE_MAX;++j) {
+            uint32_t dt=b[i].cpu_ticks[j]-a[i].cpu_ticks[j];
+            total+=dt;
+            if(j==CPU_STATE_IDLE) idle=dt;
+        }
+        if (i) putchar('/');
+        if (total) printf("%.0f",100.*(total-idle)/total);
+        else printf("-");
+    }
+}
+
+static void cpu(unsigned count, unsigned loops=1) {
     constexpr unsigned rounds = 50000000;
     alignas(64) uint32_t result[8] = {};
     auto dst = result;
+    auto before=readCpuTicks();
     double t = ms();
     dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         uint32_t v = 17 + i;
-        for (unsigned j = 0; j < rounds; ++j) {
+        for (unsigned j = 0; j < rounds*loops; ++j) {
             v ^= v << 13;
             v ^= v >> 17;
             v ^= v << 5;
@@ -684,8 +761,11 @@ static void cpu(unsigned count) {
     double elapsed = ms() - t;
     uint32_t sum = 0;
     for (unsigned i=0; i<count; ++i) sum ^= result[i];
-    printf("cpu threads=%u ms=%.2f Msteps/s=%.1f checksum=%08x\n", count, elapsed,
-           rounds * 0.001 * count / elapsed, sum);
+    auto after=readCpuTicks();
+    printf("cpu threads=%u ms=%.2f Msteps/s=%.1f checksum=%08x loops=%u", count, elapsed,
+           rounds * 0.001 * loops * count / elapsed, sum, loops);
+    printCpuLoads(before,after);
+    putchar('\n');
 }
 
 // Measure completion-handler API behavior independently of the source compiler.
@@ -836,6 +916,7 @@ static int monitor(bool show, unsigned seconds) {
         [hud.contentView addSubview:label];
         [hud orderFrontRegardless];
     }
+    auto prevCores=show ? CpuTicks{} : readCpuTicks();
     for (unsigned i=0;i<seconds;++i) @autoreleasepool {
         if (show) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.]];
         else [NSThread sleepForTimeInterval:1.];
@@ -844,7 +925,13 @@ static int monitor(bool show, unsigned seconds) {
         NSString *info=perfText(prev,now);
         label.stringValue=info;
         if (show) [hud displayIfNeeded];
-        printf("%u  %s\n",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);
+        printf("%u  %s",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);
+        if (!show) {
+            auto cores=readCpuTicks();
+            printCpuLoads(prevCores,cores);
+            prevCores.swap(cores);
+        }
+        putchar('\n');
         prev=now;
     }
     [hud close];
@@ -941,6 +1028,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
     }
     if (argc>1 && !strcmp(argv[1],"tables")) return tables();
+    if (argc==2 && !strcmp(argv[1],"cpu-placement")) {
+        // Longer samples than "cpu" for the relatively coarse scheduler tick.
+        for (unsigned n : {1,8,1,8,1,8}) cpu(n,12);
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"cpu")) {
         for (unsigned n : {1,8,1,8,1,8,1,8,1,8}) cpu(n);
         return 0;

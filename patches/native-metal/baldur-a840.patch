@@ -26,10 +26,233 @@ index a9f979b..bc230b7 100644
          // Force single wavesize (64) for FS subgroup shaders so nir_load_subgroup_size
          // folds to immediate 64 and 64-bit ballots never truncate lanes, and for <=64-thread
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 3480ec9..f14c5ee 100644
+index 3480ec9..8ff15b0 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -11559,12 +11559,7 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
+@@ -2211,7 +2211,7 @@
+             }
+             case NM_CMD_BIND_RENDER_PIPELINE: {
+                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmRenderPipelinePayload)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint64_t sds_va = c.inline_args[2];
+                 const uint64_t sds_dw_raw = c.inline_args[3];
+@@ -2219,10 +2219,10 @@
+                 if ((sds_va != 0ULL || sds_dw_raw != 0ULL) &&
+                     (sds_va == 0ULL || (sds_va & 0xFULL) != 0ULL ||
+                      sds_dw_raw == 0ULL || sds_dw_raw > 0xFFFFULL)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 if (bin_sds_dw_raw > 0xFFFFULL || (bin_sds_dw_raw != 0ULL && sds_va == 0ULL)) {
+-                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                 }
+                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
+                 const uint32_t inline_bin_sds_dwords = static_cast<uint32_t>(bin_sds_dw_raw);
+@@ -2296,15 +2296,33 @@
+                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
+                     ext2_ptr = &ext2;
+                 }
++                // Preserve the first failed check and numeric PSO dimensions.
++                // Never include addresses or shader contents in the unified log.
++                const auto failed_pipeline = [&](NmEmitStatus status, int at) {
++                    if (!nm_chip_a8xx) return status;
++                    static thread_local char why[136];
++                    std::snprintf(why, sizeof(why),
++                        "pipe%d/%d v%u.%u.%u.%u f%u.%u.%u.%u p%u.%u.%u.%u l%u.%u.%u m%u d%u",
++                        at, nm::pm4::g_emit_fail_site.line,
++                        rp_pl.vs_full_regs, rp_pl.vs_half_regs, rp_pl.vs_branchstack, rp_pl.vs_constlen_vec4s,
++                        rp_pl.fs_full_regs, rp_pl.fs_half_regs, rp_pl.fs_branchstack, rp_pl.fs_constlen_vec4s,
++                        rp_pl.ps_sysval_regs, rp_pl.num_nonpos_var, rp_pl.vpc_stride, rp_pl.vs_out_count,
++                        link_ext_ptr ? link_ext_ptr->sp_out_reg_count : 0u,
++                        link_ext_ptr ? link_ext_ptr->sp_vpc_dst_count : 0u,
++                        link_ext_ptr ? link_ext_ptr->fs_fragcoord_compmask : 0u,
++                        mrt_ext_ptr ? mrt_ext_ptr->mrt_count : 0u, eff_sds_dwords);
++                    g_pm4_last_tag = why;
++                    return status;
++                };
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+                     const uint32_t pipe_budget = ((eff_sds_va != 0ULL) ? 96u : 418u) + fb_load_budget + oq_z_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     rs = attach_refs_for(idx);
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                 }
+                 pstate.cur_pipe_reads_fb = reads_fb;
+                 const bool in_per_draw_sds =
+@@ -2317,45 +2335,45 @@
+                     if (bin_ext_ptr != nullptr) {
+                         if (pstate.last_sds_va != eff_sds_va || pstate.last_sds_dwords != eff_sds_dwords) {
+                             rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+-                            if (rs != NM_EMIT_OK) return rs;
++                            if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                             if (prof_is_armed()) pstate.dstat.sds_emitted++;
+                         }
+                         rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr,
+                                                                 ext2_ptr, true);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         pstate.last_sds_va = eff_sds_va;
+                         pstate.last_sds_dwords = eff_sds_dwords;
+                     } else if (eff_sds_va != 0ULL) {
+                         if (pstate.last_sds_va != eff_sds_va || pstate.last_sds_dwords != eff_sds_dwords) {
+                             rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+-                            if (rs != NM_EMIT_OK) return rs;
++                            if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                             if (prof_is_armed()) pstate.dstat.sds_emitted++;
+                         }
+                         rs = emit_render_pipeline_state_binning_dynamic(
+                             dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         pstate.last_sds_va = eff_sds_va;
+                         pstate.last_sds_dwords = eff_sds_dwords;
+                     } else {
+                         if (pstate.last_sds_va != 0ULL) {
+                             rs = dst_writer.emit_disable_all_draw_states();
+-                            if (rs != NM_EMIT_OK) return rs;
++                            if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                             pstate.last_sds_va = 0ULL;
+                             pstate.last_sds_dwords = 0u;
+                         }
+                         rs = emit_render_pipeline_state_binning_vs_only(
+                             dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     }
+                 } else if (eff_sds_va != 0ULL) {
+                     if (pstate.last_sds_va != eff_sds_va || pstate.last_sds_dwords != eff_sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, eff_sds_va, eff_sds_dwords);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         if (prof_is_armed()) pstate.dstat.sds_emitted++;
+                     }
+                     rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
+                                                             false);
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     pstate.last_sds_va = eff_sds_va;
+                     pstate.last_sds_dwords = eff_sds_dwords;
+                 } else {
+@@ -2363,30 +2381,30 @@
+                         rs = in_per_draw_sds
+                             ? dst_writer.emit_disable_draw_state_group(0u)
+                             : dst_writer.emit_disable_all_draw_states();
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         pstate.last_sds_va = 0ULL;
+                         pstate.last_sds_dwords = 0u;
+                     }
+                     rs = emit_render_pipeline_state(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                 }
+                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
+                 // forces A6XX_LATE_Z so early-Z never consults the dummy Z32 depth plane!
+                 // Also disable Fast-Z FS_DISABLE since hardware skips late stencil when FS_DISABLE=1.
+                 if (pstate.ds_is_s8_only) {
+                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     rs = dst_writer.emit_reg32(NM_PM4_PACK_A7_A8(nm_chip_a8xx, GRAS_SU_DEPTH_PLANE_CNTL, .z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     // OPD2511 M2.5: Mesa tu6_emit_render_cntl<A8XX> is empty, so the A8XX
+                     // S8-only late-Z override must not write these three registers either.
+                     if (!nm_chip_a8xx) {
+                         rs = dst_writer.emit_reg32(NM_PM4_PACK_A7_A8(false, RB_RENDER_CNTL, .fs_disable = false, .raster_mode = TYPE_TILED, .raster_direction = LR_TB));
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         rs = dst_writer.emit_reg32(NM_PM4_PACK_A7_A8(false, GRAS_SU_RENDER_CNTL, .fs_disable = false));
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         rs = dst_writer.emit_reg32(NM_PM4_PACK_A7_A8(false, SP_RENDER_CNTL, .fs_disable = false));
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     }
+                 }
+                 const auto valid_r = [](uint32_t r) { return r < 0xFCu; };
+@@ -2429,9 +2447,9 @@
+                 }
+                 if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     rs = dst_writer.emit_reg32(NM_PM4_PACK_A7_A8(nm_chip_a8xx, GRAS_SU_DEPTH_PLANE_CNTL, .z_mode = A6XX_LATE_Z));
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                 }
+                 // The SP_UPDATE_CNTL(.vs_state=1, .fs_state=1) just written invalidates prior
+                 // per-PSO constants/UBOs/SB6_FS_TEX; disable all active per-PSO SDS groups
+@@ -2445,25 +2463,25 @@
+                     auto &ctx = *pstate.per_draw_sds;
+                     if (ctx.pf_group_active) {
+                         rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidPrefetch);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         ctx.pf_group_active = false;
+                     }
+                     if (ctx.vi_group_active) {
+                         rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidViFull);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidViBufs);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         ctx.vi_group_active = false;
+                     }
+                     rs = ctx.disable_ubo_and_const_groups(dst_writer);
+-                    if (rs != NM_EMIT_OK) return rs;
++                    if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     if (reads_fb && ctx.bl1_group_active) {
+                         rs = dst_writer.emit_disable_draw_state_group(PassInnerState::PerDrawSdsCtx::kGidBl1);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         ctx.bl1_group_active = false;
+                         if (pstate.last_bl_valid[1]) {
+                             rs = emit_graphics_bindless(dst_writer, 1u, pstate.last_bl_va[1], true);
+-                            if (rs != NM_EMIT_OK) return rs;
++                            if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                         }
+                     }
+                 }
+@@ -2473,7 +2491,7 @@
+                         pstate.fb_load_offsets->push_back(dst_writer.word_count());
+                     } else if (pstate.fb_tex_count > 0u) {
+                         rs = dst_writer.emit_fs_tex_indirect_load(pstate.fb_tex_desc_off, pstate.fb_tex_count);
+-                        if (rs != NM_EMIT_OK) return rs;
++                        if (rs != NM_EMIT_OK) return failed_pipeline(rs, __LINE__);
+                     }
+                 }
+                 if (!record_only && !pstate.binning_only) {
+@@ -11057,6 +11075,7 @@
+     }
+     std::memset(out_result, 0, sizeof(*out_result));
+     g_pm4_err_detail[0] = '\0';
++    nm::pm4::emit_fail_reset();
+     g_pm4_last_ci = 0u;
+     g_pm4_last_op = 0u;
+     g_pm4_last_tag = "none";
+@@ -11091,6 +11110,11 @@
+         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
+             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
+         if (st != NM_EMIT_OK) {
++            if (g_pm4_last_op == NM_CMD_BIND_RENDER_PIPELINE && !std::strcmp(g_pm4_last_tag,"cmd")) {
++                static thread_local char failed[48];
++                std::snprintf(failed, sizeof(failed), "bind%d", nm::pm4::g_emit_fail_site.line);
++                g_pm4_last_tag = failed;
++            }
+             if (g_pm4_has_rp) {
+                 const auto &r = g_pm4_last_rp;
+                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+@@ -11559,12 +11583,7 @@
  } // extern "C"
 
 
@@ -43,7 +266,7 @@ index 3480ec9..f14c5ee 100644
  extern "C" void nm_a840_commit_log(uint32_t sub, size_t words, uint32_t draws, uint32_t cs,
                                     uint32_t blits, uint32_t clears, uint32_t tex, uint32_t ssbo,
                                     uint32_t op_tail) {
-@@ -11585,26 +11580,4 @@ extern "C" void nm_a840_commit_log(uint32_t sub, size_t words, uint32_t draws, u
+@@ -11585,26 +11604,4 @@
      // 1. stderr (may be redirected by launchd; harmless when it works).
      (void)fwrite(line, 1u, len, stderr);
      fflush(stderr);
@@ -146,11 +369,74 @@ index cd08206..5b1718a 100644
      // Bindless invalidate (M2.2 bug fix): SP_GFX_BINDLESS_INVALIDATE 0xab08 + SP_CS_BINDLESS_INVALIDATE 0xa9c0
      rv = must_reg(0xab08u); assert(rv == 0xFFu);
      rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 5b26150..6a2eb7f 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2385,7 +2385,7 @@
+         pl.fs_full_regs > 63u || pl.fs_half_regs > 63u || pl.fs_branchstack > 63u ||
+         pl.ps_sysval_regs > 255u || pl.num_nonpos_var > 127u ||
+         pl.vpc_stride > 128u || pl.vs_out_count > 32u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     const uint32_t eff_vs_out_cnt_chk = pl.vs_out_count ? pl.vs_out_count : 1u;
+     const uint32_t min_sp_out_regs = (eff_vs_out_cnt_chk + 1u) / 2u;
+@@ -2393,14 +2393,14 @@
+     if (link_ext) {
+         if (link_ext->sp_out_reg_count > 16u || link_ext->sp_vpc_dst_count > 8u ||
+             link_ext->fs_fragcoord_compmask > 0xFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if ((link_ext->sp_out_reg_count != 0u && link_ext->sp_out_reg_count < min_sp_out_regs) ||
+             (link_ext->sp_vpc_dst_count != 0u && link_ext->sp_vpc_dst_count < min_sp_vpc_regs)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     } else if (pl.vs_out_count > 8u) {
+-        return NM_EMIT_ERR_INVALID_ARGUMENT;
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+     }
+     auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
+         if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
+@@ -2414,13 +2414,13 @@
+     if (ext2) {
+         if (!validate_pvtmem(ext2->vs_pvtmem_va, ext2->vs_pvtmem_size_per_item, ext2->vs_pvtmem_total_size) ||
+             !validate_pvtmem(ext2->fs_pvtmem_va, ext2->fs_pvtmem_size_per_item, ext2->fs_pvtmem_total_size)) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->clip_mask > 0xFFu) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+         if (ext2->vs_driver_param_dwords > 0u && ext2->vs_driver_param_offset_vec4 >= 512u) {
+-            return NM_EMIT_ERR_INVALID_ARGUMENT;
++            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+         }
+     }
+
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d31201e..798da17 100644
+index d31201e..e93dc7e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2795,6 +2795,72 @@
+@@ -1440,6 +1440,14 @@
+     return sDisabled;
+ }
+
++static inline unsigned baldur_a840_const_mask(void) {
++    static const unsigned sBaldurDrawConsts = []() -> unsigned {
++        const char *v = getenv("BALDUR_A840_DRAW_CONSTS");
++        return v && v[0] >= '0' && v[0] <= '7' && !v[1] ? unsigned(v[0] - '0') : 3u;
++    }();
++    return sBaldurDrawConsts;
++}
++
+ static inline BOOL nm_v2_disable_multi_draw(void) {
+     static const BOOL sDisabled = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_MULTI_DRAW");
+@@ -2795,6 +2803,72 @@
  static NMV2CpuProfState gNmCpuProf;
  static thread_local uint32_t gNmCpuProfDepth = 0u;
 
@@ -223,7 +509,7 @@ index d31201e..798da17 100644
  struct NMV2CpuProfScope {
      uint32_t bucket;
      uint64_t tWall;
-@@ -3039,6 +3105,13 @@
+@@ -3039,6 +3113,13 @@
              }
              gNmCpuProf.commits.store(0, std::memory_order_relaxed);
              gNmCpuProf.wsFrames.store(0, std::memory_order_relaxed);
@@ -237,7 +523,7 @@ index d31201e..798da17 100644
              gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
              gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
              gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
-@@ -3114,6 +3187,7 @@
+@@ -3114,6 +3195,7 @@
                  (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom,
                  (unsigned long long)gNmCpuProf.capWaitCount.load(std::memory_order_relaxed),
                  (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
@@ -245,7 +531,7 @@ index d31201e..798da17 100644
          const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
          if (capBtLen > 0) {
              fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
-@@ -9313,6 +9387,7 @@
+@@ -9313,6 +9395,7 @@
                              outMergedEntries:(NSArray<NMV2ShadowSyncEntry *> *__autoreleasing *)outMergedEntries
                              outDirectLeaseId:(uint64_t *)outDirectLeaseId
                                    outFaulted:(BOOL *)outFaulted {
@@ -253,7 +539,7 @@ index d31201e..798da17 100644
      if (outMergedEntries) *outMergedEntries = nil;
      if (outDirectLeaseId) *outDirectLeaseId = 0ULL;
      if (outFaulted) *outFaulted = NO;
-@@ -9362,6 +9437,7 @@
+@@ -9362,6 +9445,7 @@
              }
          }
          if (waitCreating) {
@@ -261,7 +547,7 @@ index d31201e..798da17 100644
              [_shadowCond wait];
              continue;
          }
-@@ -9450,6 +9526,7 @@
+@@ -9450,6 +9534,7 @@
              }
          }
          if (anyBusy) {
@@ -269,7 +555,7 @@ index d31201e..798da17 100644
              [_shadowCond wait];
              continue;
          }
-@@ -9564,7 +9641,9 @@
+@@ -9564,7 +9649,9 @@
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
@@ -279,7 +565,7 @@ index d31201e..798da17 100644
          if (crc == NM_V2_OK) {
              logPassEmitPeriodic();
              const uint64_t nowNs = nm_v2_uptime_ns();
-@@ -9577,6 +9656,7 @@
+@@ -9577,6 +9664,7 @@
      const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
                                 pthread_equal(pthread_self(), gNmCpuProf.mainTid);
      const uint64_t tSeeds0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
@@ -287,7 +573,7 @@ index d31201e..798da17 100644
      uint64_t usedRoots[128];
      const uint32_t nRoots = nm_v2_batch_import_roots(_dev, batch, usedRoots, 128);
      if (nRoots > 1 && nRoots <= 128) std::sort(usedRoots, usedRoots + nRoots);
-@@ -9637,12 +9717,15 @@
+@@ -9637,12 +9725,15 @@
      [_ioSurfaceRootCond unlock];
      const NmV2ImportSeed *ptr = !heapSeeds.empty() ? heapSeeds.data() : (stackCount > 0u ? stackSeeds : nullptr);
      const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
@@ -303,7 +589,7 @@ index d31201e..798da17 100644
      if (profCommitSub) {
          gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
      }
-@@ -9688,11 +9771,13 @@
+@@ -9688,11 +9779,13 @@
                                   batch:(NmV2CommandBatch *)batch
                                outFence:(uint64_t *)outFence
                              outFaulted:(BOOL *)outFaulted {
@@ -317,7 +603,7 @@ index d31201e..798da17 100644
          const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
          if (_directCommitLock) [_directCommitLock unlock];
          [self _maybeTrimOnKernelPressure];
-@@ -9778,6 +9863,7 @@
+@@ -9778,6 +9871,7 @@
                          break;
                      }
                      if (stillBlocked) {
@@ -325,7 +611,7 @@ index d31201e..798da17 100644
                          [_shadowCond wait];
                      }
                  }
-@@ -9787,6 +9873,7 @@
+@@ -9787,6 +9881,7 @@
              mine->gpuSubmitted = YES;
          }
          [_shadowCond unlock];
@@ -333,7 +619,7 @@ index d31201e..798da17 100644
          const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
          [_directCommitLock unlock];
          [self _maybeTrimOnKernelPressure];
-@@ -13413,6 +13500,7 @@
+@@ -13413,6 +13508,7 @@
      uint32_t _gpuUboStageCacheLen[16];
      NmV2ResourceInfo _gpuUboStageCacheRes[16];
      uint64_t _gpuUboStageCacheDstOff[16];
@@ -341,7 +627,7 @@ index d31201e..798da17 100644
      uint64_t _submitSeq;
      BOOL _completing;
      BOOL _finished;
-@@ -25122,6 +25210,8 @@
+@@ -25122,6 +25218,8 @@
          if (!head->_queuedForSubmit) {
              head->_queuedForSubmit = YES;
              head->_submitSeq = ++_issuedSubmitSeq;
@@ -350,7 +636,7 @@ index d31201e..798da17 100644
              [_readyToSubmit addObject:head];
              _pendingSubmitCount += 1u;
              if (head->_waitFlagAtCommit) {
-@@ -25444,6 +25534,7 @@
+@@ -25444,6 +25542,7 @@
      [_queueCond lock];
      while (_submitExecuting || _readyToSubmit.count > 0) {
          _queueCondWaiters += 1u;
@@ -358,7 +644,7 @@ index d31201e..798da17 100644
          [_queueCond wait];
          _queueCondWaiters -= 1u;
      }
-@@ -27434,6 +27525,11 @@
+@@ -27434,6 +27533,11 @@
  }
  - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
      NM_CPUPROF_SCOPE(kNmProfCommit);
@@ -370,7 +656,7 @@ index d31201e..798da17 100644
      NSArray<NMV2PendingEventOp *> *waits = nil;
      NSArray<NMV2CmdSegment *> *segs = nil;
      NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
-@@ -27505,6 +27601,7 @@
+@@ -27505,6 +27609,7 @@
      if (!hasExistingError && waits.count > 0) {
          nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
          for (NMV2PendingEventOp *w in waits) {
@@ -378,7 +664,7 @@ index d31201e..798da17 100644
              if (w->_event && ![w->_event _waitForValue:w->_value timeoutSeconds:10.0]) {
                  NMV2_LOCK(self) {
                      _error = nm_make_error(NM_V2_ERR_TIMEOUT, @"encodeWaitForEvent timed out waiting for signal");
-@@ -27623,7 +27720,9 @@
+@@ -27623,7 +27728,9 @@
                      int32_t segWaitRc = NM_V2_OK;
                      if (segFence != 0) {
                          if (needSyncSegWait) {
@@ -388,7 +674,7 @@ index d31201e..798da17 100644
                              if (segWaitRc != NM_V2_OK) {
                                  segRetired = NO;
                                  allSubmittedFencesRetired = NO;
-@@ -27700,6 +27799,7 @@
+@@ -27700,6 +27807,7 @@
                      }
                  } else if (seg->_kind == kNMV2SegWaitEvent && seg->_waitEvent) {
                      nm_v2_note_sync_diag(g_nm_diag_event_waits, true);
@@ -396,7 +682,7 @@ index d31201e..798da17 100644
                      if (![seg->_waitEvent _waitForValue:seg->_waitValue timeoutSeconds:10.0]) {
                          commitRc = NM_V2_ERR_TIMEOUT;
                          hasExistingError = YES;
-@@ -27944,7 +28044,9 @@
+@@ -27944,7 +28052,9 @@
          if ((sSyncSubmit || sSlowSubmitMs > 0.0) &&
              commitRc == NM_V2_OK && submittedFence != 0ULL) {
              const double tWait0 = nm_v2_uptime_sec();
@@ -406,7 +692,7 @@ index d31201e..798da17 100644
              const double waitMs = (nm_v2_uptime_sec() - tWait0) * 1000.0;
              if (sLogAllSubmits || (sSlowSubmitMs > 0.0 && waitMs >= sSlowSubmitMs)) {
                  nm_v2_diag_logf("FENCE-DONE #%llu fence=%llu wrc=%d ms=%.2f draws=%u dispatches=%u segs=%lu rp=%ux%u(mrt=%u,lay=%u) cs=(%ux%u@%ux%u,pvt=%u,reg=%u)",
-@@ -28025,7 +28127,9 @@
+@@ -28025,7 +28135,9 @@
          if (capFence != 0ULL) {
              const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
                  ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
@@ -416,7 +702,7 @@ index d31201e..798da17 100644
              if (__builtin_expect(t0 != 0ULL, 0)) {
                  gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
                  gNmCpuProf.capWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
-@@ -28165,7 +28269,9 @@
+@@ -28165,7 +28277,9 @@
          int32_t finalRc = commitRc;
          BOOL allRetired = allSubmittedFencesRetired;
          if (submittedFence != 0 && st && st->_dev) {
@@ -426,7 +712,7 @@ index d31201e..798da17 100644
              const BOOL tailRetired = (wrc == NM_V2_OK);
              allRetired = (allSubmittedFencesRetired && tailRetired);
              finalRc = (wrc == NM_V2_ERR_TIMEOUT)
-@@ -28284,7 +28390,9 @@
+@@ -28284,7 +28398,9 @@
                          return;
                      }
                  }
@@ -436,7 +722,7 @@ index d31201e..798da17 100644
                  const BOOL tailRetired = (wrc == NM_V2_OK);
                  const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
                      ? NM_V2_ERR_TIMEOUT
-@@ -28307,7 +28415,9 @@
+@@ -28307,7 +28423,9 @@
                  }
              }];
          } else {
@@ -446,7 +732,7 @@ index d31201e..798da17 100644
              const BOOL tailRetired = (wrc == NM_V2_OK);
              const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
                  ? NM_V2_ERR_TIMEOUT
-@@ -28979,7 +29089,10 @@
+@@ -28979,7 +29097,10 @@
          // PadDisplayBench) and adding zero overhead to 3D/compute workloads or WindowServer.
          static const BOOL sDisableLoadingPace = []() -> BOOL {
              const char *e = getenv("NATIVE_METAL_DISABLE_LOADING_PACE");
@@ -458,7 +744,7 @@ index d31201e..798da17 100644
          }();
          if (!sDisableLoadingPace && !nm_v2_is_window_server_proc()) {
              static std::atomic<uint64_t> sLastHeavyWorkNs{0};
-@@ -29151,6 +29264,7 @@
+@@ -29151,6 +29272,7 @@
          [_waitCond lock];
          while (!_submitDone) {
              _waitCondWaiters += 1u;
@@ -466,7 +752,7 @@ index d31201e..798da17 100644
              [_waitCond wait];
              _waitCondWaiters -= 1u;
          }
-@@ -38224,7 +38338,18 @@
+@@ -38224,7 +38346,14 @@
      const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
      NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
      const BOOL isGen3Plus = constDevSt && nm_v2_chip_has_ubwc_coherency_quirk(constDevSt->_devInfo.chip_id);
@@ -475,18 +761,14 @@ index d31201e..798da17 100644
 +    // constants even with a fixed descriptor set. Rebind the compiler's
 +    // immediate payload on A840 on each draw. The mask is for process-local
 +    // comparisons: bit 0 VS, bit 1 FS, bit 2 constant UBOs, 0 original.
-+    static const unsigned sBaldurDrawConsts = []() -> unsigned {
-+        const char *v = getenv("BALDUR_A840_DRAW_CONSTS");
-+        return v && v[0] >= '0' && v[0] <= '7' && !v[1] ? unsigned(v[0] - '0') : 3u;
-+    }();
 +    const BOOL refresh = pipelineJustChanged || (sReemitConstsOnBindless && isGen3Plus && emittedBindless);
-+    const unsigned repeat = !refresh && sBaldurDrawConsts &&
-+        nm_v2_is_a840_chip(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf))) ? sBaldurDrawConsts : 0u;
++    const unsigned repeat = !refresh && nm_v2_is_a840_chip(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf)))
++        ? baldur_a840_const_mask() : 0u;
 +    if (refresh || (repeat & 4u)) {
          if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
              bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
              bnd.vs_ubo_idx = (uint32_t)_pipeline->_vsConstsUboIdx;
-@@ -38245,7 +38370,9 @@
+@@ -38245,7 +38374,9 @@
              bnd.fs_ubo_offset = (uint64_t)_pipeline->_fsConstantDataOffset;
              bnd.fs_ubo_size = (uint64_t)_pipeline->_fsConstantDataSize;
          }
@@ -497,7 +779,7 @@ index d31201e..798da17 100644
              bnd.vs_consts_dst_off_vec4s = _pipeline->_vsImmConstOffsetVec4;
              if (!nm_v2_disable_ss6_indirect_consts() &&
                  _pipeline->_vsImmWordsVec4s > 0 &&
-@@ -38263,7 +38390,7 @@
+@@ -38263,7 +38394,7 @@
                  bnd.vs_consts_data = (const uint8_t *)_pipeline->_vsImmWords.bytes;
              }
          }
@@ -506,7 +788,24 @@ index d31201e..798da17 100644
              bnd.fs_consts_dst_off_vec4s = _pipeline->_fsImmConstOffsetVec4;
              if (!nm_v2_disable_ss6_indirect_consts() &&
                  _pipeline->_fsImmWordsVec4s > 0 &&
-@@ -48745,7 +48872,7 @@
+@@ -38628,7 +38759,15 @@
+         _pipeline->_fsFbFetchMask == 0u &&
+         ((!_vertexBuffersDirty && ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) == 0u)) ||
+          _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
+-        !sLogDrawsFast) {
++        !sLogDrawsFast &&
++        // Multi-index batches encode offsets and UBO slots but no compiler
++        // immediates. Keep the fast path on unaffected A840 pipelines.
++        !(nm_v2_is_a840_chip(nm_v2_state_chip_id(nm_v2_cb_device_state(_cmdBuf))) &&
++          (((baldur_a840_const_mask() & 1u) && _pipeline->_vsImmWords.length) ||
++           ((baldur_a840_const_mask() & 2u) && _pipeline->_fsImmWords.length) ||
++           ((baldur_a840_const_mask() & 4u) &&
++            ((_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize) ||
++             (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstantDataSize)))))) {
+         const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
+         const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
+         const uint32_t vsDirectChanges = _vsDirectUboDirtyBufMask & _pipeline->_vsDirectUboRefBufMask;
+@@ -48745,7 +48884,7 @@
      state->_device = deviceObj;
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);

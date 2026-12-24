@@ -177,7 +177,7 @@ static int probe(id<MTLDevice> gpu) {
 // observed in NotificationCenter. Exercise 63 scissored draws, swapping
 // mask, constants and clear contents without changing pipeline. A second
 // pass immediately samples the result. No Apple glyphs or screenshots.
-static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false) {
+static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false, bool indexed=false) {
     constexpr unsigned w=576, h=224, side=64;
     NSString *source = @R"msl(
         #include <metal_stdlib>
@@ -197,6 +197,8 @@ static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false) {
             return tex.sample(linear,pos.xy/float2(576,224));
         }
     )msl";
+    if (indexed)
+        source=[source stringByAppendingString:@"\nfragment float4 contribution() { return float4(1.f/64.f); }\n"];
     NSError *err=nil;
     auto lib=[gpu newLibraryWithSource:source options:nil error:&err];
     if (!lib) return baldurNativeError(31,"mask-library",err.description.UTF8String);
@@ -205,6 +207,16 @@ static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false) {
         desc.vertexFunction=[lib newFunctionWithName:@"corner"];
         desc.fragmentFunction=[lib newFunctionWithName:fn];
         desc.colorAttachments[0].pixelFormat=fmt;
+        if (indexed) {
+            auto color=desc.colorAttachments[0];
+            color.blendingEnabled=YES;
+            color.rgbBlendOperation=MTLBlendOperationAdd;
+            color.alphaBlendOperation=MTLBlendOperationAdd;
+            color.sourceRGBBlendFactor=MTLBlendFactorOne;
+            color.destinationRGBBlendFactor=MTLBlendFactorOne;
+            color.sourceAlphaBlendFactor=MTLBlendFactorOne;
+            color.destinationAlphaBlendFactor=MTLBlendFactorOne;
+        }
         NSError *error=nil;
         auto ps=[gpu newRenderPipelineStateWithDescriptor:desc error:&error];
         if (!ps) baldurNativeError(32,"mask-pipeline",error.description.UTF8String);
@@ -217,6 +229,54 @@ static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false) {
         return [gpu newTextureWithDescriptor:td];
     };
     auto q=[gpu newCommandQueue];
+    if (indexed) {
+        // No warm-up. Keep the entire run eligible for indexed batching after draw 0.
+        // The expected sum and every intermediate value are exact in binary16.
+        constexpr unsigned width=64, height=32, draws=62;
+        const uint16_t triangle[]={0,1,2};
+        auto indices=[gpu newBufferWithBytes:triangle length:sizeof(triangle) options:MTLResourceStorageModeShared];
+        auto ps=makePipeline(@"contribution",MTLPixelFormatRGBA16Float);
+        auto target=makeTex(MTLPixelFormatRGBA16Float,width,height,true);
+        if (!q || !indices || !ps || !target) return baldurNativeError(41,"indexed-resources");
+        auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=target;
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        std::vector<__fp16> pixels(width*height*4);
+        unsigned failures=0;
+        for (unsigned frame=0;frame<12;++frame) @autoreleasepool {
+            auto cb=[q commandBuffer];
+            auto enc=[cb renderCommandEncoderWithDescriptor:pass];
+            if (!cb || !enc) return baldurNativeError(42,"indexed-encoder");
+            [enc setRenderPipelineState:ps];
+            for (unsigned i=0;i<draws;++i)
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
+                                 indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status!=MTLCommandBufferStatusCompleted || cb.error)
+                return baldurNativeError(43,"indexed-command",cb.error.description.UTF8String);
+            std::fill(pixels.begin(),pixels.end(),-1.f);
+            [target getBytes:pixels.data() bytesPerRow:width*8
+                  fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+            unsigned bad=0;
+            for (unsigned p=0;p<width*height;++p) {
+                const auto *rgba=&pixels[p*4];
+                bool mismatch=false;
+                for (unsigned c=0;c<4;++c) mismatch|=float(rgba[c])*64.f!=draws;
+                if (mismatch && !bad)
+                    printf("indexed-first x=%u y=%u counts=%.3f,%.3f,%.3f,%.3f\n",
+                           p%width,p/width,rgba[0]*64.f,rgba[1]*64.f,rgba[2]*64.f,rgba[3]*64.f);
+                bad+=mismatch;
+            }
+            printf("indexed frame=%u pixels=%u draws=%u count=%.3f bad=%u\n",
+                   frame,width*height,draws,pixels[0]*64.f,bad);
+            failures+=bad;
+        }
+        return failures?44:0;
+    }
     auto compose=makePipeline(@"mask",MTLPixelFormatRGBA16Float);
     auto final=makePipeline(@"flatten",MTLPixelFormatBGRA8Unorm);
     auto half=makeTex(MTLPixelFormatRGBA16Float,w,h,true);
@@ -312,7 +372,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|1080p|4k|mask|mask62|mask-fixed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -327,6 +387,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "mask")) rc = maskChain(gpu,63);
             else if (!strcmp(argv[2], "mask62")) rc = maskChain(gpu,62);
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);
+            else if (!strcmp(argv[2], "indexed")) rc = maskChain(gpu,0,false,true);
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
             else if (!strcmp(argv[2], "1080p")) rc = render(gpu,1920,1080,120);
             else if (!strcmp(argv[2], "4k")) rc = render(gpu,3840,2160,120);
