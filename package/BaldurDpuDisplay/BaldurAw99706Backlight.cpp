@@ -414,7 +414,7 @@ public:
 		}
 		if (OSObject *request = dict->getObject("BaldurDpPattern")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
-			if (!value || (value->unsigned64BitValue() != 1U && value->unsigned64BitValue() != 2U))
+			if (!value || value->unsigned64BitValue() < 1U || value->unsigned64BitValue() > 3U)
 				return kIOReturnBadArgument;
 			if (!&baldur_dp_repeat_pattern) return kIOReturnUnsupported;
 			return baldur_dp_repeat_pattern(value->unsigned32BitValue()) ? kIOReturnSuccess : kIOReturnNotReady;

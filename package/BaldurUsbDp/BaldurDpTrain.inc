@@ -233,6 +233,50 @@
 		return (ready & 1U) && !tpg;
 	}
 
+	/* Explicit 60 s demonstration only. The source hook can drop a frame
+	 * without delaying the primary output. Poll the sink independently of
+	 * frame submissions so a still desktop remains visible until unplug. */
+	void runMirror()
+	{
+		unsigned flips = 0, reads = 0, irq = 0;
+		const uint64_t start = dpMirror::nowUs();
+		uint64_t nextCheck = start;
+		dpMirror::start(dpFrames->getVirtualAddress());
+		baldur_boot_log("BALDUR-DP: mirror start gen=%u 3040x1904 -> 1724x1080 RGB8\n", generation);
+		while (current() && !dpMirror::stopping() && canScan()) {
+			const uint64_t now = dpMirror::nowUs();
+			if (now - start >= 60000000ULL) break;
+			IOLockLock(st->lock);
+			const uint32_t notices = st->serviceIrqs;
+			IOLockUnlock(st->lock);
+			if (now >= nextCheck || notices != irq) {
+				uint8_t s[8] = {};
+				if (!dpcd(true, 0x200, s, sizeof(s)) || !current() ||
+				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U) || !(s[5] & 1U)) {
+					baldur_boot_log("BALDUR-DP: mirror lost lane=%02x align=%02x rx=%02x\n",
+					                s[2], s[4], s[5]);
+					break;
+				}
+				irq = notices;
+				nextCheck = now + 500000ULL;
+				++reads;
+			}
+			if (!dpMirror::claim(dpMirror::Ready, dpMirror::Flipping)) {
+				IOSleep(2);
+				continue;
+			}
+			if (dpMirror::stopping() || !current() || !canScan() ||
+			    !baldur_dpu_dp_flip(dpMirror::m.slot)) break;
+			dpMirror::m.slot ^= 1U;
+			++flips;
+			__atomic_store_n(&dpMirror::m.phase, dpMirror::Free, __ATOMIC_RELEASE);
+		}
+		dpMirror::stop();
+		baldur_boot_log("BALDUR-DP: mirror end gen=%u flips=%u checks=%u elapsed_ms=%u current=%u\n",
+		                generation, flips, reads, (unsigned)((dpMirror::nowUs()-start)/1000U),
+		                (unsigned)current());
+	}
+
 	/* A short HPD pulse is acknowledged by PAN. Only this worker can
 	 * operate AUX. Sample sink status also without an interrupt, so the
 	 * source's VIDEO_READY cannot be mistaken for sink lane lock. */
@@ -246,8 +290,8 @@
 			IOSleep(50);
 			IOLockLock(st->lock);
 			const uint32_t irq = st->serviceIrqs;
-			const bool request = current() && st->canSwitch && st->switchRequested;
-			if (request) st->canSwitch = st->switchRequested = false;
+			const unsigned request = current() && st->canSwitch ? st->switchRequested : 0U;
+			if (request) { st->canSwitch = false; st->switchRequested = 0; }
 			IOLockUnlock(st->lock);
 			if (!current() || !patClocked()) break;
 			const bool flip = scan && tick > switchTick && (tick - switchTick) % 40U == 0U;
@@ -282,6 +326,10 @@
 					baldur_boot_log("BALDUR-DP: INTF0 start refused gen=%u\n", generation);
 					break;
 				}
+				if (request == 3U) {
+					runMirror();
+					break;
+				}
 				scan = true;
 				switchTick = tick;
 				limit = tick + 401U; /* 20 s, switch every 2 s */
@@ -300,7 +348,8 @@
 			}
 		}
 		IOLockLock(st->lock);
-		st->canSwitch = st->switchRequested = false;
+		st->canSwitch = false;
+		st->switchRequested = 0;
 		IOLockUnlock(st->lock);
 		if (scan) baldur_boot_log("BALDUR-DP: INTF0 gen=%u flips=%u current=%u\n",
 		                          generation, flips, (unsigned)current());

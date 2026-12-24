@@ -220,6 +220,7 @@ findings = [
   "R33 matched CTL0 and LM0/1 with two 952-pixel VIGs at stage 5. The compositor reported MaxNumLayers=2. An explicit DMA test latched once after wake, followed by a disconnect without a confirmed detach. After reboot into the same profile, all 403 foreground Metal submissions finished and the user saw the moving foreground over a static background. The extra request counter was still zero.",
   "R34 tested an independent 384x256 cyan/orange layer twice. DMA0/1 on stage 6 crossed the dual-DSI boundary above a moving card. Both tests restored the original mixers and passed readback in 7.039 and 7.033 ms. The user confirmed visual stacking and removal. In two 5000 ms samples each link advanced exactly once per swap for 600 swaps.",
   "With MaxNumLayers=2 the fullscreen Space ran 624 base and 368 foreground submissions. An edge-to-edge 3040x1904 borderless case ran 523 and 314. Both completed, but neither produced an additional display surface. The boot default and the final running declaration are one layer.",
+  "R42 PG27UCDM alternated two visible Y700 cards. All ten latched addresses matched with no sampled underrun. Despite 67 restored words matching, CTL1 FLUSH remained 0x81020400. R43 adds START after flushing the disconnected CTL, waits for retirement and checks the panel. It provides an explicit, bounded 60 s 1080p60 mirror experiment. It does not advertise another macOS desktop.",
   "R42 isolates an optional 1080p60 DMA2 / LM4 / PP4 / INTF0 trial behind the diagnostic stream. It checks the live address and frame count for each CTL1 flip, snapshots 67 configuration words and checks the internal scanout after teardown. It does not register a second display.",
   "The R41 backlight service forwards a separate BaldurDpPattern value of 1 to the isolated link worker. It cannot promote the normal entry or schedule work during an existing run.",
   "R40 samples the CTL and interface ownership registers when the test pattern clock is active. The reported candidate is a read-only observation of CTL1, DMA2, LM4, PP4 and INTF0. No extra scanout or framebuffer is registered. PD2706 samples at generations 11 and 14 found CTL1 inactive, PP selectors f/0/1 and no DP0, DMA2 or LM4 owners.",
@@ -306,6 +307,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R42 normal boot counted 1200 BGRA swaps, 1162 GPU and 38 CPU, direct 0. The R42 Metal probe reported TU_DEBUG=sysmem. Render-mode accounting was disabled. R43 can sample completed full-size BGRA frames before retirement in the isolated mirror test, using a copy to the unscanned external slot.",
   "R42 adds dp-scanout to the same diagnostic tool. The test uses two CPU-filled BGRA surfaces at 7680 bytes per row. Successful link training alone cannot establish that either GPU-rendered or WindowServer pixels were displayed.",
   "The optional R41 dp-pattern subcommand sends an IOKit request before acquiring any Metal device. A successful return only means the DP worker accepted the request. The test does not measure GPU rendering or desktop scanout.",
   "The dependency graph includes Adreno740 for the shared interface. The device archive supplies the A840 implementation. An on-screen desktop does not establish Metal acceleration.",
@@ -435,6 +437,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R43 waits for timing idle before retiring CTL1 and disables the diagnostic mirror on primary blank, power down or cancellation. Normal desktop thermal and GPU policy is unchanged.",
   "R42 keeps PIXEL0 and MDSS clocks on until the external timing generator stops and the configuration journal is restored. Only the isolated trial requests a local DMA2 clock hold.",
   "R41 applies separate HBR and HBR2 PHY tables. Each retry restores the PLL, AUX and clocks before selecting another lane count or rate. It does not change CPU or GPU thermal settings.",
   "In the R39 isolated DP trace a service pulse with HPD high interrupted the stream and PUSH_IDLE timed out. R40 keeps PHY and link clocks voted during a same-route IRQ. Shutdown requests idle while timing runs, resets the controller and restores the saved clocks before releasing PHY resources. The USB host entry remains AUX-only.",
@@ -483,6 +486,7 @@ procedure = [
 ]
 findings = [
   "A docked mouse produced no pointer response on either USB-C port in local image b1051d1ff14ed438. Image 4be16839ccac55da logged DWC3 ready before a panic. Both identifiers are boot image SHA-256 prefixes.",
+  "R42 PG27UCDM was locked for all 18 DPCD samples during the isolated test. R43 can read up to four EDID blocks including CTA and DisplayID, extended DPCD capability at 0x2200, DSC and FEC. Signal bandwidth estimates are not a list of modes tested on the transmitter.",
   "R41 PG27UCDM on the long port also displayed 1080p60 after switching to HBR2 x2. Nine of nine samples were locked across 30 seconds. HBR2 x4 stopped at TPS4 with 77/11 and HBR x4 at TPS1 with 11/00.",
   "R41 PD2706 on the long port displayed the 1080p60 checkerboard at HBR2 x2 after HBR2 x4 lost sync and HBR x4 failed training. Nine of nine sink checks over 30 seconds were locked, including across a service IRQ. R42 tries HBR2 x2 first and does not expand a two-lane dock to four lanes.",
   "R40 PG27UCDM at HBR2 x4 reached 11/10 in TPS1 on three tries across both orientations. PD2706 initially passed TPS1 and TPS3 in both orientations. The first sink sample was 77/77 with RX 01, followed by three loss-of-lock samples. Only the subsequent retry reached 11/00. Both idle handshakes completed. No visible pattern. R41 adds HBR x4 and HBR2 x2 fallback on a four-lane port. A dock stays on two lanes and all profiles require a confirmed 1080p60 timing.",

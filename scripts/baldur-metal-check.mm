@@ -450,7 +450,7 @@ static int requestDisplay(CFStringRef key, unsigned mode) {
                                                          (__bridge CFNumberRef)@(mode));
         IOObjectRelease(service);
         fprintf(stderr, "%s service=%s action=%u IOReturn=0x%08x\n",
-                CFEqual(key,CFSTR("BaldurDpPattern")) ? (mode == 2 ? "dp-scanout" : "dp-pattern") : "plane", name, mode, unsigned(rc));
+                CFEqual(key,CFSTR("BaldurDpPattern")) ? (mode == 3 ? "dp-mirror" : mode == 2 ? "dp-scanout" : "dp-pattern") : "plane", name, mode, unsigned(rc));
         return rc != kIOReturnSuccess;
     }
     fprintf(stderr, "display control unavailable IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
@@ -603,6 +603,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc>1) {
         if (!strcmp(argv[1],"dp-pattern")) return requestDisplay(CFSTR("BaldurDpPattern"), 1);
+        if (!strcmp(argv[1],"dp-mirror")) return requestDisplay(CFSTR("BaldurDpPattern"), 3);
         if (!strcmp(argv[1],"dp-scanout")) return requestDisplay(CFSTR("BaldurDpPattern"), 2);
         const char *ops[]={"desktop","plane","detach","compose","poll","irq"};
         for (unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i) if (!strcmp(argv[1],ops[i])) {
