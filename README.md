@@ -25,6 +25,18 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+**最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
+
+- **本地候选**　[R109](devices/baldur/records/2026-12-25-r109.md) 组合 R105 内核与 R108 原生插件。已完成签名和载荷对照，尚未在平板上启动。
+
+- **桌面**　[原生 Metal 试验](devices/baldur/records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](devices/baldur/records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
+- **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](devices/baldur/records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
+- **调度**　[R65b](devices/baldur/records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先调度至两颗 Prime 核心，繁忙时可转至六核簇。高优先级单线程整数测试的吞吐量较 R64 提高约 20%，[R66b 八线程 CoreMark 中位数](devices/baldur/records/2026-12-24-r66.md)仍低于 R64。
+- **供电**　[R68b](devices/baldur/records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。关闭该选项可恢复原充电策略。
+
+<details>
+<summary>R69 至 R108 的测试结果和已知限制</summary>
+
 - **函数缓存**　[R108](devices/baldur/records/2026-12-25-r108.md) 修复着色器副本丢失编译信息。两种编译配置的缓存测试通过。
 - **私有纹理布局**　[R107](devices/baldur/records/2026-12-25-r107.md) 分开验证私有渲染目标与共享读回，保留原系统配置。
 - **旋转进程退出**　[R106](devices/baldur/records/2026-12-25-r106.md) 增加资源释放和提前退出诊断。构建机回放通过，平板待测。
@@ -63,10 +75,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 - **内屏调度**　[R71](devices/baldur/records/2026-12-24-r71.md) 在系统设置前台移窗时，单独提高旋转线程的调度优先级。R71b 由系统服务启动，四轮各 36 秒，内屏交换率均值从 93.39 提高到 96.54 次/秒。该轮保留原调度策略。
 - **旋转与缓存**　[R70](devices/baldur/records/2026-12-24-r70.md) 在独立进程中将离屏旋转耗时降低约 9.6%。前台移窗的交换速率尚未显示稳定提升。该轮保留 R69 系统插件。
 - **命令编码**　[R69](devices/baldur/records/2026-12-24-r69.md) 将 A840 的寄存器范围检查改为编译期生成的位图索引。270338 项对照结果一致。在设置窗口可见的移窗测试中，每帧后台命令提交阶段的耗时从约 3.8–4.0 ms 降至 1.7–1.9 ms。
-- **桌面**　[原生 Metal 试验](devices/baldur/records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](devices/baldur/records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
-- **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](devices/baldur/records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
-- **调度**　[R65b](devices/baldur/records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先调度至两颗 Prime 核心，繁忙时可转至六核簇。高优先级单线程整数测试的吞吐量较 R64 提高约 20%，[R66b 八线程 CoreMark 中位数](devices/baldur/records/2026-12-24-r66.md)仍低于 R64。
-- **供电**　[R68b](devices/baldur/records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。关闭该选项可恢复原充电策略。
+</details>
 
 ### 高刷新率与窗口移动实测
 
@@ -158,6 +167,15 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+**Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
+
+- [R109](devices/baldur/records/2026-12-25-r109.md) combines the R105 kernel and R108 graphics plugin. The signed image passed offline comparison and has not booted on the tablet.
+- [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
+- [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
+
+<details>
+<summary>R69 through R108 tests and limitations</summary>
+
 - [R108](devices/baldur/records/2026-12-25-r108.md) preserves specialization data on shader copies. Tests passed with and without AIR on the build host.
 - [R107](devices/baldur/records/2026-12-25-r107.md) adds an opt-in private BGRA8 tiling experiment and two-pass pixel checks. Device verification is pending.
 - [R106](devices/baldur/records/2026-12-25-r106.md) traces rotation service teardown and early exit. Host tests only.
@@ -189,15 +207,14 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 - [R80](devices/baldur/records/2026-12-25-r80.md) traced 2,810 internal swaps. The average time from retirement to the next submission was 11.83 ms in Settings and 4.46 ms in Finder with screen sharing. Avoid the separate hardware pass profiler after a GPU stall.
 - [R79](devices/baldur/records/2026-12-25-r79.md) reduced median host frame time by 7.54% in an isolated twelve-texture test. Two lighter workloads showed slightly higher P99. That round used the R77 desktop.
 - [R78](devices/baldur/records/2026-12-25-r78.md) aligned application events with rotation timing. All 60 long intervals during two shared-screen Settings trials included multiple software handoffs. Window movement still stalls. Hardware presentation timing remains unverified.
-- [R77](devices/baldur/records/2026-12-25-r77.md) is running in WindowServer and the rotation service. Median wall time fell 6.3% and 11.4% versus R69 in two offscreen tests. Long intervals persist during window movement over active Settings with screen sharing. An unexpected R76 reboot remains under investigation.
+- [R77](devices/baldur/records/2026-12-25-r77.md) ran in WindowServer and the rotation service. Median wall time fell 6.3% and 11.4% versus R69 in two offscreen tests. Long intervals persist during window movement over active Settings with screen sharing. An unexpected R76 reboot remains under investigation.
 - [R75](devices/baldur/records/2026-12-25-r75.md) verified opt-in Adreno 840 fence interrupts and a return to polling. Offscreen rotation took less time, but moving windows on a busy desktop still showed long frames. Polling remains the default.
 - [R74](devices/baldur/records/2026-12-25-r74.md) measured 102.86 internal swaps/s with the desktop visible and 119.75 with the same window moving over an opaque background. Frame pacing on a busy desktop remains open.
 - [R72](devices/baldur/records/2026-12-25-r72.md) adjusts rotation thread QoS during sustained motion on Adreno 840 NativeMetal V2. Four 36-second window movement runs averaged 90.33 internal swaps/s with inherited QoS and 92.61 with adaptive QoS. The HUD now shows mean and P95 host rotation latency.
 - [R71](devices/baldur/records/2026-12-24-r71.md) measured ten stages of internal display delivery. In four 36-second window movement tests under launchd, interactive QoS for the rotation thread raised the mean from 93.39 to 96.54 swaps/s. R71b kept this setting opt-in.
 - [R70](devices/baldur/records/2026-12-24-r70.md) reduced offscreen rotation time by 9.6% in a separate process. Window movement showed no consistent throughput improvement. WindowServer remained on R69.
 - [R69](devices/baldur/records/2026-12-24-r69.md) reduced CPU time spent encoding A840 commands. Moving a window over System Settings reached 88.84–89.67 internal buffer swaps/s, up from 78.00 on R68b. An initial Safari Canvas 2D readback failed once and passed on subsequent launches.
-- [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
-- [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
+</details>
 
 ### Building and testing
 
