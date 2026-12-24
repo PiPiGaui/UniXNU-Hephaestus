@@ -30,6 +30,8 @@ ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|B
 
 `edid-valid` 只表示读到了显示器信息。R40 日志项按引脚和接收端能力选择两通道或四通道 HBR2，在确认支持 1080p60 后尝试发送 30 秒棋盘图。此项独占控制器，测试期间 USB 键鼠不可用。外接桌面的像素传输仍在开发。
 
+R40 直连实测中，两台显示器在正反两个方向都能锁住前两条通道。PG27UCDM 的第 3 条没有锁定，PD2706 的后两条没有锁定，因而都没有出图。R41 测试项对具备四通道 HBR2 能力的直连屏按 HBR2 ×4、HBR ×4、HBR2 ×2 的顺序尝试，传送的测试图保持 1920 × 1080、60 Hz。扩展坞保持两通道。仅在该日志项内，连接保持且上轮结束后，可对现有的 `baldur-metal-check` 诊断程序传入 `dp-pattern` 重新触发，无需重新插线。退出码 0 只代表工作线程已接收请求。
+
 ### 显示诊断
 
 **R38 的 `dpu-overlay=3` 试验曾两次出现内屏黑屏，包含一次未接外设的启动。R39 将常用项调回 `dpu-overlay=2`，默认单层。** 模式 3 仅供排查。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。

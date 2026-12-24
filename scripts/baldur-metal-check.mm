@@ -442,18 +442,23 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
 // BaldurAw99706Backlight exposes the Apple class when impersonation succeeds.
 // Send one numeric request. A successful registry write alone does not prove
 // the DPU latched an overlay. Compare with the unmodified "layers" run.
-static int requestPlane(unsigned mode) {
+static int requestDisplay(CFStringRef key, unsigned mode) {
     for (const char *name : {"AppleARMBacklight", "BaldurBacklight"}) {
         io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name));
         if (!service) continue;
-        const IOReturn rc = IORegistryEntrySetCFProperty(service, CFSTR("BaldurOverlayTest"),
+        const IOReturn rc = IORegistryEntrySetCFProperty(service, key,
                                                          (__bridge CFNumberRef)@(mode));
         IOObjectRelease(service);
-        fprintf(stderr, "plane service=%s BaldurOverlayTest=%u IOReturn=0x%08x\n", name, mode, unsigned(rc));
+        fprintf(stderr, "%s service=%s action=%u IOReturn=0x%08x\n",
+                CFEqual(key,CFSTR("BaldurDpPattern")) ? "dp-pattern" : "plane", name, mode, unsigned(rc));
         return rc != kIOReturnSuccess;
     }
-    fprintf(stderr, "plane no backlight service IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
+    fprintf(stderr, "display control unavailable IOReturn=0x%08x\n", unsigned(kIOReturnNotFound));
     return 1;
+}
+
+static int requestPlane(unsigned mode) {
+    return requestDisplay(CFSTR("BaldurOverlayTest"), mode);
 }
 
 // Force distinct L3 tables without allocating gigabytes of textures. One
@@ -597,6 +602,7 @@ static bool probe(id<MTLDevice> gpu, bool expand) {
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout,nullptr);
     if (argc>1) {
+        if (!strcmp(argv[1],"dp-pattern")) return requestDisplay(CFSTR("BaldurDpPattern"), 1);
         const char *ops[]={"desktop","plane","detach","compose","poll","irq"};
         for (unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i) if (!strcmp(argv[1],ops[i])) {
             DesktopProbe *probe=[DesktopProbe new];

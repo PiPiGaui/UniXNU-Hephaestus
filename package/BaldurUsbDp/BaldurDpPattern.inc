@@ -22,7 +22,7 @@
 
 	bool patPixelClock()
 	{
-		/* HBR2 VCO_DIV = 1350 MHz. Full-width RGB888 requires 148.5 MHz,
+		/* HBR and HBR2 VCO_DIV = 1350 MHz. Full-width RGB888 requires 148.5 MHz,
 		 * M/N = 11/100. RCG N encodes ~(N-M) and D encodes ~N. */
 		const uint32_t cb = rd32(cc, patBranch);
 		if ((cb & 1U) || !waitMask(cc, patRcg, 1U, 0U, 100U, 5U)) return false;
@@ -41,14 +41,15 @@
 		       (rd32(cc, patRcg + 4) & 0x371fU) == 0x2201U;
 	}
 
-	void patTiming(bool restore, unsigned lanes = 0U)
+	void patTiming(bool restore)
 	{
-		/* CTA VIC 16, positive sync. MVID/NVID = 148500/540000 for either
-		 * link width. Linux TU rows recorded in IcelandDp.c (tu_fact):
-		 * x4 sends 8.25 symbols per TU of 40, x2 sends 13.2 per TU of 32.
-		 * The upper boundary occurs once, the lower three or four times. */
+		/* CTA VIC 16, positive sync. MVID/NVID = 148500 / link symbol kHz.
+		 * Linux TU rows recorded in IcelandDp.c (tu_fact): HBR2 x4 sends
+		 * 8.25 symbols per TU of 40. HBR2 x2 and HBR x4 both send 13.2 per
+		 * TU of 32 but need different start delays in link clock cycles. */
 		constexpr uint32_t ht = 2200, vt = 1125, x = ht - 1920 - 88, y = vt - 1080 - 4;
 		constexpr uint32_t scale = 0x8000U / 100U;
+		const bool hbr = hbrRate == 0x0aU;
 		struct Word { bool pixel; uint8_t offset; uint32_t value; };
 		static const Word words[] = {
 			{false, 0x00, 3U << 23}, {false, 0x2c, 0x21},
@@ -75,8 +76,9 @@
 			if (!restore) {
 				const uint32_t old = patSaved[i] = rd32(base, w.offset);
 				value = w.value;
-				if (!w.pixel && lanes == 2U) {
-					if (w.offset == 0x30U) value = (38U << 16) | 14U;
+				if (!w.pixel && (hbr || hbrLanes == 2U)) {
+					if (hbr && w.offset == 0x18U) value = 100U * scale;
+					if (w.offset == 0x30U) value = ((hbr ? 31U : 38U) << 16) | 14U;
 					if (w.offset == 0x4cU) value = 31U;
 					if (w.offset == 0x34U) value = 0x41001bU;
 				}
@@ -92,9 +94,9 @@
 		}
 	}
 
-	bool startPattern(unsigned lanes)
+	bool startPattern(unsigned lanes, unsigned rate)
 	{
-		if ((lanes != 2U && lanes != 4U) || !current() || !linkClocked() || !p0 || patClockOwned)
+		if (lanes != hbrLanes || rate != hbrRate || !current() || !linkClocked() || !p0 || patClockOwned)
 			return false;
 		if (!patPixelClock()) {
 			baldur_boot_log("BALDUR-DP: PIXEL0 unavailable cmd=%x cb=%x\n",
@@ -103,7 +105,7 @@
 		}
 		if (!current() || !patClocked() || (rd32(p0, 0x10) & 1U) ||
 		    (rd32(p0, 0) & 1U) || rd32(p0, 0x60)) return false;
-		patTiming(false, lanes);
+		patTiming(false);
 		patConfigured = true;
 		(void)patAck(1U);
 		wr32(p0, 0x60, 0x100U); /* checkered rectangles */
@@ -118,8 +120,8 @@
 			if (event && (ready & 1U)) break;
 			IOSleep(1);
 		}
-		baldur_boot_log("BALDUR-DP: TPG 1920x1080@60 event=%u mainlink=%x HBR2x%u\n",
-		                (unsigned)event, ready, lanes);
+		baldur_boot_log("BALDUR-DP: TPG 1920x1080@60 event=%u mainlink=%x %sx%u\n",
+		                (unsigned)event, ready, rate == 0x0aU ? "HBR" : "HBR2", lanes);
 		return event && (ready & 1U) && current() && patClocked();
 	}
 
