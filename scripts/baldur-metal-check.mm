@@ -443,7 +443,9 @@ static int fullscreen(id<MTLDevice> gpu, bool panel) {
 // Send one numeric request. A successful registry write alone does not prove
 // the DPU latched an overlay. Compare with the unmodified "layers" run.
 static constexpr const char *dpOps[] = {nullptr, "dp-pattern", "dp-scanout", "dp-mirror",
-                                         "dp-pattern-120", "dp-pattern-1440"};
+                                         "dp-pattern-120", "dp-pattern-1440", "dp-pattern-4k120",
+                                         "dp-pattern-4k60", "dp-pattern-4k30", "dp-pattern-4k120-cta",
+                                         "dp-pattern-4k120-half", "dp-extend", "dp-stop"};
 static int requestDisplay(CFStringRef key, unsigned mode) {
     for (const char *name : {"AppleARMBacklight", "BaldurBacklight"}) {
         io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(name));

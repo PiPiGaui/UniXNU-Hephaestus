@@ -76,13 +76,10 @@ unsigned baldur_dp_get_edid(uint8_t *out, unsigned max_bytes);
 unsigned baldur_dp_get_modes(struct BaldurDpTiming *out, unsigned max_modes);
 bool     baldur_dp_get_active_mode(struct BaldurDpTiming *out);
 bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
-void     baldur_dp_set_hotplug_cb(BaldurDpHotplugCb cb, void *ctx);
-bool     baldur_dp_dpu_start(const struct BaldurDpTiming *mode, uint32_t iova, uint32_t stride, bool solid_black);
-bool     baldur_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black);
-void     baldur_dp_dpu_stop(void);
-
-/* macOS 27.3 External Display service (second runtime-adopted IOMobileFramebufferLegacy) */
-void baldur_external_display_start(void);
+/* The external workloop submits BGRA pixels. Only the DP worker
+ * owns the physical slots, AUX transactions and hardware transitions. */
+bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t);
+bool baldur_external_attach(void);
 
 #ifdef __cplusplus
 }

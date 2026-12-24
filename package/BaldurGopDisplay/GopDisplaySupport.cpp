@@ -1602,14 +1602,8 @@ extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob)
 
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
 {
-    /* The family's hotPlug_notify is non-virtual and has no adopted vtable slot;
-     * this backend publishes the state directly instead. What the panel
-     * connection carries is one word - the gated setter
-     * (__ZN25IOMobileFramebufferLegacy23set_hotPlug_state_gatedEj, 26C5035r)
-     * stores state at instance +0x2380 and get_digital_out_state_gated() reads
-     * it back for the user client - so writing it here keeps the connected
-     * answer WindowServer reads at boot. Only the workloop notification push
-     * that hotPlug_notify's runAction performs is still missing. */
+    // Main-panel bootstrap publishes the initial connected state before
+    // the workloop is ready. dispext0 uses slot 382 for subsequent events.
     gHotplugSends = gHotplugSends + 1;
     if (display) {
         uint32_t value = (uint32_t)state;

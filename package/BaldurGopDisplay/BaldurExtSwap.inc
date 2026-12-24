@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included in NativeLegacyDisplay. The external framebuffer owns its workloop,
+// validated queue and source mappings. Only the DP worker owns scanout slots.
+// As with validatedAt, these instance fields are zeroed by the IOKit allocator.
+IOTimerEventSource *tbExtTimer;
+uint64_t tbExtPoll, tbExtNext, tbExtInterval;
+uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects;
+bool tbExtTicking, tbExtDraining, tbExtDrainPending;
+const OriginalLegacySwapRequest *tbExtHead;
+uint64_t tbExtSince;
+uint32_t tbExtTarget;
+enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
+TbExtStage tbExtStage;
+
+struct TbExtFrame {
+    IOMemoryDescriptor *memory;
+    uint64_t base, bytes;
+    uint32_t stride;
+};
+bool tbExtMode() const {
+    return (tbExtWidth==1920 && tbExtHeight==1080 && (tbExtHz==60 || tbExtHz==120)) ||
+           (tbExtWidth==1280 && tbExtHeight==720 && tbExtHz==60);
+}
+bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f) const {
+    if(!request || !tbExtMode())return false;
+    const auto *bytes=reinterpret_cast<const unsigned char *>(request);
+    auto word=[&](unsigned off){uint32_t v;memcpy(&v,bytes+off,sizeof(v));return v;};
+    OSObject *surfaces[4];memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
+    if(surfaces[1] || surfaces[2] || surfaces[3] || word(kRequestOptions) ||
+       word(kRequestOptions+4) || word(kRequestOptions+8) ||
+       word(kRequestDims)!=tbExtWidth || word(kRequestDims+4)!=tbExtHeight)return false;
+    const uint32_t update=word(kRequestMasks),disable=word(kRequestMasks+4),bg=word(kRequestMasks+8);
+    OSObject *s=surfaces[0];
+    if(!s)return native_legacy_blank_state(update,disable,bg);
+    uint32_t src[4],dst[4];
+    memcpy(src,bytes+kRequestRect0,sizeof(src));memcpy(dst,bytes+kRequestRect1,sizeof(dst));
+    if(!native_legacy_single_layer_state(update,disable,bg) ||
+       !native_legacy_is_full_rect(src,tbExtWidth,tbExtHeight) ||
+       !native_legacy_is_full_rect(dst,tbExtWidth,tbExtHeight) ||
+       !s->metaCast("IOSurface") ||
+       !nativeBgra(native_legacy_surface_format(s),native_legacy_surface_planes(s)) ||
+       native_legacy_surface_width(s)<tbExtWidth || native_legacy_surface_height(s)<tbExtHeight)return false;
+    f.memory=native_legacy_surface_descriptor(s);
+    f.base=native_legacy_surface_base_offset(s);
+    const uint64_t pitch=native_legacy_surface_stride(s);
+    if(!f.memory || !f.memory->metaCast("IOMemoryDescriptor") || ((pitch|f.base)&3u) ||
+       pitch>UINT32_MAX/tbExtHeight || !native_legacy_surface_bounds(tbExtWidth,tbExtHeight,pitch,
+           native_legacy_surface_allocation(s),f.memory->getLength()) ||
+       !baldur_gop_plane_span(f.base,pitch,tbExtHeight,f.memory->getLength(),nullptr,nullptr))return false;
+    f.stride=uint32_t(pitch);
+    f.bytes=pitch*tbExtHeight;
+    return true;
+}
+bool tbExtValidate(const OriginalLegacySwapRequest *request) {
+    TbExtFrame f={};
+    // addValidated normally evicts the first entry on overflow. Keep every
+    // outstanding external request until the family releases it.
+    if(tbExternal && tbExtConnected && !tbExtDraining && !tbExtDrainPending && tbExtTimer && &baldur_dp_external_present &&
+       (isValidated(request) || validatedCount()<8) && tbExtFrame(request,f)) {
+        addValidated(request);
+        return true;
+    }
+    if(tbExtConnected && request && ++tbExtRejects<=3) {
+        const auto *bytes=reinterpret_cast<const unsigned char *>(request);
+        uint32_t masks[3],dims[2];
+        memcpy(masks,bytes+kRequestMasks,sizeof(masks));memcpy(dims,bytes+kRequestDims,sizeof(dims));
+        IOLog("BALDUR-EXTDISP: rejected %ux%u on %ux%u@%u masks=%x/%x/%x depth=%u\n",
+              dims[0],dims[1],tbExtWidth,tbExtHeight,tbExtHz,masks[0],masks[1],masks[2],validatedCount());
+    }
+    return false;
+}
+
+bool tbExtCopy(const TbExtFrame &f) {
+    if(!f.memory)return baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
+    // Capture one A840 sequence number. Waiting on newer submissions (including
+    // the panel's) on each retry would starve this head under sustained load.
+    if(tbExtStage==TbExtStage::New || tbExtStage==TbExtStage::Fence) {
+        if(tbGopFenceWaitEnabled() && &native_adreno_fences) {
+            uint32_t submitted=0,retired=0;
+            if(!native_adreno_fences(&submitted,&retired))return false;
+            if(tbExtStage==TbExtStage::New){tbExtTarget=submitted;tbExtStage=TbExtStage::Fence;}
+            if(int32_t(retired-tbExtTarget)<0)return false;
+        }
+        tbExtStage=TbExtStage::Ready;
+    }
+    IOMemoryMap *map=tbMapSource(f.memory);
+    if(!map || !map->getVirtualAddress() || f.base>map->getLength() ||
+       f.bytes>map->getLength()-f.base)return false;
+    const uintptr_t start=map->getVirtualAddress();
+    if(start>UINTPTR_MAX-f.base || start+f.base>UINTPTR_MAX-f.bytes)return false;
+    const void *pixels=reinterpret_cast<const void *>(start+f.base);
+    // A retry still owns the same immutable source and cached mapping. Avoid
+    // invalidating another full frame just because the DP slot was busy.
+    if(tbExtStage!=TbExtStage::Flushed) {
+        flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+        tbExtStage=TbExtStage::Flushed;
+    }
+    return baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+}
+bool tbExtComplete(const OriginalLegacySwapRequest *request) {
+    if(!activateOnlyPendingSwap(request))return false;
+    const bool copied=request==tbExtHead && tbExtStage==TbExtStage::Copied;
+    removeValidated(request);
+    tbExtHead=nullptr;
+    // The source can be released after the synchronous copy. The DP worker
+    // confirms the physical latch separately before recycling the old slot.
+    pendingSwapAbsTime=copied?mach_absolute_time():0;
+    pendingSwapTime=copied?mach_continuous_time():0;
+    native_legacy_parent_complete_current_swap(this);
+    pendingSwapTime=pendingSwapAbsTime=0;
+    return true;
+}
+void tbExtSubmit() {
+    const auto *request=pendingSwapRequest();
+    if(!request || !isValidated(request)){tbExtHead=nullptr;return;}
+    if(request!=tbExtHead) {
+        tbExtHead=request;tbExtSince=nowUs();tbExtStage=TbExtStage::New;
+    }
+    // A busy current-swap slot can defer completion after a successful copy.
+    // In that case only retry activation, never copy this same head twice.
+    if(tbExtStage!=TbExtStage::Copied && tbExtStage!=TbExtStage::Dropped) {
+        TbExtFrame f={};
+        if(!tbExtFrame(request,f))tbExtStage=TbExtStage::Dropped;
+        else if(tbExtCopy(f)) {
+            tbExtStage=TbExtStage::Copied;
+            if(++tbExtFrames==1 || tbExtFrames==120)
+                IOLog("BALDUR-EXTDISP: %ux%u@%u copied=%u blank=%u retries=%u drops=%u\n",
+                      tbExtWidth,tbExtHeight,tbExtHz,tbExtFrames,!f.memory?1u:0u,tbExtRetries,tbExtDrops);
+        } else if(nowUs()-tbExtSince<250000u){++tbExtRetries;return;}
+        else tbExtStage=TbExtStage::Dropped;
+        if(tbExtStage==TbExtStage::Dropped && ++tbExtDrops<=3)
+            IOLog("BALDUR-EXTDISP: withdrawing swap after %u us\n",unsigned(nowUs()-tbExtSince));
+    }
+    tbExtComplete(request);
+}
+void tbExtDrain() {
+    if(!tbExternal || tbExtDraining)return;
+    tbExtDraining=true;
+    for(unsigned i=0;i<16;++i) {
+        const auto *r=pendingSwapRequest();
+        if(!r || !tbExtComplete(r))break;
+    }
+    // Mode changes can reenter while the family is retiring the old head.
+    // Do not let those old surfaces through when the next display comes up.
+    tbExtDrainPending=pendingSwapRequest()!=nullptr;
+    for(auto r:validated)if(r)removeValidated(r);
+    tbExtHead=nullptr;tbExtNext=0;tbExtRate=0;
+    tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=0;
+    tbClearSources();
+    tbExtDraining=false;
+}
+
+// A family kick can reenter from completion or vsync. Submit only on the
+// timer, at most one head per refresh, without waiting on a worker or fence.
+void tbExtKick() {
+    if(!tbExternal || !tbExtConnected || !tbExtTimer || tbExtNext || tbExtTicking || tbExtDraining || tbExtDrainPending)return;
+    tbExtNext=mach_absolute_time();
+    tbExtTimer->setTimeoutUS(1);
+}
+void tbExtTick(IOTimerEventSource *timer) {
+    if(timer!=tbExtTimer || tbExtTicking || tbExtDraining)return;
+    tbExtTicking=true;
+    if(tbExtDrainPending)tbExtDrain();
+    if(mach_absolute_time()>=tbExtPoll) {
+        tbExtHotplug();
+        uint64_t span=0;
+        nanoseconds_to_absolutetime(tbExtConnected?100000000ull:200000000ull,&span);
+        tbExtPoll=mach_absolute_time()+span;
+    }
+    const uint64_t now=mach_absolute_time();
+    if(tbExtConnected && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
+        if(tbExtRate!=tbExtHz) {
+            tbExtRate=tbExtHz;
+            nanoseconds_to_absolutetime(1000000000ull/tbExtRate,&tbExtInterval);
+            tbExtNext=now;
+        }
+        if(now>=tbExtNext) {
+            if(vsyncWanted())native_legacy_vsync_notify(this,now,mach_continuous_time(),tbExtInterval);
+            const bool hadHead=pendingSwapRequest()!=nullptr;
+            if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer)tbExtSubmit();
+            // Preserve the cadence across a temporarily empty queue, including
+            // clients that enqueue immediately after each completion.
+            if(hadHead || vsyncWanted() || pendingSwapRequest()) {
+                if(!tbExtNext)tbExtNext=now;
+                const uint64_t elapsed=mach_absolute_time()-tbExtNext;
+                tbExtNext+=(1+elapsed/tbExtInterval)*tbExtInterval;
+            } else tbExtNext=0;
+        }
+    } else tbExtNext=0;
+    tbExtTicking=false;
+    if(timer==tbExtTimer)timer->wakeAtTime(tbExtNext && tbExtNext<tbExtPoll?tbExtNext:tbExtPoll);
+}
+static void tbExtFired(OSObject *owner,IOTimerEventSource *timer) {
+    auto *d=static_cast<NativeLegacyDisplay *>(owner);
+    if(IOWorkLoop *loop=d->getWorkLoop())
+        loop->runAction([](OSObject *o,void *source,void *,void *,void *)->IOReturn {
+            static_cast<NativeLegacyDisplay *>(o)->tbExtTick(static_cast<IOTimerEventSource *>(source));
+            return kIOReturnSuccess;
+        },d,timer);
+}
+bool tbExtStartTimer() {
+    if(!tbExternal || !&baldur_dp_external_present)return false;
+    if(tbExtTimer)return true;
+    IOWorkLoop *loop=getWorkLoop();
+    if(!loop)return false;
+    tbExtTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::tbExtFired);
+    if(!tbExtTimer)return false;
+    if(loop->addEventSource(tbExtTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(tbExtTimer);return false;}
+    // The initial connection is announced by start(). Leave the first poll
+    // until after that announcement. A swap or vsync registration wakes us.
+    uint64_t span=0;
+    nanoseconds_to_absolutetime(100000000ull,&span);
+    tbExtNext=tbExtRate=0;
+    tbExtPoll=mach_absolute_time()+span;
+    tbExtTimer->wakeAtTime(tbExtPoll);
+    return true;
+}
+void tbExtStopTimer() {
+    auto *timer=tbExtTimer;
+    if(!timer)return;
+    tbExtTimer=nullptr;
+    timer->cancelTimeout();
+    if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(timer);
+    timer->release();
+}

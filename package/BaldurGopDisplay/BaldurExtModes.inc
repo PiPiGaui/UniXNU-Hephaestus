@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NativeLegacyDisplay members, macOS 26C5035r. The DP worker supplies a
+// generation-consistent EDID and the ordered subset it can actually scan.
+bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected,
+                  const uint8_t *edid, unsigned bytes)
+{
+    IOService *provider = getProvider();
+    if (!provider || !modes || selected >= count || count > 3U ||
+        !edid || bytes < 128U || bytes > 512U || (bytes & 127U)) return false;
+    // Keep the worker's indices intact. In particular, never publish a P0
+    // test pattern as a selectable desktop mode.
+    for (unsigned i = 0; i < count; ++i) {
+        if (!baldurVideo::modes[baldurVideo::HD].matches(modes[i]) &&
+            !baldurVideo::modes[baldurVideo::FHD].matches(modes[i]) &&
+            !baldurVideo::modes[baldurVideo::Fast].matches(modes[i])) return false;
+    }
+
+    const unsigned vendor = (unsigned(edid[8]) << 8) | edid[9];
+    const unsigned product = edid[10] | (unsigned(edid[11]) << 8);
+    uint32_t serial;
+    memcpy(&serial, edid + 12, sizeof(serial));
+    char maker[4] = {};
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned c = (vendor >> (10 - 5*i)) & 31U;
+        maker[i] = c && c <= 26 ? char('A' + c - 1) : 'X';
+    }
+    char name[14] = {};
+    for (unsigned off = 54; off <= 108 && !name[0]; off += 18) {
+        const uint8_t *d = edid + off;
+        if (d[0] || d[1] || d[2] || d[3] != 0xfc) continue;
+        unsigned n = 0;
+        while (n < 13 && d[5+n] >= 32 && d[5+n] < 127) {
+            name[n] = char(d[5+n]);
+            ++n;
+        }
+        while (n && name[n-1] == ' ') name[--n] = 0;
+    }
+
+    // An external connector must never acquire the built-in digitizer's
+    // UUID. Keep it stable across mode changes and partial extension reads.
+    uint8_t u[16];
+    containerID(u);
+    u[0] ^= 0x80;
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (unsigned i = 8; i < 126; ++i) hash = (hash ^ edid[i]) * 0x100000001b3ULL;
+    for (unsigned i = 0; i < 7; ++i) u[9+i] ^= uint8_t(hash >> (8*i));
+    char uuid[37];
+    snprintf(uuid, sizeof(uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+
+    // IOAV Colorimetry 1 selects 8-bit sRGB BGRA for an external display.
+    OSObject *rgb = native_legacy_ioav_color(2, 8, 0, 0, 0, 1, false, nullptr, nullptr, nullptr, nullptr);
+    OSData *raw = OSData::withBytes(edid, bytes);
+    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(count);
+    OSArray *preferred = OSArray::withCapacity(1);
+    OSDictionary *attrs = OSDictionary::withCapacity(12), *identity = OSDictionary::withCapacity(4);
+    OSDictionary *transport = OSDictionary::withCapacity(2), *layers = OSDictionary::withCapacity(1);
+    OSDictionary *source = OSDictionary::withCapacity(7), *scale = OSDictionary::withCapacity(2);
+    OSDictionary *primaries = OSDictionary::withCapacity(3), *white = point(20493, 21561);
+    const auto &active = modes[selected];
+    auto identify = [](OSObject *obj, uint64_t id, uint32_t score) {
+        uint8_t *base = reinterpret_cast<uint8_t *>(obj);
+        memcpy(base + kIOAVElementID, &id, sizeof(id));
+        memcpy(base + kIOAVElementScore, &score, sizeof(score));
+    };
+    bool ok = false;
+    do {
+        if (!rgb || !raw || !colors || !timings || !preferred || !attrs || !identity ||
+            !transport || !layers || !source || !scale || !primaries || !white) break;
+        identify(rgb, 200, 200);
+        if (!colors->setObject(rgb)) break;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &m = modes[i];
+            // IOAVVideoTimingElement::initWithData uses 80 bytes, Q16 Hz
+            // and a full pixel clock in Hz, including both blanking periods.
+            uint32_t td[20] = {};
+            td[1] = m.width + m.h_sync_width + m.h_back_porch + m.h_front_porch;
+            td[2] = m.width;
+            td[3] = m.h_sync_width;
+            td[4] = m.h_back_porch;
+            td[5] = m.h_front_porch;
+            td[7] = m.hsync_pos;
+            td[9] = m.height + m.v_sync_width + m.v_back_porch + m.v_front_porch;
+            td[10] = m.height;
+            td[11] = m.v_sync_width;
+            td[12] = m.v_back_porch;
+            td[13] = m.v_front_porch;
+            td[14] = m.refresh_hz << 16;
+            td[17] = m.pclk_khz * 1000U;
+            OSObject *te = native_legacy_ioav_timing(td, 2, 4);
+            if (!te) break;
+            identify(te, 2000U + i, i == selected ? 200000U : 100000U - i);
+            native_legacy_ioav_timing_colors(te, colors);
+            const bool added = timings->setObject(te) && (i != selected || preferred->setObject(te));
+            te->release();
+            if (!added) break;
+        }
+        if (timings->getCount() != count || !preferred->getCount()) break;
+        if (!putString(identity, "ManufacturerID", maker) || !putNumber(identity, "ProductID", product) ||
+            !putNumber(identity, "SerialNumber", serial) ||
+            !putString(identity, "ProductName", name[0] ? name : "DisplayPort") ||
+            !attrs->setObject("ProductAttributes", identity)) break;
+        if (!putPoint(primaries, "Red", 41943, 21627) || !putPoint(primaries, "Green", 19661, 39322) ||
+            !putPoint(primaries, "Blue", 9830, 3932) || !putNumber(white, "Gamma", 144179) ||
+            !attrs->setObject("Chromaticity", primaries) || !attrs->setObject("DefaultWhitePoint", white) ||
+            !attrs->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) ||
+            !attrs->setObject("SupportsPQEOTF", kOSBooleanFalse)) break;
+        if (!putNumber(attrs, "ContinuousFrequencySupport", 3) ||
+            !putNumber(attrs, "NativeFormatHorizontalPixels", active.width) ||
+            !putNumber(attrs, "NativeFormatVerticalPixels", active.height) ||
+            !putNumber(attrs, "PreciseAspectRatio", (uint64_t(active.width) << 16) / active.height)) break;
+        if (edid[21] && edid[22] && (!putNumber(attrs, "MaxHorizontalImageSize", edid[21]) ||
+                                     !putNumber(attrs, "MaxVerticalImageSize", edid[22]))) break;
+        if (!putString(transport, "Upstream", "DisplayPort") || !putString(transport, "Downstream", "DisplayPort") ||
+            !putNumber(layers, "MaxNumLayers", 1) || !putNumber(scale, "RGBLayer_MinScaleFraction", 1) ||
+            !putNumber(scale, "RGBLayer_MaxScale", 1) || !putNumber(source, "MaxSrcBufferWidth", 16384) ||
+            !putNumber(source, "MaxSrcBufferHeight", 16384) || !putNumber(source, "MaxSrcRectWidth", 8192) ||
+            !putNumber(source, "MaxSrcRectTotal", 0) || !putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0) ||
+            !putNumber(source, "IOMFBCompressionSupport", 0) || !putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0)) break;
+        ok = provider->setProperty("external", kOSBooleanTrue) && setProperty("external", kOSBooleanTrue) &&
+             setProperty("IOMFBUUID", uuid) && setProperty("NativeDisplayEDID", raw) &&
+             setProperty("IODisplayEDID", raw) && setProperty("DisplayVendorID", vendor, 32) &&
+             setProperty("DisplayProductID", product, 32) && setProperty("DisplayAttributes", attrs) &&
+             setProperty("Transport", transport) && setProperty("IOMFBNumLayers", layers) &&
+             setProperty("IOMFBMaxSrcPixels", source) && setProperty("IOMFBScalingLimits", scale) &&
+             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
+             setProperty("PreferredTimingElements", preferred) && setProperty("DisplayWidth", active.width, 32) &&
+             setProperty("DisplayHeight", active.height, 32) && setProperty("DPTimingModeId", 2000U + selected, 32);
+    } while (false);
+    OSSafeReleaseNULL(white);
+    OSSafeReleaseNULL(primaries);
+    OSSafeReleaseNULL(scale);
+    OSSafeReleaseNULL(source);
+    OSSafeReleaseNULL(layers);
+    OSSafeReleaseNULL(transport);
+    OSSafeReleaseNULL(identity);
+    OSSafeReleaseNULL(attrs);
+    OSSafeReleaseNULL(preferred);
+    OSSafeReleaseNULL(timings);
+    OSSafeReleaseNULL(colors);
+    OSSafeReleaseNULL(raw);
+    OSSafeReleaseNULL(rgb);
+    return ok;
+}

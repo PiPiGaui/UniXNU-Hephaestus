@@ -1301,7 +1301,59 @@ def add_landscape_mode(text):
     board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
                '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     add_dp_mirror(board_hook)
+    add_external_display(board_hook)
     return text
+
+
+def add_external_display(hook):
+    # A second instance of the audited subclass, not another hand-built
+    # vtable. Its hooks run before any primary presenter/PM side effects.
+    anchor = '#include "GopDisplayLayout.h"\n'
+    hook(anchor, anchor + """#include "../BaldurUsbDp/BaldurDpVideo.h"
+extern "C" {
+void baldur_gop_external_notify(void *, uint64_t);
+bool baldur_dp_is_ready(void) __attribute__((weak_import));
+bool baldur_dp_set_mode(const BaldurDpTiming *, bool) __attribute__((weak_import));
+unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *, unsigned *, uint8_t *, unsigned *) __attribute__((weak_import));
+bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+}
+""")
+    hook('#include "BaldurOverlay.inc"', '#include "BaldurOverlay.inc"\n#include "BaldurExternal.inc"')
+    anchor = 'if(display)native_baldur_gop_adopt(display);return display;}'
+    hook(anchor, anchor + """
+extern "C" IOService *baldur_gop_external_allocate(void) {
+    auto *display = static_cast<NativeLegacyDisplay *>(native_legacy_display_allocate());
+    if (display) display->tbExternal = true;
+    return display;
+}""")
+    for signature, action in (
+            ('bool start(IOService *provider)', 'return tbExtStart(provider);'),
+            ('bool startHardware()', 'return tbExtCount || tbExtDiscover();'),
+            ('void stop(IOService *provider)', 'tbExtConnected=false;tbExtStopTimer();tbExtDrain();native_legacy_parent_stop(this,provider);return;'),
+            ('void free()', 'tbExtStopTimer();OSSafeReleaseNULL(tbExtChild);native_legacy_parent_free(this);return;'),
+            ('void registerService(IOOptionBits options=0)', 'IOService::registerService(options);return;'),
+            ('IOReturn setPowerState(unsigned long ordinal,IOService *device)', 'return native_legacy_parent_set_power_state(this,ordinal,device);'),
+            ('int applyStateRequest(OriginalLegacyStateRequest *request,bool powered)', 'return native_legacy_parent_apply_state_request(this,request,powered);'),
+            ('IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client)', 'return native_legacy_parent_new_user_client(this,task,security,type,client);'),
+            ('bool getRefreshAttributes(uint64_t *words,bool fixed)', 'return tbExtRefresh(words,fixed);'),
+            ('IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID)', 'return tbExtSelect(colorID,timingID);'),
+            ('bool validateSwap(const OriginalLegacySwapRequest *request)', 'return tbExtValidate(request);'),
+            ('void kickSwapQueue()', 'tbExtKick();return;'),
+            ('bool cancelSwapsAfterTimeout()', 'return false;'),
+            ('IOReturn getDotPitch(uint32_t *pitch)', 'if(!pitch)return kIOReturnBadArgument;*pitch=tbExtCm?(tbExtWidth*254U+50U*tbExtCm)/(100U*tbExtCm):96U;return kIOReturnSuccess;')):
+        anchor = '    ' + signature + ' override {'
+        hook(anchor, anchor + '\n        if(tbExternal){' + action + '}\n')
+    hook('attached=display->attach(self);', """attached=display->attach(self);
+            if(attached && self->tbExternal) {
+                display->retain();
+                __atomic_store_n(&self->tbExtChild,display,__ATOMIC_RELEASE);
+            }""")
+    hook('    void tbClearSources() {\n        tbMirrorBlank();',
+         '    void tbClearSources() {\n        if(!tbExternal)tbMirrorBlank();')
+    hook('if(swapID && legacyRelbufInfoEnabled())', 'if(!tbExternal && swapID && legacyRelbufInfoEnabled())')
+    for i in range(8):
+        field = 'native_legacy_c2_stats[' + str(i) + ']='
+        hook(field, 'if(!tbExternal)' + field)
 
 
 def add_dp_mirror(board_hook):
@@ -1470,6 +1522,8 @@ def main():
         raise SystemExit('Fixture is not the pinned 26C5035r kernelcache')
     if len(abi['slots']) != 483 or abi['base_slots'] != 272 or int(abi['instance_size'], 16) != 0x23A0:
         raise SystemExit('Fixture shape does not match 26C5035r IOMobileFramebufferLegacy ABI')
+    if abi['slots'][382][0] != abi['bindings']['_native_legacy_hotplug_notify']:
+        raise SystemExit('External hotplug slot does not match the pinned family binding')
     report = {
         'fixture_sha256': sha(fixture_path),
         'instance_size': abi['instance_size'],

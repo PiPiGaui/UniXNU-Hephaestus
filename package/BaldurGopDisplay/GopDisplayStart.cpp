@@ -283,6 +283,14 @@ extern "C" bool native_legacy_parent_refresh_attributes(void *display, uint64_t 
     return legacyEntry<Fn>(423)(display, words, fixed);
 }
 
+// The 26C5035r hotPlug_notify binding is also family slot 382.
+// Use the live implementation to notify an already running WindowServer.
+extern "C" void baldur_gop_external_notify(void *display, uint64_t state)
+{
+    typedef void (*Fn)(void *, uint64_t);
+    legacyEntry<Fn>(382)(display, state);
+}
+
 extern "C" void native_legacy_parent_complete_current_swap(void *display)
 {
     typedef void (*Fn)(void *);
