@@ -2,7 +2,8 @@
 // Build with ARC, -I <UniXNU>/drivers/GopFramebuffer and Foundation, Metal, IOKit.
 // Run as root for the GOP hand-off. Both test directions use anonymous pages.
 // BALDUR_ROTATE_STARTUP=1 marks Metal startup and summarizes the six test
-// warmups or the first 120 completed handoffs. No per-frame startup logging.
+// warmups or up to 120 completed handoffs. Exit markers bracket local ARC
+// ownership and unmapping, not physical GPU retirement or process exit.
 // --test-reverse --compare [--depth=3] benchmarks the original three kernels.
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_TEST_SOURCE=managed|always|shared --test-reverse compares known
@@ -406,10 +407,14 @@ struct RotationTrace {
 // Keep the startup breadcrumb independent of Foundation and stdio locks.
 // Diagnostic only. A missing line does not prove where the process stopped.
 struct StartupTrace {
-    bool enabled = [] {
-        const char *flag = getenv("BALDUR_ROTATE_STARTUP");
-        return flag && !strcmp(flag, "1");
-    }();
+    static bool requested() {
+        static const bool value = [] {
+            const char *flag = getenv("BALDUR_ROTATE_STARTUP");
+            return flag && !strcmp(flag, "1");
+        }();
+        return value;
+    }
+    bool enabled = requested();
     void mark(const char *stage) const {
         if (!enabled) return;
         char line[128];
@@ -467,7 +472,21 @@ struct StartupWindow {
     }
 };
 
+// A separate lifetime from the 120-frame timing window. No Objective-C
+// references here. Reverse destruction order brackets the original ARC
+// fields without releasing resources early or adding any waits.
+struct ExitTrace {
+    const char *stage;
+    const StartupWindow *partial = nullptr;
+    ~ExitTrace() {
+        if (!StartupTrace::requested()) return;
+        StartupTrace{}.mark(stage);
+        if (partial && partial->count < interval) partial->report("service-partial");
+    }
+};
+
 struct Rotator {
+    ExitTrace released{"rotator-fields-released"};
     StartupTrace startup;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -484,6 +503,7 @@ struct Rotator {
         uint64_t address, bytes, used;
         id<MTLBuffer> buffer;
     } sources[4] = {};
+    ExitTrace releasing{"rotator-fields-releasing"};
     uint64_t serial = 0, imports = 0;
 
     bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
@@ -662,9 +682,13 @@ struct TestPages {
     static constexpr size_t sp = W + 32;
 
     ~TestPages() {
+        if (!src && !dst && !mirror) return;
+        StartupTrace trace;
+        trace.mark("test-unmap");
         if (src && src != MAP_FAILED) munmap(src, wholePages(srcBytes));
         if (dst && dst != MAP_FAILED) munmap(dst, wholePages(dstBytes));
         if (mirror && mirror != MAP_FAILED) munmap(mirror, mirrorBytes);
+        trace.mark("test-unmap-return");
     }
     uint32_t pattern(size_t i) const {
         return uint32_t(i) * 0x9e3779b1u + salt + 0x107f0081u + 0x10007u * (swap.reserved - 1u);
@@ -707,6 +731,7 @@ struct TestPages {
 int testWriters(bool reverse, Kernel kernel, bool managed) {
     TestPages page;
     if (!page.init(H,0)) return 1;
+    ExitTrace pool{"test-pool-return"};
     @autoreleasepool {
         Rotator gpu{};
         gpu.managedTest = managed;
@@ -770,8 +795,10 @@ kernel void pattern(device uint *p [[buffer(0)]],
 }
 
 int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned depth) {
+    StartupTrace{}.mark(dp == H ? "test-panel" : "test-padded");
     TestPages plane[3];
     for (unsigned i = 0; i < depth; ++i) if (!plane[i].init(dp, i)) return 1;
+    ExitTrace pool{"test-pool-return"};
     @autoreleasepool {
         Rotator gpu{};
         if (!gpu.start(uintptr_t(plane[0].dst), plane[0].dstBytes, dp * 4, reverse, kernel)) return 1;
@@ -842,7 +869,9 @@ int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned 
             }
             elapsed = now() - start;
         } @finally {
+            gpu.startup.mark("test-drain");
             for (unsigned i = 0; i < depth; ++i) if (pending[i]) [pending[i] waitUntilCompleted];
+            gpu.startup.mark("test-drain-return");
         }
         if (!ok || !elapsed) { fprintf(stderr, "rotate: test submission or wait failed\n"); return 1; }
         size_t mismatches = 0;
@@ -876,6 +905,7 @@ int testMirror(Kernel kernel) {
     if (!plane.init(H, 0)) return 1;
     plane.mirror = (uint8_t *)mmap(nullptr, mirrorBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (plane.mirror == MAP_FAILED) { perror("rotate: DP mmap"); return 1; }
+    ExitTrace pool{"test-pool-return"};
     @autoreleasepool {
         Rotator gpu{};
         if (!gpu.start(uintptr_t(plane.dst), plane.dstBytes, H * 4, true, kernel) ||
@@ -1031,6 +1061,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     static_assert(interval == 120, "update the rotation HUD protocol for a new sample size");
     BaldurRotationStats stats(true);
     StartupWindow startup;
+    ExitTrace stopped{"service-loop-exit", &startup};
     uint64_t windowStart = 0, previousErrors = 0;
     const NGPWait wait = {500};
     fprintf(stderr, "rotate: waiting for %ux%u BGRX frames\n", W, H);
@@ -1157,6 +1188,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
 }
 
 int run(Kernel kernel, bool mirror) {
+    StartupTrace trace;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeGOPPresenter"));
     if (!service) return failed("find NativeGOPPresenter", kIOReturnNotFound);
     io_connect_t connection = IO_OBJECT_NULL;
@@ -1193,12 +1225,21 @@ int run(Kernel kernel, bool mirror) {
                 @autoreleasepool {
                     result = serve(connection, mode, address, kernel, mapped && dpLength == mirrorBytes ? dpAddress : 0);
                 }
-                if (mapped) IOConnectUnmapMemory64(connection, dpMemory, mach_task_self(), dpAddress);
+                trace.mark("service-pool-return");
+                if (mapped) {
+                    trace.mark("dp-unmap");
+                    IOConnectUnmapMemory64(connection, dpMemory, mach_task_self(), dpAddress);
+                    trace.mark("dp-unmap-return");
+                }
             }
+            trace.mark("scanout-unmap");
             IOConnectUnmapMemory64(connection, NGP_MEMORY_SCANOUT_RW, mach_task_self(), address);
+            trace.mark("scanout-unmap-return");
         }
     }
+    trace.mark("presenter-close");
     IOServiceClose(connection);
+    trace.mark("presenter-close-return");
     return result;
 }
 
@@ -1211,6 +1252,8 @@ int usage() {
 } // namespace
 
 int main(int argc, char **argv) {
+    ExitTrace end{"main-return"};
+    StartupTrace{}.mark("main-entry");
     @autoreleasepool {
         bool testing = false, reverse = false, compare = false, selected = false;
         bool mirror = false, testingMirror = false;
