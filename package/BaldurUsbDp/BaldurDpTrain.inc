@@ -163,7 +163,8 @@
 
 	bool selectScanout(bool cold = false)
 	{
-		if (video().patternOnly() || !canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
+		if (video().patternOnly() || !canScan() || hbrRate != video().rate() || hbrLanes != video().lanes() ||
+		    (video().largeDesktop() && !external) ||
 		    (!cold && !(rd32(link, 0x40) & 1U)) || !framesPrepare() || !canScan()) return false;
 		dpuTouched = true;
 		if (!baldur_dpu_dp_begin(generation, modeIndex) || !canScan()) return false;
@@ -198,7 +199,8 @@
 		const uint64_t start = dpMirror::nowUs();
 		uint32_t next = 0, at = 0, firstRxFrame = 0;
 		if (!canScan() || !baldur_dpu_dp_position(&next, &at) ||
-		    rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U))
+		    rd32(p0, 0x60U) || rd32(p0, 0U) || (rd32(p0, 0x10U) & 1U) ||
+		    (quad && (!(rd32(p0, 0x10U) & 0x100U) || !(rd32(p0, 0x14U) & 0x10U))))
 			return false;
 		baldur_boot_log("BALDUR-DP: video gen=%u cold=%u frame=%u:%u->%u:%u before=%x\n",
 		                generation, unsigned(cold), fc, line, next, at, before);
@@ -213,7 +215,7 @@
 			const uint32_t ready = rd32(link, 0x40U);
 			if (!(ready & 1U)) { sync = false; missing = 0; IOSleep(5); continue; }
 			if (!dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
-			    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
+			    (s[2] & 0x77U) != 0x77U || (quad && (s[3] & 0x77U) != 0x77U) || !(s[4] & 1U)) {
 				baldur_boot_log("BALDUR-DP: handoff lost lane=%02x align=%02x rx=%02x\n", s[2], s[4], s[5]);
 				return false;
 			}
@@ -352,7 +354,8 @@
 				if (!current()) break;
 				// Treat AUX, alignment and RX as a single health check.
 				// Pause flips during transient errors. HPD low cancels at once.
-				if (!sampled || (s[2] & 0x77U) != 0x77U || !(s[4] & 1U) || !(s[5] & 1U)) {
+				if (!sampled || (s[2] & 0x77U) != 0x77U ||
+				    (quad && (s[3] & 0x77U) != 0x77U) || !(s[4] & 1U) || !(s[5] & 1U)) {
 					if (++misses == 3U) {
 						baldur_boot_log("BALDUR-DP: independent lost aux=%u lane=%02x align=%02x rx=%02x\n",
 						                unsigned(sampled), s[2], s[4], s[5]);
@@ -498,7 +501,8 @@
 		const unsigned lanes = quad ? video().lanes() : four && (profile || caps[1] < 0x14U) ? 4U : 2U;
 		const unsigned rate = quad ? video().rate() :
 		                      lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
-		if ((quad && (!direct || ev.pin_assign != 3U || profile || directRequest)) ||
+		if ((quad && (!direct || ev.pin_assign != 3U || profile ||
+		              (directRequest && !(external && directRequest == 11U && video().uhdDesktop())))) ||
 		    (rate == 0x1eU && (caps[0] < 0x14U || !(caps[3] & 0x80U))) ||
 		    (!quad && st->shared && (profile || rate != 0x14U || lanes != 2U)) ||
 		    (!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||

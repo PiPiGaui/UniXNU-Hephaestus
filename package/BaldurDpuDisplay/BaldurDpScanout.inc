@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// TB323FU isolated DP0 scanout. RGB888 link, single pixel/clock.
+// TB323FU isolated DP0 scanout. One mixer through QHD, two for UHD.
 // Kaanapali routing and timing based on UniXNU-iceland ed9dc17
 // package/IcelandDpuDirect.cpp (dpoComputeTiming, dpoStart, dpoOff) and
-// Linux msm/dpu1 dpu_hw_{ctl,intf,sspp_v13}.c. Included by BaldurDpu13.cpp.
+// Linux msm/dpu1 dpu_hw_{ctl,intf,sspp_v13,lm,merge3d}.c and
+// dpu_encoder_phys_vid.c. Included by BaldurDpu13.cpp.
 //
 // Only the serialized DP probe can enter this code. It owns the HPD generation,
 // PIXEL0 and MDSS clocks through rollback. It has already filled both slots.
-// Nothing below votes clocks outside DMA2, switches the SMMU, enables an IRQ,
+// Nothing below votes clocks outside DMA2/3, switches the SMMU, enables an IRQ,
 // changes the DSI path, or publishes an external framebuffer.
 #include "../BaldurUsbDp/BaldurDpVideo.h"
 namespace {
@@ -14,14 +15,23 @@ namespace dpTrial {
 constexpr uint32_t dma = BALDUR_DPU_DMA0 + 2U * BALDUR_DPU_DMA_STEP;
 constexpr uint32_t rec = dma + BALDUR_DPU_DMA_REC0;
 constexpr uint32_t lm = BALDUR_DPU_LM0 + 4U * BALDUR_DPU_LM_STEP;
+constexpr uint32_t dmaRight = dma + BALDUR_DPU_DMA_STEP;
+constexpr uint32_t recRight = dmaRight + BALDUR_DPU_DMA_REC0;
+constexpr uint32_t lmRight = lm + BALDUR_DPU_LM_STEP;
+// Kaanapali LM4/5 feed PP4/5, the fixed input pair for MERGE_3D_2.
+// One DP encoder binds PP4. There is no second timing engine or DP stream.
+constexpr uint32_t merge = 0x166000U;
+constexpr uint32_t mergeActive = 0xE4U, mergeFlush = 0x100U, mergeMask = 1U << 2;
+constexpr uint32_t mergeMode = 3U; // enable | ((BLEND_3D_H_ROW_INT - 1) << 1)
 constexpr uint32_t ctl = BALDUR_DPU_CTL_BASE + BALDUR_DPU_CTL_STEP;
 constexpr uint32_t out = BALDUR_DPU_INTF0_BASE;
 constexpr uint32_t frame = out + BALDUR_DPU_INTF_FRAME_COUNT;
 constexpr uint32_t dmaFlush = 1U << 24; // DMA2, not DMA0/1 + 2
 constexpr uint32_t routeFlush = dmaFlush | (1U << 10) | BALDUR_DPU_FLUSH_CTL |
                                 BALDUR_DPU_FLUSH_INTF_SUMMARY;
-constexpr uint32_t slotPa[2] = { BALDUR_DPU_OVERLAY_FIRST,
-                                 BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES };
+constexpr uint32_t splitDmaFlush = dmaFlush | (1U << 25);
+constexpr uint32_t splitRouteFlush = routeFlush | splitDmaFlush | (1U << 20) | (1U << 23);
+static_assert(splitRouteFlush == 0x83920400U, "DMA2/3, LM4/5, CTL, MERGE, INTF");
 static_assert(baldurVideo::modes[baldurVideo::HD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
               baldurVideo::modes[baldurVideo::FHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
               baldurVideo::modes[baldurVideo::Fast].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
@@ -29,18 +39,51 @@ static_assert(baldurVideo::modes[baldurVideo::HD].valid(BALDUR_DPU_OVERLAY_SLOT_
               "DP slot, stride, bandwidth or clock");
 static_assert(dma == 0xAA000U && lm == 0x124000U && ctl == 0x21000U && out == 0x18E000U,
               "Kaanapali DMA2/LM4/CTL1/INTF0");
-static_assert(slotPa[0] >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
-              uint64_t(slotPa[1]) + BALDUR_DPU_OVERLAY_SLOT_BYTES <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
+static_assert(dmaRight == 0xB3000U && lmRight == 0x12C000U && merge + 8U <= BALDUR_DPU_MDSS_SIZE,
+              "Kaanapali DMA3/LM5/MERGE_3D_2");
+static_assert(BALDUR_DPU_OVERLAY_FIRST >= BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT &&
+              BALDUR_DPU_OVERLAY_FIRST + 2ULL * BALDUR_DPU_OVERLAY_SLOT_BYTES <= BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE,
               "DP scanout must fit outside the internal splash image");
+static_assert(baldurVideo::modes[baldurVideo::FHD].first() == BALDUR_DPU_OVERLAY_FIRST &&
+              baldurVideo::modes[baldurVideo::FHD].slotBytes() == BALDUR_DPU_OVERLAY_SLOT_BYTES &&
+              uint64_t(baldurVideo::LargeFirst) + 2ULL * baldurVideo::LargeSlot <= BALDUR_SPLASH_FB_PA,
+              "DP slot addresses must match both CPU mappings and fit in REC0");
 
 struct Word { uint32_t off, saved, value; };
 struct Trial {
-	Word words[72];
+	Word words[112];
 	unsigned count, mode;
-	uint32_t generation, clock, intfFlush, slot, latches, underruns;
-	bool clockHeld, programmed, running, failed;
+	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns;
+	bool split, clockHeld, programmed, running, failed;
 };
 static Trial state = {};
+
+uint32_t slotPa(unsigned slot)
+{
+	const auto &v = baldurVideo::modes[state.mode];
+	return uint32_t(v.first() + slot * v.slotBytes());
+}
+
+// dpRouteCandidate already checks all six CTLs for DMA2, LM4 and INTF0.
+// Only the UHD path claims their partners. No access to idle INTF3 or PP.
+bool routeIdle(uint32_t generation, bool split)
+{
+	if (!dpRouteCandidate(generation)) return false;
+	if (!split) return true;
+	const uintptr_t b = gDpu.mdss.va;
+	for (unsigned i = 0; i < BALDUR_DPU_CTL_COUNT; ++i) {
+		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) return false;
+		const uint32_t c = BALDUR_DPU_CTL_BASE + i * BALDUR_DPU_CTL_STEP;
+		const uint32_t p = rd(b, c + BALDUR_DPU_CTL_PIPE_ACTIVE) | rd(b, c + BALDUR_DPU_CTL_FETCH_ACTIVE);
+		const uint32_t l = rd(b, c + BALDUR_DPU_CTL_LAYER_ACTIVE), m = rd(b, c + mergeActive);
+		if ((p & 8U) || (l & 32U) || (m & mergeMask)) {
+			baldur_boot_log("BALDUR-DP: DPU gen=%u split busy ctl%u pipes=%x lm=%x merge=%x\n",
+			                generation, i, p, l, m);
+			return false;
+		}
+	}
+	return true;
+}
 
 bool panelReady()
 {
@@ -58,78 +101,108 @@ bool panelReady()
 // force bit and self-clearing flush commands have distinct lifetimes.
 bool prepare(uintptr_t b)
 {
-	const uint32_t vig = kVigRec0[0] - BALDUR_DPU_DMA_REC0;
 	const auto &v = baldurVideo::modes[state.mode];
-	const unsigned width = v.t.width, height = v.t.height;
-	const unsigned size = (height << 16) | width, plane = (height << 16) | v.planeWidth;
-	// Linux mdp_format.c and dpu_hw_sspp.c: tightly packed RGB888
-	// (B,G,R in memory), or R45 XRGB8888. No alpha blending or scaling.
-	const bool packed = v.bpp == 3U;
-	const uint32_t values[] = {
-		0U, rd(b, vig + 0x28U), rd(b, vig + 0x2CU), rd(b, vig + 0x30U),
-		rd(b, vig + 0x34U), rd(b, vig + 0x38U),
-		packed ? 0x2243FU : 0x236FFU, packed ? 0x020001U : 0x03020001U,
-		1U << 31, plane, 0U, plane, (width - v.planeWidth) / 2U,
-		0U, 0U, 0U, 0U, slotPa[0], 0U, 0U, 0U, v.pitch(), 0U, rd(b, kVigRec0[0] + 0x78U)
-	};
-	static_assert(sizeof(values) == kDmaWords * sizeof(uint32_t), "DMA2 register count");
-	const unsigned ht = v.ht(), vt = v.vt(), x = v.x(), y = v.y();
+	const bool split = state.split;
+	const unsigned pipes = split ? 2U : 1U;
+	const unsigned width = v.t.width / pipes, height = v.t.height, srcWidth = v.planeWidth / pipes;
+	const unsigned size = (height << 16) | width, plane = (height << 16) | srcWidth;
+	// DP wide bus has two pixels per INTF clock. Linux folds both front
+	// porches into the back porches before halving horizontal counts.
+	// The link MSA still uses the original full-resolution timing.
+	const unsigned ht = v.ht() / pipes, vt = v.vt(), hsw = v.t.h_sync_width / pipes;
+	const unsigned x = split ? ht - width : v.x(), y = split ? vt - height : v.y();
 	const unsigned dh = ((x + width - 1U) << 16) | x;
-	const unsigned vs = y * ht + x, ve = (y + height) * ht - 1U - v.t.h_front_porch;
+	const unsigned vs = y * ht + x, ve = (y + height) * ht - 1U - (split ? 0U : v.t.h_front_porch);
 	const uint32_t mux = rd(b, out + BALDUR_DPU_INTF_MUX);
 	const uint32_t cfg = rd(b, out + BALDUR_DPU_INTF_CONFIG);
-	const uint32_t op = rd(b, lm);
-	if ((mux & 15U) != 15U || mux == ~0U || cfg == ~0U || op == ~0U) return false;
+	if ((mux & 15U) != 15U || mux == ~0U || cfg == ~0U) return false;
+	const auto save = [b](uint32_t off, uint32_t value) {
+		state.words[state.count++] = {off, rd(b, off), value};
+	};
 	struct Setting { uint32_t off, value; };
-	const Setting pipe[] = {
-		{lm, op & ~(1U << 31)}, {lm + BALDUR_DPU_LM_SIZE, size},
-		{lm + BALDUR_DPU_LM_BG, BALDUR_DPU_LM_EMPTY}, {lm + 0x1CU, 0}, {lm + 0x20U, 0},
-		{lm + 0x40U, 0x100U}, {lm + 0x44U, 0xC002U}, {lm + 0x48U, 0x03FF0000U},
-		{out + 0x08U, (ht << 16) | v.t.h_sync_width}, {out + 0x0CU, vt * ht}, {out + 0x14U, v.t.v_sync_width * ht},
+	const Setting route[] = {
+		{out + 0x08U, (ht << 16) | hsw}, {out + 0x0CU, vt * ht}, {out + 0x14U, v.t.v_sync_width * ht},
 		{out + 0x3CU, dh}, {out + 0x1CU, vs}, {out + 0x24U, ve}, {out + 0x40U, dh},
 		{out + 0x2CU, vs}, {out + 0x34U, vs + height * ht - 1U},
 		{out + 0x44U, 0}, {out + 0x48U, 0xFFU}, {out + 0x4CU, 0}, {out + 0x50U, v.polarity()},
 		{out + 0xA8U, 3}, {out + BALDUR_DPU_INTF_CONFIG, (cfg & ~(1U << 31)) | (3U << 29)},
-		{out + 0x90U, 0x213FU}, {out + 0x60U, 0x10U}, {out + 0x64U, dh}, {out + 0x68U, 0},
+		{out + 0x90U, 0x213FU}, {out + 0x60U, split ? 0x11U : 0x10U}, {out + 0x64U, dh}, {out + 0x68U, 0},
 		{out + BALDUR_DPU_INTF_MUX, (mux & ~15U) | 4U},
 		{ctl + BALDUR_DPU_CTL_TOP, 0xF0000000U}, {ctl + BALDUR_DPU_CTL_INTF_ACTIVE, 1},
-		{ctl + BALDUR_DPU_CTL_FETCH_ACTIVE, 4}, {ctl + BALDUR_DPU_CTL_PIPE_ACTIVE, 4},
-		{ctl + BALDUR_DPU_CTL_LAYER_ACTIVE, 16}
+		{ctl + BALDUR_DPU_CTL_FETCH_ACTIVE, split ? 12U : 4U},
+		{ctl + BALDUR_DPU_CTL_PIPE_ACTIVE, split ? 12U : 4U},
+		{ctl + BALDUR_DPU_CTL_LAYER_ACTIVE, split ? 48U : 16U}
 	};
-	static_assert(kDmaWords + BALDUR_DPU_LM_STAGES - 1 + sizeof(pipe) / sizeof(Setting)
-	              <= sizeof(state.words) / sizeof(Word), "DP journal capacity");
-	const auto save = [b](uint32_t off, uint32_t value) {
-		state.words[state.count++] = {off, rd(b, off), value};
-	};
-	for (unsigned i = 0; i < kDmaWords; ++i) save(dma + kDmaRegs[i], values[i]);
-	for (unsigned i = 1; i < BALDUR_DPU_LM_STAGES; ++i) {
-		save(lm + BALDUR_DPU_LM_STAGE0 + BALDUR_DPU_LM_SRC + i * BALDUR_DPU_LM_STAGE_STEP,
-		     BALDUR_DPU_LM_EMPTY);
+	for (unsigned i = 0; i < pipes; ++i) {
+		const uint32_t d = i ? dmaRight : dma, l = i ? lmRight : lm;
+		const uint32_t vig = kVigRec0[i] - BALDUR_DPU_DMA_REC0;
+		const uint32_t op = rd(b, l);
+		if (op == ~0U) return false;
+		// Source split uses full-frame coordinates and pitch on both pipes.
+		// The two CURRENT_ADDR registers must agree on the same slot base.
+		// Only the legacy 2304-wide QHD mirror uses packed RGB888.
+		const bool packed = v.bpp == 3U;
+		const uint32_t values[] = {
+			0U, rd(b, vig + 0x28U), rd(b, vig + 0x2CU), rd(b, vig + 0x30U),
+			rd(b, vig + 0x34U), rd(b, vig + 0x38U),
+			packed ? 0x2243FU : 0x236FFU, packed ? 0x020001U : 0x03020001U,
+			1U << 31, plane, i * srcWidth, plane, i * width + (width - srcWidth) / 2U,
+			0U, 0U, 0U, 0U, slotPa(0), 0U, 0U, 0U, v.pitch(), 0U, rd(b, kVigRec0[i] + 0x78U)
+		};
+		static_assert(sizeof(values) == kDmaWords * sizeof(uint32_t), "DP DMA register count");
+		// Both mixers select DMA2 then DMA3. LM5 consumes the right half.
+		const Setting mixer[] = {
+			{l, i ? op | (1U << 31) : op & ~(1U << 31)}, {l + BALDUR_DPU_LM_SIZE, size},
+			{l + BALDUR_DPU_LM_BG, BALDUR_DPU_LM_EMPTY}, {l + 0x1CU, 0}, {l + 0x20U, 0},
+			{l + 0x40U, 0x100U}, {l + 0x44U, split ? 0x0302U : 0xC002U}, {l + 0x48U, 0x03FF0000U}
+		};
+		static_assert(2U * (kDmaWords + BALDUR_DPU_LM_STAGES - 1U + sizeof(mixer) / sizeof(Setting))
+		              + 3U + sizeof(route) / sizeof(Setting) <= sizeof(state.words) / sizeof(Word),
+		              "DP journal capacity");
+		for (unsigned k = 0; k < kDmaWords; ++k) save(d + kDmaRegs[k], values[k]);
+		for (unsigned k = 1; k < BALDUR_DPU_LM_STAGES; ++k)
+			save(l + BALDUR_DPU_LM_STAGE0 + BALDUR_DPU_LM_SRC + k * BALDUR_DPU_LM_STAGE_STEP,
+			     BALDUR_DPU_LM_EMPTY);
+		for (const auto &s : mixer) save(s.off, s.value);
 	}
-	for (const auto &s : pipe) save(s.off, s.value);
+	if (split) {
+		if (rd(b, merge) == ~0U || rd(b, merge + 4U) == ~0U) return false;
+		save(merge, 0U);
+		save(merge + 4U, mergeMode);
+		save(ctl + mergeActive, mergeMask);
+	}
+	for (const auto &s : route) save(s.off, s.value);
 	return true;
 }
 
 void commitRoute(uintptr_t b)
 {
+	if (state.split) wr(b, ctl + mergeFlush, mergeMask);
 	wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, 1U);
-	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, routeFlush);
+	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.split ? splitRouteFlush : routeFlush);
 }
 
 bool active(uintptr_t b)
 {
+	const uint32_t pipes = state.split ? 12U : 4U;
+	const uint32_t pitch = baldurVideo::modes[state.mode].pitch();
 	return rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) == 1U &&
-	       rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) == 4U &&
-	       rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) == 4U &&
-	       rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE) == 16U &&
+	       rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) == pipes &&
+	       rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) == pipes &&
+	       rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE) == (state.split ? 48U : 16U) &&
 	       rd(b, out + BALDUR_DPU_INTF_TIMING_EN) == 1U &&
 	       (rd(b, out + BALDUR_DPU_INTF_MUX) & 15U) == 4U &&
-	       rd(b, rec + BALDUR_DPU_REC_STRIDE) == baldurVideo::modes[state.mode].pitch();
+	       rd(b, rec + BALDUR_DPU_REC_STRIDE) == pitch &&
+	       (!state.split || (rd(b, ctl + mergeActive) == mergeMask && rd(b, merge + 4U) == mergeMode &&
+	                         rd(b, recRight + BALDUR_DPU_REC_STRIDE) == pitch &&
+	                         rd(b, lm + 0x44U) == 0x0302U && rd(b, lmRight + 0x44U) == 0x0302U &&
+	                         (rd(b, lmRight) & (1U << 31)) && (rd(b, out + 0x60U) & 1U)));
 }
 
 bool latched(uintptr_t b, unsigned slot, uint32_t first)
 {
-	uint32_t fc = first, pending = 0, addr = 0;
+	uint32_t fc = first, pending = 0, addr = 0, right = 0;
+	const uint32_t target = slotPa(slot);
 	bool ok = false;
 	const char *why = "sleep";
 	for (unsigned i = 0; i < 75; ++i) {
@@ -142,7 +215,8 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 		if (!active(b)) { why = "route"; break; }
 		if (!panelReady()) { why = "panel"; break; }
 		addr = rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR);
-		if (addr == slotPa[slot]) {
+		if (state.split) right = rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR);
+		if (addr == target && (!state.split || right == target)) {
 			ok = true;
 			break;
 		}
@@ -151,6 +225,10 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 	const bool under = !!(rd(b, BALDUR_DPU_MDP_INTR_STATUS) & BALDUR_DPU_IRQ_INTF0_UNDERRUN);
 	if (ok) ++state.latches;
 	if (under) ++state.underruns;
+	if (state.split && (!ok || state.latches <= 2U) && !__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE))
+		baldur_boot_log("BALDUR-DP: DPU gen=%u split target=%x dma2/3=%x/%x merge=%x/%x cfg2=%x\n",
+		                state.generation, target, addr, right, rd(b, ctl + mergeActive),
+		                rd(b, merge + 4U), rd(b, out + 0x60U));
 	if (!ok || state.latches <= 10U || !(state.latches % 60U) || (under && state.underruns == 1U))
 		baldur_boot_log("BALDUR-DP: DPU gen=%u slot=%u %s%s frame=%u->%u flush=%x current=%x under=%u\n",
 	                state.generation, slot, ok ? "latched" : "failed-", ok ? "" : why, first, fc, pending, addr,
@@ -158,6 +236,14 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 	state.running = ok;
 	if (ok) state.slot = slot;
 	return ok;
+}
+
+uint32_t restoreClocks(uintptr_t b)
+{
+	if (state.split) wr(b, dmaRight, state.clockRight);
+	wr(b, dma, state.clock);
+	if (state.split && rd(b, dmaRight) != state.clockRight) return dmaRight;
+	return rd(b, dma) == state.clock ? 0U : dma;
 }
 } // namespace dpTrial
 } // namespace
@@ -205,33 +291,41 @@ extern "C" bool
 baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
 {
 	using namespace dpTrial;
-	if (mode >= baldurVideo::Count || baldurVideo::modes[mode].patternOnly() ||
-	    state.clockHeld || state.failed || !dpRouteCandidate(generation) || !panelReady()) {
+	if (mode >= baldurVideo::Count) return false;
+	const auto &v = baldurVideo::modes[mode];
+	const bool split = v.uhdDesktop();
+	if (v.patternOnly() || !v.valid(v.slotBytes()) || state.clockHeld || state.failed ||
+	    !routeIdle(generation, split) || !panelReady()) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused route/panel/owner\n", generation);
 		return false;
 	}
 	const uintptr_t b = gDpu.mdss.va;
 	// CTL1 must not be running a merge, compression, writeback or CDM job.
-	if (rd(b, ctl + 0xE4U) || rd(b, ctl + 0xE8U) || rd(b, ctl + 0xECU) ||
+	if (rd(b, ctl + mergeActive) || rd(b, ctl + 0xE8U) || rd(b, ctl + 0xECU) ||
 	    rd(b, ctl + 0xF0U) || rd(b, ctl + 0xF8U)) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused nonempty CTL1\n", generation);
 		return false;
 	}
 	state.generation = generation;
 	state.mode = mode;
+	state.split = split;
 	state.intfFlush = rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH);
+	state.savedMergeFlush = split ? rd(b, ctl + mergeFlush) : 0U;
 	// Linux dpu_hw_sspp_setup_clk_force_ctrl_v13: CMN_CLK_CTRL, bit 0.
-	// Keep DMA2 clocked until the last readback, even after removing its route.
+	// Acquire the pair together and keep both clocked through final readback.
 	state.clock = rd(b, dma);
-	if ((state.clock & 1U) || state.intfFlush > 1U) {
-		baldur_boot_log("BALDUR-DP: DPU gen=%u refused dma2clk=%x intfFlush=%x\n",
-		                generation, state.clock, state.intfFlush);
+	state.clockRight = split ? rd(b, dmaRight) : 0U;
+	if (((state.clock | state.clockRight) & 1U) || state.intfFlush > 1U ||
+	    (state.savedMergeFlush & ~mergeMask)) {
+		baldur_boot_log("BALDUR-DP: DPU gen=%u refused dma2clk=%x dma3clk=%x intfFlush=%x mergeFlush=%x\n",
+		                generation, state.clock, state.clockRight, state.intfFlush, state.savedMergeFlush);
 		return false;
 	}
 	state.clockHeld = true;
 	wr(b, dma, state.clock | 1U);
-	if (rd(b, dma) != (state.clock | 1U) || !prepare(b) ||
-	    !panelReady() || !dpRouteCandidate(generation)) {
+	if (split) wr(b, dmaRight, state.clockRight | 1U);
+	if (rd(b, dma) != (state.clock | 1U) || (split && rd(b, dmaRight) != (state.clockRight | 1U)) ||
+	    !prepare(b) || !panelReady() || !routeIdle(generation, split)) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u failed preflight\n", generation);
 		baldur_dpu_dp_end();
 		return false;
@@ -255,15 +349,18 @@ baldur_dpu_dp_flip(uint32_t slot)
 	using namespace dpTrial;
 	if (!state.running || slot > 1 || slot == state.slot) return false;
 	const uintptr_t b = gDpu.mdss.va;
+	const uint32_t current = slotPa(state.slot), target = slotPa(slot);
 	if (!panelReady() || !active(b) || rd(b, ctl + BALDUR_DPU_CTL_FLUSH) ||
-	    rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR) != slotPa[state.slot]) {
+	    rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR) != current ||
+	    (state.split && rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR) != current)) {
 		state.running = false;
 		baldur_boot_log("BALDUR-DP: DPU gen=%u flip refused (route changed)\n", state.generation);
 		return false;
 	}
 	const uint32_t first = rd(b, frame);
-	wr(b, rec + BALDUR_DPU_REC_ADDR, slotPa[slot]);
-	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, dmaFlush);
+	wr(b, rec + BALDUR_DPU_REC_ADDR, target);
+	if (state.split) wr(b, recRight + BALDUR_DPU_REC_ADDR, target);
+	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.split ? splitDmaFlush : dmaFlush);
 	return latched(b, slot, first);
 }
 
@@ -301,13 +398,13 @@ baldur_dpu_dp_end(void)
 		pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
 		if (!stopped || pending) {
 			// Do not overwrite a live surface or hide an unretired commit.
-			// Return DMA2 to its original clock policy. The two scanout slots
+			// Return each DMA to its original clock policy. The two scanout slots
 			// remain reserved, and no subsequent begin can reuse the route.
-			wr(b, dma, state.clock);
+			const uint32_t badClock = restoreClocks(b);
 			state.clockHeld = false;
 			state.failed = true;
-			baldur_boot_log("BALDUR-DP: DPU gen=%u restore=0 stopped=%u status=%x frame=%u flush=%x clk=%x\n",
-			                state.generation, (unsigned)stopped, status, fc, pending, rd(b, dma));
+			baldur_boot_log("BALDUR-DP: DPU gen=%u restore=0 stopped=%u status=%x frame=%u flush=%x badclk=%x\n",
+			                state.generation, (unsigned)stopped, status, fc, pending, badClock);
 			return;
 		}
 		for (unsigned i = state.count; i > 0; --i) {
@@ -321,7 +418,8 @@ baldur_dpu_dp_end(void)
 		const uint32_t owners = rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) |
 		                        rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) |
 		                        rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) |
-		                        rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE);
+		                        rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE) |
+		                        (state.split ? rd(b, ctl + mergeActive) : 0U);
 		if (!owners && (rd(b, out + BALDUR_DPU_INTF_MUX) & 15U) == 15U) {
 			commitRoute(b);
 			wr(b, ctl + BALDUR_DPU_CTL_START, 1U);
@@ -336,10 +434,17 @@ baldur_dpu_dp_end(void)
 		baldur_boot_log("BALDUR-DP: DPU gen=%u cleanup ctl1 owners=%x status=%x start=%x flush=%x\n",
 		                state.generation, owners, status, rd(b, ctl + BALDUR_DPU_CTL_START), pending);
 		if (cleaned) {
+			if (state.split) {
+				wr(b, ctl + mergeFlush, state.savedMergeFlush);
+				if (rd(b, ctl + mergeFlush) != state.savedMergeFlush) {
+					++bad;
+					firstBad = ctl + mergeFlush;
+				}
+			}
 			wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, state.intfFlush);
 			if (rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH) != state.intfFlush) {
+				if (!bad) firstBad = ctl + BALDUR_DPU_CTL_INTF_FLUSH;
 				++bad;
-				firstBad = ctl + BALDUR_DPU_CTL_INTF_FLUSH;
 			}
 		}
 		if (rd(b, out + BALDUR_DPU_INTF_TIMING_EN)) { ++bad; firstBad = out; }
@@ -351,14 +456,14 @@ baldur_dpu_dp_end(void)
 			}
 		}
 	}
-	wr(b, dma, state.clock);
-	if (rd(b, dma) != state.clock) { if (!bad) firstBad = dma; ++bad; }
+	const uint32_t badClock = restoreClocks(b);
+	if (badClock) { if (!bad) firstBad = badClock; ++bad; }
 	// On standby the panel check and route census are unavailable.
 	// A stopped INTF0 with verified register/flush restore may be checked
 	// again on wake. Never clear an actual teardown failure on wake.
 	const bool restored = cleaned && !bad && !pending;
 	const bool panel = panelReady();
-	const bool clean = restored && panel && dpRouteCandidate(state.generation);
+	const bool clean = restored && panel && routeIdle(state.generation, state.split);
 	if (restored && !clean)
 		baldur_boot_log("BALDUR-DP: DPU gen=%u restore verified, panel/route recheck deferred\n", state.generation);
 	baldur_boot_log("BALDUR-DP: DPU gen=%u restore=%u words=%u diff=%u first=%x flush=%x panel=%u\n",

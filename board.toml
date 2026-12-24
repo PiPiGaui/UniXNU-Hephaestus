@@ -464,7 +464,9 @@ owned_memory_floor = "0x9fe000000"
 # Reserve fixed <4 GiB DMA pools outside XNU VM allocator:
 #   0xb0000000..0xb7ffffff (128 MiB): WCN7860 PCIe0 Wi-Fi 7 MHI/CE/DP DMA pool
 #   0xd0000000..0xd007ffff (512 KiB): ADSP AudioReach period + IPC scratch buffers
-owned_memory_outside_reserved = ["0xb0000000:0x8000000", "0xd0000000:0x80000"]
+#   0xcb800000..0xcf7fffff (64 MiB): two external BGRA slots in the
+#   reserved Kernel region. Use with a BootShim payload of at most 64 MiB.
+owned_memory_outside_reserved = ["0xb0000000:0x8000000", "0xd0000000:0x80000", "0xcb800000:0x4000000"]
 
 [os_overrides."macos-27.3-26C5035r".adt.root.string]
 model = "Mac17,11"

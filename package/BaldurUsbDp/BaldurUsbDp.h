@@ -79,6 +79,7 @@ bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
 /* The external workloop submits BGRA pixels. Only the DP worker
  * owns the physical slots, AUX transactions and hardware transitions. */
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t);
+bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *);
 bool baldur_external_attach(void);
 
 #ifdef __cplusplus

@@ -4,7 +4,7 @@
 // See UniXNU-sheng 7ef6081, ShengExternalDisplay.cpp (IOAV, hot plug).
 bool tbExternal = false, tbExtConnected = false;
 uint32_t tbExtWidth = 0, tbExtHeight = 0, tbExtHz = 60;
-BaldurDpTiming tbExtModes[3] = {};
+BaldurDpTiming tbExtModes[baldurVideo::DesktopCount] = {};
 unsigned tbExtCount = 0, tbExtSelected = 0, tbExtCm = 0;
 IOService *tbExtChild = nullptr;
 bool tbExtBaselineReady = false, tbExtChildStarted = false;
@@ -30,7 +30,7 @@ void tbExtDimensions(unsigned selected)
 bool tbExtDiscover()
 {
     uint8_t edid[512];
-    unsigned bytes = 0, selected = 3;
+    unsigned bytes = 0, selected = baldurVideo::DesktopCount;
     if (!baldur_dp_desktop_snapshot) return false;
     tbExtCount = baldur_dp_desktop_snapshot(tbExtModes, &selected, edid, &bytes);
     if (!tbExtCount || !tbExtPublish(tbExtModes, tbExtCount, selected, edid, bytes)) return false;
