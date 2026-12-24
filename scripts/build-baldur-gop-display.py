@@ -1186,7 +1186,7 @@ def add_landscape_mode(text):
         ('extern "C" void baldur_backlight_note_frame(void);\n',
          'extern "C" void baldur_backlight_note_frame(void);\n'
          'extern "C" void baldur_gop_rotation_done(void);\n'
-         'extern "C" void baldur_gop_swap_timing(uint64_t,unsigned,bool,bool,bool);\n'
+         'extern "C" void baldur_gop_swap_timing(uint64_t,unsigned,bool,bool,bool,const BaldurPanelTimes *);\n'
          'extern "C" bool baldur_copy_landscape(volatile void *,uint64_t,uint32_t,const void *,uint64_t,uint32_t,bool,const uint8_t *,uint32_t,uint8_t *,uint64_t,bool,uint32_t *,bool,bool);\n'),
         ('    void tbClearSources() {\n',
          '    bool tbLandscape=false,tbHalfSize=false,tbFlipped=false;\n'
@@ -1245,7 +1245,7 @@ def add_landscape_mode(text):
          '        removeValidated(request);'),
         ('        native_legacy_retirement_observed(this);\n',
          '        native_legacy_retirement_observed(this);\n'
-         '        if(primary)baldur_gop_swap_timing(tbValidated,vsyncHz,vsyncWanted(),vsyncArmed,gopHwVblank);\n'),
+         '        if(primary)baldur_gop_swap_timing(tbValidated,vsyncHz,vsyncWanted(),vsyncArmed,gopHwVblank,times);\n'),
         ('        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n',
          '        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n' + present),
     )
@@ -1301,8 +1301,65 @@ def add_landscape_mode(text):
     board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
                '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     add_dp_mirror(board_hook)
+    add_panel_timing(board_hook)
     add_external_display(board_hook)
     return text
+
+
+def add_panel_timing(hook):
+    # Track the last kick that actually handed this primary frame to the GPU.
+    # A callback can synchronously dispatch the next request. Detach the
+    # completed sample on the stack before invoking any family notifications.
+    hook('    void kickOnce() {', '''    static BaldurPanelTimes &tbPendingTimes() {
+        static BaldurPanelTimes sample={};
+        return sample;
+    }
+    void kickOnce() {''')
+    hook('        if(presentNotDue(request) || tbPlaneKick(request))return;',
+         '''        const uint64_t tbHead=mach_absolute_time();
+        if(presentNotDue(request) || tbPlaneKick(request))return;''')
+    hook('        if(!gpuBypass && (!tbLandscape || !tbGopConsoleKeep())) {',
+         '''        const uint64_t tbPrepare=mach_absolute_time();
+        if(!gpuBypass && (!tbLandscape || !tbGopConsoleKeep())) {''')
+    hook('        noteSurface(surface,memory);\n        if(half) {',
+         '''        const uint64_t tbPrepared=mach_absolute_time();
+        noteSurface(surface,memory);
+        if(half) {''')
+    hook('        if(tbCanRotate && nativeFull && !gpuBypass && native_legacy_gpu_offer(',
+         '''        const uint64_t tbOffer=mach_absolute_time();
+        if(tbCanRotate && nativeFull && !gpuBypass && native_legacy_gpu_offer(''')
+    hook('            tbPrevRows=0;shadowValid=false;gpuRequest=request;',
+         '''            tbPendingTimes()={this,request,validatedMachAt(request),tbHead,tbPrepare,tbPrepared,
+                              tbOffer,0,0,0,0,0};
+            tbPrevRows=0;shadowValid=false;gpuRequest=request;''')
+    hook('struct Args {NativeLegacyDisplay *display;int status;} args={this,status};',
+         'struct Args {NativeLegacyDisplay *display;int status;uint64_t at;} args={this,status,mach_absolute_time()};')
+    hook('a->display->finishGpuSwap(a->status);', 'a->display->finishGpuSwap(a->status,a->at);')
+    hook('else finishGpuSwap(status);', 'else finishGpuSwap(status,args.at);')
+    hook('    void finishGpuSwap(int status) {',
+         '''    void finishGpuSwap(int status,uint64_t callback) {
+        const uint64_t gated=mach_absolute_time();''')
+    hook('        gpuRequest=nullptr;\n        if(!status)baldur_gop_rotation_done();',
+         '''        BaldurPanelTimes times=tbPendingTimes();
+        tbPendingTimes()={};
+        times.callback=callback;
+        times.gated=gated;
+        gpuRequest=nullptr;
+        if(!status)baldur_gop_rotation_done();''')
+    hook('            finishTransfer(request,true,mach_absolute_time());return;',
+         '            finishTransfer(request,true,mach_absolute_time(),&times);return;')
+    hook('bool force=false,uint64_t confirmedTime=0) {',
+         'bool force=false,uint64_t confirmedTime=0,BaldurPanelTimes *times=nullptr) {')
+    hook('if(!retireSwap(request,force,confirmedTime)) {', 'if(!retireSwap(request,force,confirmedTime,times)) {')
+    hook('bool force,uint64_t confirmedTime=0) {',
+         '''bool force,uint64_t confirmedTime=0,BaldurPanelTimes *times=nullptr) {
+        if(times)times->retire=mach_absolute_time();''')
+    hook('        native_legacy_parent_complete_current_swap(this);\n        pendingSwapTime=0;',
+         '''        if(times && !times->matches(this,request,tbValidated))times->validated=0;
+        if(times)times->parent=mach_absolute_time();
+        native_legacy_parent_complete_current_swap(this);
+        if(times)times->returned=mach_absolute_time();
+        pendingSwapTime=0;''')
 
 
 def add_external_display(hook):

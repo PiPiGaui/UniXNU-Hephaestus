@@ -8,11 +8,15 @@
 #include <algorithm>
 #include <cmath>
 #include <time.h>
+#include <utility>
 #include <vector>
 
 // Exercise rasterization and CPU readback without creating a layer or presenting.
+enum class Scene { Squares, Strips, Layers };
 static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
-                  bool strips = false) {
+                  Scene scene = Scene::Squares) {
+    const bool layers = scene == Scene::Layers;
+    const bool strips = scene != Scene::Squares;
     NSString *source = @R"msl(
         #include <metal_stdlib>
         using namespace metal;
@@ -25,12 +29,21 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
             return red ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1);
         }
     )msl";
+    if (layers) source = [source stringByAppendingString:@R"msl(
+        fragment float4 samplePair(float4 p [[position]], texture2d<float> a [[texture(0)]],
+                                   texture2d<float> b [[texture(1)]]) {
+            constexpr sampler point(coord::normalized, address::clamp_to_edge, filter::nearest);
+            float2 uv = (float2(uint2(p.xy) & 63u) + 0.5f) / 64.f;
+            float4 x = a.sample(point, uv), y = b.sample(point, uv);
+            return float4(x.r, y.r, x.b, y.g);
+        }
+    )msl"];
     NSError *error = nil;
     auto lib = [gpu newLibraryWithSource:source options:nil error:&error];
     if (!lib) return baldurNativeError(21, "MSL-render", error.description.UTF8String);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"corner"];
-    d.fragmentFunction = [lib newFunctionWithName:@"squares"];
+    d.fragmentFunction = [lib newFunctionWithName:(layers ? @"samplePair" : @"squares")];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     auto pipeline = [gpu newRenderPipelineStateWithDescriptor:d error:&error];
     if (!pipeline) return baldurNativeError(22, "render-pipeline", error.description.UTF8String);
@@ -41,6 +54,30 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     auto target = [gpu newTextureWithDescriptor:td];
     auto q = [gpu newCommandQueue];
     if (!target || !q) return baldurNativeError(23, "texture-queue");
+    // Four sweeps of 92 sources with different partners. Change both bindings
+    // across frames so a stale tile fails even if it came from the same draw.
+    constexpr unsigned count = 92, draws = 4*count, passes = 66;
+    auto pairFor = [](unsigned frame, unsigned draw) {
+        unsigned a = (draw + 13*frame) % count;
+        return std::make_pair(a, (a + 1 + 17*(draw/count)) % count);
+    };
+    id<MTLTexture> inputs[count] = {};
+    if (layers) {
+        td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                               width:64 height:64 mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        std::vector<uint32_t> tile(64*64);
+        for (unsigned t = 0; t < count; ++t) {
+            inputs[t] = [gpu newTextureWithDescriptor:td];
+            if (!inputs[t]) return baldurNativeError(27, "layer-input");
+            for (unsigned y = 0; y < 64; ++y) for (unsigned x = 0; x < 64; ++x)
+                tile[y*64+x] = 0xff000000u | ((t+1)<<16) | ((128+y)<<8) | (1+x);
+            [inputs[t] replaceRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0
+                           withBytes:tile.data() bytesPerRow:64*4];
+        }
+        printf("stage=layers textures=%u passes=%u draws=%u samples=2\n",count,passes,draws);
+    }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -56,15 +93,24 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
         auto cb = [q commandBuffer];
         // Reproduce the encoder count and scissor changes of a busy desktop
         // without depending on WindowServer. Each band must survive later loads.
-        for (unsigned band = 0; band < (strips ? 66u : 1u); ++band) {
+        for (unsigned band = 0; band < (strips ? passes : 1u); ++band) {
             pass.colorAttachments[0].loadAction = band ? MTLLoadActionLoad : MTLLoadActionClear;
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
             if (!enc) return baldurNativeError(24, "render-encoder");
             [enc setRenderPipelineState:pipeline];
-            for (unsigned col = 0; col < (strips ? 6u : 1u); ++col) {
-                if (strips) [enc setScissorRect:MTLScissorRect{col*64u,band*4u,64u,4u}];
-                const unsigned phase = i + band + col;
-                [enc setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
+            const unsigned first = layers ? band*draws/passes : 0;
+            const unsigned end = layers ? (band+1)*draws/passes : (strips ? 6u : 1u);
+            for (unsigned col = first; col < end; ++col) {
+                if (layers) {
+                    auto [a,b] = pairFor(i,col);
+                    [enc setScissorRect:MTLScissorRect{(col%8)*64u,(col/8)*4u,64u,4u}];
+                    [enc setFragmentTexture:inputs[a] atIndex:0];
+                    [enc setFragmentTexture:inputs[b] atIndex:1];
+                } else {
+                    if (strips) [enc setScissorRect:MTLScissorRect{col*64u,band*4u,64u,4u}];
+                    const unsigned phase = i + band + col;
+                    [enc setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
+                }
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
             [enc endEncoding];
@@ -88,6 +134,13 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
             for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
                 const unsigned phase = strips ? i + y/4 + x/64 : i;
                 uint32_t wanted = (((x>>4) ^ (y>>4) ^ phase) & 1) ? 0xffff0000u : 0xff00ff00u;
+                if (layers) {
+                    auto [a,b] = pairFor(i, (y/4)*8 + x/64);
+                    // Little-endian BGRA bytes encode local x, both source IDs and local y.
+                    wanted = ((128u+(y&63))<<24) | ((a+1)<<16) | ((b+1)<<8) | (1+(x&63));
+                    if (pixels[y*w+x] != wanted && !mismatches)
+                        printf("layers-first x=%u y=%u wanted=%08x got=%08x\n",x,y,wanted,pixels[y*w+x]);
+                }
                 if (pixels[y*w+x] != wanted) ++mismatches;
             }
             if (!strips || mismatches || i+1 == frames+warmup)
@@ -384,7 +437,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -401,7 +454,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);
             else if (!strcmp(argv[2], "indexed")) rc = maskChain(gpu,0,false,true);
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
-            else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,true);
+            else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,Scene::Strips);
+            else if (!strcmp(argv[2], "layers")) rc = render(gpu,512,184,120,Scene::Layers);
             else if (!strcmp(argv[2], "1080p")) rc = render(gpu,1920,1080,120);
             else if (!strcmp(argv[2], "4k")) rc = render(gpu,3840,2160,120);
             else return baldurNativeError(2,"mode");

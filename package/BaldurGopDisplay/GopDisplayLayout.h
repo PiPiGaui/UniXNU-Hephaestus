@@ -9,6 +9,23 @@
 extern "C" bool baldur_a840_frame_fences_enabled(void) __attribute__((weak_import));
 extern "C" int baldur_a840_frame_fence(const uint32_t *sorted_pfns, unsigned count,
     uint32_t *target, uint32_t *retired, uint32_t *tail) __attribute__((weak_import));
+
+// mach_absolute_time boundaries for a full-size panel rotation. The display
+// work loop owns one outstanding offer. Keep this out of the family object.
+struct BaldurPanelTimes {
+    const void *display, *request;
+    uint64_t validated, head, prepare, prepared, offer, callback, gated;
+    uint64_t retire, parent, returned;
+
+    bool matches(const void *owner, const void *swap, uint64_t generation) const {
+        return display == owner && request == swap && validated && validated == generation;
+    }
+    bool ordered(uint64_t end) const {
+        return validated && validated <= head && head <= prepare && prepare <= prepared &&
+               prepared <= offer && offer <= callback && callback <= gated && gated <= retire &&
+               retire <= parent && parent <= returned && returned <= end;
+    }
+};
 #endif
 
 /* SM8850P (TB323FU) GOP panel contract.
