@@ -179,6 +179,30 @@ def card_report(lines, steps, segment, slow):
           f" unchanged={same} changed={covered-same}")
 
 
+def window_pool(lines):
+    if not any(s.startswith("window-pool ") for s in lines):
+        return
+    d = one(lines, "window-pool ")
+    if d["valid"] == "0":
+        print("pool unavailable")
+        return
+    if d["valid"] != "1" or d["carved"] not in ("0", "1") or int(d["pool_bytes"]) <= 0:
+        raise ValueError("invalid pool counters")
+    failed, cancelled = int(d["failed"]), int(d["cancelled"])
+    if min(failed, cancelled) < 0:
+        raise ValueError("negative pool failures")
+    print(f"pool carved={d['carved']} failed={failed} cancelled={cancelled}")
+    for i, name in enumerate(("lt256KiB", "256KiB", "1MiB", "4MiB+")):
+        n, size, zero, wait, overlap = (int(d[f"{k}{i}"]) for k in
+                                        ("n", "bytes", "zero_ns", "relock_ns", "overlap"))
+        if (min(n, size, zero, wait, overlap) < 0 or overlap > n or
+                (not n and (size or zero or wait)) or (n and not size) or
+                ((not i or d["carved"] == "1") and (overlap or wait))):
+            raise ValueError(f"inconsistent pool bucket {i}")
+        print(f"pool-{name} n={n} MiB={size/1048576:.3f} zero_ms={zero/1e6:.3f}"
+              f" relock_ms={wait/1e6:.3f} overlap={overlap}")
+
+
 def report(path, rotation, markers=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
@@ -230,6 +254,7 @@ def report(path, rotation, markers=None):
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
     window_load(lines, display)
+    window_pool(lines)
     distribution("app", gaps, True)
     distribution("past-due", [max(0, b["start"]-a["due"]) for a, b in zip(x, x[1:])])
     if typed:
@@ -267,6 +292,35 @@ def report(path, rotation, markers=None):
               f" multiple={sum(n >= 2 for n in counts)}")
 
 
+def callback_pairs(markers, indices, label="app-ge48"):
+    """Partition adjacent callback pairs in the supplied trace or covered gaps.
+
+    Use the trace's single relative timebase for both endpoints and all
+    stages. An overlapping submission has no additive idle interval.
+    """
+    parts = {"prior-tail": [], "next-queue-gap": [], "queue-call": [],
+             "return-to-retire": [], "retire-to-marker": []}
+    periods = []
+    for i in indices:
+        _, begin, a = markers[i-1]
+        _, end, b = markers[i]
+        if b[0x1e1] < a[0x1ea]:
+            continue
+        edges = (begin, a[0x1ea], b[0x1e1], b[0x1e2], b[0x1e9], end)
+        if end <= begin or sorted(edges) != list(edges):
+            raise ValueError("invalid callback pair order")
+        periods.append(end-begin)
+        for values, start, stop in zip(parts.values(), edges, edges[1:]):
+            values.append(stop-start)
+    print(f"{label}-pairs total={len(indices)} overlap={len(indices)-len(periods)}"
+          f" serial={len(periods)}")
+    if periods:
+        distribution(label+"-callback", periods, show_mean=True)
+        for key, values in parts.items():
+            distribution(label+"-"+key, values, show_mean=True)
+    return parts
+
+
 # TB323FU, R75 kernel, single internal display. ktrace --ndjson uses a
 # trace-relative clock. Only use the embedded 0x40 ticks to join the two.
 def match_callbacks(clock, steps, slow, markers):
@@ -292,32 +346,38 @@ def match_callbacks(clock, steps, slow, markers):
     hi = min(y for _, y in bounds)
     if lo > hi:
         raise ValueError("clock offset changed, check for sleep")
-    times = [ns(t) for t, _ in markers]
-    offsets = [t-rel for t, (_, rel) in zip(times, markers)]
+    times = [ns(t) for t, _, _ in markers]
+    offsets = [t-rel for t, (_, rel, _) in zip(times, markers)]
     spread = max(offsets)-min(offsets)
     if (spread > 50000 or any(a >= b for a, b in zip(times, times[1:])) or
             times[0]-hi < steps[0]["start"] or times[-1]-lo > steps[-1]["done"]):
         raise ValueError("trace must be continuous and inside the timed window")
 
-    def counts(intervals):
+    def counts(intervals, pairs=None):
         covered = []
         uncertain = 0
         for a, b in intervals:
             if a < times[0]-lo or b > times[-1]-hi:
                 continue
             # Count (a,b]. Drop intervals whose boundary can change a count.
-            lower = bisect_right(times, b+lo) - bisect_right(times, a+hi)
+            left, right = bisect_right(times, a+hi), bisect_right(times, b+lo)
+            lower = right-left
             upper = bisect_right(times, b+hi) - bisect_right(times, a+lo)
             if lower != upper:
                 uncertain += 1
             else:
                 covered.append(lower)
+                if pairs is not None:
+                    pairs.extend(range(left+1, right))
         return (f"total={len(intervals)} covered={len(covered)} boundary={uncertain}"
                 f" zero={covered.count(0)} one={covered.count(1)}"
                 f" multiple={sum(n >= 2 for n in covered)} callbacks={sum(covered)}")
 
     print(f"clock uncertainty_ns={hi-lo} trace_spread_ns={spread}")
-    print("callbacks-per-app-ge48", counts([(a, b) for a, b, _ in slow]))
+    callback_pairs(markers, range(1, len(markers)), "trace")
+    pairs = []
+    print("callbacks-per-app-ge48", counts([(a, b) for a, b, _ in slow], pairs))
+    callback_pairs(markers, pairs)
     if "peak_begin" in steps[0]:
         peaks = [(r["peak_begin"], r["peak_end"]) for r in steps[:-1]
                  if (r["type"], r["subtype"]) == (13, 4) and r["peak"] >= 16_666_667]
@@ -382,7 +442,7 @@ def iomfb_report(path, match=False):
             if (not mark or mark[2:] != row[0x1e9][1:] or
                     not times[0x1e9] <= mark[1] <= times.get(0x310, times[0x1ea])):
                 raise ValueError("missing or inconsistent retirement clock")
-            markers.append(mark[:2])
+            markers.append((*mark[:2], times))
         complete.append(times)
     if len(complete) < 2:
         raise ValueError("insufficient complete IOMFB swaps")
