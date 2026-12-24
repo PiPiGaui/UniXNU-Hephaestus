@@ -193,12 +193,10 @@ bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
     if(!(u&2u) || !s[1] || tbPlaneLayout(r,s[1],g))return true;
     if(!p.rejects++)printf("BALDUR GopDisplay: plane2 refused fmt=%x mask=%x/%x src=%ux%u dst=%ux%u\n",
         s[1]->metaCast("IOSurface")?native_legacy_surface_format(s[1]):0,u,c,g.src[2],g.src[3],g.dst[2],g.dst[3]);
-    // Reject this shape before accepting ownership. Future requests should
-    // be composed to the primary. Keep the last good image until replaced.
-    // Only the requested format failed. Keep the verified manual test and
-    // allow a subsequent explicit probe without rebooting the tablet.
-    tbPublishLayers(false);
-    if(p.probe && !p.active){p.probe=false;p.timer->cancelTimeout();}
+    // Validation can run ahead of a previous swap's GPU completion. Reject
+    // only this request. Withdrawing capabilities here would discard that
+    // pending layer at commit, and prevent a later compatible request.
+    // Explicit detach, probe expiry and hardware faults own the teardown.
     return false;
 }
 // Transpose the detached surface only. Flip addresses never alias the active
