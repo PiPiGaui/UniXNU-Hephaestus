@@ -65,7 +65,7 @@ struct DpState {
 	IOLock *lock;
 	MmioWin gcc, qmp, dispCc, dp, tcsr, link, p0;
 	BaldurDpAltEvent alt;
-	uint32_t generation;
+	uint32_t generation, serviceIrqs;
 	bool dirty, testPattern, shared, retry;
 	uint8_t edid[128];
 	unsigned edidLen, modeCount;
@@ -224,7 +224,7 @@ struct AuxProbe {
 		return (en & 0xf8U) == 0xf8U && (sel & 0x78U) == (reverse ? 0x78U : 0x18U);
 	}
 
-	bool init(bool reverse)
+	bool init(bool reverse, bool combo)
 	{
 		const uintptr_t phy = qmp + BALDUR_QMP8_DP_PHY_OFF;
 		const uintptr_t ser = qmp + BALDUR_QMP8_DP_SERDES_OFF;
@@ -241,7 +241,9 @@ struct AuxProbe {
 		wr32(qmp, BALDUR_QMP_COM_POWER_DOWN_CTRL, oldCom[2] | 1U);
 		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | 3U);
 		wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, (st->shared ? oldCom[4] & ~3U : 0U) | 2U | (reverse ? 1U : 0U));
-		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, oldCom[0] | 2U);
+		/* D/F reserves the other pair for USB. Only the isolated test
+		 * selects combo mode. The shared AUX probe preserves its host. */
+		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, oldCom[0] | (combo ? 3U : 2U));
 		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] & ~3U);
 		wr32(qmp, BALDUR_QMP_COM_SWI_CTRL, oldCom[3] & ~3U);
 		wr32(qmp, BALDUR_QMP_COM_SW_RESET, oldCom[1] & ~1U);
@@ -469,12 +471,12 @@ void dpWorkerThread(void *arg, wait_result_t)
 		const bool held = st->shared && baldur_usb_aux_acquire(&probe.hostRails);
 		const bool allowed = !st->shared || held;
 		const char *step = allowed ? "clocks" : "USB2";
-		bool ok = false, triedSink = false;
+		bool ok = false, triedSink = false, linkLost = false;
 		if (allowed && probe.current() && probe.clocks() && probe.current()) {
 			step = "FSA4480";
 			if (probe.routeSbu(ev.reverse) && probe.current()) {
 				step = "PHY";
-				if (probe.init(ev.reverse) && probe.current()) {
+				if (probe.init(ev.reverse, st->testPattern && ev.mux_mode == 3U) && probe.current()) {
 					step = "DPCD/EDID";
 					triedSink = true;
 					ok = probe.sink(edid);
@@ -501,14 +503,25 @@ void dpWorkerThread(void *arg, wait_result_t)
 				                m.pclk_khz, probe.generation);
 			if (st->testPattern && probe.current()) {
 				step = "TPG";
-				probe.runPattern(ev, edid);
+				linkLost = probe.runPattern(ev, edid);
 			}
 		}
 		probe.restore();
 		if (held) baldur_usb_aux_release();
 		if (!probe.current())
 			baldur_boot_log("BALDUR-DP: gen=%u superseded at %s, probe released\n", probe.generation, step);
-		else if (!ok) {
+		else if (linkLost) {
+			/* Three consecutive valid samples lost lock. A single fresh
+			 * probe may retrain, always after complete clock/PHY release. */
+			IOLockLock(st->lock);
+			if (probe.current()) {
+				if (!retry) st->dirty = st->retry = true;
+				reportSink(st, retry ? "link-lost" : "retraining");
+				baldur_boot_log("BALDUR-DP: sink lost lock gen=%u retry=%u\n",
+				                probe.generation, (unsigned)!retry);
+			}
+			IOLockUnlock(st->lock);
+		} else if (!ok) {
 			baldur_boot_log("BALDUR-DP: AUX probe stopped at %s\n", step);
 			/* Some HDMI bridges assert HPD before DDC is ready. Retry once
 			 * after releasing the PHY. A newer event cancels the retry. */
@@ -517,7 +530,10 @@ void dpWorkerThread(void *arg, wait_result_t)
 				if (st->shared && triedSink && !retry) {
 					st->dirty = st->retry = true;
 					reportSink(st, "edid-retry");
-				} else reportSink(st, step);
+				} else {
+					st->edidLen = st->modeCount = 0U;
+					reportSink(st, step);
+				}
 			}
 			IOLockUnlock(st->lock);
 		}
@@ -532,9 +548,21 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !ev) return;
 	IOLockLock(st->lock);
-	if (ev->connected != st->alt.connected || ev->reverse != st->alt.reverse ||
-	    ev->mux_mode != st->alt.mux_mode || ev->pin_assign != st->alt.pin_assign ||
-	    (ev->connected && ev->hpd_irq)) {
+	const bool changed = ev->connected != st->alt.connected || ev->reverse != st->alt.reverse ||
+	                     ev->mux_mode != st->alt.mux_mode || ev->pin_assign != st->alt.pin_assign;
+	/* HPD_IRQ is a short service pulse, not a removal. The active worker
+	 * owns AUX and samples DPCD status. Never reset the PHY on its behalf.
+	 * In EDID-only mode a bridge can notify a downstream display change
+	 * without an HPD low. Refresh the EDID, keeping the same route ID. */
+	if (!changed && ev->connected && ev->hpd_irq) {
+		++st->serviceIrqs;
+		if (!st->testPattern) {
+			st->retry = false;
+			st->dirty = true;
+			IOLockWakeup(st->lock, &st->dirty, false);
+		}
+	} else if (changed) {
+		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
 		st->alt = *ev;
 		st->edidLen = st->modeCount = 0U;
 		__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);

@@ -28,7 +28,7 @@
 ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|BaldurSoCCPPan'
 ```
 
-`edid-valid` 只表示读到了显示器信息。R38 日志项暂时单独测试四通道 HBR2 链路和 1080p60 棋盘图，测试期间 USB 键鼠不可用。外接桌面的像素传输仍在开发。
+`edid-valid` 只表示读到了显示器信息。R40 日志项按引脚和接收端能力选择两通道或四通道 HBR2，在确认支持 1080p60 后尝试发送 30 秒棋盘图。此项独占控制器，测试期间 USB 键鼠不可用。外接桌面的像素传输仍在开发。
 
 ### 显示诊断
 

@@ -97,6 +97,7 @@ extern "C" {
 #define BALDUR_DPU_INTF_INTR_EN         0x01C0U
 #define BALDUR_DPU_INTF_INTR_STATUS     0x01C4U
 #define BALDUR_DPU_INTF_INTR_CLEAR      0x01C8U
+#define BALDUR_DPU_INTF_MUX             0x025CU /* low nibble selects PP, 0xf disconnects */
 #define BALDUR_DPU_INTF_STATUS          0x026CU
 
 /* SM8850P DPU v13.0 Video-Mode Interrupts (dpu_13_0_kaanapali.h, GICv3 SPI 83 / INTID 115) */
@@ -224,6 +225,9 @@ uint32_t baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,
                                 const uint64_t *pages, unsigned count);
 uint32_t baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz);
 uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
+
+/* Read-only snapshot. Caller holds the current HPD generation and DP pixel clock. */
+void baldur_dpu_log_dp_route(uint32_t generation);
 
 /* Backlight curve helpers (16.16 fixed-point nits / milliNits / slider -> 12-bit 0..4095) */
 uint16_t baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits);

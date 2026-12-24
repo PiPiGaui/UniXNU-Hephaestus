@@ -1334,6 +1334,77 @@ sheng_display_standby_wait_awake(void)
 }
 
 /* ---- Shared MDSS GIC SPI 83 demux for External DisplayPort 0 (INTF_0) ---- */
+/* The DP worker owns the live PIXEL0 clock and checks HPD and MDSS clocks.
+ * Like Iceland's dpoBusy(), inspect CTL ownership, never a gated SSPP or LM.
+ * Kaanapali LM4 feeds PP4. DMA2 uses bit 2 in PIPE/FETCH (not its FLUSH bit).
+ * A candidate is only a snapshot, not a reservation or an active display. */
+extern "C" void
+baldur_dpu_log_dp_route(uint32_t generation)
+{
+	if (!generation || !__atomic_load_n(&gDpu.censusLen, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) || !gDpu.mdss.va ||
+	    !gIrq.lock || !IOLockTryLock(gIrq.lock)) {
+		baldur_boot_log("BALDUR-DP: route gen=%u skipped (DPU unavailable)\n", generation);
+		return;
+	}
+	const uintptr_t b = gDpu.mdss.va;
+	const auto asleep = []() {
+		return __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
+		       (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U);
+	};
+	uint32_t intf = 0, pipe = 0, fetch = 0, lm = 0, flush = 0;
+	uint32_t dma2Owners = 0, lm4Owners = 0, dpOwners = 0;
+	uint32_t en = 0, mux[3] = {};
+	const auto sample = [&]() -> const char * {
+		for (unsigned c = 0; c < BALDUR_DPU_CTL_COUNT; ++c) {
+			if (asleep()) return "sleep";
+			const uint32_t co = BALDUR_DPU_CTL_BASE + c * BALDUR_DPU_CTL_STEP;
+			const uint32_t i = rd(b, co + BALDUR_DPU_CTL_INTF_ACTIVE);
+			const uint32_t p = rd(b, co + BALDUR_DPU_CTL_PIPE_ACTIVE);
+			const uint32_t f = rd(b, co + BALDUR_DPU_CTL_FETCH_ACTIVE);
+			const uint32_t l = rd(b, co + BALDUR_DPU_CTL_LAYER_ACTIVE);
+			if (i == ~0U || p == ~0U || f == ~0U || l == ~0U) return "ctl";
+			/* Reject an all-zero aperture or an unexpected panel route. */
+			if (c == 0 && (i != 6U || l != 3U ||
+			    (p & f & BALDUR_DPU_FETCH_VIG01_MASK) != BALDUR_DPU_FETCH_VIG01_MASK))
+				return "panel";
+			if (c == 1) {
+				intf = i; pipe = p; fetch = f; lm = l;
+				flush = rd(b, co + BALDUR_DPU_CTL_FLUSH);
+				if (flush == ~0U) return "ctl";
+			}
+			if (i & ~7U) return "other-intf";
+			if (i & 1U) dpOwners |= 1U << c;
+			if ((p | f) & (1U << 2)) dma2Owners |= 1U << c;
+			if (l & (1U << 4)) lm4Owners |= 1U << c;
+		}
+		/* Only PIXEL0 and the two active panel interfaces have known clocks. */
+		if (asleep()) return "sleep";
+		en = rd(b, BALDUR_DPU_INTF0_BASE + BALDUR_DPU_INTF_TIMING_EN);
+		if (en > 1U) return "intf";
+		for (unsigned i = 0; i < 3; ++i) {
+			const uint32_t io = BALDUR_DPU_INTF_BASE + i * BALDUR_DPU_INTF_STEP;
+			const uint32_t sel = rd(b, io + BALDUR_DPU_INTF_MUX);
+			if (sel == ~0U || ((sel & 15U) > 7U && (sel & 15U) != 15U)) return "mux";
+			mux[i] = sel & 15U;
+		}
+		if (asleep()) return "sleep";
+		return nullptr;
+	};
+	const char *why = sample();
+	IOLockUnlock(gIrq.lock);
+	if (why) {
+		baldur_boot_log("BALDUR-DP: route gen=%u skipped (%s)\n", generation, why);
+		return;
+	}
+	const bool busy = intf || pipe || fetch || lm || flush || en || dpOwners ||
+	                  dma2Owners || lm4Owners || mux[1] == 4U || mux[2] == 4U;
+	baldur_boot_log("BALDUR-DP: route gen=%u %s ctl1(i/p/f/l)=%x/%x/%x/%x flush=%x "
+	                "intf0=%u pp0/1/2=%x/%x/%x owners(dp/dma2/lm4)=%x/%x/%x\n",
+	                generation, busy ? "busy" : "candidate", intf, pipe, fetch, lm, flush,
+	                en, mux[0], mux[1], mux[2], dpOwners, dma2Owners, lm4Owners);
+}
+
 extern "C" void
 baldur_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx)
 {

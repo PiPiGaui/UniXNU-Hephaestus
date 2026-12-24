@@ -1447,14 +1447,14 @@ void soccpReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
 	 * Only port 0's DP SVID, a mux exit or a physical removal owns HPD.
 	 * An unrelated USB/PD SVID may arrive after the DP notice on a dock. */
 	if (port) return;
-	if (!gSharedDp) {
-		baldur_dp_notify_altmode(&ev);
-		return;
-	}
 	if (!legacy && svid != 0xff01U && mux != 0U && orientation != 2U) return;
 	if (ev.connected && !((mux == 2U && (ev.pin_assign == 3U || ev.pin_assign == 5U)) ||
 	                      (mux == 3U && (ev.pin_assign == 4U || ev.pin_assign == 6U)))) {
 		baldur_boot_log("BALDUR-DP: ignoring mismatched mux=%u pin=%u\n", mux, (unsigned)ev.pin_assign);
+		return;
+	}
+	if (!gSharedDp) {
+		baldur_dp_notify_altmode(&ev);
 		return;
 	}
 	/* Keep the latest boot-time HPD until the USB-only xHCI is running.
