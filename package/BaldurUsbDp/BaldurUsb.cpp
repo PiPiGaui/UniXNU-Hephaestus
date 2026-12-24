@@ -933,17 +933,22 @@ struct UsbTree {
 	unsigned ports, hubs, devices, interfaces, hid;
 };
 
-// Return a connector (1/2), or 0 to scan. The HS mux is upstream of
-// xHCI. On TB323FU a detached dock can leave PORTSC at 0x0e0006e1
-// (CCS, Polling, PED clear) indefinitely. Only a live downstream tree
-// can veto a positive UCSI request for the other connector.
+// GPIO30 selects a single upstream USB2 path. A DP sink can advertise UFP
+// without enumerating anything (R46: 0x406b0000, PORTSC 0x0e0002a0).
+// Try a new UCSI hint once, then allow the ordinary 2.5 s scan on both
+// connectors. CCS alone can stay set after removing a dock (0x0e0006e1).
 static unsigned hostConnector(unsigned current, unsigned requested, const UsbTree &tree,
-                              uint32_t port1, uint32_t port2)
+                              uint32_t port1, uint32_t port2, bool fixed, unsigned &lastHint)
 {
-	if (tree.devices || tree.hubs || tree.interfaces || tree.hid) return current;
-	if (requested == 1U || requested == 2U) return requested;
-	if ((port1 & 3U) == 3U || (port2 & 3U) == 3U) return current;
-	return 0U;
+	// Also protect the interval between port reset and IOService publication.
+	const auto busy = [](uint32_t p) { return (p & 1U) && (p & 0x12U); }; // CCS && (PED || PR)
+	if (tree.devices || tree.hubs || tree.interfaces || tree.hid || busy(port1) || busy(port2)) {
+		lastHint = 0U; // reconsider the remaining partner on detach
+		return current;
+	}
+	if (!fixed && requested == lastHint) return 0U;
+	lastHint = requested;
+	return requested;
 }
 
 void walkHostTreePower(IOService *parent, unsigned depth, UsbTree *tree = nullptr)
@@ -1287,6 +1292,7 @@ struct SoccpPan {
 	QcomUcsi ucsi;
 	uint8_t ucsiPacket[QCOM_UCSI_MAX_MESSAGE];
 	uint32_t ucsiPending, ucsiWait, ucsiTx, ucsiRx, ucsiMisses;
+	uint32_t lastPort0, lastPort1;
 	bool ucsiNotify, dpPending;
 	BaldurDpAltEvent dpEvent;
 	int smpResult, rxResult;
@@ -1395,9 +1401,15 @@ void soccpReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
 			    a.partner == kUcsiPartnerUfp || a.partner == kUcsiPartnerCableUfp);
 			// Connector 2 may report Host even when a PC supplies power.
 			const bool host1 = b.valid && b.connected && b.power_dir;
-			const unsigned pick = host0 ? 1U : host1 ? 2U : 0U;
-			if (__atomic_exchange_n(&gHostConnector, pick, __ATOMIC_ACQ_REL) != pick)
+			// Prefer the powered side dock when both are present. The host
+			// worker alone decides whether the current route is free.
+			const unsigned pick = host1 ? 2U : host0 ? 1U : 0U;
+			if (__atomic_exchange_n(&gHostConnector, pick, __ATOMIC_ACQ_REL) != pick ||
+			    a.status != s->lastPort0 || b.status != s->lastPort1) {
+				s->lastPort0 = a.status;
+				s->lastPort1 = b.status;
 				baldur_boot_log("BALDUR-USB: UCSI connector=%u port0=%x port1=%x\n", pick, a.status, b.status);
+			}
 		}
 		return;
 	}
@@ -1925,6 +1937,7 @@ void usbWorkerThread(void *, wait_result_t)
 	wantRole(kRoleHost);
 
 	uint32_t emptyScanTicks = 0U;
+	unsigned lastHint = 0U;
 	UsbTree lastTree = {};
 	unsigned reportTicks = 0U;
 	for (;;) {
@@ -1955,13 +1968,14 @@ void usbWorkerThread(void *, wait_result_t)
 				baldur_boot_log("BALDUR-DP: USB2 host ready, port0 automatic AUX enabled\n");
 			}
 			emptyScanTicks = 0U;
+			lastHint = 0U;
 			native_usb_stats[44] = (uint32_t)gRoleApplied | ((uint32_t)target << 8) | ((uint32_t)gCoreRole << 16);
 			native_usb_stats[45] = native_usb_stats[45] + 1U;
 		} else if (gRoleApplied == kRoleHost && gHostObj) {
 			UsbTree tree = {};
 			walkHostTreePower(gHostObj, 0, gHostProbe ? &tree : nullptr);
-			// Scan every 2.5 s only while neither a device nor a requested
-			// host connector owns the HS mux. The delay covers enumeration.
+			// Each empty route gets five polls to enumerate, including the
+			// alternate route when a UCSI hint did not produce a USB device.
 			if (gCore.va && __atomic_load_n(&gDpModeActive, __ATOMIC_ACQUIRE) == 0U) {
 				const uint32_t capLen = gCore.va[0] & 0xFFU;
 				const volatile uint32_t *op = (capLen >= 0x20U && capLen <= 0x100U && !(capLen & 3U))
@@ -2010,7 +2024,8 @@ void usbWorkerThread(void *, wait_result_t)
 				    (gUcsi.conns[2].partner == kUcsiPartnerUfp || gUcsi.conns[2].partner == kUcsiPartnerCableUfp || gUcsi.conns[2].power_dir == 1U);
 				const unsigned pick = fixedPort ? defPort + 1U : __atomic_load_n(&gHostConnector, __ATOMIC_ACQUIRE);
 				const unsigned current = (unsigned)baldur_usb_get_port_mux() + 1U;
-				const unsigned targetPort = gHostProbe ? hostConnector(current, pick, tree, portsc1, portsc2) : 0U;
+				const unsigned targetPort = gHostProbe ?
+				    hostConnector(current, pick, tree, portsc1, portsc2, fixedPort, lastHint) : 0U;
 				if (targetPort) {
 					emptyScanTicks = 0U;
 					if (current != targetPort) {

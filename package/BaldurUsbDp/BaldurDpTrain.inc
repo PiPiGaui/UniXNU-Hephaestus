@@ -146,65 +146,90 @@
 		return current() && linkClocked();
 	}
 
-	// Keep the trained PHY. As in UniXNU-sheng 7ef6081 ShengDp.cpp,
-	// end the old stream, disable the test source, then start a new video
-	// stream only once the DPU is scanning. R45 wrote 0x80 over 0x80.
-	bool dpuTouched;
+	// R46 reached VIDEO_READY in the middle of active scan, but the monitor
+	// never recovered RX sync after PUSH_IDLE. Keep P0 transmitting until
+	// DMA2 has latched. For a second, fully retrained probe use the sheng
+	// sequence: configure the pixel path without ever starting the TPG.
+	bool dpuTouched, missedRx;
+	unsigned directRequest, nextRequest;
+
 	bool canScan() const
 	{
-		return current() && patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
+		return current() && !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) &&
+		       patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
 		       !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff);
 	}
 
-	bool selectScanout()
+	bool selectScanout(bool cold = false)
 	{
 		if (!canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
-		    !(rd32(link, 0x40) & 1U) || !framesPrepare() || !canScan()) return false;
-		const uint32_t before = rd32(link, 0x40);
-		if (!pushIdle() || !canScan()) return false;
-		wr32(link, 4, 0);
-		disablePattern();
-		if (rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U)) return false;
+		    (!cold && !(rd32(link, 0x40) & 1U)) || !framesPrepare() || !canScan()) return false;
 		dpuTouched = true;
 		if (!baldur_dpu_dp_begin(generation, modeIndex) || !canScan()) return false;
-
-		// Hold the same card in slot zero through acquisition. Retry only
-		// missing RX sync, once, while EQ, alignment and generation hold.
-		for (unsigned attempt = 1; attempt <= 2; ++attempt) {
-			uint32_t fc = 0, line = 0;
-			if (!canScan() || !baldur_dpu_dp_position(&fc, &line)) return false;
-			(void)patAck(1U);
+		(void)patAck(1U);
+		if (cold) {
 			wr32(link, 4, 0);
 			IODelay(200);
-			if (!canScan()) return false;
-			wr32(link, 4, 0x80U);
-			const uint64_t start = dpMirror::nowUs();
-			bool event = false;
-			unsigned consecutive = 0, samples = 0;
-			uint8_t s[8] = {};
-			while (canScan() && dpMirror::nowUs() - start < 300000ULL) {
-				event |= patAck(1U);
-				const uint32_t ready = rd32(link, 0x40U);
-				if (!(ready & 1U)) { IOSleep(1); continue; }
-				if (!dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
-				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
-					baldur_boot_log("BALDUR-DP: handoff lost lane=%02x align=%02x rx=%02x\n", s[2], s[4], s[5]);
-					return false;
-				}
-				++samples;
-				consecutive = s[5] & 1U ? consecutive + 1U : 0U;
-				uint32_t next = 0, at = 0;
-				if (!baldur_dpu_dp_position(&next, &at)) return false;
-				if (samples == 1 || (consecutive >= 2 && next != fc))
-					baldur_boot_log("BALDUR-DP: handoff gen=%u attempt=%u event=%u main=%x->%x frame=%u:%u->%u:%u rx=%02x n=%u us=%u\n",
-					                generation, attempt, (unsigned)event, before, ready, fc, line, next, at, s[5], samples,
-					                (unsigned)(dpMirror::nowUs()-start));
-				if (consecutive >= 2 && next != fc) return true;
-				IOSleep(5);
-			}
-			baldur_boot_log("BALDUR-DP: handoff timeout attempt=%u samples=%u rx=%02x\n", attempt, samples, s[5]);
-			if (attempt == 2 || !samples || (s[5] & 1U) || !canScan() || !pushIdle()) return false;
 		}
+		// Poll more closely only near wrap. At 120 Hz one line is ~7.4 us.
+		// All supported modes have at least 38 lines before active video.
+		uint32_t initial = 0, fc = 0, line = 0;
+		if (!canScan() || !baldur_dpu_dp_position(&initial, &line)) return false;
+		const uint64_t wait = dpMirror::nowUs();
+		const unsigned vt = video().vt();
+		const unsigned nearEnd = vt - (vt * video().t.refresh_hz * 2U / 1000U);
+		for (;;) {
+			if (!canScan() || !baldur_dpu_dp_position(&fc, &line)) return false;
+			if (fc != initial && line <= 16U) break;
+			if (dpMirror::nowUs() - wait >= 50000ULL) {
+				baldur_boot_log("BALDUR-DP: blank timeout gen=%u frame=%u:%u\n", generation, fc, line);
+				return false;
+			}
+			if (line < nearEnd) IOSleep(1);
+			else IODelay(25);
+		}
+		const uint32_t before = rd32(link, 0x40U);
+		if (!canScan() || (!cold && !(before & 1U))) return false;
+		if (!cold) disablePattern();
+		wr32(link, 4, 0x80U);
+		const uint64_t start = dpMirror::nowUs();
+		uint32_t next = 0, at = 0, firstRxFrame = 0;
+		if (!baldur_dpu_dp_position(&next, &at) || rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U))
+			return false;
+		baldur_boot_log("BALDUR-DP: video gen=%u cold=%u frame=%u:%u->%u:%u before=%x\n",
+		                generation, unsigned(cold), fc, line, next, at, before);
+
+		// Do not accept a leftover sync bit from the pattern. Wait a full
+		// frame, then require two positive reads on different scan frames.
+		bool event = false, sync = false;
+		unsigned samples = 0, missing = 0;
+		uint8_t s[8] = {};
+		while (canScan() && dpMirror::nowUs() - start < 2000000ULL) {
+			event |= patAck(1U);
+			const uint32_t ready = rd32(link, 0x40U);
+			if (!(ready & 1U)) { sync = false; missing = 0; IOSleep(5); continue; }
+			if (!dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
+			    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
+				baldur_boot_log("BALDUR-DP: handoff lost lane=%02x align=%02x rx=%02x\n", s[2], s[4], s[5]);
+				return false;
+			}
+			++samples;
+			missing = (s[5] & 1U) ? 0U : missing + 1U;
+			if (!baldur_dpu_dp_position(&next, &at)) return false;
+			const unsigned elapsed = unsigned(dpMirror::nowUs() - start);
+			const bool positive = (s[5] & 1U) && next != fc && elapsed >= 1000000U / video().t.refresh_hz;
+			const bool locked = positive && sync && next != firstRxFrame;
+			if (samples == 1 || samples == 40 || locked)
+				baldur_boot_log("BALDUR-DP: handoff gen=%u cold=%u event=%u main=%x frame=%u:%u rx=%02x n=%u us=%u locked=%u\n",
+				                generation, unsigned(cold), unsigned(event), ready, next, at, s[5], samples, elapsed, unsigned(locked));
+			if (locked) return true;
+			if (positive && !sync) firstRxFrame = next;
+			sync = positive;
+			IOSleep(elapsed < 300000U || positive ? 5 : 25);
+		}
+		missedRx = !cold && missing >= 3U && canScan() && (rd32(link, 0x40U) & 1U) && next != fc;
+		baldur_boot_log("BALDUR-DP: handoff timeout cold=%u samples=%u rx=%02x retry=%u\n",
+		                unsigned(cold), samples, s[5], unsigned(missedRx));
 		return false;
 	}
 
@@ -282,12 +307,12 @@
 	/* A short HPD pulse is acknowledged by PAN. Only this worker can
 	 * operate AUX. Sample sink status also without an interrupt, so the
 	 * source's VIDEO_READY cannot be mistaken for sink lane lock. */
-	bool monitorPattern(unsigned lanes)
+	bool monitorPattern(unsigned lanes, bool scan = false)
 	{
 		uint32_t seen = 0;
 		unsigned lost = 0, reads = 0, locked = 0;
-		bool retry = false, scan = false, offered = false;
-		unsigned flips = 0, switchTick = 0U, limit = 600U;
+		bool retry = false, offered = false;
+		unsigned flips = 0, switchTick = 0U, limit = scan ? 401U : 600U;
 		for (unsigned tick = 0; tick < limit && current(); ++tick) {
 			IOSleep(50);
 			IOLockLock(st->lock);
@@ -326,6 +351,7 @@
 			lost = 0;
 			if (request) {
 				if (!(s[5] & 1U) || !selectScanout()) {
+					if (missedRx) nextRequest = request;
 					baldur_boot_log("BALDUR-DP: INTF0 start refused gen=%u\n", generation);
 					break;
 				}
@@ -399,8 +425,15 @@
 		const char *stage = "start";
 		if (train(ev.reverse, lanes, rate, stage)) {
 			baldur_boot_log("BALDUR-DP: trained rate=%02x lanes=%u, starting P0\n", rate, lanes);
-			const bool ready = startPattern(lanes, rate);
-			if (ready) {
+			const bool ready = startPattern(lanes, rate, directRequest != 0);
+			if (ready && directRequest) {
+				if (selectScanout(true)) {
+					if (directRequest == 3U) runMirror();
+					else (void)monitorPattern(lanes, true);
+				} else {
+					baldur_boot_log("BALDUR-DP: INTF0 direct refused gen=%u\n", generation);
+				}
+			} else if (ready) {
 				baldur_boot_log("BALDUR-DP: TPG ready for 30s\n");
 				IOLockLock(st->lock);
 				if (current() && patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
@@ -414,6 +447,8 @@
 			}
 			stopPattern();
 			if (dpuTouched) baldur_dpu_dp_end();
+			// Check the restored route before dropping the DPU clocks.
+			if (nextRequest && (!canScan() || !baldur_dpu_dp_available())) nextRequest = 0;
 			framesRelease();
 		} else {
 			retry = controllerChanged && (!strcmp(stage, "clock recovery") || !strcmp(stage, "equalization"));

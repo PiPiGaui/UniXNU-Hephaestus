@@ -90,7 +90,7 @@
 		}
 	}
 
-	bool startPattern(unsigned lanes, unsigned rate)
+	bool startPattern(unsigned lanes, unsigned rate, bool direct = false)
 	{
 		if (lanes != hbrLanes || rate != hbrRate || !current() || !linkClocked() || !p0 || patClockOwned)
 			return false;
@@ -103,6 +103,8 @@
 		    (rd32(p0, 0) & 1U) || rd32(p0, 0x60)) return false;
 		patTiming(false);
 		patConfigured = true;
+		// Direct scanout must supply the first video after training.
+		if (direct) return current() && patClocked();
 		(void)patAck(1U);
 		wr32(p0, 0x60, 0x100U); /* checkered rectangles */
 		wr32(p0, 0, 1U);        /* BIST */
