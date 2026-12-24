@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **内屏交换**　[R80](devices/baldur/records/2026-12-25-r80.md) 追踪 2,810 次交换。屏幕共享期间，完成至下一次提交平均间隔为设置 11.83 ms、Finder 4.46 ms。单独启用 GPU 硬件分段计时曾导致卡死，暂勿使用。
 - **图形资源复用**　[R79](devices/baldur/records/2026-12-25-r79.md) 在独立进程中将 12 纹理测试的单帧总耗时中位数降低 7.54%。两个较轻场景 P99 略升，系统桌面继续使用 R77。
 - **移窗长帧**　[R78](devices/baldur/records/2026-12-25-r78.md) 对齐应用事件和旋转时间。屏幕共享时，两轮设置前台测试的 60 次长间隔内均有多次软件交还。窗口移动事件处理仍有延迟，实际显示帧数待测。
 - **原生图形性能**　[R77](devices/baldur/records/2026-12-25-r77.md) 已在 WindowServer 和旋转服务启用。对比 R69，两项离屏测试的总耗时中位数缩短 6.3% 和 11.4%。屏幕共享时，系统设置在前台仍会出现移窗长帧。R76 的一次意外重启原因待查。
@@ -129,6 +130,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R80](devices/baldur/records/2026-12-25-r80.md) traced 2,810 internal swaps. The average time from retirement to the next submission was 11.83 ms in Settings and 4.46 ms in Finder with screen sharing. Avoid the separate hardware pass profiler after a GPU stall.
 - [R79](devices/baldur/records/2026-12-25-r79.md) reduced median host frame time by 7.54% in an isolated twelve-texture test. Two lighter workloads showed slightly higher P99. The desktop retains R77.
 - [R78](devices/baldur/records/2026-12-25-r78.md) aligned application events with rotation timing. All 60 long intervals during two shared-screen Settings trials included multiple software handoffs. Window movement still stalls. Hardware presentation timing remains unverified.
 - [R77](devices/baldur/records/2026-12-25-r77.md) is running in WindowServer and the rotation service. Median wall time fell 6.3% and 11.4% versus R69 in two offscreen tests. Long intervals persist during window movement over active Settings with screen sharing. An unexpected R76 reboot remains under investigation.
