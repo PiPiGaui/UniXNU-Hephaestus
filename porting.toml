@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R105 adds a bounded dual DSI address observation window on the original panel route. Host replay only, no primary flips. See records/2026-12-25-r105.md.",
   "R104 adds an optional recheck between the wake floor and resume thresholds. Kernel built, default off, simulation only. See records/2026-12-25-r104.md.",
   "R103 adds window-aligned cluster readback, GPU vote distribution and DDR request intervals to the motion probe. Host replay only. See records/2026-12-25-r103.md.",
   "R102 adds optional single-viewport clipping with 720 host comparisons. Compiled only, disabled by default. See records/2026-12-25-r102.md.",

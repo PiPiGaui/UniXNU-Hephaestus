@@ -442,6 +442,8 @@ public:
 			return kIOReturnBadArgument;
 		if (OSNumber *test = OSDynamicCast(OSNumber, dict->getObject("BaldurOverlayTest"))) {
 			const uint64_t action = test->unsigned64BitValue();
+			// Independent observation window. Leave the three-bit queue intact.
+			if (action == 8) return baldur_dpu_request_vig() ? kIOReturnSuccess : kIOReturnNotReady;
 			if (action < 1 || action > 7) return kIOReturnBadArgument;
 			// Poll/IRQ select how the primary waits. They never program a
 			// second plane, including when DP owns the other display path.
