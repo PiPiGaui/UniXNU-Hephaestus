@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **旋转输出诊断**　[R84](devices/baldur/records/2026-12-25-r84.md) 增加测试窗口位置与 Metal 启动阶段检测，已通过构建机验证。真机在原版测试预热期间失去远程响应，原因待查。
 - **移窗计时**　[R83](devices/baldur/records/2026-12-25-r83.md) 对齐了应用与内屏回调。35 个完整覆盖的长间隔各有 3 次完成回调，尚不能证明窗口位置同步更新。
 - **桌面回归**　[R82](devices/baldur/records/2026-12-25-r82.md) 在七个进程中确认加载 R81 原生插件。Core Image 和 Safari 本地页面回读通过。内屏共享时，系统设置前台仍有移窗长帧，Finder 也出现一次集中降速。
 - **原生驱动诊断**　[R81](devices/baldur/records/2026-12-25-r81.md) 在 A840 构建中关闭了会引发队列停顿的硬件分段采样。旧桌面经正常重启恢复，新插件已通过独立进程回归。
@@ -133,6 +134,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R84](devices/baldur/records/2026-12-25-r84.md) adds test window tracking and Metal startup diagnostics. Host checks passed. Tablet access stalled during the unmodified baseline test. The cause remains open.
 - [R83](devices/baldur/records/2026-12-25-r83.md) matched window timing to internal display callbacks. Each of the 35 fully traced long intervals contained three callbacks. Distinct visible positions still need verification.
 - [R82](devices/baldur/records/2026-12-25-r82.md) confirmed the R81 native bundle in seven processes. Core Image and local Safari readbacks passed. Window motion still stalled with System Settings in front and during one Finder run while sharing the internal display.
 - [R81](devices/baldur/records/2026-12-25-r81.md) disables hardware pass profiling on A840 following a queue stall. A restart restored the previous desktop. The new bundle passed isolated regression tests.

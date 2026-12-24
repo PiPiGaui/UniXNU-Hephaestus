@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Build with ARC, -I <UniXNU>/drivers/GopFramebuffer and Foundation, Metal, IOKit.
 // Run as root for the GOP hand-off. Both test directions use anonymous pages.
+// BALDUR_ROTATE_STARTUP=1 marks Metal startup stages on stderr.
 // --test-reverse --compare [--depth=3] benchmarks the original three kernels.
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_TEST_SOURCE=managed|always|shared --test-reverse compares known
@@ -13,6 +14,8 @@
 // explicitly selects inherited, motion-sensitive or continuous interactive QoS.
 // BALDUR_ROTATE_TRACE=1 samples the receiving CPU and reports timing after
 // COMPLETE_SWAP and cumulative device counters every 120 offers if available.
+// BALDUR_ROTATE_CARD=1 plus BALDUR_ROTATE_TRACE=1 samples the default
+// panel-window test card on the rotated output. Not a panel latch test.
 // BALDUR_ROTATE_TRACE=summary adds statistics for every 600 intervals.
 // --test-mirror verifies both DP layouts on anonymous memory. --mirror opts
 // into the board's per-swap slot grant when the DP mapping is available.
@@ -298,6 +301,51 @@ struct OfferIntervals {
     }
 };
 
+// Diagnostic for baldur-metal-check panel-window at 2x in the default
+// 1520x828 pt work area. Return the left and bottom edges in landscape
+// pixels from the top left. Read only while we own the current output.
+struct CardEdges {
+    int left = -1, bottom = -1;
+};
+
+template<class Blue>
+CardEdges locateCard(Blue blue) {
+    // The test window moves in whole points. At y=920 the background
+    // spans all vertical positions, but a white label can interrupt it.
+    // Split at 256 pt first, so hits are in the left 486 px of the card.
+    int lo = 14, hi = 670;
+    for (int m = 256; lo < hi; m = (lo + hi) / 2) {
+        if (blue(2*m+1, 920)) hi = m;
+        else lo = m+1;
+    }
+    const int x = 2*lo;
+    // The bottom falls between 512 and 873 pt. Stay clear of the
+    // rounded corners and the central label.
+    lo = 512;
+    hi = 873;
+    while (lo < hi) {
+        const int m = (lo + hi) / 2;
+        if (blue(x+96, 2*m)) lo = m+1;
+        else hi = m;
+    }
+    const int b = 2*lo;
+    // Check both sides of each edge before accepting a position. The
+    // solid content is 1670 x 910 px inside a one-pixel border.
+    if (blue(x-5,1000) || !blue(x+5,1000) || !blue(x+1667,1000) || blue(x+1677,1000) ||
+        !blue(x+1576,b-5) || blue(x+1576,b+5) || !blue(x+96,b-906) || blue(x+96,b-916))
+        return {};
+    return {x,b};
+}
+
+CardEdges readCard(const volatile uint32_t *out, size_t pitch, bool reverse) {
+    return locateCard([&](unsigned x, unsigned y) {
+        const uint32_t c = out[reverse ? x*pitch + H-1-y : (W-1-x)*pitch + y];
+        // Approximate sRGB (.07, .17, .24). Never record the sampled colors.
+        return abs(int((c>>16)&255)-18) <= 8 && abs(int((c>>8)&255)-43) <= 8 &&
+               abs(int(c&255)-61) <= 8;
+    });
+}
+
 // Wall times in CLOCK_UPTIME_RAW ns, CPU deltas in thread ns.
 // NativeMetal's timestamps describe host-side submit and completion events,
 // including prior GPU work.
@@ -354,6 +402,21 @@ struct RotationTrace {
     }
 };
 
+// Keep the startup breadcrumb independent of Foundation and stdio locks.
+// Diagnostic only. A missing line does not prove where the process stopped.
+struct StartupTrace {
+    bool enabled = [] {
+        const char *flag = getenv("BALDUR_ROTATE_STARTUP");
+        return flag && !strcmp(flag, "1");
+    }();
+    void mark(const char *stage) const {
+        if (!enabled) return;
+        char line[128];
+        const int n = snprintf(line, sizeof line, "rotate: startup t=%llu stage=%s\n", now(), stage);
+        if (n > 0 && size_t(n) < sizeof line) (void)write(STDERR_FILENO, line, size_t(n));
+    }
+};
+
 struct Rotator {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -374,19 +437,28 @@ struct Rotator {
 
     bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
         kernel = chosen;
+        StartupTrace startup;
         if (!validPlane(address, bytes, stride, H, W) || (vectorPitch(kernel) && (stride & 15))) return false;
 #ifdef BALDUR_NATIVE_STANDALONE
         // Test one frontend in a fresh process, never replace the system driver.
         if (const char *path = getenv("BALDUR_NATIVE_BUNDLE")) {
+            startup.mark("standalone-device");
             id<MTLDevice> native = nil;
             if (baldurOpenNative([NSString stringWithUTF8String:path], &native)) return false;
             device = native;
         } else
 #endif
-        device = MTLCreateSystemDefaultDevice();
+        {
+            startup.mark("system-device");
+            device = MTLCreateSystemDefaultDevice();
+        }
+        startup.mark("device-return");
         if (!device) { fprintf(stderr, "rotate: no Metal device\n"); return false; }
+        NSString *name = device.name;
+        const char *deviceName = name.UTF8String;
+        startup.mark("device-name");
         fprintf(stderr, "rotate: %s kernel=%s page=%d panel=%ux%u stride=%llu direction=%s\n",
-                device.name.UTF8String, kernelName(kernel), getpagesize(), H, W, stride,
+                deviceName ? deviceName : "unknown", kernelName(kernel), getpagesize(), H, W, stride,
                 reverse ? "reverse (tb-land=3)" : "original (tb-land=1)");
         NSError *error = nil;
         NSString *shader = kernel == Kernel::Tile4 ? tile4Shader : kernel == Kernel::Tile ? tileShader :
@@ -394,17 +466,23 @@ struct Rotator {
         if (kernel == Kernel::Quad128)
             shader = [@"#define TB_QUAD128 1\n" stringByAppendingString:shader];
         NSString *program = reverse ? [@"#define TB_REVERSE 1\n" stringByAppendingString:shader] : shader;
+        startup.mark("compile");
         id<MTLLibrary> library = [device newLibraryWithSource:program options:nil error:&error];
+        startup.mark("function");
         id<MTLFunction> function = [library newFunctionWithName:@"baldur_rotate"];
+        startup.mark("pipeline");
         if (function) pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        startup.mark("queue");
         queue = [device newCommandQueue];
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < (kernel == Kernel::Quad ? 32u : 128u) || !queue) {
             fprintf(stderr, "rotate: compute unavailable: %s\n", error ? error.description.UTF8String : "pipeline/queue");
             return false;
         }
+        startup.mark("import");
         target = [device newBufferWithBytesNoCopy:(void *)address length:wholePages(bytes)
                                          options:MTLResourceStorageModeShared deallocator:nil];
         if (!target) { fprintf(stderr, "rotate: scanout import failed (%llu bytes)\n", bytes); return false; }
+        startup.mark("ready");
         dstPitch = uint32_t(stride / 4);
         return true;
     }
@@ -863,6 +941,8 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     }
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
+    const char *card = getenv("BALDUR_ROTATE_CARD");
+    const bool tracking = profile && !sample && card && !strcmp(card, "1") && !(mode.stride & 3);
     const bool summarize = profile || (trace && !strcmp(trace, "summary"));
     RotationQoS policy;
     const bool adaptive = qos ? !strcmp(qos, "auto") :
@@ -932,6 +1012,12 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
                 fprintf(stderr, "rotate: audit samples=%llu different=%llu bad_frames=%llu last=%u\n",
                         checked, different, badFrames, bad);
         }
+        CardEdges edges;
+        uint64_t sampled = 0;
+        if (tracking && ok && !frame.layout) {
+            edges = readCard(reinterpret_cast<const volatile uint32_t *>(address), mode.stride / 4, reverse);
+            sampled = now();
+        }
         // Even rejected frames must be completed. Nonzero status requests the
         // display driver's CPU fallback, with no software copy by this client.
         // The grant is valid for this sequence only. Never resubmit to a slot
@@ -946,6 +1032,9 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         if (profile) {
             timing.doneCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
             timing.report(frame, ok, audited, begin, notify, returned);
+            if (tracking)
+                fprintf(stderr, "rotate: card seq=%llu sampled=%llu x=%d bottom=%d\n",
+                        swap.sequence, sampled, edges.left, edges.bottom);
         }
         const bool lastHigh = (frames + 1) % interval == 0 &&
                               qos_class_self() == QOS_CLASS_USER_INTERACTIVE;

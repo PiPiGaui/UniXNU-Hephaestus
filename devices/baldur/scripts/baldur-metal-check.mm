@@ -827,6 +827,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         double pump = 0, send = 0, peak = 0, peakBegin = 0, peakEnd = 0;
         unsigned calls = 0;
         int type = -1, subtype = -1;
+        int cardX = 0, cardBottom = 0;
     };
     std::vector<Step> track;
     if (steps) track.reserve(size_t((seconds+1)*hz)+1);
@@ -870,7 +871,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         }
         const double following=begin+(std::floor((now-begin)/period)+1)*period;
         const double a=ms();
-        [w setFrameOrigin:NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)))];
+        const NSPoint origin = NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)));
+        [w setFrameOrigin:origin];
         const double b=ms();
         [CATransaction flush];
         const double c=ms();
@@ -882,7 +884,12 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
             last=now;
             moves.push_back(b-a);
             flushes.push_back(c-b);
-            if (steps) track.push_back({now,a,b,c,following});
+            if (steps) {
+                // Requested position of our own test window, in logical points.
+                track.push_back({now,a,b,c,following});
+                track.back().cardX = int(origin.x - NSMinX(frame));
+                track.back().cardBottom = int(NSMaxY(frame) - origin.y);
+            }
         }
         next=following;
         ++moved;
@@ -912,9 +919,9 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     for (const auto &q : track)
         printf("window-step start=%.0f move=%.0f flush=%.0f done=%.0f due=%.0f "
                "pump=%.0f send=%.0f calls=%u peak=%.0f type=%d subtype=%d "
-               "peak_begin=%.0f peak_end=%.0f\n",
+               "peak_begin=%.0f peak_end=%.0f card_x=%d card_bottom=%d\n",
                q.start*1e6,q.move*1e6,q.flush*1e6,q.done*1e6,q.due*1e6,
-               q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype,q.peakBegin*1e6,q.peakEnd*1e6);
+               q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype,q.peakBegin*1e6,q.peakEnd*1e6,q.cardX,q.cardBottom);
     return valid && !ticks.empty() ? 0 : 3;
 }
 
