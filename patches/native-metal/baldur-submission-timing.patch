@@ -56,10 +56,9 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index a83710d..703bfdd 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -10782,6 +10782,13 @@ fn batch_commit_impl(
+@@ -10782,6 +10782,13 @@
          if b.owner_device_id != d.device_id {
              return NM_V2_ERR_INVALID_ARG;
          }
@@ -73,7 +72,7 @@ index a83710d..703bfdd 100644
          let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
          let mut replacement = CommandPlan::empty_for_retired(
              next_id,
-@@ -11651,6 +11658,7 @@ fn batch_commit_impl(
+@@ -11651,6 +11658,7 @@
              recycled_vecs: None,
              deferred_cache_prep: Vec::new(),
          };
@@ -81,7 +80,7 @@ index a83710d..703bfdd 100644
          let prof_p1a_us = if prof_ts_va != 0 {
              prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
          } else {
-@@ -11765,6 +11773,7 @@ fn batch_commit_impl(
+@@ -11765,6 +11773,7 @@
              build_nm_pm4_oq_config(oq_scratch),
          );
 
@@ -89,7 +88,7 @@ index a83710d..703bfdd 100644
          let prof_p1b_us = if prof_ts_va != 0 {
              prof_t_p1b.map_or(0u64, |t| t.elapsed().as_micros() as u64)
          } else {
-@@ -11783,6 +11792,7 @@ fn batch_commit_impl(
+@@ -11783,6 +11792,7 @@
              });
              drop(bl_cpu_ptrs);
          }
@@ -97,7 +96,7 @@ index a83710d..703bfdd 100644
          let prof_dedup_us = if prof_ts_va != 0 {
              prof_t_dedup.map_or(0u64, |t| t.elapsed().as_micros() as u64)
          } else {
-@@ -11820,6 +11830,7 @@ fn batch_commit_impl(
+@@ -11820,6 +11830,7 @@
                  return NM_V2_ERR_PLAN;
              }
          };
@@ -105,7 +104,7 @@ index a83710d..703bfdd 100644
          let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
          let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
-@@ -12031,6 +12042,7 @@ fn batch_commit_impl(
+@@ -12031,6 +12042,7 @@
                  d.checkin_prepare_scratch(s);
              }
          }
@@ -113,7 +112,29 @@ index a83710d..703bfdd 100644
          let prof_emit_us = prof_t1.map_or(0u64, |t| t.elapsed().as_micros() as u64);
          let prof_t2 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
          // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
-@@ -12404,6 +12416,7 @@ fn batch_commit_impl(
+@@ -12392,9 +12404,21 @@
+                 }
+             }
+         }
++        // Only account for ranges actually sent to the clean routine.
++        // These are root BO bytes, not a hardware bandwidth measurement.
++        let mut cleaned = [0u64; 4];
+         for &(root_tok, managed_info, ptr, len) in &pending_cleans {
+             if ptr != 0 && len > 0 {
+                 g.backend.record_cpu_clean(len);
++                if phase_start.is_some() {
++                    cleaned[0] += 1;
++                    cleaned[1] += len as u64;
++                    if root_tok.kind == ResourceKind::DescriptorPool as u16 {
++                        cleaned[2] += len as u64;
++                    } else if root_tok.kind == ResourceKind::Buffer as u16 {
++                        cleaned[3] += len as u64;
++                    }
++                }
+             }
+             g.root_dirty_byte_range.remove(&root_tok.id);
+             if let Some((cur_gen, _)) = managed_info {
+@@ -12404,6 +12428,7 @@
                      g.telemetry.cache_clean_bytes.saturating_add(len as u64);
              }
          }
@@ -121,7 +142,7 @@ index a83710d..703bfdd 100644
          let prof_clean_us = prof_t2.map_or(0u64, |t| t.elapsed().as_micros() as u64);
          let prof_t3 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
          let prof_lease_cnt = frozen.leases.len();
-@@ -12953,6 +12966,7 @@ fn batch_commit_impl(
+@@ -12953,6 +12978,7 @@
          lrz_commit_pin.disarm_locked(&mut g);
          vsc_commit_pin.disarm_locked(&mut g);
          let prof_submit_id = g.telemetry.submit_count;
@@ -129,13 +150,14 @@ index a83710d..703bfdd 100644
          let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
          let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_p1a_us, prof_p1b_us, prof_dedup_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
          let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
-@@ -13236,6 +13250,10 @@ fn batch_commit_impl(
+@@ -13236,6 +13262,11 @@
                  }
              }
          }
 +        if phase_start.is_some() {
-+            eprintln!("[baldur-phases] id={} setup_ns={} plan_ns={} dedup_ns={} serialize_ns={} emit_ns={} clean_ns={} submit_ns={} cmd={} leases={}",
-+                prof_submit_id, m1, m2-m1, m3-m2, m4-m3, m5-m4, m6-m5, m7-m6, prof_cmd_cnt, prof_lease_cnt);
++            eprintln!("[baldur-phases] id={} setup_ns={} plan_ns={} dedup_ns={} serialize_ns={} emit_ns={} clean_ns={} submit_ns={} cmd={} leases={} clean_ranges={} clean_bytes={} desc_bytes={} buffer_bytes={}",
++                prof_submit_id, m1, m2-m1, m3-m2, m4-m3, m5-m4, m6-m5, m7-m6, prof_cmd_cnt, prof_lease_cnt,
++                cleaned[0], cleaned[1], cleaned[2], cleaned[3]);
 +        }
          NM_V2_OK
      })
