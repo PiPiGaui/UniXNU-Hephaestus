@@ -11,6 +11,19 @@ bool tbExtBaselineReady = false, tbExtChildStarted = false;
 IOPMPowerState tbExtPower[2] = {};
 unsigned tbExtOpens = 0, tbExtOpenType = 0, tbExtOpenStatus = 0, tbExtLogged = 0;
 
+// Reduced-blanking timings can differ slightly from the rounded EDID Hz.
+// Use the same period for the family's advertised cadence and the timer.
+uint64_t tbExtPeriodNs() const
+{
+    if (tbExtSelected < tbExtCount && tbExtCount <= baldurVideo::DesktopCount) {
+        const auto &m = tbExtModes[tbExtSelected];
+        const uint64_t ht = m.width + m.h_front_porch + m.h_sync_width + m.h_back_porch;
+        const uint64_t vt = m.height + m.v_front_porch + m.v_sync_width + m.v_back_porch;
+        if (m.pclk_khz && ht && vt) return (ht * vt * 1000000ULL + m.pclk_khz / 2U) / m.pclk_khz;
+    }
+    return 1000000000ULL / (tbExtHz ? tbExtHz : 60U);
+}
+
 #include "BaldurExtModes.inc"
 #include "BaldurExtSwap.inc"
 
@@ -134,8 +147,9 @@ IOReturn tbExtSelect(uint32_t colorID, uint32_t timingID)
 bool tbExtRefresh(uint64_t *words, bool fixed)
 {
     if (!words || !native_legacy_parent_refresh_attributes(this, words, fixed)) return false;
-    words[0] = (1ULL << 32) / (tbExtHz ? tbExtHz : 60U);
-    nanoseconds_to_absolutetime((words[0] * 1000000000ULL) >> 32, &words[1]);
+    const uint64_t ns = tbExtPeriodNs();
+    words[0] = (ns << 32) / 1000000000ULL;
+    nanoseconds_to_absolutetime(ns, &words[1]);
     if (fixed) { words[2] = words[0]; words[3] = words[1]; }
     return true;
 }

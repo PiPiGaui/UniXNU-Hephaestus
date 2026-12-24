@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// TB323FU isolated DP0 scanout. One mixer through QHD, two for UHD.
+// TB323FU isolated DP0 scanout. One mixer for narrow-bus timings, two for wide-bus timings.
 // Kaanapali routing and timing based on UniXNU-iceland ed9dc17
 // package/IcelandDpuDirect.cpp (dpoComputeTiming, dpoStart, dpoOff) and
 // Linux msm/dpu1 dpu_hw_{ctl,intf,sspp_v13,lm,merge3d}.c and
@@ -52,20 +52,21 @@ static_assert(baldurVideo::modes[baldurVideo::FHD].first() == BALDUR_DPU_OVERLAY
 struct Word { uint32_t off, saved, value; };
 struct Trial {
 	Word words[112];
+	baldurVideo::Mode plan;
 	unsigned count, mode;
-	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns;
+	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns, raw;
 	bool split, clockHeld, programmed, running, failed;
 };
 static Trial state = {};
 
 uint32_t slotPa(unsigned slot)
 {
-	const auto &v = baldurVideo::modes[state.mode];
+	const auto &v = state.plan;
 	return uint32_t(v.first() + slot * v.slotBytes());
 }
 
 // dpRouteCandidate already checks all six CTLs for DMA2, LM4 and INTF0.
-// Only the UHD path claims their partners. No access to idle INTF3 or PP.
+// Only the wide-bus path claims their partners. No access to idle INTF3 or PP.
 bool routeIdle(uint32_t generation, bool split)
 {
 	if (!dpRouteCandidate(generation)) return false;
@@ -101,7 +102,7 @@ bool panelReady()
 // force bit and self-clearing flush commands have distinct lifetimes.
 bool prepare(uintptr_t b)
 {
-	const auto &v = baldurVideo::modes[state.mode];
+	const auto &v = state.plan;
 	const bool split = state.split;
 	const unsigned pipes = split ? 2U : 1U;
 	const unsigned width = v.t.width / pipes, height = v.t.height, srcWidth = v.planeWidth / pipes;
@@ -185,7 +186,7 @@ void commitRoute(uintptr_t b)
 bool active(uintptr_t b)
 {
 	const uint32_t pipes = state.split ? 12U : 4U;
-	const uint32_t pitch = baldurVideo::modes[state.mode].pitch();
+	const uint32_t pitch = state.plan.pitch();
 	return rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) == 1U &&
 	       rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) == pipes &&
 	       rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) == pipes &&
@@ -197,6 +198,19 @@ bool active(uintptr_t b)
 	                         rd(b, recRight + BALDUR_DPU_REC_STRIDE) == pitch &&
 	                         rd(b, lm + 0x44U) == 0x0302U && rd(b, lmRight + 0x44U) == 0x0302U &&
 	                         (rd(b, lmRight) & (1U << 31)) && (rd(b, out + 0x60U) & 1U)));
+}
+
+// INTF0 status is sticky. A past blue frame must not disqualify an
+// otherwise healthy new mode. Never clear panel or other interrupt bits.
+bool sampleUnderrun(uintptr_t b)
+{
+	const uint32_t mask = BALDUR_DPU_IRQ_INTF0_UNDERRUN;
+	const bool pending = (rd(b, BALDUR_DPU_MDP_INTR_STATUS) & mask) != 0;
+	if (pending) wr(b, BALDUR_DPU_MDP_INTR_CLEAR, mask);
+	const auto raw = __atomic_load_n(&gIrq.dpRawUnderruns, __ATOMIC_ACQUIRE);
+	const bool seen = pending || state.raw != raw;
+	state.raw = raw;
+	return seen;
 }
 
 bool latched(uintptr_t b, unsigned slot, uint32_t first)
@@ -222,7 +236,7 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 		}
 		why = "address";
 	}
-	const bool under = !!(rd(b, BALDUR_DPU_MDP_INTR_STATUS) & BALDUR_DPU_IRQ_INTF0_UNDERRUN);
+	const bool under = ok && sampleUnderrun(b);
 	if (ok) ++state.latches;
 	if (under) ++state.underruns;
 	if (state.split && (!ok || state.latches <= 2U) && !__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE))
@@ -287,13 +301,40 @@ baldur_dpu_dp_position(uint32_t *fc, uint32_t *line)
 	return baldur_dpu_dp_sample(fc, line) && dpTrial::panelReady() && dpTrial::active(gDpu.mdss.va);
 }
 
+// A DP receiver can be synchronized while INTF0 supplies only its blue
+// underrun color. Sample independent full-frame windows before acknowledging
+// a high-rate mode to WindowServer. The old mode is still available here.
 extern "C" bool
-baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
+baldur_dpu_dp_check_feed(void)
 {
 	using namespace dpTrial;
-	if (mode >= baldurVideo::Count) return false;
-	const auto &v = baldurVideo::modes[mode];
-	const bool split = v.uhdDesktop();
+	const auto &v = state.plan;
+	if (!state.running || !state.clockHeld || !panelReady()) return false;
+	if (!v.splitDesktop()) return true;
+	const uintptr_t b = gDpu.mdss.va;
+	const unsigned delay = (1000U + v.t.refresh_hz - 1U) / v.t.refresh_hz + 1U;
+	uint32_t previous = rd(b, frame);
+	(void)sampleUnderrun(b);
+	unsigned faults = 0;
+	for (unsigned i = 0; i < 5U; ++i) {
+		IOSleep(delay);
+		uint32_t fc = 0, line = 0;
+		if (!baldur_dpu_dp_sample(&fc, &line) || fc == previous) return false;
+		previous = fc;
+		faults += (unsigned)sampleUnderrun(b);
+	}
+	const bool accept = v.t.refresh_hz <= 60U || faults < 4U;
+	baldur_boot_log("BALDUR-DP: feed mode=%u under=%u/5 accept=%u\n", state.mode, faults, unsigned(accept));
+	return accept && panelReady() && active(b);
+}
+
+extern "C" bool
+baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode *plan)
+{
+	using namespace dpTrial;
+	if (!plan || mode >= baldurVideo::Count + BALDUR_DP_MAX_MODES) return false;
+	const auto &v = *plan;
+	const bool split = v.splitDesktop();
 	if (v.patternOnly() || !v.valid(v.slotBytes()) || state.clockHeld || state.failed ||
 	    !routeIdle(generation, split) || !panelReady()) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused route/panel/owner\n", generation);
@@ -308,6 +349,7 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
 	}
 	state.generation = generation;
 	state.mode = mode;
+	state.plan = v;
 	state.split = split;
 	state.intfFlush = rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH);
 	state.savedMergeFlush = split ? rd(b, ctl + mergeFlush) : 0U;
@@ -335,6 +377,7 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
 		const Word &w = state.words[i];
 		wr(b, w.off, w.value);
 	}
+	(void)sampleUnderrun(b);
 	const uint32_t first = rd(b, frame);
 	commitRoute(b);
 	wr(b, out + BALDUR_DPU_INTF_TIMING_EN, 1U);

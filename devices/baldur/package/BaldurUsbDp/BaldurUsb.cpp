@@ -79,17 +79,21 @@ class BaldurUsbNub : public IOService {
 	Source sources_[3] = {};
 	uint32_t enabled_ = 0, registered_ = 0, attempted_ = 0, seen_ = 0;
 	uint32_t lastRegister_ = 0, polls_ = 0;
+	const volatile uint32_t *runtime_ = nullptr;
+	uint32_t rtsOff_ = 0, delivered_[2] = {};
 	bool host_ = false;
 	static BaldurUsbNub *volatile active_;
 	static thread_call_t pollCall_;
 
 	bool valid(int source) const { return source >= 0 && source < (host_ ? 3 : 1); }
 
-	void deliver(unsigned index)
+	bool deliver(unsigned index)
 	{
-		if (!(__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & (1U << index))) return;
+		if (!(__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & (1U << index))) return false;
 		Source &s = sources_[index];
-		if (s.action) s.action(s.target, s.refcon, this, (int)index);
+		if (!s.action) return false;
+		s.action(s.target, s.refcon, this, (int)index);
+		return true;
 	}
 
 	static void spiHandler(void *)
@@ -111,11 +115,27 @@ class BaldurUsbNub : public IOService {
 	static void pollSecondary(thread_call_param_t, thread_call_param_t)
 	{
 		auto *n = __atomic_load_n(&active_, __ATOMIC_ACQUIRE);
-		if (!n || !n->host_) return;
-		const boolean_t saved = ml_set_interrupts_enabled(FALSE);
-		n->deliver(1U);
-		n->deliver(2U);
-		ml_set_interrupts_enabled(saved);
+		if (!n || !n->host_ || !n->runtime_) return;
+		// route() drains this call before resetting the core or changing roles.
+		// Sample IMAN with interrupts enabled. Match clearInterruptPending():
+		// IP (bit 0) is pending even if IE (bit 1) is temporarily masked.
+		// Only AppleUSBXHCI acknowledges it and drains the event ring.
+		const uint32_t enabled = __atomic_load_n(&n->enabled_, __ATOMIC_ACQUIRE);
+		uint32_t pending = 0;
+		for (unsigned i = 1; i <= 2; ++i) {
+			if (!(enabled & (1U << i))) continue;
+			const uint32_t iman = n->runtime_[(0x20U + i * 0x20U) / 4U];
+			if (iman != UINT32_MAX && (iman & 1U)) pending |= 1U << i;
+		}
+		if (pending) {
+			const boolean_t saved = ml_set_interrupts_enabled(FALSE);
+			for (unsigned i = 1; i <= 2; ++i) {
+				if ((pending & (1U << i)) && __atomic_load_n(&active_, __ATOMIC_ACQUIRE) == n &&
+				    n->deliver(i))
+					__atomic_add_fetch(&n->delivered_[i-1], 1U, __ATOMIC_RELAXED);
+			}
+			ml_set_interrupts_enabled(saved);
+		}
 		__atomic_add_fetch(&n->polls_, 1U, __ATOMIC_RELAXED);
 		n->armPoll();
 	}
@@ -129,6 +149,16 @@ class BaldurUsbNub : public IOService {
 	}
 
 public:
+	bool bindRuntime(const volatile uint32_t *core)
+	{
+		// xHCI RTSOFF is a byte offset. Allow the complete IR2 block in the
+		// same 32 KiB host aperture mapped by the worker and the Apple driver.
+		rtsOff_ = core[0x18U / 4U] & ~31U;
+		if (rtsOff_ < 0x20U || rtsOff_ > 0x8000U - 0x80U) return false;
+		runtime_ = core + rtsOff_ / 4U;
+		return true;
+	}
+
 	static void route(BaldurUsbNub *n, bool host = false)
 	{
 		if (armcpu_spi_mask) (void)armcpu_spi_mask(32U + BALDUR_USB_SPI, true);
@@ -159,6 +189,9 @@ public:
 		setProperty("BaldurIRQRegisterResult", lastRegister_, 32);
 		setProperty("BaldurIRQCount", native_usb_stats[11], 32);
 		setProperty("BaldurSecondaryPolls", __atomic_load_n(&polls_, __ATOMIC_RELAXED), 32);
+		setProperty("BaldurRTSOFF", rtsOff_, 32);
+		setProperty("BaldurSecondaryDelivered1", __atomic_load_n(&delivered_[0], __ATOMIC_RELAXED), 32);
+		setProperty("BaldurSecondaryDelivered2", __atomic_load_n(&delivered_[1], __ATOMIC_RELAXED), 32);
 	}
 
 	IOReturn getInterruptType(int source, int *type) override
@@ -1132,6 +1165,10 @@ void startAppleHost(BaldurUsbNub *nub)
 	nub->setProperty("BaldurHCIPages", op[2], 32);
 	if (maxIntrs < 3U) {
 		hostStage(nub, "insufficient-interrupters");
+		return;
+	}
+	if (!nub->bindRuntime(gCore.va)) {
+		hostStage(nub, "invalid-rtsoff");
 		return;
 	}
 	BaldurUsbNub::route(nub, true);

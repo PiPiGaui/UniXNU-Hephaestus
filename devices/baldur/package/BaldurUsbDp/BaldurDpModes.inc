@@ -212,3 +212,97 @@ static unsigned parseDpTimings(const uint8_t *edid, unsigned bytes, BaldurDpTimi
 	}
 	return modes.count;
 }
+
+// SST RGB transport planning for detailed timings beyond the calibrated
+// profiles. See UniXNU-sheng, ShengDpCore.h sheng_dp_calc_tu and Linux
+// msm/dp/dp_ctrl.c. Integer ratios only. No CVT or invented refresh rates.
+namespace dpPlan {
+static uint64_t ceilDiv(uint64_t a, uint64_t b) { return (a + b - 1U) / b; }
+
+// Find the last continued-fraction convergent that fits both registers.
+static bool fraction(unsigned p, unsigned q, unsigned &m, unsigned &n)
+{
+	uint64_t a = 0, b = 1, c = 1, d = 0;
+	while (q) {
+		const unsigned k = p / q;
+		const uint64_t x = a + c*k, y = b + d*k;
+		if (x > 65535U || y > 65535U) break;
+		a = c; b = d; c = x; d = y;
+		const unsigned r = p % q;
+		p = q; q = r;
+	}
+	m = unsigned(c); n = unsigned(d);
+	return m && n;
+}
+
+// Select an upper/lower pair whose average never falls below the input
+// rate. Check the last partial group and reserve four pixels of FIFO time.
+// Both error terms use integer cross-products, independent of FP state.
+static bool transport(baldurVideo::Mode &v)
+{
+	const uint64_t p = v.t.pclk_khz, clock = 27000ULL * v.rate();
+	const unsigned lanes = v.lanes(), bytes = v.t.width * 3U;
+	const uint64_t num = p * 3U, den = clock * lanes;
+	const unsigned blank = v.ht() - v.t.width;
+	if (blank <= 4U || num >= den || bytes % lanes) return false;
+	const uint64_t limit = (blank - 4U) * clock / p;
+	uint64_t best = ~0ULL;
+	for (unsigned size = 32U; size <= 64U; ++size) {
+		const uint64_t want = num * size;
+		const unsigned upper = unsigned(ceilDiv(want, den));
+		if (upper <= 1U || upper >= size) continue;
+		for (unsigned u = 1; u <= 15U; ++u) {
+			// Largest count of lower-boundary TUs that still meets the
+			// required average. A smaller count only increases the error.
+			const uint64_t delta = upper*den - want;
+			const unsigned lo = unsigned(u * delta / (den - delta));
+			const unsigned l = lo > 15U ? 15U : lo;
+			if (!l && u != 1U) continue;
+			const unsigned group = u + l, valid = group * upper - l;
+			const unsigned n = bytes * group / valid;
+			if (n % lanes) continue;
+			const unsigned per = n / lanes, tail = per % group;
+			const unsigned sent = (per/group)*valid + tail*upper - (tail > u ? tail-u : 0U);
+			const unsigned rem = bytes*group - n*valid;
+			const uint64_t actual = uint64_t(sent*group*lanes + rem)*size;
+			const uint64_t periods = uint64_t(per)*group*lanes*size + rem;
+			if (!periods || actual*den < periods*want) continue;
+			const uint64_t error = (actual*den - periods*want)*65536ULL / periods;
+			if (error >= best) continue;
+			const uint64_t average = valid*den - group*want;
+			const uint64_t excess = ceilDiv(ceilDiv(bytes*group, valid)*average, group*den)
+			                      + (l ? ceilDiv(u*lanes*delta, den) : 0U);
+			const uint64_t delay = ceilDiv(ceilDiv(excess, 3U)*clock, p)
+			                     + size - upper + unsigned(l != 0U) + ceilDiv(4U*clock, p);
+			if (delay > 1023U || delay > limit || delay*p > v.t.width*clock) continue;
+			best = error;
+			v.boundary = (unsigned(delay) << 16) | upper;
+			v.tuMinusOne = size - 1U;
+			v.boundary2 = l ? 1U | ((upper-1U) << 1) | (u << 16) | (l << 20) : 0U;
+		}
+	}
+	return best != ~0ULL;
+}
+
+static bool build(const BaldurDpTiming &t, baldurVideo::Mode &v)
+{
+	using namespace baldurVideo;
+	if (t.width < 640U || t.width > 3840U || (t.width & 15U) || t.height < 480U ||
+	    t.height > 2160U || t.refresh_hz < 24U || t.refresh_hz > 240U ||
+	    t.pclk_khz < 25000U || t.pclk_khz >= 1080000U) return false;
+	for (unsigned id : DesktopModes) if (modes[id].matches(t)) return false;
+	v = {};
+	v.t = t;
+	v.planeWidth = v.imageWidth = t.width;
+	v.bpp = 4;
+	v.link = t.pclk_khz >= 720000U ? Mode::QuadHbr3 :
+	         (t.width > 2560U || t.pclk_khz >= 360000U) ? Mode::QuadHbr2 : Mode::DualHbr2;
+	if (v.ht() > 8192U || v.vt() > 8192U || v.vt()-t.height < 18U ||
+	    !fraction(t.pclk_khz, v.wide() ? 2700000U : 1350000U, v.m, v.n) ||
+	    !fraction(t.pclk_khz, 27000U*v.rate(), v.mvid, v.nvid)) return false;
+	const unsigned factor = 65535U / (v.mvid > v.nvid ? v.mvid : v.nvid);
+	v.mvid *= factor;
+	v.nvid *= factor;
+	return v.valid(v.slotBytes()) && transport(v);
+}
+} // namespace dpPlan

@@ -5,14 +5,42 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
+#include "../BaldurDpuDisplay/BaldurDpuProto.h"
 #include "BaldurUsbDp.h"
 
 extern "C" IOService *baldur_gop_external_allocate(void) __attribute__((weak_import));
+extern "C" void baldur_gop_external_latched(uint32_t, uint64_t) __attribute__((weak_import));
+
+// The worker alone owns the live INTF0 clocks. The slot can be used as
+// soon as it is released even if a sleep transition spoils the sample.
+extern "C" void baldur_external_latched(const BaldurDpTiming *mode)
+{
+	if (!baldur_gop_external_latched) return;
+	uint64_t edge = 0;
+	if (mode && mode->pclk_khz && mode->refresh_hz) {
+		const uint32_t ht = mode->width + mode->h_front_porch + mode->h_sync_width + mode->h_back_porch;
+		const uint32_t vt = mode->height + mode->v_front_porch + mode->v_sync_width + mode->v_back_porch;
+		uint32_t frame = 0, line = 0;
+		const uint64_t before = mach_absolute_time();
+		if (baldur_dpu_dp_sample(&frame, &line) && frame && line < vt) {
+			const uint64_t after = mach_absolute_time();
+			uint64_t limit = 0, elapsed = 0;
+			nanoseconds_to_absolutetime(250000ULL, &limit);
+			// Use the middle of the sampled scanline. The pixel clock already
+			// accounts for both pixels transferred per wide-bus INTF clock.
+			nanoseconds_to_absolutetime((2ULL * line + 1U) * ht * 500000ULL / mode->pclk_khz, &elapsed);
+			if (after - before <= limit && before >= elapsed)
+				edge = before + (after - before) / 2U - elapsed;
+		}
+	}
+	baldur_gop_external_latched(mode ? mode->pclk_khz : 0U, edge);
+}
 
 namespace {
 // Register exactly once. The boot path publishes the empty connector,

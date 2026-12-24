@@ -167,7 +167,7 @@
 		    (video().largeDesktop() && !external) ||
 		    (!cold && !(rd32(link, 0x40) & 1U)) || !framesPrepare() || !canScan()) return false;
 		dpuTouched = true;
-		if (!baldur_dpu_dp_begin(generation, modeIndex) || !canScan()) return false;
+		if (!baldur_dpu_dp_begin(generation, modeIndex, &video()) || !canScan()) return false;
 		(void)patAck(1U);
 		if (cold) {
 			wr32(link, 4, 0);
@@ -228,7 +228,21 @@
 			if (samples == 1 || samples == 40 || locked)
 				baldur_boot_log("BALDUR-DP: handoff gen=%u cold=%u event=%u main=%x frame=%u:%u rx=%02x n=%u us=%u locked=%u\n",
 				                generation, unsigned(cold), unsigned(event), ready, next, at, s[5], samples, elapsed, unsigned(locked));
-			if (locked) return true;
+			if (locked) {
+				if (!external || !video().splitDesktop()) return true;
+				// Kaanapali dispcc MDP RCG and Taycan-EKO-T PLL0. Report
+				// the live parent and divider, never assume a boot OPP.
+				const unsigned cfg = rd32(cc, 0x8168U);
+				const unsigned l = rd32(cc, 0x10U) & 0xffffU;
+				const unsigned alpha = rd32(cc, 0x14U) & 0xffffU;
+				const unsigned div = cfg & 31U;
+				const uint64_t pll = (19200ULL * ((uint64_t(l) << 16) | alpha) + 32768U) >> 16;
+				const unsigned khz = (cfg & 0x371fU) == (0x100U | div) && div && l < 132U ?
+				    unsigned(pll * 2U / (div + 1U)) : 0U;
+				baldur_boot_log("BALDUR-DP: MDP cfg=%x pll=%x/%x kHz=%u pixelPair=%u\n",
+				                cfg, l, alpha, khz, video().t.pclk_khz / 2U);
+				return canScan() && baldur_dpu_dp_check_feed() && canScan();
+			}
 			if (positive && !sync) firstRxFrame = next;
 			sync = positive;
 			IOSleep(elapsed < 300000U || positive ? 5 : 25);
@@ -327,6 +341,7 @@
 		IOLockWakeup(st->lock, &st->changing, false);
 		IOLockUnlock(st->lock);
 		const bool attached = baldur_external_attach();
+		if (attached) baldur_external_latched(&video().t);
 		baldur_boot_log("BALDUR-DP: independent gen=%u mode=%u attached=%u\n",
 		                generation, modeIndex, unsigned(attached));
 		unsigned flips = 0, irq = 0, misses = 0, reads = 0;
@@ -378,6 +393,7 @@
 			st->backSlot ^= 1U;
 			st->queued = false;
 			IOLockUnlock(st->lock);
+			baldur_external_latched(&video().t);
 			if (!(++flips % 120U)) {
 				baldur_boot_log("BALDUR-DP: independent flips=%u last120_ms=%llu latch_us=%u\n",
 				                flips, (unsigned long long)((shownUs - batchStart) / 1000U), unsigned(latchUs / 120U));
@@ -391,6 +407,7 @@
 		st->deskBase = 0;
 		st->queued = false;
 		IOLockUnlock(st->lock);
+		baldur_external_latched(nullptr);
 		baldur_boot_log("BALDUR-DP: independent end gen=%u flips=%u rx=%u\n", generation, flips, reads);
 	}
 
@@ -502,7 +519,7 @@
 		const unsigned rate = quad ? video().rate() :
 		                      lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
 		if ((quad && (!direct || ev.pin_assign != 3U || profile ||
-		              (directRequest && !(external && directRequest == 11U && video().uhdDesktop())))) ||
+		              (directRequest && !(external && directRequest == 11U && video().splitDesktop())))) ||
 		    (rate == 0x1eU && (caps[0] < 0x14U || !(caps[3] & 0x80U))) ||
 		    (!quad && st->shared && (profile || rate != 0x14U || lanes != 2U)) ||
 		    (!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||

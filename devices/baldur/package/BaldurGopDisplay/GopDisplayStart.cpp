@@ -18,6 +18,8 @@
 //
 // Nothing here is reachable unless the kernel is booted with baldur-gop=1.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
@@ -36,6 +38,7 @@
 #include <kern/debug.h>
 #include "GopDisplayTraits.h"
 #include "OriginalLegacyFramebufferABI.h"
+#include "../BaldurUsbDp/BaldurUsbDp.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -290,6 +293,58 @@ extern "C" void baldur_gop_external_notify(void *display, uint64_t state)
 {
     typedef void (*Fn)(void *, uint64_t);
     legacyEntry<Fn>(382)(display, state);
+}
+
+// The DP worker must never enter the display gate. A mode change can own
+// that gate while waiting for the worker to finish retraining. This lock
+// only protects the lifetime of the software interrupt and the timestamp.
+static IOLock *gExtWakeLock;
+static IOInterruptEventSource *gExtWake;
+static uint64_t gExtEdge;
+static uint32_t gExtClock;
+
+extern "C" bool baldur_gop_external_wake(void *source, bool install)
+{
+    auto *wake = static_cast<IOInterruptEventSource *>(source);
+    if (!wake) return false;
+    auto *lock = __atomic_load_n(&gExtWakeLock, __ATOMIC_ACQUIRE);
+    if (!lock && install) {
+        auto *fresh = IOLockAlloc();
+        if (!fresh) return false;
+        if (__atomic_compare_exchange_n(&gExtWakeLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            lock = fresh;
+        else IOLockFree(fresh);
+    }
+    if (!lock) return false;
+    IOLockLock(lock);
+    const bool ok = install ? !gExtWake : gExtWake == wake;
+    if (ok) {
+        gExtWake = install ? wake : nullptr;
+        gExtEdge = gExtClock = 0;
+    }
+    IOLockUnlock(lock);
+    return ok;
+}
+
+extern "C" void baldur_gop_external_latched(uint32_t clock, uint64_t edge)
+{
+    auto *lock = __atomic_load_n(&gExtWakeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    gExtEdge = edge;
+    gExtClock = clock;
+    if (gExtWake) gExtWake->interruptOccurred(nullptr, nullptr, 0);
+    IOLockUnlock(lock);
+}
+
+extern "C" uint64_t baldur_gop_external_phase(uint32_t clock)
+{
+    auto *lock = __atomic_load_n(&gExtWakeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return 0;
+    IOLockLock(lock);
+    const uint64_t edge = clock == gExtClock ? gExtEdge : 0;
+    IOLockUnlock(lock);
+    return edge;
 }
 
 extern "C" void native_legacy_parent_complete_current_swap(void *display)

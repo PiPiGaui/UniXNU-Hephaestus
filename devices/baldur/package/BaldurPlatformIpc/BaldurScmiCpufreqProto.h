@@ -153,6 +153,8 @@ struct wuji_cpufreq_gov {
 	uint8_t  tier1_c;         /* first tier entry point in whole degrees C */
 	uint64_t last_touch_ms;
 	uint64_t peak_until_ms[WUJI_SCMI_MAX_DOMAINS];
+	uint64_t gpu_sample_ms;
+	uint64_t gpu_recent_ms[4]; /* Earliest possible times of the last four cold submits. */
 };
 
 static inline uint32_t

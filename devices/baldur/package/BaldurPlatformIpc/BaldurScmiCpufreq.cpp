@@ -31,9 +31,10 @@ struct FcMap {
 };
 
 struct GovernorWindow {
-	uint32_t samples, limited, maxGapUs, maxKickUs;
-	uint32_t reads[WUJI_SCMI_MAX_DOMAINS], top[WUJI_SCMI_MAX_DOMAINS];
-	uint32_t mhzSum[WUJI_SCMI_MAX_DOMAINS];
+	uint32_t samples, sub12ms, maxGapUs, maxKickUs;
+	uint64_t sampleUs, limitedUs;
+	uint64_t readUs[WUJI_SCMI_MAX_DOMAINS], topUs[WUJI_SCMI_MAX_DOMAINS];
+	uint64_t mhzUs[WUJI_SCMI_MAX_DOMAINS];
 };
 
 struct BaldurCpuFreqState {
@@ -178,6 +179,21 @@ uint64_t nowMs(void)
 	return ns / 1000000ULL;
 }
 
+uint32_t samplePeriodMs(const wuji_cpufreq_gov &gov, uint64_t now, bool asleep, bool submitted)
+{
+	if (asleep) return 250U;
+	if (gov.mode != 3U) return 40U;
+	if (gov.legacy_boost || gov.therm_tier) return 16U;
+
+	/* Recheck within one 120 Hz frame during real input, rendering or a
+	 * rising CPU load. A new submit only shortens the next poll, never
+	 * raises the floor by itself. Exclude the synthetic boot touch hold. */
+	const bool touch = gov.last_touch_ms && now <= gov.touch_hold_until_ms;
+	const bool render = gov.gpu_rate_hz >= 85U && now <= gov.gpu_hold_until_ms;
+	const bool busy = gov.last_busy_pm[0] >= 350U || gov.last_busy_pm[1] >= 350U;
+	return touch || render || submitted || busy ? 8U : 16U;
+}
+
 void govCallback(thread_call_param_t, thread_call_param_t)
 {
 	if (__atomic_exchange_n(&gCf.govRunning, 1U, __ATOMIC_ACQ_REL) != 0U) {
@@ -317,15 +333,21 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		gCf.sampleAt = sample;
 	}
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
+	const bool submitted = gpuSub != gCf.gov.last_gpu_hint;
 	gCf.gov.tier1_c = (uint8_t)(baldur_thermal_settings() & 0xffU);
 	wuji_cpufreq_gov_step_ex(&gCf.gov, gCf.domains, gCf.numDomains, now,
 	                         touchEv, gpuSub, maxTemp, tflags, gCf.busy, want);
 	__atomic_store_n(&gCpuThermalSample, (uint16_t)maxTemp | ((uint32_t)gCf.gov.therm_tier << 16),
 	                 __ATOMIC_RELEASE);
+	/* Weight the readbacks by time so the 8 ms polls do not double the
+	 * contribution of an interactive interval to the six-second report. */
+	const uint64_t elapsedUs = ns / 1000ULL;
 	if (collect) {
 		++w.samples;
-		if (gCf.gov.therm_tier) ++w.limited;
-		if (ns / 1000ULL > w.maxGapUs) w.maxGapUs = (uint32_t)(ns / 1000ULL);
+		if (elapsedUs < 12000ULL) ++w.sub12ms;
+		w.sampleUs += elapsedUs;
+		if (gCf.gov.therm_tier) w.limitedUs += elapsedUs;
+		if (elapsedUs > w.maxGapUs) w.maxGapUs = (uint32_t)elapsedUs;
 	}
 
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
@@ -339,9 +361,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 				if (wuji_scmi_domain_set_arg(&dom, i) != raw) continue;
 				if (dom.opp_mhz[i] > gCf.peak[d]) gCf.peak[d] = dom.opp_mhz[i];
 				if (collect) {
-					++w.reads[d];
-					w.mhzSum[d] += dom.opp_mhz[i];
-					if (i == gCf.gov.max_idx[d]) ++w.top[d];
+					w.readUs[d] += elapsedUs;
+					w.mhzUs[d] += dom.opp_mhz[i] * elapsedUs;
+					if (i == gCf.gov.max_idx[d]) w.topUs[d] += elapsedUs;
 				}
 				break;
 			}
@@ -364,21 +386,21 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 
 	if (gCf.gov.mode == 3U && now - gCf.reportAt >= 6000ULL && !(tflags & WUJI_THERM_SCREEN_OFF)) {
 		// Sampled firmware levels, not cycle counts. gap and kick measure governor dispatch.
-		auto ratio = [](uint32_t n, uint32_t total) { return total ? n / total : 0U; };
+		auto ratio = [](uint64_t n, uint64_t total) { return total ? (uint32_t)(n / total) : 0U; };
 		printf("BALDUR-CPUFREQ: busy_pm=%u/%u req=%u/%u get=%u/%u peak_MHz=%u/%u temp_dC=%d/%d tier=%u touch=%u err=%u\n",
 		       gCf.busy[0], gCf.busy[1], gCf.domains[0].cur_mhz, gCf.domains[1].cur_mhz,
 		       gCf.domains[0].hw_get_raw, gCf.domains[1].hw_get_raw, gCf.peak[0], gCf.peak[1],
 		       gCf.cpuTempDc[0], gCf.cpuTempDc[1], gCf.gov.therm_tier, touchEv, gCf.gov.set_err);
-		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u\n",
-		       ratio(w.mhzSum[0], w.reads[0]), ratio(w.mhzSum[1], w.reads[1]),
-		       ratio(w.top[0] * 1000U, w.reads[0]), ratio(w.top[1] * 1000U, w.reads[1]),
-		       ratio(w.limited * 1000U, w.samples), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost);
+		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u sub12ms=%u\n",
+		       ratio(w.mhzUs[0], w.readUs[0]), ratio(w.mhzUs[1], w.readUs[1]),
+		       ratio(w.topUs[0] * 1000U, w.readUs[0]), ratio(w.topUs[1] * 1000U, w.readUs[1]),
+		       ratio(w.limitedUs * 1000U, w.sampleUs), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost, w.sub12ms);
 		w = {};
 		gCf.reportAt = now;
 		gCf.peak[0] = gCf.peak[1] = 0;
 	}
 	if (gCf.govCall && gCf.gov.mode != 0U) {
-		uint32_t periodMs = (tflags & WUJI_THERM_SCREEN_OFF) ? 250U : (gCf.gov.mode == 3U ? 16U : 40U);
+		const uint32_t periodMs = samplePeriodMs(gCf.gov, now, asleep, submitted);
 		uint64_t dl = 0ULL;
 		clock_interval_to_deadline(periodMs, NSEC_PER_MSEC, &dl);
 		thread_call_enter_delayed(gCf.govCall, dl);
