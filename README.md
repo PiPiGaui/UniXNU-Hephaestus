@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **启动长帧**　[R87](records/2026-12-25-r87.md) 可选记录旋转启动的六段耗时。旧真机记录回放与构建机像素验证通过，未部署。
 - **内屏时序**　[R86](records/2026-12-25-r86.md) 修正内屏 120 Hz 对照档的像素时钟描述。构建机回放通过，默认调度和外屏保持原状。
 - **内屏扫描**　[R85](records/2026-12-25-r85.md) 增加双路计数复核，性能工具分别报告扫描率和交换率。已编译并完成构建机回放，未部署。
 - **旋转输出诊断**　[R84](records/2026-12-25-r84.md) 增加测试窗口位置与 Metal 启动阶段检测，已通过构建机验证。真机在原版测试预热期间失去远程响应，原因待查。
@@ -191,9 +192,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R86 的实测索引与早期移植结果</summary>
+<summary>R38 至 R87 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R87 旋转服务启动计时](records/2026-12-25-r87.md)。记录旧日志回放、分段定义与构建机像素验收。
 
 [R86 内屏时序对照](records/2026-12-25-r86.md)。说明像素时钟截断和对照档限制。
 
@@ -323,6 +326,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R87](records/2026-12-25-r87.md) adds optional rotation startup timing. Historical replay and host pixel checks passed. Device tests are pending.
 - [R86](records/2026-12-25-r86.md) fixes the internal 120 Hz test profile in host replay. Default scheduling and external EDID are unchanged.
 - [R85](records/2026-12-25-r85.md) rechecks paired DSI counters and reports panel scan rates separately from swaps. Build and host replay passed. Device tests are pending.
 - [R84](records/2026-12-25-r84.md) adds test window tracking and Metal startup diagnostics. Host checks passed. Tablet access stalled during the unmodified baseline test. The cause remains open.
