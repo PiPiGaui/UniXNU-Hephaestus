@@ -5,7 +5,9 @@
 Run panel-window or external-window with --steps. For the internal display,
 supply --rotation from BALDUR_ROTATE_TRACE=1 on the same boot and during
 the same test. Use --iomfb separately for a ktrace trace -f S0x3180
---ndjson capture with the R75 internal screen only. None of these streams
+--ndjson capture with the R75 internal screen only. --match-iomfb pairs
+one R83 window log with a shorter capture inside its measured interval
+on the same boot, using continuous ticks in the callback. None of these streams
 measure the time a pixel reached the panel.
 """
 
@@ -21,15 +23,16 @@ def fields(line):
     return dict(part.split("=", 1) for part in line.split() if "=" in part)
 
 
-def samples(lines, prefix, keys, optional=""):
+def samples(lines, prefix, keys, *optional):
     result = []
     for line in lines:
         if not line.startswith(prefix):
             continue
         data = fields(line)
         row = {k: int(data[k]) for k in keys.split()}
-        if optional and any(k in data for k in optional.split()):
-            row.update({k: int(data[k]) for k in optional.split()})
+        for group in optional:
+            if any(k in data for k in group.split()):
+                row.update({k: int(data[k]) for k in group.split()})
         result.append(row)
     return result
 
@@ -67,10 +70,41 @@ def load_rotation(path):
     return rows, times
 
 
-def report(path, rotation):
+def window_load(lines, display):
+    if not any(line.startswith("window-gpu ") for line in lines):
+        return
+    data = one(lines, "window-gpu ")
+    if data["valid"] != "1":
+        return
+    start, stop = map(int, data["edge_us"].split("/"))
+    dt, busy, clip = (int(data[key]) for key in ("elapsed_us", "busy_us", "gpu_clip_us"))
+    skew = dt - int(display["elapsed_us"]) - start + stop
+    if not (dt > 0 and 0 <= busy <= dt and 0 <= clip <= dt+1 and
+            0 <= start <= 50000 and 0 <= stop <= 50000 and abs(skew) <= 50000):
+        raise ValueError("inconsistent GPU and display samples")
+    # Global counters. Neither busy per swap nor tier residency is the
+    # duration of an individual frame, and these times can overlap.
+
+    def share(us):
+        if not 0 <= us <= dt+1:
+            raise ValueError("invalid residency counter")
+        return f"{100*min(us, dt)/dt:.2f}"
+
+    parts = [f"busy_pct={share(busy)}", f"demand_over_cap_pct={share(clip)}"]
+    for domain in ("cpu", "gpu"):
+        key = domain + "_limit_us"
+        if key in data:
+            parts.append(f"{domain}_tier_pct={share(int(data[key]))}")
+    swaps = int(display["panel_swaps"])
+    if swaps > 0 and not int(display["dp_latches"]) and one(lines, "window id=")["builtin"] == "1":
+        parts.append(f"global_busy_ms_per_swap={busy/swaps/1000:.3f}")
+    print("window-load", *parts, f"edge_us={start}/{stop}")
+
+
+def report(path, rotation, markers=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
-                "peak type subtype")
+                "peak type subtype", "peak_begin peak_end")
     whole = one(lines, "window-loop ")
     display = one(lines, "display-delta phase=window-loop ")
     if (len(x) < 2 or len(x) != int(whole["n"]) + 1 or
@@ -78,7 +112,9 @@ def report(path, rotation):
             one(lines, "window calls=")["valid"] != "1" or display["valid"] != "1"):
         raise ValueError("missing steps, invalid counters or foreground changed")
     typed = "peak" in x[0]
-    if any(("peak" in step) != typed or not 0 <= step.get("peak", 0) <= step["send"]
+    peak_times = "peak_begin" in x[0]
+    if any(("peak" in step) != typed or ("peak_begin" in step) != peak_times or
+           not 0 <= step.get("peak", 0) <= step["send"]
            for step in x):
         raise ValueError("invalid dispatch samples")
     gaps, slow = [], []
@@ -89,6 +125,11 @@ def report(path, rotation):
                 t < u and t < a["due"] and a["calls"] > 0 and
                 min(a["pump"], a["send"]) >= 0 and residual >= -2):
             raise ValueError("invalid step timing")
+        if peak_times:
+            left, right = a["peak_begin"], a["peak_end"]
+            if (not typed or abs(right-left-a["peak"]) > 1 or
+                    ((left or right) and not a["done"] <= left <= right <= u)):
+                raise ValueError("invalid event bounds")
         gaps.append(u-t)
         if u-t >= 48_000_000:
             slow.append((t, u, a))
@@ -110,7 +151,16 @@ def report(path, rotation):
                 raise ValueError("check trace for gaps, mirrored output, audits or fallback")
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
+    window_load(lines, display)
     distribution("app", gaps, True)
+    distribution("past-due", [max(0, b["start"]-a["due"]) for a, b in zip(x, x[1:])])
+    if typed:
+        distribution("window-moved-peak", [a["peak"] for a in x[:-1]
+                                            if (a["type"], a["subtype"]) == (13, 4)])
+    if markers is not None:
+        if one(lines, "window id=")["builtin"] != "1" or int(display["dp_latches"]):
+            raise ValueError("clock matching requires the internal panel alone")
+        match_callbacks(one(lines, "window-clock "), x, slow, markers)
     if slow:
         def avg(key):
             return mean(a[key] for _, _, a in slow) / 1e6
@@ -136,13 +186,69 @@ def report(path, rotation):
 
 
 # TB323FU, R75 kernel, single internal display. ktrace --ndjson uses a
-# trace-relative clock. Do not join it to the uptime in AppKit steps.
-def iomfb_report(path):
+# trace-relative clock. Only use the embedded 0x40 ticks to join the two.
+def match_callbacks(clock, steps, slow, markers):
+    # Only the R75 single-display callback writes mach_continuous_time
+    # into event 0x40. Never align using ktrace's relative epoch alone.
+    numer, denom = int(clock["numer"]), int(clock["denom"])
+    if min(numer, denom) <= 0:
+        raise ValueError("invalid timebase")
+
+    def ns(ticks):
+        return ticks * numer // denom
+
+    bounds = []
+    for name in ("first", "last"):
+        a, ticks, b = map(int, clock[name].split("/"))
+        if ticks <= 0 or not 0 < a <= b <= a + 50000:
+            raise ValueError("clock sample interrupted")
+        if ((name == "first" and b > steps[0]["start"]) or
+                (name == "last" and a < steps[-1]["done"])):
+            raise ValueError("clock samples do not bracket steps")
+        bounds.append((ns(ticks)-b-2, ns(ticks)-a+2))
+    lo = max(x for x, _ in bounds)
+    hi = min(y for _, y in bounds)
+    if lo > hi:
+        raise ValueError("clock offset changed, check for sleep")
+    times = [ns(t) for t, _ in markers]
+    offsets = [t-rel for t, (_, rel) in zip(times, markers)]
+    spread = max(offsets)-min(offsets)
+    if (spread > 50000 or any(a >= b for a, b in zip(times, times[1:])) or
+            times[0]-hi < steps[0]["start"] or times[-1]-lo > steps[-1]["done"]):
+        raise ValueError("trace must be continuous and inside the timed window")
+
+    def counts(intervals):
+        covered = []
+        uncertain = 0
+        for a, b in intervals:
+            if a < times[0]-lo or b > times[-1]-hi:
+                continue
+            # Count (a,b]. Drop intervals whose boundary can change a count.
+            lower = bisect_right(times, b+lo) - bisect_right(times, a+hi)
+            upper = bisect_right(times, b+hi) - bisect_right(times, a+lo)
+            if lower != upper:
+                uncertain += 1
+            else:
+                covered.append(lower)
+        return (f"total={len(intervals)} covered={len(covered)} boundary={uncertain}"
+                f" zero={covered.count(0)} one={covered.count(1)}"
+                f" multiple={sum(n >= 2 for n in covered)} callbacks={sum(covered)}")
+
+    print(f"clock uncertainty_ns={hi-lo} trace_spread_ns={spread}")
+    print("callbacks-per-app-ge48", counts([(a, b) for a, b, _ in slow]))
+    if "peak_begin" in steps[0]:
+        peaks = [(r["peak_begin"], r["peak_end"]) for r in steps[:-1]
+                 if (r["type"], r["subtype"]) == (13, 4) and r["peak"] >= 16_666_667]
+        print("callbacks-per-moved-ge16.7", counts(peaks))
+
+
+def iomfb_report(path, match=False):
     submit = (0x1e1, 0x50, 0x10, 0x308, 0x1e2)
     retire = (0x1e9, 0x310, 0x1ea)
     stages = submit + retire
     required = set(stages) - {0x310}
     swaps = {}
+    callbacks = {}
     previous = -1
     with path.open(encoding="utf-8") as f:
         for line in f:
@@ -152,13 +258,20 @@ def iomfb_report(path):
             k = int(e["debugid"]) - 0x31800000
             if not 0 <= k < 0x10000:
                 raise ValueError("expected only S0x3180 events, check filter or trace loss")
-            if k not in stages:
+            if k not in stages and not (match and k == 0x40):
                 continue
             t = int(e["timestampns"])
             sid, layer = (int(v) for v in e["args"][:2])
             if t < 0 or t < previous or not 0 < sid <= 0xffffffff:
                 raise ValueError("invalid IOMFB time or swap ID")
             previous = t
+            if k == 0x40:
+                lower, mask = map(int, e["args"][2:4])
+                if (sid in callbacks or mask != 1 or
+                        not 0 <= layer <= 0xffffffff or not 0 <= lower <= 0xffffffff):
+                    raise ValueError("unexpected continuous clock event")
+                callbacks[sid] = ((layer << 32) | lower, t, int(e["pid"]), int(e["threadid"]))
+                continue
             if ((k in (0x10, 0x1e9, 0x1ea) and layer != 1) or
                     (k == 0x310 and layer != 0)):
                 raise ValueError("expected only internal layer zero")
@@ -170,6 +283,7 @@ def iomfb_report(path):
     if any(b != a + 1 for a, b in zip(ids, ids[1:])):
         raise ValueError("swap ID gap or wrap, use a single short trace")
     complete = []
+    markers = []
     for sid, row in swaps.items():
         if not required.issubset(row):
             if sid in (ids[0], ids[-1]):
@@ -181,6 +295,12 @@ def iomfb_report(path):
         times = {k: row[k][0] for k in stages if k in row}
         if list(times.values()) != sorted(times.values()):
             raise ValueError("unexpected IOMFB stage order")
+        if match:
+            mark = callbacks.get(sid)
+            if (not mark or mark[2:] != row[0x1e9][1:] or
+                    not times[0x1e9] <= mark[1] <= times.get(0x310, times[0x1ea])):
+                raise ValueError("missing or inconsistent retirement clock")
+            markers.append(mark[:2])
         complete.append(times)
     if len(complete) < 2:
         raise ValueError("insufficient complete IOMFB swaps")
@@ -201,6 +321,7 @@ def iomfb_report(path):
     gaps = [b[0x1e1]-a[0x1ea] for a, b in pairs]
     print(f"overlap={sum(v < 0 for v in gaps)}")
     distribution("retire-to-next-nonoverlap", [v for v in gaps if v >= 0], show_mean=True)
+    return markers
 
 
 def main():
@@ -208,8 +329,12 @@ def main():
     parser.add_argument("windows", nargs="*", type=Path)
     parser.add_argument("--iomfb", nargs="+", type=Path,
                         help="analyze separate S0x3180 NDJSON captures on the R75 internal path")
+    parser.add_argument("--match-iomfb", type=Path,
+                        help="match one R83 window log and its own shorter R75 panel trace")
     parser.add_argument("--rotation", type=Path)
     args = parser.parse_args()
+    if args.match_iomfb and (args.iomfb or args.rotation or len(args.windows) != 1):
+        parser.error("--match-iomfb requires exactly one window log and no other trace")
     if args.iomfb and (args.windows or args.rotation):
         parser.error("IOMFB traces use a separate clock. Report them separately.")
     if not args.iomfb and not args.windows:
@@ -219,7 +344,8 @@ def main():
             iomfb_report(path)
         trace = load_rotation(args.rotation) if args.rotation else None
         for path in args.windows:
-            report(path, trace)
+            markers = iomfb_report(args.match_iomfb, match=True) if args.match_iomfb else None
+            report(path, trace, markers)
     except (KeyError, ValueError, TypeError, OSError) as exc:
         print(f"frame report: {exc}", file=sys.stderr)
         return 1
