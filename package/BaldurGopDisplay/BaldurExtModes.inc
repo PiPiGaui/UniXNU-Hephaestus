@@ -1,6 +1,32 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NativeLegacyDisplay members, macOS 26C5035r. The DP worker supplies a
 // generation-consistent EDID and the ordered subset it can actually scan.
+bool tbExtBaseline()
+{
+    if (tbExtBaselineReady) return true;
+    primary = false;
+    tbExtWidth = 1920U;
+    tbExtHeight = 1080U;
+    tbExtHz = 60U;
+    installBootDimensions(tbExtWidth, tbExtHeight);
+    // An external connector must never acquire the built-in digitizer's
+    // UUID. Keep it stable across mode changes and partial extension reads.
+    uint8_t u[16];
+    containerID(u);
+    u[0] ^= 0x80;
+    char uuid[37];
+    snprintf(uuid, sizeof(uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
+
+    OSDictionary *limits = OSDictionary::withCapacity(1);
+    tbExtBaselineReady = limits && putNumber(limits, "MaxNumLayers", 1) &&
+                         setProperty("IOMFBNumLayers", limits) &&
+                         setProperty("IOMFBUUID", uuid) && setProperty("external", kOSBooleanTrue);
+    OSSafeReleaseNULL(limits);
+    if (tbExtBaselineReady) native_legacy_hotplug_notify(this, 0);
+    return tbExtBaselineReady;
+}
+
 bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected,
                   const uint8_t *edid, unsigned bytes)
 {
@@ -35,18 +61,6 @@ bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected
         }
         while (n && name[n-1] == ' ') name[--n] = 0;
     }
-
-    // An external connector must never acquire the built-in digitizer's
-    // UUID. Keep it stable across mode changes and partial extension reads.
-    uint8_t u[16];
-    containerID(u);
-    u[0] ^= 0x80;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (unsigned i = 8; i < 126; ++i) hash = (hash ^ edid[i]) * 0x100000001b3ULL;
-    for (unsigned i = 0; i < 7; ++i) u[9+i] ^= uint8_t(hash >> (8*i));
-    char uuid[37];
-    snprintf(uuid, sizeof(uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-             u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
 
     // IOAV Colorimetry 1 selects 8-bit sRGB BGRA for an external display.
     OSObject *rgb = native_legacy_ioav_color(2, 8, 0, 0, 0, 1, false, nullptr, nullptr, nullptr, nullptr);
@@ -118,7 +132,7 @@ bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected
             !putNumber(source, "MaxSrcRectTotal", 0) || !putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0) ||
             !putNumber(source, "IOMFBCompressionSupport", 0) || !putNumber(source, "IOMFBAsyncRGBCompressionSupport", 0)) break;
         ok = provider->setProperty("external", kOSBooleanTrue) && setProperty("external", kOSBooleanTrue) &&
-             setProperty("IOMFBUUID", uuid) && setProperty("NativeDisplayEDID", raw) &&
+             setProperty("NativeDisplayEDID", raw) &&
              setProperty("IODisplayEDID", raw) && setProperty("DisplayVendorID", vendor, 32) &&
              setProperty("DisplayProductID", product, 32) && setProperty("DisplayAttributes", attrs) &&
              setProperty("Transport", transport) && setProperty("IOMFBNumLayers", layers) &&

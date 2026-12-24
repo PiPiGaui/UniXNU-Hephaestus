@@ -15,7 +15,9 @@
 extern "C" IOService *baldur_gop_external_allocate(void) __attribute__((weak_import));
 
 namespace {
-// The serialized DP worker holds both references for the life of DP0.
+// Register exactly once. The boot path publishes the empty connector,
+// the explicit DP request can retry if boot publication failed.
+volatile uint32_t gAttachState;
 IOService *gExternalProvider = nullptr;
 IOService *gExternalDisplay = nullptr;
 
@@ -34,20 +36,13 @@ IOService *makeExternalProvider()
 }
 } // namespace
 
-extern "C" bool
-baldur_external_attach(void)
+static bool attachConnector()
 {
 	if (gExternalDisplay && gExternalProvider) return true;
 	if (!baldur_gop_external_allocate) {
 		baldur_boot_log("BALDUR-EXTDISP: external GOP backend unavailable\n");
 		return false;
 	}
-
-	// Obtain the same EDID used for training, including DisplayID extensions.
-	// Called without the DP state lock. The getter takes it internally.
-	uint8_t edid[512];
-	const unsigned bytes = baldur_dp_get_edid(edid, sizeof(edid));
-	if (bytes < 128U) return false;
 
 	IOService *resources = IOService::getResourceService();
 	IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
@@ -83,8 +78,7 @@ baldur_external_attach(void)
 		if (!display->setProperty("IOClass", "IOMobileFramebuffer") ||
 		    !display->setProperty("IOProviderClass", provider->getMetaClass()->getClassName()) ||
 		    !display->setProperty("IOMatchCategory", "IOMobileFramebuffer") ||
-		    !display->setProperty("external", kOSBooleanTrue) ||
-		    !display->setProperty("NativeDisplayEDID", edid, bytes)) break;
+		    !display->setProperty("external", kOSBooleanTrue)) break;
 
 		stage = "display probe";
 		SInt32 score = 0;
@@ -98,8 +92,8 @@ baldur_external_attach(void)
 		gExternalDisplay = display;
 		armIo->release();
 		display->registerService();
-		baldur_boot_log("BALDUR-EXTDISP: registered /arm-io/dispext0 provider=%s edid=%u\n",
-		                provider->getMetaClass()->getClassName(), bytes);
+		baldur_boot_log("BALDUR-EXTDISP: registered /arm-io/dispext0 provider=%s offline\n",
+		                provider->getMetaClass()->getClassName());
 		return true;
 	} while (false);
 
@@ -112,4 +106,14 @@ baldur_external_attach(void)
 	OSSafeReleaseNULL(provider);
 	OSSafeReleaseNULL(armIo);
 	return false;
+}
+
+extern "C" bool baldur_external_attach(void)
+{
+	uint32_t expected = 0;
+	if (!__atomic_compare_exchange_n(&gAttachState, &expected, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return expected == 2U;
+	const bool registered = attachConnector();
+	__atomic_store_n(&gAttachState, registered ? 2U : 0U, __ATOMIC_RELEASE);
+	return registered;
 }

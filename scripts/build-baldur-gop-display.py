@@ -1328,13 +1328,13 @@ extern "C" IOService *baldur_gop_external_allocate(void) {
 }""")
     for signature, action in (
             ('bool start(IOService *provider)', 'return tbExtStart(provider);'),
-            ('bool startHardware()', 'return tbExtCount || tbExtDiscover();'),
-            ('void stop(IOService *provider)', 'tbExtConnected=false;tbExtStopTimer();tbExtDrain();native_legacy_parent_stop(this,provider);return;'),
-            ('void free()', 'tbExtStopTimer();OSSafeReleaseNULL(tbExtChild);native_legacy_parent_free(this);return;'),
+            ('bool startHardware()', 'return tbExtBaseline();'),
+            ('void stop(IOService *provider)', 'tbExtConnected=false;tbExtStopTimer();tbExtDrain();if(logicalPM){PMstop();logicalPM=false;}native_legacy_parent_stop(this,provider);return;'),
+            ('void free()', 'tbExtStopTimer();if(logicalPM){PMstop();logicalPM=false;}OSSafeReleaseNULL(tbExtChild);native_legacy_parent_free(this);return;'),
             ('void registerService(IOOptionBits options=0)', 'IOService::registerService(options);return;'),
             ('IOReturn setPowerState(unsigned long ordinal,IOService *device)', 'return native_legacy_parent_set_power_state(this,ordinal,device);'),
             ('int applyStateRequest(OriginalLegacyStateRequest *request,bool powered)', 'return native_legacy_parent_apply_state_request(this,request,powered);'),
-            ('IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client)', 'return native_legacy_parent_new_user_client(this,task,security,type,client);'),
+            ('IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client)', 'return tbExtClient(task,security,type,client);'),
             ('bool getRefreshAttributes(uint64_t *words,bool fixed)', 'return tbExtRefresh(words,fixed);'),
             ('IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID)', 'return tbExtSelect(colorID,timingID);'),
             ('bool validateSwap(const OriginalLegacySwapRequest *request)', 'return tbExtValidate(request);'),
