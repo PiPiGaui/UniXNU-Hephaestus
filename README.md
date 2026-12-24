@@ -1,12 +1,187 @@
-# Hephaestus · 联想拯救者 Y700 五代
+# UniXNU-Hephaestus · baldur
 
-[PiPiGaui](https://github.com/PiPiGaui) 维护的 **macOS 27.3（26C5035r）** 实验移植，面向 Lenovo Legion Tab Y700 Gen 5（TB323FU、SM8850P、Adreno 840）。项目名取自希腊神话中的锻造之神。设备树、驱动和构建配置继续使用板名 `baldur`。
+**Lenovo Legion Tab Y700 Gen 5** · TB323FU · `baldur` · macOS 27.3
 
-[项目首页](https://github.com/PiPiGaui/UniXNU-Hephaestus) · [独立设备分支](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) · [适配记录](porting.toml) · [板级配置](board.toml) · [实测方法](scripts/baldur-metal-check.mm)
+[简体中文](#简体中文) · [English](#english) · [项目首页](https://github.com/PiPiGaui/UniXNU-Hephaestus) · [温控面板](#hephaestus-thermal) · [PD 旁路](#pd-快充自动旁路) · [构建](#配置与构建) · [开发清单](TODO.md) · [实测记录](records/) · [硬件档案](porting.toml)
 
-## 实机进度
+## 简体中文
 
-[查看适配待办和实测数据](TODO.md) · 包括 CPU 调度、GPU、DPU 分层、外屏模式与逐项验收。
+**联想给了它两个 USB-C 口，我们又给它加了一个 Dock。**
+
+Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发的拯救者 Y700 五代 macOS 移植，名字取自希腊神话中的火神。
+
+拿在手里，双指滚动、捏合缩放、三指切换。回到桌前，长边接显示器，短边接键鼠，直接把窗口拖到外屏。两种用法共用一个启动项。
+
+> [!IMPORTANT]
+> 目前是开发版。下文实测来自一台 **16 GB + 512 GB 的 TB323FU**。这台机器使用单系统布局，macOS 占用 Android 的 `userdata` 分区，写入会清除原有用户数据。仓库只提供源码和构建配置，不分发系统镜像、密钥或厂商固件。
+
+### 测试机
+
+| 部件 | 规格与运行配置 |
+| --- | --- |
+| 平台 | Snapdragon 8 Elite Gen 5 · SM8850P · 6 个 Oryon 核心 + 2 个 Prime 核心 |
+| 图形与显示 | Adreno 840 · DPU 13 · 双路 DSI · 横屏 3040 × 1904 |
+| 内存与存储 | 16 GB RAM，系统可见约 13 GiB · 512 GB UFS，实测 APFS Data 卷 430 GiB |
+| 系统 | macOS 27.3 `26C5035r` · XNU `12377.121.6` · 4 KiB CPU 页 |
+| 无线与输入 | WCN7860 · 联咏 NT36536 多点触控 · 双 USB-C |
+
+### 最近做到了哪一步
+
+- **桌面**　[原生 Metal 试验](records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
+- **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
+- **调度**　[R65b](records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先用两颗 Prime，繁忙时可以转到另外六颗核心。固定单线程整数负载快了约 20%，[八线程成绩](records/2026-12-24-r66.md)仍在追赶旧版。
+- **供电**　[R68b](records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。需要正常快充时，关掉这个开关即可。
+
+### 120 Hz 跑起来怎么样？
+
+显示器的输入读数、驱动换帧次数和应用帧率分开记。以下数字取自不同版本的指定负载。
+
+| 测试场景 | 实机读数 | 计数方式 |
+| --- | ---: | --- |
+| [R60](records/2026-12-24-r60.md) · 4K120 扩展，仅外屏播放测试动画 | 119.99 / 119.92 次/秒 | 外屏锁存，两轮 |
+| [R60](records/2026-12-24-r60.md) · 内外屏同时播放动画 | 108.10 / 108.36 次/秒 | 同上，仅计外屏 |
+| [R61 记录](records/2026-12-24-r61.md) · R60 外屏快速移窗 | 69.40 次/秒 | 外屏锁存，首轮开启窗口阴影 |
+| [R68b](records/2026-12-24-r68.md) · CPU 并发负载，隐藏「登录项」设置窗口 | 118.33 次/秒 | 内屏缓冲交换，小电流维持，GPU 独立温控试验 |
+| [R68b](records/2026-12-24-r68.md) · 再次显示同一设置窗口 | 73.32 次/秒 | 同上，移窗调用 P95 达 10.30 ms |
+
+火神的压力测试，居然是打开「系统设置」。普通充电时也能复现这次掉帧，接下来要分别测量窗口合成、提交等待和 GPU 旋转的耗时。
+
+### 硬件支持
+
+| 子系统 | 状态 | 已验证的范围与限制 |
+| --- | --- | --- |
+| 启动与存储 | 可用 | UFS 上的 APFS 系统可进入桌面。带屏冷启动曾发生 I/O 超时，建议进桌面后再接屏 |
+| 内屏与背光 | 可用 | 横屏、GPU 旋转、系统亮度调节。双路扫描计数约 120 Hz，仍需对齐 165 Hz 软件回调 |
+| 触控 | 可用 | 实测五指并发，支持滚动、缩放和三指手势。十指和手写笔待测 |
+| USB 与 Wi-Fi | 可用 | 两个口分别通过键鼠换口测试，长边 DP 与短边键鼠可共存。Wi-Fi 已用于 SSH 和无线更新 |
+| DisplayPort | 部分可用 | 已验证直连镜像和独立扩展，PG27UCDM 扩展实测含 1440p120、4K60、4K120。4K120 为 RGB 6 bpc，切换可能回退。4K240 只读到时序 |
+| DPU 分层 | 实验 | [跨双路 DSI 叠层、换址和撤层](records/2026-12-24-r47.md)通过。自动分层曾黑屏，日常单层启动。UBWC 压缩直出待验 |
+| NativeMetal | 实验 | 已跑通系统桌面、离屏读回和部分应用测试。仍在验证复杂窗口、长帧和图形兼容性 |
+| CPU 与温控 | 部分可用 | 8 核运行，CPU 和 GPU 可分别设置降频起点。[11 路 GPU 测温](records/2026-12-24-r67.md)已验证，日常 GPU 策略仍参考 CPU 热点 |
+| 电池与 PD | 部分可用 | 可读电量、温度和电流。自动旁路默认关闭，通过限制电池充电电流维持小电流，尚未确认电池物理隔离。R67 接电后曾意外重启一次，原因待查 |
+| 蓝牙与音频 | 调试中 | 蓝牙控制器可识别，HCI 仍会超时。CoreAudio 已接入，扬声器播放和麦克风录音待验 |
+| 视频与睡眠 | 待验证 | Iris 硬件编解码、整机休眠和唤醒后外设恢复尚未通过完整测试 |
+
+### 源码导航
+
+| 想了解什么 | 从这里开始 |
+| --- | --- |
+| 板级配置与固件 | [board.toml](board.toml) · [内核配置](configs/) · [固件清单](proprietary-files.txt) |
+| CPU、内屏与外设 | [CPU](package/BaldurArmCpu/) · [DPU](package/BaldurDpuDisplay/) · [USB-C、DP 与电池](package/BaldurUsbDp/) |
+| 原生图形与性能 | [NativeMetal 构建](scripts/build-baldur-native-metal.py) · [Metal 与移窗测试](scripts/baldur-metal-check.mm) · [温控面板](scripts/HephaestusThermal.mm) |
+| 复测与提交 | [版本记录](records/) · [移植状态](porting.toml) · [开发清单](TODO.md) |
+
+### 使用与诊断
+
+默认桌面同时保留多点触控与外屏热插拔。启动后用长边接显示器，短边接扩展坞。若直连屏只报低刷新率，先核对当前链路速率和通道数，重新插拔后再看「系统设置 → 显示器」。HDMI 扩展坞已读到显示器信息并保留键鼠，视频出图需单独验证。
+
+在 macOS 中核对热插拔代次和显示器状态。
+
+```sh
+ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|BaldurSoCCPPan'
+```
+
+`edid-valid` 表示已读到显示器信息。验证扩展桌面时，还要核对系统模式、显示器输入读数、桌面内容和硬件锁存计数。[R53 的模式筛选](records/2026-12-24-r53.md)和 [R54 的高刷实测](records/2026-12-24-r54.md)记录了这些步骤。
+
+<details>
+<summary>显示诊断和旧版启动参数</summary>
+
+### 显示诊断
+
+**R38 的 `dpu-overlay=3` 试验曾两次出现内屏黑屏，包含一次未接外设的启动。R39 将常用项调回 `dpu-overlay=2`，默认单层。** 模式 3 仅供排查。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。
+
+在 GPU 日志中，`source_offer/writer/tail` 记录首次观测到的旋转请求编号、最近的候选写入序号和当时的队尾。三处物理页采样只用于关联事件，不能证明两个缓冲区完全独立。频率字段是请求值。
+
+</details>
+
+### Hephaestus Thermal
+
+新内核提供独立的 CPU、GPU 第一档温度设置，范围 55–73 °C。没有安装客户端或保存过策略时，内核使用 70、76、82 °C 三档，降温 3 °C 解除对应档位。后两档和硬件保护常驻。日常默认按 CPU 最高温调节 GPU 上限。R67 可临时观察 GPU 热点或试验独立温控。从面板 1.1 起，温度显示只读已有缓存，会标明温度来源。
+
+在构建 Mac 上执行下列命令，将生成的应用拷贝到平板 `/Applications/Hephaestus Thermal.app`。需要带温控接口的内核，R35 及更早版本无法使用此控制面板。
+
+```sh
+sh scripts/build-hephaestus-thermal.sh "$PWD/out"
+```
+
+R38 已实测命令行保存 68/69 °C，重启后两值自动恢复，重置后回到 70/70 °C。实测时 GPU 策略参考 CPU 最高温。
+
+在应用中调节两条滑杆并点「保存」。首次或再次保存时 macOS 会要求管理员授权。应用立即回读两项生效值，把启动参数写入 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist`。开机时只运行一次恢复命令。退出窗口不影响控制，移动或删除应用前请点「恢复默认」移除开机配置。命令行也可操作。
+
+```sh
+tool="/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal"
+"$tool" status
+sudo "$tool" set 68 70
+sudo "$tool" reset
+```
+
+### PD 快充自动旁路
+
+[R68b 原装充电器实测](records/2026-12-24-r68.md) 已验证 PD 供电时让电池维持小电流。Hephaestus Thermal 1.2 的「PD 快充自动旁路」开关需要管理员授权，单独保存，首次安装默认只监测。打开后接上 PD 快充，等待升压并正常起充。约半分钟后可在面板核对电池电流，重新插线可能更久。需要给电池正常充电时关闭开关。
+
+原装 PPS 实测输入约 8.8 V，电池仍充入约 0.1 A。系统电池图标可能继续显示充电。面板中的电池正电流表示充入，负值表示放电。电流上限由固件回读，实际电流由电池计量。未确认电池物理断开。普通 5 V 输入不满足启用条件，已通过回放，仍待实测。开关与温控策略独立，恢复温控默认值不会关闭自动旁路。
+
+```sh
+tool="/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal"
+sudo "$tool" pd-on    # 启用并保存
+# sudo "$tool" pd-off  # 关闭并恢复原上限
+```
+
+开启和关闭命令二选一。开机任务位于 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.pd.plist`，只在开机时运行一次。卸载前关闭开关并等面板确认退出。
+
+## 配置与构建
+
+本仓库使用 UniXNU Format 2。同一份 [board.toml](board.toml) 保留两个系统配置，均基于 [XNU 12377.121.6](unixnu.lock)，CPU 页大小为 4 KiB。
+
+| 系统 | 配置 | 内核配置 | 目标分区 |
+| --- | --- | --- | --- |
+| macOS 27.3，当前开发重点 | `macos-27.3-26C5035r` | [baldur_macos_defconfig](configs/baldur_macos_defconfig) | `userdata`，单系统布局 |
+| iPadOS 27.0.1，仓库默认，未验证实机启动 | `ipados-27.0.1-24A446` | [baldur_ipados27_defconfig](configs/baldur_ipados27_defconfig) | `unixnu`，独立分区 |
+
+**两种布局不能混用。** macOS 目标与 Android 用户数据分区重叠，写入会破坏原数据。分区范围只对应这台测试机的布局，操作前需核对 GPT 并保留完整备份。仓库不分发系统镜像、厂商固件、设备标识或密钥。
+
+### 检查配置
+
+将本仓库与 [UniXNU 框架](https://github.com/UniXNU/UniXNU) 并排检出，框架需包含子模块。以下命令从本仓库根目录运行，使用 Python 3.11 或更新版本。
+
+```sh
+python3 tools/ci_audit.py
+python3 ../UniXNU/scripts/porting-record.py check --device .
+python3 ../UniXNU/unixnu status --json --os macos-27.3-26C5035r -D .
+bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
+```
+
+`--dry-run` 只预览命令。通用脚本对 macOS 27 和 iPadOS 27 显示默认标签 `16k`，本板的两个基础 defconfig 均关闭了 `CONFIG_XNU_ARM64_16K_PAGES`，请同时核对解析结果与最终内核配置。
+
+### macOS 打包入口
+
+**原生图形试验**　先阅读 [R55 的独立进程构建与读回测试](records/2026-12-24-r55.md)，再核对 [R56 双驱动菜单](records/2026-12-24-r56-r57.md) 和 [R65b 调度器参数](records/2026-12-24-r65.md)。[构建脚本](scripts/build-baldur-native-metal.py) 的 `--dual` 保留兼容插件并添加试验入口，`--edge` 需要匹配 R65 系列之后支持 Edge 的内核。启动后检查 WindowServer 和旋转进程实际加载的插件。
+
+**兼容图形路径**　下方 `--gpu-backend m2v` 命令用于旧版 Metal 转译后端。
+
+按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。GPU 固件清单见 [proprietary-files.txt](proprietary-files.txt)，触控和音频还需要[本地固件工具](scripts/inject-baldur-firmware.py)列出的输入。固件文件放在 `.cache/firmware/`。
+
+```sh
+python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
+bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
+```
+
+完整参数、Data 初始化和依赖安装见 [package 工作流](.github/workflows/package.yml)。以上是开发用构建入口，完整打包和真机复现仍需用同一提交重新验证。
+
+### 板级限制
+
+- 不同版本的固件文件、内存映射和分区布局需要单独核对。不能直接用 2.0.12.088 的哈希为 2.0.12.043 的固件文件做验证。
+- TLMM 实测基址为 `0x0F100000`。访问厂商设备树中的 `0x0F000000` 可能导致复位。显示时钟开启前不要读取 MDSS `0x09800000`。
+- 保留开源 [UEFI 覆盖层](firmware/)，避免引入会关闭屏幕扫描时钟的原厂 DXE。帧缓冲区采用 write-combine 映射。
+
+## 版本档案
+
+<details>
+<summary>R38 至 R68b 的实测索引与早期移植结果</summary>
+
+以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R68b PD 旁路与插拔](records/2026-12-24-r68.md)。原装 PPS 充电头实测支持小电流维持、拔线恢复和重新接入。控制面板新增独立开关。
 
 [R67 独立测温与供电](records/2026-12-24-r67.md)。Adreno 840 的 11 路传感器已实测。温控面板区分限温时间和实际需求受限时间。独立调节仍在试验。
 
@@ -48,15 +223,14 @@
 | 接口与电源 | 两个 USB-C 口分别通过扩展坞键鼠及换口测试。Wi-Fi、亮度和电池读数可用。R47 在 PG27UCDM 上确认 1440p60 桌面和 1080p120 输入，5 个 USB 设备保持在线 | 首次出图不稳定，常用项仅探测显示器。蓝牙仍有通信超时 |
 | 内存与存储 | macOS 报告约 13 GiB，测试机 Data 卷 430 GiB | 固件和设备保留区不能分配给应用。分区边界因设备而异 |
 
+</details>
+
+<details>
+<summary>从读出 EDID 到第一次桌面镜像</summary>
+
 ### USB-C 与外屏
 
 R57 日常桌面和日志项共用 `usb=2 dp=2 tb-tpg=2 dpu-overlay=1`，仅在长边口检测到 DP 连接后开启外屏。USB 2.0 主机负责键鼠。收到有效的 HPD 后，驱动核对 PHY 状态，再读取显示器的 EDID 和接收端能力。带 HDMI 的扩展坞可以同时提供 USB 设备和视频转接，拔掉 HDMI 时只清理显示器信息。R38 在长边口同时识别了 PD2706 的 USB 2.0 Hub 和 4K60 模式，断开后已清除 EDID。R39 通过同一只扩展坞读取了 HDMI 显示器的 1440 × 900 模式，插入 HDMI 后键鼠仍可操作，拔出后 5 个 USB 设备的编号不变。两个物理口同时传输 USB 数据仍待验证。
-
-在 macOS 中核对热插拔代次和显示器状态。
-
-```sh
-ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|BaldurSoCCPPan'
-```
 
 `edid-valid` 只表示读到了显示器信息。R40 日志项按引脚和接收端能力选择两通道或四通道 HBR2，在确认支持 1080p60 后尝试发送 30 秒棋盘图。R40 至 R43 的日志项停用 USB 键鼠。R44 的共存实验仅在日志项使用 `usb=2 dp=2 tb-tpg=2`。
 
@@ -66,76 +240,46 @@ R40 直连实测中，两台显示器在正反两个方向都能锁住前两条�
 
 R42 在 PG27UCDM 上显示了独立 DPU 色卡，9 次换址成功，关闭外屏时最后一次刷新仍未完成。R43 日志项第二次尝试时，PG27UCDM 显示了锁屏镜像，60 秒内完成 934 次换帧，两次退出都已完成刷新并还原。该接口能读出 4K 240 Hz 时序，实测信号为 1080p60。R44 日志项同时保留了短边的 5 个 USB 设备和长边的外屏测试图。旧版缓冲区检查拒绝切至镜像，R45 修改后，五次镜像尝试有一次显示了解锁后的桌面，持续 60 秒完成 1647 次翻页。稳定接入和持续出图仍待解决。显示器模式表、带宽估算和实测出图分开记录。详见[适配待办](TODO.md)。
 
-### 显示诊断
-
-**R38 的 `dpu-overlay=3` 试验曾两次出现内屏黑屏，包含一次未接外设的启动。R39 将常用项调回 `dpu-overlay=2`，默认单层。** 模式 3 仅供排查。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。
-
-在 GPU 日志中，`source_offer/writer/tail` 记录首次观测到的旋转请求编号、最近的候选写入序号和当时的队尾。三处物理页采样只用于关联事件，不能证明两个缓冲区完全独立。频率字段是请求值。
-
-### Hephaestus Thermal
-
-新内核提供独立的 CPU、GPU 第一档温度设置，范围 55–73 °C。没有安装客户端或保存过策略时，内核使用 70、76、82 °C 三档，降温 3 °C 解除对应档位。后两档和硬件保护常驻。日常默认按 CPU 最高温调节 GPU 上限。R67 可临时观察 GPU 热点或试验独立温控。面板 1.1 只读已有缓存，会标明温度来源。
-
-在构建 Mac 上执行下列命令，将生成的应用拷贝到平板 `/Applications/Hephaestus Thermal.app`。需要带温控接口的内核，R35 及更早版本无法使用此控制面板。
-
-```sh
-sh scripts/build-hephaestus-thermal.sh "$PWD/out"
-```
-
-R38 已实测命令行保存 68/69 °C，重启后两值自动恢复，重置后回到 70/70 °C。实测时 GPU 策略参考 CPU 最高温。
-
-在应用中调节两条滑杆并点「保存」。首次或再次保存时 macOS 会要求管理员授权。应用立即回读两项生效值，把启动参数写入 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist`。开机时只运行一次恢复命令。退出窗口不影响控制，移动或删除应用前请点「恢复默认」移除开机配置。命令行也可操作。
-
-```sh
-tool="/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal"
-"$tool" status
-sudo "$tool" set 68 70
-sudo "$tool" reset
-```
-
-## 配置与构建
-
-本仓库使用 UniXNU Format 2。同一份 [board.toml](board.toml) 保留两个系统配置，均基于 [XNU 12377.121.6](unixnu.lock)，CPU 页大小为 4 KiB。
-
-| 系统 | 配置 | 内核配置 | 目标分区 |
-| --- | --- | --- | --- |
-| macOS 27.3，当前开发重点 | `macos-27.3-26C5035r` | [baldur_macos_defconfig](configs/baldur_macos_defconfig) | `userdata`，单系统布局 |
-| iPadOS 27.0.1，仓库默认，未验证实机启动 | `ipados-27.0.1-24A446` | [baldur_ipados27_defconfig](configs/baldur_ipados27_defconfig) | `unixnu`，独立分区 |
-
-**两种布局不能混用。** macOS 目标与 Android 用户数据分区重叠，写入会破坏原数据。分区范围只对应这台测试机的布局，操作前需核对 GPT 并保留完整备份。仓库不分发系统镜像、厂商固件、设备标识或密钥。
-
-### 检查配置
-
-将本仓库与 [UniXNU 框架](https://github.com/UniXNU/UniXNU) 并排检出，框架需包含子模块。以下命令从本仓库根目录运行，使用 Python 3.11 或更新版本。
-
-```sh
-python3 tools/ci_audit.py
-python3 ../UniXNU/scripts/porting-record.py check --device .
-python3 ../UniXNU/unixnu status --json --os macos-27.3-26C5035r -D .
-bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
-```
-
-`--dry-run` 只预览命令。通用脚本对 macOS 27 和 iPadOS 27 显示默认标签 `16k`，本板的两个基础 defconfig 均关闭了 `CONFIG_XNU_ARM64_16K_PAGES`，请同时核对解析结果与最终内核配置。
-
-### macOS 打包入口
-
-按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。GPU 固件清单见 [proprietary-files.txt](proprietary-files.txt)，触控和音频还需要[本地固件工具](scripts/inject-baldur-firmware.py)列出的输入。固件文件放在 `.cache/firmware/`。
-
-```sh
-python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
-bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
-```
-
-完整参数、Data 初始化和依赖安装见 [package 工作流](.github/workflows/package.yml)。以上是开发用构建入口，完整打包和真机复现仍需用同一提交重新验证。
-
-### 板级限制
-
-- 不同版本的固件文件、内存映射和分区布局需要单独核对。不能直接用 2.0.12.088 的哈希为 2.0.12.043 的固件文件做验证。
-- TLMM 实测基址为 `0x0F100000`。访问厂商设备树中的 `0x0F000000` 可能导致复位。显示时钟开启前不要读取 MDSS `0x09800000`。
-- 保留开源 [UEFI 覆盖层](firmware/)，避免引入会关闭屏幕扫描时钟的原厂 DXE。帧缓冲区采用 write-combine 映射。
+</details>
 
 ## 协作与来源
 
 复现问题时，请注明设备型号、固件版本、框架和设备仓库的提交、启动镜像哈希、启动参数及最后一段日志。提交板级改动时，按[设备适配记录规范](https://unixnu.com/zh/porting/records)同步更新对应区域，区分源码实现、主机检查和实机结果。
 
 感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 提供通用框架，也感谢 [buhuisi](https://github.com/buhuisi/UniXNU-baldur) 的 Y700 五代设备仓库和早期移植工作。部分 SM8850 平台与外设代码源自 UniXNU-wuji，沿用原有许可和署名。早期的 [M2](docs/M2-CONTRACT.md)、[M3](docs/M3-CONTRACT.md) 和 [M4](docs/M4-CONTRACT.md) 文档记录了移植各阶段的设计。
+
+图形开发参考 [NativeMetal](https://github.com/UniXNU/NativeMetal)、[Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)、[Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)。充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。首页编排借鉴 [KMUIPRO 的 Iceland](https://github.com/KMUIPRO/UniXNU-iceland)。
+
+---
+
+## English
+
+**Lenovo gave the Y700 two USB-C ports. We added a Dock.**
+
+Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](https://github.com/UniXNU/UniXNU) port of macOS 27.3 (`26C5035r`) to the Lenovo Legion Tab Y700 Gen 5. The board name in the source tree is `baldur`.
+
+> [!WARNING]
+> The tested TB323FU uses Android’s `userdata` partition for macOS. Installing this single-OS layout erases existing user data. Check your own partition map and back up your device. System images and vendor firmware are not included.
+
+### Test hardware and support
+
+The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 GB of RAM and 512 GB of UFS storage. XNU `12377.121.6` uses 4 KiB CPU pages.
+
+| Area | What works on the tablet | Open work |
+| --- | --- | --- |
+| Tablet | 3040 × 1904 landscape desktop, GPU rotation, brightness, five simultaneous touches, scrolling, pinch and three-finger gestures | Hardware VSync, automatic DPU plane assignment and compressed scanout |
+| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge | Bluetooth HCI timeouts, audio playback and recording, sleep and wake |
+| Displays | Plug a USB-C monitor into the long edge after login. Arrange displays in System Settings. Direct extension has worked at 1440p120 and 4K120 with 2× HiDPI | A monitor attached at boot has triggered an I/O timeout. Mode changes can fall back. The tested 4K120 link used 6 bits per channel |
+| Graphics | WindowServer and the rotation service ran on the experimental NativeMetal driver. The previous backend remains available | App compatibility, fast window movement and sustained frame pacing |
+| Power | XNU Edge scheduling across two clusters, adjustable CPU and GPU thresholds, battery telemetry and opt-in PD charging control | GPU policy still uses CPU temperatures by default. Other chargers and sustained loads need testing |
+
+### What the counters say
+
+- [R60](records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
+- [R68b](records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
+
+### Building and testing
+
+This is the device tree. See [the full repository](https://github.com/PiPiGaui/UniXNU-Hephaestus) for the framework and [the board instructions](#配置与构建) for the standalone layout. Use Python 3.11 or later and explicitly select `macos-27.3-26C5035r`. The iPadOS profile uses a different partition and has no verified device boot. See [R55](records/2026-12-24-r55.md) and [R65b](records/2026-12-24-r65.md) for the NativeMetal and Edge build options.
+
+[Device configuration](board.toml) · [Firmware list](proprietary-files.txt) · [Test notes](records/) · [Open work](TODO.md)
