@@ -326,6 +326,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R70 process-only trial on R69. A840 cache maintenance covers the same 64-byte lines in groups of eight. Median per-run offscreen rotation mean fell from 1178.05 to 1065.00 us. No consistent panel swap improvement with System Settings in front. The system driver and boot image remain R69. See records/2026-12-24-r70.md.",
   "R69 NativeMetal trial. A840 PM4 range lookup matched 270338 reference queries. Both display clients loaded the new plugin. Moving a window over Login Items reached 88.84-89.67 internal swaps/s and 84.50-85.17 with concurrent CPU load. One Safari Canvas readback mismatch remains unexplained. See records/2026-12-24-r69.md.",
   "R60 one-boot A840 NativeMetal trial. WindowServer and baldur-rotate both loaded BaldurNativeMetal. Rotation sampled 33536 pixels with zero mismatches. The fallback bundle remains installed. A successful command alone does not validate the displayed image.",
   "R64 accepts the IR3 branchstack limit of 64 on A840 graphics pipelines. Safari recovered on the same page. System indexed and mask checks passed. See records/2026-12-24-r64.md for local CoreMark and Metal workloads, thermal residency and comparison limits.",

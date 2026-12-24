@@ -920,10 +920,25 @@ index d31201e..e93dc7e 100644
      return (NativeAdrenoMetalDevice *)deviceObj;
  }
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 745fc7d..826d406 100644
+index 745fc7d..7d28e6c 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -624,9 +624,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -416,6 +416,14 @@ fn arm64_clean_dcache_range(ptr: *const u8, len: usize) {
+         let start = (ptr as usize) & !(LINE - 1);
+         let end = (ptr as usize).saturating_add(len);
+         let mut cur = start;
++        // Group complete 512-byte spans. Keep the original first and last
++        // cache lines, the saturating tail and the final barrier.
++        while end - cur >= 8 * LINE {
++            for i in 0..8 {
++                core::arch::asm!("dc cvac, {0}", in(reg) cur + i * LINE, options(nostack, preserves_flags));
++            }
++            cur += 8 * LINE;
++        }
+         while cur < end {
+             core::arch::asm!("dc cvac, {0}", in(reg) cur, options(nostack, preserves_flags));
+             cur = cur.saturating_add(LINE);
+@@ -624,9 +632,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
          let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
 
@@ -945,7 +960,7 @@ index 745fc7d..826d406 100644
 
          // M4.9 R2-1: Map RO shared status page and read initial snapshot strictly BEFORE initial
          // GET_STATUS so `cached_fault_epoch <= observed kernel epoch` (never misses a fault!).
-@@ -642,8 +652,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -642,8 +660,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
              if let Some(sp) = status_page {
                  transport.unmap_status_page(sp.0);
              }
