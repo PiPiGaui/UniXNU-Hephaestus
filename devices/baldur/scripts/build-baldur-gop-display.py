@@ -1258,7 +1258,7 @@ def add_landscape_mode(text):
     def board_hook(before, after):
         nonlocal text
         if text.count(before) != 1:
-            raise SystemExit('Baldur overlay anchor changed: ' + before[:86])
+            raise SystemExit('Baldur display hook anchor changed: ' + before[:86])
         text = text.replace(before, after, 1)
 
     board_hook('#include "GopDisplayLayout.h"\n',
@@ -1300,7 +1300,69 @@ def add_landscape_mode(text):
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))))) {')
     board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
                '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
+    add_dp_mirror(board_hook)
     return text
+
+
+def add_dp_mirror(board_hook):
+    # Keep the USB/DP driver optional. The DP worker owns its scanout slots;
+    # offer() finishes reading the borrowed pixels before the swap can retire.
+    board_hook('extern "C" void baldur_gop_rotation_done(void);\n',
+               'extern "C" void baldur_gop_rotation_done(void);\n'
+               'extern "C" bool baldur_dp_mirror_wants_frame(void) __attribute__((weak_import));\n'
+               'extern "C" void baldur_dp_mirror_offer(const void *,uint64_t,uint32_t,uint32_t,uint32_t) __attribute__((weak_import));\n'
+               'extern "C" void baldur_dp_mirror_blank(void) __attribute__((weak_import));\n')
+    board_hook('    void tbClearSources() {\n', r'''    bool tbMirrorWanted() const {
+        return primary && tbLandscape && !tbHalfSize && !gPanelBlanked &&
+            !__atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE) &&
+            &baldur_dp_mirror_wants_frame && &baldur_dp_mirror_offer && &baldur_dp_mirror_blank &&
+            baldur_dp_mirror_wants_frame();
+    }
+    void tbMirrorBlank() {
+        if(primary && &baldur_dp_mirror_blank)baldur_dp_mirror_blank();
+    }
+    void tbMirrorGpu(const OriginalLegacySwapRequest *request) {
+        // The GPU presenter accepts only full, zero-offset, landscape BGRA.
+        // Re-read the still-owned source after Metal completes its rotation.
+        if(!tbMirrorWanted())return;
+        OSObject *surface=nullptr;
+        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+        constexpr uint32_t width=BALDUR_GOP_PANEL_HEIGHT,height=BALDUR_GOP_PANEL_WIDTH;
+        if(!surface || !surface->metaCast("IOSurface") ||
+           !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+           native_legacy_surface_base_offset(surface))return;
+        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+        const uint64_t stride=native_legacy_surface_stride(surface);
+        if(!memory || !memory->metaCast("IOMemoryDescriptor") || (stride&3u) || stride>UINT32_MAX/height ||
+           !native_legacy_surface_bounds(width,height,stride,native_legacy_surface_allocation(surface),memory->getLength()))return;
+        const uint64_t bytes=stride*height;
+        IOMemoryMap *source=tbMapSource(memory);
+        if(!source || !source->getVirtualAddress() || source->getLength()<bytes)return;
+        const void *pixels=reinterpret_cast<const void *>(source->getVirtualAddress());
+        flush_dcache64((addr64_t)pixels,(unsigned)bytes,false);
+        baldur_dp_mirror_offer(pixels,bytes,uint32_t(stride),width,height);
+    }
+    void tbClearSources() {
+        tbMirrorBlank();
+''')
+    # The earlier gpuRetired branch has already released the IOSurface. A
+    # failed GPU copy will retry via the CPU path and must not be sampled here.
+    board_hook('        if(status==0) {\n            native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);',
+               '        if(status==0) {\n            tbMirrorGpu(request);\n'
+               '            native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);')
+    # Reuse the CPU path's validated, cache-maintained plane after a successful
+    # panel copy. Skip partial updates and half-float or resampled surfaces.
+    board_hook('                native_legacy_copy_timing_observed(copyEnd-copyStart,changed*1024ull);\n',
+               '                native_legacy_copy_timing_observed(copyEnd-copyStart,changed*1024ull);\n'
+               '                if(nativeFull && !copyHalf && !(stride&3u) && uint64_t(stride)*height<=bytes && tbMirrorWanted())\n'
+               '                    baldur_dp_mirror_offer(pixels,uint64_t(stride)*height,stride,width,height);\n')
+    board_hook('            stat(8);note(8,-1,request);\n',
+               '            stat(8);note(8,-1,request);\n            tbMirrorBlank();\n')
+    board_hook('            native_legacy_power_transition(ordinal!=0);\n',
+               '            if(ordinal==0)tbMirrorBlank();\n            native_legacy_power_transition(ordinal!=0);\n')
+    board_hook('    bool cancelSwapsAfterTimeout() override {\n        tbPlaneDrop();\n',
+               '    bool cancelSwapsAfterTimeout() override {\n        tbPlaneDrop();\n        tbMirrorBlank();\n')
 
 
 def main():

@@ -34,7 +34,7 @@ struct Word { uint32_t off, saved, value; };
 struct Trial {
 	Word words[72];
 	unsigned count;
-	uint32_t generation, clock, intfFlush, slot;
+	uint32_t generation, clock, intfFlush, slot, latches, underruns;
 	bool clockHeld, programmed, running, failed;
 };
 static Trial state = {};
@@ -122,22 +122,30 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 {
 	uint32_t fc = first, pending = 0, addr = 0;
 	bool ok = false;
+	const char *why = "sleep";
 	for (unsigned i = 0; i < 75; ++i) {
 		IOSleep(1);
-		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) break;
+		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) { why = "sleep"; break; }
 		pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
 		fc = rd(b, frame);
-		if (pending || fc == first) continue;
-		if (!active(b) || !panelReady()) break;
+		if (pending) { why = "flush"; continue; }
+		if (fc == first) { why = "frame"; continue; }
+		if (!active(b)) { why = "route"; break; }
+		if (!panelReady()) { why = "panel"; break; }
 		addr = rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR);
 		if (addr == slotPa[slot]) {
 			ok = true;
 			break;
 		}
+		why = "address";
 	}
-	baldur_boot_log("BALDUR-DP: DPU gen=%u slot=%u %s frame=%u->%u flush=%x current=%x under=%u\n",
-	                state.generation, slot, ok ? "latched" : "failed", first, fc, pending, addr,
-	                (unsigned)!!(rd(b, BALDUR_DPU_MDP_INTR_STATUS) & BALDUR_DPU_IRQ_INTF0_UNDERRUN));
+	const bool under = !!(rd(b, BALDUR_DPU_MDP_INTR_STATUS) & BALDUR_DPU_IRQ_INTF0_UNDERRUN);
+	if (ok) ++state.latches;
+	if (under) ++state.underruns;
+	if (!ok || state.latches <= 10U || !(state.latches % 60U) || (under && state.underruns == 1U))
+		baldur_boot_log("BALDUR-DP: DPU gen=%u slot=%u %s%s frame=%u->%u flush=%x current=%x under=%u\n",
+	                state.generation, slot, ok ? "latched" : "failed-", ok ? "" : why, first, fc, pending, addr,
+	                (unsigned)under);
 	state.running = ok;
 	if (ok) state.slot = slot;
 	return ok;
@@ -217,29 +225,73 @@ baldur_dpu_dp_end(void)
 	state.running = false;
 	const uintptr_t b = gDpu.mdss.va;
 	uint32_t bad = 0, firstBad = 0, pending = 0;
+	bool cleaned = !state.programmed;
 	if (state.programmed) {
 		// The DP worker pushes idle before normal teardown. Still unwind
 		// on loss of HPD or a failed first latch, while PIXEL0 is available.
+		// Give a late frame its final chance while video edges still exist.
+		for (unsigned i = 0; i < 40 && rd(b, ctl + BALDUR_DPU_CTL_FLUSH); ++i)
+			IOSleep(1);
 		wr(b, out + BALDUR_DPU_INTF_TIMING_EN, 0U);
-		// Allow an in-flight frame to finish before undoing any DMA addresses.
+		// TIMING_EN is shadowed. Wait for both the live DPU13 enable bit
+		// and a stationary frame counter before undoing DMA addresses.
 		uint32_t fc = rd(b, frame);
+		uint32_t status = 0;
+		bool stopped = false;
 		for (unsigned i = 0; i < 3; ++i) {
 			IOSleep(20);
 			const uint32_t next = rd(b, frame);
-			if (next == fc) break;
+			status = rd(b, out + BALDUR_DPU_INTF_STATUS);
+			if (next == fc && !(status & 1U) && !rd(b, out + BALDUR_DPU_INTF_TIMING_EN)) {
+				stopped = true;
+				break;
+			}
 			fc = next;
+		}
+		pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
+		if (!stopped || pending) {
+			// Do not overwrite a live surface or hide an unretired commit.
+			// Return DMA2 to its original clock policy. The two scanout slots
+			// remain reserved, and no subsequent begin can reuse the route.
+			wr(b, dma, state.clock);
+			state.clockHeld = false;
+			state.failed = true;
+			baldur_boot_log("BALDUR-DP: DPU gen=%u restore=0 stopped=%u status=%x frame=%u flush=%x clk=%x\n",
+			                state.generation, (unsigned)stopped, status, fc, pending, rd(b, dma));
+			return;
 		}
 		for (unsigned i = state.count; i > 0; --i) {
 			const Word &w = state.words[i - 1U];
 			wr(b, w.off, w.saved);
 		}
-		commitRoute(b);
-		for (unsigned i = 0; i < 50; ++i) {
+		// R42 left 0x81020400 pending: a stopped INTF0 no longer supplies
+		// the video edge. Follow Linux dpu_encoder_helper_phys_cleanup()
+		// for DPU >= 5: flush the disconnected CTL, then trigger START
+		// on that CTL only. Neither command is used to clear a pending bit.
+		const uint32_t owners = rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) |
+		                        rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) |
+		                        rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) |
+		                        rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE);
+		if (!owners && (rd(b, out + BALDUR_DPU_INTF_MUX) & 15U) == 15U) {
+			commitRoute(b);
+			wr(b, ctl + BALDUR_DPU_CTL_START, 1U);
+			for (unsigned i = 0; i < 50; ++i) {
+				pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
+				if (!pending) break;
+				IOSleep(1);
+			}
 			pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
-			if (!pending) break;
-			IOSleep(1);
+			cleaned = !pending;
 		}
-		wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, state.intfFlush);
+		baldur_boot_log("BALDUR-DP: DPU gen=%u cleanup ctl1 owners=%x status=%x start=%x flush=%x\n",
+		                state.generation, owners, status, rd(b, ctl + BALDUR_DPU_CTL_START), pending);
+		if (cleaned) {
+			wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, state.intfFlush);
+			if (rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH) != state.intfFlush) {
+				++bad;
+				firstBad = ctl + BALDUR_DPU_CTL_INTF_FLUSH;
+			}
+		}
 		if (rd(b, out + BALDUR_DPU_INTF_TIMING_EN)) { ++bad; firstBad = out; }
 		for (unsigned i = 0; i < state.count; ++i) {
 			const Word &w = state.words[i];
@@ -252,10 +304,12 @@ baldur_dpu_dp_end(void)
 	wr(b, dma, state.clock);
 	if (rd(b, dma) != state.clock) { if (!bad) firstBad = dma; ++bad; }
 	const bool panel = panelReady();
-	const bool clean = !bad && !pending && panel && dpRouteCandidate(state.generation);
+	const bool clean = cleaned && !bad && !pending && panel && dpRouteCandidate(state.generation);
 	baldur_boot_log("BALDUR-DP: DPU gen=%u restore=%u words=%u diff=%u first=%x flush=%x panel=%u\n",
 	                state.generation, (unsigned)clean, state.programmed ? state.count : 0U,
 	                bad, firstBad, pending, (unsigned)panel);
+	baldur_boot_log("BALDUR-DP: DPU gen=%u latched=%u under_samples=%u\n",
+	                state.generation, state.latches, state.underruns);
 	state = {};
 	// Never start another test on top of unverified or unretired state.
 	state.failed = !clean;

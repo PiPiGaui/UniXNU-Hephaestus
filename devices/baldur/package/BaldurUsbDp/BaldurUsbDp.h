@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 /* DisplayPort 1.4 timing mode extracted from sink EDID */
-#define BALDUR_DP_MAX_MODES 16U
+#define BALDUR_DP_MAX_MODES 48U
 
 struct BaldurDpTiming {
 	uint32_t width;

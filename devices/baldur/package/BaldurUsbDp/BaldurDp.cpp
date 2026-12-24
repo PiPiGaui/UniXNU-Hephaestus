@@ -58,9 +58,16 @@ constexpr uint32_t kComOffsets[] = {0U, 4U, 8U, 12U, 16U, 28U};
 static_assert(BALDUR_DPU_CTL_BASE + BALDUR_DPU_CTL_STEP == 0x21000U, "CTL_1 offset");
 static_assert(BALDUR_DPU_INTF0_BASE == 0x18E000U, "DP INTF_0 offset");
 
+#include "BaldurDpMirror.inc"
+
 struct MmioWin {
 	IOMemoryMap *map = nullptr;
 	uintptr_t    va  = 0;
+};
+
+struct DpRxCaps {
+	uint8_t revision, rate, lanes, extended;
+	uint8_t dsc[16], fec, dscValid, fecValid;
 };
 
 struct DpState {
@@ -69,9 +76,11 @@ struct DpState {
 	BaldurDpAltEvent alt;
 	uint32_t generation, serviceIrqs;
 	bool dirty, testPattern, shared, retry, running;
-	bool canSwitch, switchRequested;
+	bool canSwitch;
+	unsigned switchRequested;
 	unsigned profile;
-	uint8_t edid[128];
+	uint8_t edid[512];
+	DpRxCaps receiver;
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
 };
@@ -86,14 +95,26 @@ void reportSink(DpState *st, const char *status)
 {
 	auto *r = IOService::getResourceService();
 	if (!r) return;
-	if (!st->edidLen) r->removeProperty("BaldurDPBaseEDID");
+	if (!st->edidLen) {
+		r->removeProperty("BaldurDPBaseEDID");
+		r->removeProperty("BaldurDPExtendedEDID");
+		r->removeProperty("BaldurDPReceiver");
+		r->removeProperty("BaldurDPTimings");
+	}
 	r->setProperty("BaldurDPGeneration", __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE), 32);
 	r->setProperty("BaldurDPHPD", st->alt.connected);
 	r->setProperty("BaldurDPMux", st->alt.mux_mode, 32);
 	r->setProperty("BaldurDPPin", st->alt.pin_assign, 32);
 	r->setProperty("BaldurDPReverse", st->alt.reverse);
 	r->setProperty("BaldurDPModeCount", st->modeCount, 32);
-	if (st->edidLen) r->setProperty("BaldurDPBaseEDID", st->edid, st->edidLen);
+	if (st->edidLen) {
+		r->setProperty("BaldurDPBaseEDID", st->edid, 128U);
+		r->setProperty("BaldurDPExtendedEDID", st->edid, st->edidLen);
+		r->setProperty("BaldurDPReceiver", &st->receiver, sizeof(st->receiver));
+		if (st->modeCount)
+			r->setProperty("BaldurDPTimings", st->modes, sizeof(BaldurDpTiming) * st->modeCount);
+		else r->removeProperty("BaldurDPTimings");
+	}
 	r->setProperty("BaldurDPState", status);
 }
 
@@ -131,6 +152,72 @@ bool waitMask(uintptr_t b, uint32_t off, uint32_t mask, uint32_t want, unsigned 
 /* One serialized probe. Save only the registers touched by this probe,
  * leaving other users' clock votes and existing USB switch state intact. */
 struct AuxProbe {
+	// Read-only receiver diagnostics. Never change the PHY profile based on
+// an untested DPCD extension. See drm/display/drm_dp.h and msm/dp/dp_aux.c.
+	static bool readBlockOK(const uint8_t *bytes)
+	{
+		uint8_t sum = 0;
+		for (unsigned i = 0; i < 128U; ++i) sum += bytes[i];
+		return bytes[0] && bytes[0] != 0xff && !sum;
+	}
+
+	unsigned readExtensions(uint8_t *edid)
+	{
+		unsigned count = 1U;
+		bool segmentUsed = false;
+		for (; count <= edid[126] && count < 4U && current(); ++count) {
+			uint8_t *block = edid + count * 128U;
+			uint32_t rc = 0;
+			for (unsigned i = 0; i < 128U && current(); i += 16U) {
+				for (unsigned n = 0; n < 3U && current(); ++n) {
+					// An I2C STOP can clear the E-DDC segment pointer.
+					uint8_t segment = (uint8_t)(count >> 1);
+					uint8_t offset = (uint8_t)(count * 128U + i);
+					segmentUsed = segment != 0;
+					rc = segment ? transfer(true, false, 0x30, &segment, 1) : 0;
+					if (!rc) rc = transfer(true, false, 0x50, &offset, 1);
+					if (!rc) rc = transfer(true, true, 0x50, block + i, 16);
+					if (!rc) break;
+					IOSleep(1);
+				}
+				if (rc) break;
+			}
+			const bool valid = current() && !rc && readBlockOK(block) &&
+			                   (count < 3U || memcmp(block, edid + 128U, 128U));
+			baldur_boot_log("BALDUR-DP: EDID ext%u tag=%02x rev=%u rc=%x valid=%u\n",
+			                count, block[0], block[1], rc, (unsigned)valid);
+			if (!valid) break;
+		}
+		if (segmentUsed && current()) {
+			uint8_t reset = 0;
+			(void)transfer(true, false, 0x30, &reset, 1);
+			(void)transfer(true, false, 0x50, &reset, 1);
+			(void)transfer(true, true, 0x50, &reset, 1);
+		}
+		return count * 128U;
+	}
+
+	DpRxCaps receiver;
+	void readReceiver()
+	{
+		uint8_t ext[16] = {};
+		const bool hasExt = (caps[14] & 0x80U) && !transfer(false, true, 0x2200U, ext, sizeof(ext)) &&
+		    ext[0] >= caps[0] && ext[0] <= 0x22U &&
+		    (ext[1] == 6 || ext[1] == 10 || ext[1] == 20 || ext[1] == 30) &&
+		    ((ext[2] & 31) == 1 || (ext[2] & 31) == 2 || (ext[2] & 31) == 4);
+		const uint8_t *rx = hasExt ? ext : caps;
+		receiver.revision = rx[0];
+		receiver.rate = rx[1];
+		receiver.lanes = rx[2] & 31U;
+		receiver.extended = hasExt;
+		if (rx[0] >= 0x14 || (caps[14] & 0x80U)) {
+			receiver.dscValid = !transfer(false, true, 0x60, receiver.dsc, 16) && receiver.dsc[0] != 0xff;
+			receiver.fecValid = !transfer(false, true, 0x90, &receiver.fec, 1) && receiver.fec != 0xff;
+		}
+		baldur_boot_log("BALDUR-DP: receiver ext=%u rev=%02x rate=%02x lanes=%u dsc=%02x/%u fec=%02x/%u\n",
+		                receiver.extended, receiver.revision, receiver.rate, receiver.lanes,
+		                receiver.dsc[0], receiver.dscValid, receiver.fec, receiver.fecValid);
+	}
 	DpState *st;
 	uint32_t generation;
 	uintptr_t gcc, cc, dp, qmp, link, p0;
@@ -419,37 +506,25 @@ struct AuxProbe {
 #include "BaldurDpTrain.inc"
 };
 
+#include "BaldurDpModes.inc"
+
+/* RGB888 without DSC. This compares timing bandwidth only. A sufficient
+ * rate does not imply source support, trained lanes or a programmed PLL. */
 void parseEdidModes(DpState *st)
 {
-	st->modeCount = 0U;
-	if (st->edidLen >= 128U) {
-		for (unsigned i = 0; i < 4U && st->modeCount < BALDUR_DP_MAX_MODES; ++i) {
-			const uint8_t *d = st->edid + 54U + i * 18U;
-			uint32_t pclk10 = (uint32_t)d[0] | ((uint32_t)d[1] << 8);
-			if (pclk10 == 0U) continue;
-			uint32_t hact = (uint32_t)d[2] | (((uint32_t)(d[4] >> 4)) << 8);
-			uint32_t hblk = (uint32_t)d[3] | (((uint32_t)(d[4] & 0xFU)) << 8);
-			uint32_t vact = (uint32_t)d[5] | (((uint32_t)(d[7] >> 4)) << 8);
-			uint32_t vblk = (uint32_t)d[6] | (((uint32_t)(d[7] & 0xFU)) << 8);
-			if (hact < 640U || vact < 480U || hblk == 0U || vblk == 0U) continue;
-			struct BaldurDpTiming &m = st->modes[st->modeCount];
-			m.width         = hact;
-			m.height        = vact;
-			m.pclk_khz      = pclk10 * 10U;
-			m.h_front_porch = (uint16_t)(d[8] | (((d[11] >> 6) & 3U) << 8));
-			m.h_sync_width  = (uint16_t)(d[9] | (((d[11] >> 4) & 3U) << 8));
-			if (hblk < (uint32_t)m.h_front_porch + m.h_sync_width) continue;
-			m.h_back_porch  = (uint16_t)(hblk - m.h_front_porch - m.h_sync_width);
-			m.v_front_porch = (uint16_t)((d[10] >> 4) | (((d[11] >> 2) & 3U) << 4));
-			m.v_sync_width  = (uint16_t)((d[10] & 0xFU) | ((d[11] & 3U) << 4));
-			if (vblk < (uint32_t)m.v_front_porch + m.v_sync_width) continue;
-			++st->modeCount;
-			m.v_back_porch  = (uint16_t)(vblk - m.v_front_porch - m.v_sync_width);
-			m.hsync_pos     = (d[17] >> 1) & 1U;
-			m.vsync_pos     = (d[17] >> 2) & 1U;
-			uint64_t total  = (uint64_t)(hact + hblk) * (uint64_t)(vact + vblk);
-			m.refresh_hz    = total ? (uint32_t)(((uint64_t)m.pclk_khz * 1000ULL + total / 2ULL) / total) : 60U;
-		}
+	st->modeCount = parseDpTimings(st->edid, st->edidLen, st->modes, BALDUR_DP_MAX_MODES);
+	const unsigned maxPair = st->alt.mux_mode == 2U ? 4U : 2U;
+	const unsigned lanes = st->receiver.lanes < maxPair ? st->receiver.lanes : maxPair;
+	const unsigned code = st->receiver.rate;
+	const unsigned laneMbps = (code == 6U || code == 10U || code == 20U || code == 30U) ? code * 216U : 0U;
+	const unsigned ceiling = lanes * laneMbps;
+	const unsigned two = (lanes >= 2U && code >= 20U && laneMbps) ? 8640U : 0U;
+	for (unsigned i = 0; i < st->modeCount; ++i) {
+		const auto &m = st->modes[i];
+		const uint64_t kbps = (uint64_t)m.pclk_khz * 24U;
+		baldur_boot_log("BALDUR-DP: mode %ux%u@%u pixelKHz=%u RGB8Mbps=%u budget2=%u budgetRx=%u/%u\n",
+		                m.width, m.height, m.refresh_hz, m.pclk_khz, (unsigned)((kbps + 999U)/1000U),
+		                (unsigned)(kbps <= two * 1000ULL), (unsigned)(kbps <= ceiling * 1000ULL), ceiling);
 	}
 }
 
@@ -458,7 +533,8 @@ void dpWorkerThread(void *arg, wait_result_t)
 	auto *st = static_cast<DpState *>(arg);
 	for (;;) {
 		IOLockLock(st->lock);
-		st->running = st->canSwitch = st->switchRequested = false;
+		st->running = st->canSwitch = false;
+		st->switchRequested = 0;
 		while (!st->dirty) IOLockSleep(st->lock, &st->dirty, THREAD_UNINT);
 		st->dirty = false;
 		st->running = true;
@@ -475,7 +551,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		if (!ev.connected) continue;
 		IOSleep(retry || profile ? 500U : 100U);
 		if (!probe.current()) continue;
-		uint8_t edid[128] = {};
+		uint8_t edid[512] = {};
 		const bool held = st->shared && baldur_usb_aux_acquire(&probe.hostRails);
 		const bool allowed = !st->shared || held;
 		const char *step = allowed ? "clocks" : "USB2";
@@ -492,13 +568,16 @@ void dpWorkerThread(void *arg, wait_result_t)
 			}
 		}
 		if (ok && probe.current()) {
+			const unsigned bytes = probe.readExtensions(edid);
+			if (probe.current()) probe.readReceiver();
 			/* Report the base block before training. A disconnect during the
 			 * 30 s test must not erase the evidence of a valid AUX read. */
 			IOLockLock(st->lock);
 			const bool valid = probe.current();
 			if (valid) {
-				memcpy(st->edid, edid, sizeof(edid));
-				st->edidLen = sizeof(edid);
+				memcpy(st->edid, edid, bytes);
+				st->edidLen = bytes;
+				st->receiver = probe.receiver;
 				parseEdidModes(st);
 				reportSink(st, "edid-valid");
 			}
@@ -506,7 +585,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 			const BaldurDpTiming m = count ? st->modes[0] : BaldurDpTiming{};
 			IOLockUnlock(st->lock);
 			if (valid)
-				baldur_boot_log("BALDUR-DP: EDID valid extensions=%u DTDs=%u first=%ux%u@%u pclk=%ukHz gen=%u\n",
+				baldur_boot_log("BALDUR-DP: EDID valid extensions=%u modes=%u first=%ux%u@%u pclk=%ukHz gen=%u\n",
 				                (unsigned)edid[126], count, m.width, m.height, m.refresh_hz,
 				                m.pclk_khz, probe.generation);
 			if (st->testPattern && probe.current()) {
@@ -557,6 +636,20 @@ void dpWorkerThread(void *arg, wait_result_t)
 
 } /* namespace */
 
+extern "C" bool baldur_dp_mirror_wants_frame(void) { return dpMirror::wants(); }
+
+extern "C" void baldur_dp_mirror_offer(const void *src, uint64_t bytes, uint32_t stride,
+                                       uint32_t w, uint32_t h)
+{
+	dpMirror::offer(src, bytes, stride, w, h);
+}
+
+extern "C" void baldur_dp_mirror_blank(void)
+{
+	if (__atomic_load_n(&dpMirror::m.phase, __ATOMIC_ACQUIRE) != dpMirror::Off)
+		__atomic_store_n(&dpMirror::m.stopping, true, __ATOMIC_RELEASE);
+}
+
 extern "C" void
 baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 {
@@ -578,7 +671,8 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		}
 	} else if (changed) {
 		st->profile = 0;
-		st->canSwitch = st->switchRequested = false;
+		st->canSwitch = false;
+		st->switchRequested = 0;
 		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
 		st->alt = *ev;
 		st->edidLen = st->modeCount = 0U;
@@ -599,10 +693,10 @@ extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 	if (!st || !st->testPattern || st->shared) return false;
 	IOLockLock(st->lock);
 	const bool idle = action == 1U && !st->running;
-	const bool change = action == 2U && st->running && st->canSwitch && !st->switchRequested;
+	const bool change = (action == 2U || action == 3U) && st->running && st->canSwitch && !st->switchRequested;
 	const bool ok = st->alt.connected && !st->dirty && (idle || change);
 	if (ok && change) {
-		st->switchRequested = true;
+		st->switchRequested = action;
 	} else if (ok) {
 		st->profile = st->serviceIrqs = 0U;
 		st->retry = false;
