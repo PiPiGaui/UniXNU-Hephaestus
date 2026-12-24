@@ -3,7 +3,8 @@
  * TB323FU: DP Alt Mode on the long edge (SoCCP port 0).
  * dp=1 logs PAN/HPD only. dp=2 (default on the USB2-only host) probes
  * after a valid HPD. tb-tpg=1 is isolated. tb-tpg=2 requires the HS
- * host on UTMI, a shared PHY lease and HBR2 x2. Either test drives a
+ * host on UTMI and a shared PHY lease. Only explicit UHD60/120 tests
+ * can take all four lanes of a pin C plug. Default is an HBR2 x2
  * 1080p pattern. The independent DPU test additionally requires
  * an explicit request during a stable two-lane test stream.
  *
@@ -21,6 +22,7 @@
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 
 #include "../BaldurHardware.h"
@@ -77,9 +79,13 @@ struct DpState {
 	MmioWin gcc, qmp, dispCc, dp, tcsr, link, p0;
 	BaldurDpAltEvent alt;
 	uint32_t generation, serviceIrqs;
-	bool dirty, testPattern, shared, retry, running;
+	bool dirty, testPattern, shared, retry, running, halfBlank;
 	bool canSwitch;
 	unsigned switchRequested, videoMode;
+	// dispext0 owns no main-panel state. Only the worker trains and flips.
+	bool desktop, online, changing, writing, queued;
+	unsigned shownMode, wantMode, backSlot;
+	uintptr_t deskBase;
 	IOMemoryDescriptor *scanout; // lifetime of the DP worker, log entry only
 	unsigned profile;
 	uint8_t edid[512];
@@ -155,8 +161,8 @@ bool waitMask(uintptr_t b, uint32_t off, uint32_t mask, uint32_t want, unsigned 
 /* One serialized probe. Save only the registers touched by this probe,
  * leaving other users' clock votes and existing USB switch state intact. */
 struct AuxProbe {
-	// Read-only receiver diagnostics. Never change the PHY profile based on
-// an untested DPCD extension. See drm/display/drm_dp.h and msm/dp/dp_aux.c.
+	// Use extended receiver capabilities for the opt-in four-lane probe.
+	// The baseline stream retains the R47 base DPCD training policy.
 	static bool readBlockOK(const uint8_t *bytes)
 	{
 		uint8_t sum = 0;
@@ -236,6 +242,7 @@ struct AuxProbe {
 		receiver.rate = rx[1];
 		receiver.lanes = rx[2] & 31U;
 		receiver.extended = hasExt;
+		if (quad && hasExt) memcpy(caps, ext, sizeof(caps));
 		if (rx[0] >= 0x14 || (caps[14] & 0x80U)) {
 			receiver.dscValid = dpcd(true, 0x60, receiver.dsc, 16) && receiver.dsc[0] != 0xff;
 			readFec(false);
@@ -249,6 +256,7 @@ struct AuxProbe {
 	uintptr_t gcc, cc, dp, qmp, link, p0;
 	uint8_t caps[16];
 	uint32_t hostRails, modeIndex;
+	bool quad, halfBlank, external;
 	const baldurVideo::Mode &video() const { return baldurVideo::modes[modeIndex]; }
 	uint32_t oldCfg, oldAux, oldPd, oldBias, oldMask, oldAuxCfg[10], oldCom[6];
 	uint32_t oldCtrl, oldTimeout, oldLimits, oldPhy, oldReset;
@@ -362,15 +370,23 @@ struct AuxProbe {
 		for (unsigned i = 0; i < 10U; ++i) oldAuxCfg[i] = rd32(phy, BALDUR_QMP_DP_PHY_AUX_CFG0 + 4U*i);
 		savedPhy = true;
 		wr32(qmp, BALDUR_QMP_COM_POWER_DOWN_CTRL, oldCom[2] | 1U);
-		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | 3U);
+		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | (quad ? 0x3fU : 3U));
 		wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, (st->shared ? oldCom[4] & ~3U : 0U) | 2U | (reverse ? 1U : 0U));
 		/* D/F reserves the other pair for USB. Only the isolated test
 		 * selects combo mode. The shared AUX probe preserves its host. */
-		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, oldCom[0] | (combo ? 3U : 2U));
-		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] & ~3U);
+		// Pin C owns both superspeed pairs (TB323FU Linux 0138/0139).
+		// Hold USB3/4 in reset on this route, keeping UTMI and USB2 live.
+		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, quad ? 2U : oldCom[0] | (combo ? 3U : 2U));
+		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, (oldCom[5] & ~3U) | (quad ? 0x3cU : 0U));
 		wr32(qmp, BALDUR_QMP_COM_SWI_CTRL, oldCom[3] & ~3U);
 		wr32(qmp, BALDUR_QMP_COM_SW_RESET, oldCom[1] & ~1U);
 
+		if (quad) {
+			const uint32_t mode = rd32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL);
+			baldur_boot_log("BALDUR-DP: pin C x4 mode=%x->%x ovrd=%x->%x\n", oldCom[0], mode,
+			                oldCom[5], rd32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL));
+			if ((mode & 3U) != 2U) return false;
+		}
 		oldCtrl = rd32(aux, kDpAuxCtrl);
 		oldTimeout = rd32(aux, kDpAuxTimeout);
 		oldLimits = rd32(aux, kDpAuxLimits);
@@ -416,7 +432,7 @@ struct AuxProbe {
 			wr32(phy, BALDUR_QMP_DP_PHY_AUX_INT_MASK, oldMask);
 			for (unsigned i = 0; i < 10U; ++i) wr32(phy, BALDUR_QMP_DP_PHY_AUX_CFG0 + 4U*i, oldAuxCfg[i]);
 			wr32(qmp + BALDUR_QMP8_DP_SERDES_OFF, BALDUR_QMP_SERDES_BIAS_CLKBUF, oldBias);
-			wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | 3U);
+			wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | (quad ? 0x3fU : 3U));
 			static const unsigned order[] = {0, 4, 1, 3, 5, 2};
 			for (unsigned i : order) wr32(qmp, kComOffsets[i], oldCom[i]);
 		}
@@ -579,19 +595,25 @@ void dpWorkerThread(void *arg, wait_result_t)
 		AuxProbe probe = {};
 		probe.st = st;
 		probe.modeIndex = st->videoMode;
+		probe.halfBlank = st->halfBlank;
+		probe.external = st->desktop;
 		probe.generation = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
-		if (pending && pendingGen == probe.generation) probe.directRequest = pending;
+		const bool cancelled = pending == 11U && pendingGen == probe.generation && !st->desktop;
+		if (pending && pendingGen == probe.generation && !cancelled) probe.directRequest = pending;
 		pending = 0;
 		IOLockUnlock(st->lock);
 		baldur_boot_log("BALDUR-DP: gen=%u connected=%u irq=%u mux=%u pin=%u reverse=%u\n",
 		                probe.generation, (unsigned)ev.connected, (unsigned)ev.hpd_irq,
 		                (unsigned)ev.mux_mode, (unsigned)ev.pin_assign, (unsigned)ev.reverse);
-		if (!ev.connected) continue;
+		if (!ev.connected || cancelled) continue;
 		IOSleep(retry || profile ? 500U : 100U);
 		if (!probe.current()) continue;
 		uint8_t edid[512] = {};
 		const bool held = st->shared && baldur_usb_aux_acquire(&probe.hostRails);
-		const bool allowed = !st->shared || held;
+		probe.quad = probe.video().wide();
+		const bool pinC = held && probe.hostRails == 0xfU && st->testPattern &&
+		                  ev.mux_mode == 2U && ev.pin_assign == 3U;
+		const bool allowed = (!st->shared || held) && (!probe.quad || pinC);
 		const char *step = allowed ? "clocks" : "USB2";
 		bool ok = false, triedSink = false, linkLost = false;
 		if (allowed && probe.current() && probe.clocks() && probe.current()) {
@@ -633,16 +655,45 @@ void dpWorkerThread(void *arg, wait_result_t)
 		}
 		probe.restore();
 		if (held) baldur_usb_aux_release();
+		if (probe.external && __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE))
+			probe.nextRequest = 0;
+		if (probe.external && probe.current() && !probe.nextRequest) {
+			// A requested modeset is a complete teardown and re-probe.
+			// On failure try the last live mode once. The workloop waits
+			// without holding this lock and never participates in training.
+			IOLockLock(st->lock);
+			if (probe.current() && st->desktop && st->changing) {
+				if (probe.modeIndex != st->wantMode) {
+					st->videoMode = st->wantMode;
+					st->dirty = true;
+				} else if (probe.modeIndex != st->shownMode) {
+					st->videoMode = st->wantMode = st->shownMode;
+					st->dirty = true;
+					baldur_boot_log("BALDUR-DP: external rollback mode=%u\n", st->shownMode);
+				}
+			}
+			if (probe.current() && !st->dirty) {
+				st->desktop = st->changing = false;
+				IOLockWakeup(st->lock, &st->changing, false);
+			}
+			IOLockUnlock(st->lock);
+			continue;
+		}
 		if (!probe.current())
 			baldur_boot_log("BALDUR-DP: gen=%u superseded at %s, probe released\n", probe.generation, step);
 		else if (probe.nextRequest && !probe.directRequest) {
 			IOLockLock(st->lock);
-			if (probe.current() && !st->dirty && !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
+			if (probe.current() && !st->dirty && (probe.nextRequest != 11U || st->desktop) &&
+			    !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
 				pending = probe.nextRequest;
 				pendingGen = probe.generation;
 				st->dirty = st->retry = true;
 				baldur_boot_log("BALDUR-DP: direct retry gen=%u request=%u mode=%u\n",
 				                pendingGen, pending, probe.modeIndex);
+			} else if (probe.external && probe.current() && !st->dirty) {
+				// Standby between the failed handoff and retry admission.
+				st->desktop = st->changing = false;
+				IOLockWakeup(st->lock, &st->changing, false);
 			}
 			IOLockUnlock(st->lock);
 		} else if (linkLost && !probe.directRequest) {
@@ -653,7 +704,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 			if (probe.current()) {
 				const bool full = !st->shared && ev.mux_mode == 2U && (probe.caps[2] & 31U) >= 4U &&
 				                  probe.caps[1] >= 0x14U;
-				const bool next = full ? profile < 2U : !retry;
+				const bool next = !probe.video().patternOnly() && (full ? profile < 2U : !retry);
 				if (next) {
 					if (full) ++st->profile;
 					st->dirty = st->retry = true;
@@ -669,7 +720,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 			 * after releasing the PHY. A newer event cancels the retry. */
 			IOLockLock(st->lock);
 			if (probe.current()) {
-				if (st->shared && triedSink && !retry) {
+				if (st->shared && triedSink && !retry && !probe.video().patternOnly()) {
 					st->dirty = st->retry = true;
 					reportSink(st, "edid-retry");
 				} else {
@@ -740,6 +791,10 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 	} else if (changed) {
 		st->profile = 0;
 		st->videoMode = baldurVideo::FHD;
+		st->halfBlank = false;
+		st->online = st->changing = false;
+		IOLockWakeup(st->lock, &st->changing, false);
+		IOLockWakeup(st->lock, &st->queued, false);
 		st->canSwitch = false;
 		st->switchRequested = 0;
 		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
@@ -761,14 +816,32 @@ extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !st->testPattern) return false;
 	IOLockLock(st->lock);
+	if (action == 12U) {
+		const bool was = st->desktop;
+		st->desktop = st->changing = false;
+		IOLockWakeup(st->lock, &st->changing, false);
+		IOLockWakeup(st->lock, &st->queued, false);
+		IOLockUnlock(st->lock);
+		return was;
+	}
 	// A different timing always starts a fresh probe after full teardown.
-	const bool idle = (action == 1U || action == 4U || action == 5U) && !st->running;
+	// Actions 4..9 map to Fast .. UHD120Cta. Only switch the PHY on
+	// explicit request with a current matching pin assignment.
+	const unsigned mode = action == 11U ? unsigned(baldurVideo::FHD) :
+	                      action == 10U ? unsigned(baldurVideo::UHD120) :
+	                      action >= 4U ? action - 3U : unsigned(baldurVideo::FHD);
+	const bool pinC = st->shared && st->alt.mux_mode == 2U && st->alt.pin_assign == 3U;
+	const bool idle = !st->running && (action == 1U || (action == 11U && st->shared && st->scanout) ||
+	                  (action >= 4U && action <= 10U && mode < baldurVideo::Count &&
+	                  (!baldurVideo::modes[mode].wide() || pinC)));
 	const bool change = (action == 2U || action == 3U) && st->running && st->canSwitch && !st->switchRequested;
 	const bool ok = st->alt.connected && !st->dirty && (idle || change);
 	if (ok && change) {
 		st->switchRequested = action;
 	} else if (ok) {
-		st->videoMode = action == 4U ? baldurVideo::Fast : action == 5U ? baldurVideo::QHD : baldurVideo::FHD;
+		st->videoMode = mode;
+		st->desktop = action == 11U;
+		st->halfBlank = action == 10U;
 		st->profile = st->serviceIrqs = 0U;
 		st->retry = false;
 		st->dirty = true;
@@ -832,13 +905,120 @@ extern "C" unsigned baldur_dp_get_modes(BaldurDpTiming *out, unsigned max_modes)
 	return n;
 }
 
-/* AUX success is not a link or a scanout. Keep the ABI for the external
- * display service without claiming a connected framebuffer or touching the
- * internal display before an independent pipe and SMMU mapping exist. */
-extern "C" bool baldur_dp_is_ready(void) { return false; }
-extern "C" bool baldur_dp_get_active_mode(BaldurDpTiming *) { return false; }
-extern "C" void baldur_dp_set_hotplug_cb(BaldurDpHotplugCb, void *) {}
-extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *, bool) { return false; }
-extern "C" bool baldur_dp_dpu_start(const BaldurDpTiming *, uint32_t, uint32_t, bool) { return false; }
-extern "C" bool baldur_dp_dpu_flip(uint32_t, uint32_t, uint32_t, uint32_t, bool) { return false; }
-extern "C" void baldur_dp_dpu_stop(void) {}
+// One lock for EDID, filtered mode IDs and the actual trained mode. A
+// detached/reconnected monitor cannot inherit another sink's timings.
+extern "C" unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *modes, unsigned *active,
+                                               uint8_t *edid, unsigned *bytes)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return 0;
+	IOLockLock(st->lock);
+	unsigned count = 0;
+	if (st->desktop && st->online && st->alt.connected && st->edidLen >= 128U && st->edidLen <= 512U) {
+		constexpr unsigned allow[] = {baldurVideo::FHD, baldurVideo::Fast, baldurVideo::HD};
+		*active = 3U;
+		for (unsigned id : allow) {
+			for (unsigned i = 0; i < st->modeCount; ++i) {
+				if (!baldurVideo::modes[id].matches(st->modes[i])) continue;
+				if (id == st->shownMode) *active = count;
+				modes[count++] = st->modes[i];
+				break;
+			}
+		}
+		if (*active >= count) count = 0;
+		*bytes = st->edidLen;
+		memcpy(edid, st->edid, *bytes);
+	}
+	IOLockUnlock(st->lock);
+	return count;
+}
+
+extern "C" bool baldur_dp_get_active_mode(BaldurDpTiming *mode)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	IOLockLock(st->lock);
+	const bool live = st->desktop && st->online && st->alt.connected;
+	if (live && mode) *mode = baldurVideo::modes[st->shownMode].t;
+	IOLockUnlock(st->lock);
+	return live;
+}
+
+// A settings-initiated retrain temporarily has no scanout. Keep its
+// existing IOMFB connected while reverting a timed-out change. Physical
+// removal cancels changing under this same lock.
+extern "C" bool baldur_dp_is_ready(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	IOLockLock(st->lock);
+	const bool plugged = st->desktop && st->alt.connected && (st->online || st->changing);
+	IOLockUnlock(st->lock);
+	return plugged;
+}
+
+extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !mode || enable_tpg) return false;
+	unsigned index = baldurVideo::Count;
+	constexpr unsigned usable[] = {baldurVideo::FHD, baldurVideo::Fast, baldurVideo::HD};
+	for (unsigned i : usable)
+		if (baldurVideo::modes[i].matches(*mode)) index = i;
+	if (index == baldurVideo::Count) return false;
+	IOLockLock(st->lock);
+	bool listed = false;
+	for (unsigned i = 0; i < st->modeCount; ++i)
+		if (baldurVideo::modes[index].matches(st->modes[i])) listed = true;
+	if (!listed || !st->desktop || !st->online || st->changing) {
+		IOLockUnlock(st->lock);
+		return false;
+	}
+	if (index != st->shownMode) {
+		st->wantMode = index;
+		st->changing = true;
+		IOLockWakeup(st->lock, &st->queued, false);
+		uint64_t dl = 0;
+		clock_interval_to_deadline(5000U, NSEC_PER_MSEC, &dl);
+		while (st->changing) {
+			if (IOLockSleepDeadline(st->lock, &st->changing, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
+				if (st->changing) st->wantMode = st->shownMode;
+				break;
+			}
+		}
+	}
+	const bool done = st->desktop && st->online && !st->changing && st->shownMode == index;
+	IOLockUnlock(st->lock);
+	return done;
+}
+
+// The source is WindowServer's *external* surface, never the panel. Pin
+// the inactive slot until the copy completes, including across an unplug.
+extern "C" bool baldur_dp_external_present(const void *src, uint64_t bytes, uint32_t stride,
+                                           uint32_t width, uint32_t height)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !width || !height || width > 1920 || height > 1080 ||
+	    (src && (stride < 4U * width || bytes < uint64_t(height-1U)*stride + 4U*width))) return false;
+	IOLockLock(st->lock);
+	const auto &v = baldurVideo::modes[st->shownMode];
+	if (!st->desktop || !st->online || st->changing || st->writing || st->queued ||
+	    v.t.width != width || v.t.height != height || v.pitch() != width * 4U) {
+		IOLockUnlock(st->lock);
+		return false;
+	}
+	st->writing = true;
+	auto *dst = reinterpret_cast<uint8_t *>(st->deskBase + st->backSlot * BALDUR_DPU_OVERLAY_SLOT_BYTES);
+	IOLockUnlock(st->lock);
+	if (!src) memset(dst, 0, width*height*4U);
+	else for (unsigned y = 0; y < height; ++y)
+		memcpy(dst + y * width * 4U, static_cast<const uint8_t *>(src) + uint64_t(y)*stride, width * 4U);
+	__asm__ volatile("dsb sy" ::: "memory");
+	IOLockLock(st->lock);
+	st->writing = false;
+	const bool publish = st->desktop && st->online && !st->changing;
+	st->queued = publish;
+	IOLockWakeup(st->lock, &st->queued, false);
+	IOLockUnlock(st->lock);
+	return publish;
+}

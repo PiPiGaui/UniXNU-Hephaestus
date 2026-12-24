@@ -92,6 +92,7 @@ extern "C" IOService *native_gop_presenter_create(void);
 extern "C" void native_gop_presenter_set_source(IOService *, IOService *);
 extern "C" void baldur_publish_presenter(IOService *);
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" bool baldur_external_attach(void) __attribute__((weak_import));
 
 namespace {
 volatile uint32_t gGopStarted = 0;
@@ -281,6 +282,14 @@ extern "C" bool native_legacy_parent_refresh_attributes(void *display, uint64_t 
 {
     typedef bool (*Fn)(void *, uint64_t *, bool);
     return legacyEntry<Fn>(423)(display, words, fixed);
+}
+
+// The 26C5035r hotPlug_notify binding is also family slot 382.
+// Use the live implementation to notify an already running WindowServer.
+extern "C" void baldur_gop_external_notify(void *display, uint64_t state)
+{
+    typedef void (*Fn)(void *, uint64_t);
+    legacyEntry<Fn>(382)(display, state);
 }
 
 extern "C" void native_legacy_parent_complete_current_swap(void *display)
@@ -727,6 +736,16 @@ extern "C" void native_baldur_gop_display_start(void)
         printf("BALDUR GopDisplay: registerService\n");
         display->registerService();
         printf("BALDUR GopDisplay: registered\n");
+        // Publish the connector before the first WindowServer enumeration.
+        // The log entry owns the two scanout slots. Never register on the
+        // daily entry, which uses those slots for the internal overlay.
+        unsigned test = 0, overlay = 0;
+        if (baldur_external_attach &&
+            PE_parse_boot_argn("tb-tpg", &test, sizeof(test)) && test == 2U &&
+            PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) && overlay == 1U) {
+            const bool installed = baldur_external_attach();
+            printf("BALDUR-EXTDISP: boot connector=%u\n", unsigned(installed));
+        }
         // Keep the original display's provider hierarchy. Only the device
         // memory comes from that provider, as on iceland's hand-off path.
         if (rotate) {

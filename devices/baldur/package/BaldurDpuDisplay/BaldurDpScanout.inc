@@ -22,7 +22,8 @@ constexpr uint32_t routeFlush = dmaFlush | (1U << 10) | BALDUR_DPU_FLUSH_CTL |
                                 BALDUR_DPU_FLUSH_INTF_SUMMARY;
 constexpr uint32_t slotPa[2] = { BALDUR_DPU_OVERLAY_FIRST,
                                  BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES };
-static_assert(baldurVideo::modes[baldurVideo::FHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
+static_assert(baldurVideo::modes[baldurVideo::HD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
+              baldurVideo::modes[baldurVideo::FHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
               baldurVideo::modes[baldurVideo::Fast].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES) &&
               baldurVideo::modes[baldurVideo::QHD].valid(BALDUR_DPU_OVERLAY_SLOT_BYTES),
               "DP slot, stride, bandwidth or clock");
@@ -168,21 +169,44 @@ baldur_dpu_dp_available(void)
 	return !dpTrial::state.clockHeld && !dpTrial::state.failed && dpTrial::panelReady();
 }
 
+// Only the DP worker may sample while it holds PIXEL0 and MDSS clocks.
+// The full panel/route walk is too long for the 120 Hz blanking window.
+extern "C" bool
+baldur_dpu_dp_sample(uint32_t *fc, uint32_t *line)
+{
+	using namespace dpTrial;
+	const uintptr_t b = gDpu.mdss.va;
+	if (!state.running || !state.clockHeld || __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) ||
+	    rd(b, out + BALDUR_DPU_INTF_TIMING_EN) != 1U) return false;
+	// If the frame rolled during the read, sample the new one once.
+	uint32_t f = rd(b, frame);
+	for (unsigned i = 0; i < 2U; ++i) {
+		const uint32_t l = rd(b, out + BALDUR_DPU_INTF_LINE_COUNT);
+		const uint32_t next = rd(b, frame);
+		if (next == f) {
+			*fc = f;
+			*line = l;
+			return true;
+		}
+		f = next;
+	}
+	return false;
+}
+
 extern "C" bool
 baldur_dpu_dp_position(uint32_t *fc, uint32_t *line)
 {
-	using namespace dpTrial;
-	if (!state.running || !panelReady() || !active(gDpu.mdss.va)) return false;
-	*fc = rd(gDpu.mdss.va, frame);
-	*line = rd(gDpu.mdss.va, out + BALDUR_DPU_INTF_LINE_COUNT);
-	return true;
+	// Timestamp the handoff before checking both complete routes.
+	return baldur_dpu_dp_sample(fc, line) && dpTrial::panelReady() && dpTrial::active(gDpu.mdss.va);
 }
 
 extern "C" bool
 baldur_dpu_dp_begin(uint32_t generation, unsigned mode)
 {
 	using namespace dpTrial;
-	if (mode >= baldurVideo::Count || state.clockHeld || state.failed || !dpRouteCandidate(generation) || !panelReady()) {
+	if (mode >= baldurVideo::Count || baldurVideo::modes[mode].patternOnly() ||
+	    state.clockHeld || state.failed || !dpRouteCandidate(generation) || !panelReady()) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused route/panel/owner\n", generation);
 		return false;
 	}

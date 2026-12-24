@@ -3,7 +3,7 @@
  * independent of the DPU and the internal DSI scanout. Register layout
  * from SM8850 dispcc-kaanapali, msm DP and IcelandDp S3. */
 	static constexpr uint32_t patRcg = 0x8218U, patBranch = 0x806cU;
-	uint32_t patOldClock[4], patSaved[32];
+	uint32_t patOldClock[4], patSaved[36];
 	bool patClockOwned, patConfigured;
 
 	bool patClocked() const
@@ -22,7 +22,7 @@
 
 	bool patPixelClock()
 	{
-		// HBR/HBR2 use 1350 MHz. RCG N encodes ~(N-M), D encodes ~N.
+		// HBR through HBR3 use 1350 MHz. RCG N encodes ~(N-M), D encodes ~N.
 		const auto &v = video();
 		const uint32_t cb = rd32(cc, patBranch);
 		if ((cb & 1U) || !waitMask(cc, patRcg, 1U, 0U, 100U, 5U)) return false;
@@ -49,38 +49,50 @@
 		const uint32_t sync = (t.v_sync_width << 16) | t.h_sync_width |
 		                      (!t.vsync_pos ? 1U << 31 : 0U) | (!t.hsync_pos ? 1U << 15 : 0U);
 		// Retain the R41 four-lane fallbacks for the isolated FHD test.
-		const bool four = hbrLanes == 4U, hbr = hbrRate == 0x0aU;
+		const bool four = hbrLanes == 4U && !quad, hbr = hbrRate == 0x0aU;
+		// SM8850 dp_panel_tpg_config and ShengDp.cpp halve active
+		// samples only. Test half blanking separately with identical MSA.
+		const unsigned active = quad ? t.width / 2U : t.width;
+		const unsigned div = halfBlank ? 2U : 1U;
+		const unsigned left = x / div, right = t.h_front_porch / div;
+		const unsigned period = left + active + right;
 		struct Word { bool pixel; uint8_t offset; uint32_t value; };
 		const Word words[] = {
-			{false, 0x00, 3U << 23}, {false, 0x2c, 0x21},
+			{false, 0x00, 3U << 23}, {false, 0x2c, v.depth() == 6U ? 1U : 0x21U},
 			{false, 0x1c, (vt << 16) | ht}, {false, 0x20, (y << 16) | x},
 			{false, 0x24, sync}, {false, 0x28, (t.height << 16) | t.width},
-			{true, 0x14, 0}, /* single pixel per clock */
+			{true, 0x14, quad ? 0x10U : 0U}, /* DATABUS_WIDEN */
 			{false, 0x10, v.mvid}, {false, 0x18, hbr ? 100U * 327U : v.nvid},
 			{true, 0x7c, 0}, /* no DSC */
 			{false, 0x30, !four ? v.boundary : hbr ? 0x1f000eU : 0x370009U},
 			{false, 0x4c, four && !hbr ? 39U : v.tuMinusOne},
 			{false, 0x34, four && !hbr ? 0x310011U : v.boundary2},
-			{true, 0x18, (ht << 16) | t.h_sync_width}, {true, 0x1c, vt * ht}, {true, 0x24, t.v_sync_width * ht},
+			{true, 0x18, (period << 16) | (t.h_sync_width / div)}, {true, 0x1c, vt * period},
+			{true, 0x24, t.v_sync_width * period},
 			{true, 0x20, 0}, {true, 0x28, 0},
-			{true, 0x4c, ((x + t.width - 1U) << 16) | x}, {true, 0x50, 0},
-			{true, 0x2c, y * ht + x}, {true, 0x34, (y + t.height) * ht - t.h_front_porch - 1U},
+			{true, 0x4c, ((left + active - 1U) << 16) | left}, {true, 0x50, 0},
+			{true, 0x2c, y * period + left}, {true, 0x34, (y + t.height) * period - right - 1U},
 			{true, 0x30, 0}, {true, 0x38, 0}, {true, 0x3c, 0}, {true, 0x40, 0},
-			{true, 0x44, 0}, {true, 0x48, 0}, {true, 0x58, 0}, {true, 0x64, 5}
+			{true, 0x44, 0}, {true, 0x48, 0}, {true, 0x58, 0}, {true, 0x64, 5},
+			// Four-lane SST only. Keep RGB8 test pixels, set output depth on LINK.
+			{true, 0x88, 0}, {false, 0x44, 5}, {true, 0x10, 0x100}
 		};
 		constexpr unsigned count = sizeof(words) / sizeof(words[0]);
 		static_assert(count <= sizeof(patSaved) / sizeof(patSaved[0]), "pattern register snapshot");
 		for (unsigned n = 0; n < count; ++n) {
 			const unsigned i = restore ? count - 1U - n : n;
 			const Word &w = words[i];
+			if (!quad && i >= count - 3U) continue;
 			const uintptr_t base = w.pixel ? p0 : link;
 			uint32_t value = patSaved[i];
 			if (!restore) {
 				const uint32_t old = patSaved[i] = rd32(base, w.offset);
 				value = w.value;
-				if (i == 0) value |= old;
+				if (i == 0) value = quad ? old & ~(3U << 23) : old | value;
+				if (!w.pixel && w.offset == 0x44) value |= old & 0xfe0U;
+				if (w.pixel && w.offset == 0x10) value |= old;
 				if (i == 1) value |= old & ~0xffU;
-				if (w.pixel && w.offset == 0x14) value = old & ~0x10U;
+				if (w.pixel && w.offset == 0x14) value |= old & ~0x10U;
 			} else if (i == 0) {
 				/* LINK_CTRL was captured after training enabled the link.
 				 * The caller restores its actual pre-training value. */
@@ -88,6 +100,28 @@
 			}
 			wr32(base, w.offset, value);
 		}
+	}
+
+	// FRAME_END is a sticky status bit, not a frame counter. Sample
+	// frequently for a short window and report raw intervals (scheduler
+	// delays can only hide edges). Sink RX and monitor OSD are separate.
+	void samplePattern()
+	{
+		constexpr uint32_t end = 1U << 6;
+		const uint64_t start = dpMirror::nowUs();
+		uint64_t first = 0, last = 0;
+		unsigned edges = 0;
+		(void)patAck(end);
+		while (current() && patClocked() && edges < 33U && dpMirror::nowUs() - start < 650000ULL) {
+			if (patAck(end)) {
+				last = dpMirror::nowUs();
+				if (!edges++) first = last;
+			}
+			IOSleep(1);
+		}
+		baldur_boot_log("BALDUR-DP: P0 kHz=%u rgb=%u wide=%u halfblank=%u edges=%u span_us=%u\n",
+		                video().t.pclk_khz, video().depth(), unsigned(quad), unsigned(halfBlank),
+		                edges, unsigned(last - first));
 	}
 
 	bool startPattern(unsigned lanes, unsigned rate, bool direct = false)
@@ -108,7 +142,7 @@
 		(void)patAck(1U);
 		wr32(p0, 0x60, 0x100U); /* checkered rectangles */
 		wr32(p0, 0, 1U);        /* BIST */
-		wr32(p0, 0x10, 1U);     /* timing engine */
+		wr32(p0, 0x10, quad ? rd32(p0, 0x10) | 1U : 1U); /* timing engine */
 		wr32(link, 4, 0x80U);   /* SEND_VIDEO */
 		bool event = false;
 		uint32_t ready = 0;
@@ -120,7 +154,12 @@
 		}
 		baldur_boot_log("BALDUR-DP: TPG %ux%u@%u event=%u mainlink=%x %sx%u\n",
 		                video().t.width, video().t.height, video().t.refresh_hz,
-		                (unsigned)event, ready, rate == 0x0aU ? "HBR" : "HBR2", lanes);
+		                (unsigned)event, ready, rate == 0x1eU ? "HBR3" : rate == 0x0aU ? "HBR" : "HBR2", lanes);
+		if (event && (ready & 1U) && video().patternOnly() && current() && patClocked()) {
+			samplePattern();
+			if (!current() || !patClocked()) return false;
+			ready = rd32(link, 0x40);
+		}
 		return event && (ready & 1U) && current() && patClocked();
 	}
 
@@ -134,7 +173,8 @@
 		(void)patAck(8U);
 		wr32(link, 4, 0x100U);
 		bool idle = patAck(8U);
-		for (unsigned i = 0; !idle && i < 35; ++i) {
+		const unsigned limit = video().t.refresh_hz < 60U ? 70U : 35U;
+		for (unsigned i = 0; !idle && i < limit; ++i) {
 			IOSleep(1);
 			if (!patClocked()) return false;
 			idle = patAck(8U);
@@ -148,7 +188,7 @@
 	{
 		wr32(p0, 0x60, 0);
 		wr32(p0, 0, 0);
-		wr32(p0, 0x10, 0);
+		wr32(p0, 0x10, quad ? rd32(p0, 0x10) & ~1U : 0U);
 	}
 
 	void stopPattern()

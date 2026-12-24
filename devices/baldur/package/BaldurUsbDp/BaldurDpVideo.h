@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Shared single-pixel DP0 timing and DMA2 layout. Only use an EDID match.
-// TU rows for RGB8 HBR2 x2 checked against UniXNU-sheng 7ef6081
-// package/ShengDpCore.h (sheng_dp_calc_tu). The pixel clock here is full
-// rate, unlike SM8550's wide bus. The Y700 keeps the R45 1350 MHz parent.
+// DP0 timings, checked against exact EDID rows. TU from sheng 7ef6081
+// (ShengDpCore.h) and msm_dp_ctrl_calc_tu, including 18-bit RGB for UHD120.
+// Only the original three modes have a DMA2 layout. UHD uses the P0 TPG.
 #pragma once
 #include "BaldurUsbDp.h"
 
@@ -11,19 +10,29 @@ struct Mode {
 	BaldurDpTiming t;
 	unsigned planeWidth, imageWidth, bpp;
 	unsigned m, n, mvid, nvid, boundary, tuMinusOne, boundary2;
+	constexpr bool patternOnly() const { return !bpp; }
+	enum Link { DualHbr2, QuadHbr2, QuadHbr3Rgb6 } link;
+	constexpr bool wide() const { return link != DualHbr2; }
+	constexpr unsigned lanes() const { return wide() ? 4U : 2U; }
+	constexpr unsigned depth() const { return link == QuadHbr3Rgb6 ? 6U : 8U; }
+	constexpr unsigned rate() const { return link == QuadHbr3Rgb6 ? 0x1eU : 0x14U; }
 	constexpr unsigned pitch() const { return planeWidth * bpp; }
 	constexpr unsigned x() const { return t.h_sync_width + t.h_back_porch; }
 	constexpr unsigned y() const { return t.v_sync_width + t.v_back_porch; }
 	constexpr unsigned ht() const { return x() + t.width + t.h_front_porch; }
 	constexpr unsigned vt() const { return y() + t.height + t.v_front_porch; }
 	constexpr unsigned polarity() const { return (t.hsync_pos ? 0U : 1U) | (t.vsync_pos ? 0U : 2U); }
+	constexpr bool clocksValid() const {
+		return m && n && m < n && n <= 65535U && mvid && nvid &&
+		       uint64_t(t.pclk_khz) * 3U * depth() <= uint64_t(rate()) * 27000U * lanes() * 8U &&
+		       1350000ULL * m * (wide() ? 2U : 1U) == uint64_t(t.pclk_khz) * n &&
+		       27000ULL * rate() * mvid == uint64_t(t.pclk_khz) * nvid;
+	}
 	constexpr bool valid(unsigned bytes) const {
 		return pitch() * t.height <= bytes && !(pitch() & 63U) &&
 		       planeWidth <= t.width && imageWidth <= planeWidth &&
 		       !((t.width | imageWidth | planeWidth) & 3U) &&
-		       (bpp == 3U || bpp == 4U) && t.pclk_khz * 24U <= 8640000U &&
-		       1350000ULL * m == uint64_t(t.pclk_khz) * n &&
-		       540000ULL * mvid == uint64_t(t.pclk_khz) * nvid;
+		       (bpp == 3U || bpp == 4U) && !wide() && clocksValid();
 	}
 	bool matches(const BaldurDpTiming &s) const {
 		return s.width == t.width && s.height == t.height && s.refresh_hz == t.refresh_hz &&
@@ -34,14 +43,30 @@ struct Mode {
 	}
 };
 
-enum : unsigned { FHD, Fast, QHD, Count };
+enum : unsigned { FHD, Fast, QHD, UHD120, UHD60, UHD30, UHD120Cta, HD, Count };
 constexpr Mode modes[Count] = {
 	{{1920, 1080,  60, 148500, 88, 44, 148, 4, 5, 36, 1, 1}, 1920, 1724, 4,
-	 11, 100, 55*327, 200*327, 0x26000e, 31, 0x41001b},
+	 11, 100, 55*327, 200*327, 0x26000e, 31, 0x41001b, Mode::DualHbr2},
 	{{1920, 1080, 120, 297000, 88, 44, 148, 4, 5, 36, 1, 1}, 1920, 1724, 4,
-	 11, 50, 55*327, 100*327, 0x0f0021, 39, 0},
+	 11, 50, 55*327, 100*327, 0x0f0021, 39, 0, Mode::DualHbr2},
 	// RGB888 has no alpha. LM4 supplies the outer 128 black pixels per side.
 	{{2560, 1440,  60, 241500, 48, 32, 80, 3, 5, 33, 1, 0}, 2304, 2300, 3,
-	 161, 900, 161*182, 360*182, 0x200024, 52, 0x450047},
+	 161, 900, 161*182, 360*182, 0x200024, 52, 0x450047, Mode::DualHbr2},
+	// Pin C. Half-rate PIXEL0 with full-rate MSA. 4K120 DisplayID and
+	// CTA are separate commands so a failed test never silently falls back.
+	{{3840, 2160, 120, 1097750, 48, 32, 80, 3, 5, 119, 1, 0}, 0, 0, 0,
+	 4391, 10800, 4391*10, 3240*10, 0x120025, 47, 0x230049, Mode::QuadHbr3Rgb6},
+	{{3840, 2160, 60, 594000, 176, 88, 296, 8, 10, 72, 1, 1}, 0, 0, 0,
+	 11, 50, 11*3275, 10*3275, 0x0b0021, 39, 0, Mode::QuadHbr2},
+	// Control: same PIXEL0, HBR2 x2 and TU as FHD120. Never offer DMA2.
+	{{3840, 2160, 30, 297000, 176, 88, 296, 8, 10, 72, 1, 1}, 0, 0, 0,
+	 11, 50, 55*327, 100*327, 0x0f0021, 39, 0, Mode::DualHbr2},
+	{{3840, 2160, 120, 1188000, 176, 88, 296, 8, 10, 72, 1, 1}, 0, 0, 0,
+	 11, 25, 22*2184, 15*2184, 0x0a0021, 39, 0, Mode::QuadHbr3Rgb6},
+	// Independent SDR framebuffer, CTA-4.
+	{{1280, 720, 60, 74250, 110, 40, 220, 5, 5, 20, 1, 1}, 1280, 1280, 4,
+	 11, 200, 55*163, 400*163, 0x58000d, 62, 0, Mode::DualHbr2},
 };
+static_assert(modes[UHD120].clocksValid() && modes[UHD60].clocksValid() &&
+              modes[UHD30].clocksValid() && modes[UHD120Cta].clocksValid(), "UHD PHY and MSA clocks");
 } // namespace baldurVideo

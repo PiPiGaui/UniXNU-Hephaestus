@@ -125,7 +125,8 @@
 		wr32(link, 0, savedControl | (1U << 25) | 1U);
 		const bool enhanced = caps[2] & 0x80U;
 		const bool assr = caps[13] & 1U;
-		wr32(link, 8, 0x4107U | ((lanes - 1U) << 4) | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
+		const uint32_t rgb = video().depth() == 6U ? 0x4007U : 0x4107U;
+		wr32(link, 8, rgb | ((lanes - 1U) << 4) | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
 		wr32(link, 0x38, 0xe4U);
 		uint8_t coding[] = { (uint8_t)((caps[3] & 1) ? 0x10 : 0), 1 };
 		stage = "sink bandwidth";
@@ -162,7 +163,7 @@
 
 	bool selectScanout(bool cold = false)
 	{
-		if (!canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
+		if (video().patternOnly() || !canScan() || hbrRate != 0x14U || hbrLanes != 2U ||
 		    (!cold && !(rd32(link, 0x40) & 1U)) || !framesPrepare() || !canScan()) return false;
 		dpuTouched = true;
 		if (!baldur_dpu_dp_begin(generation, modeIndex) || !canScan()) return false;
@@ -177,11 +178,13 @@
 		if (!canScan() || !baldur_dpu_dp_position(&initial, &line)) return false;
 		const uint64_t wait = dpMirror::nowUs();
 		const unsigned vt = video().vt();
-		const unsigned nearEnd = vt - (vt * video().t.refresh_hz * 2U / 1000U);
+		const unsigned hz = video().t.refresh_hz;
+		const unsigned frameUs = (1000000U + hz - 1U) / hz;
+		const unsigned nearEnd = vt - (vt * hz * 2U / 1000U);
 		for (;;) {
-			if (!canScan() || !baldur_dpu_dp_position(&fc, &line)) return false;
+			if (!canScan() || !baldur_dpu_dp_sample(&fc, &line)) return false;
 			if (fc != initial && line <= 16U) break;
-			if (dpMirror::nowUs() - wait >= 50000ULL) {
+			if (dpMirror::nowUs() - wait >= 50000ULL + (fc != initial ? frameUs : 0U)) {
 				baldur_boot_log("BALDUR-DP: blank timeout gen=%u frame=%u:%u\n", generation, fc, line);
 				return false;
 			}
@@ -194,7 +197,8 @@
 		wr32(link, 4, 0x80U);
 		const uint64_t start = dpMirror::nowUs();
 		uint32_t next = 0, at = 0, firstRxFrame = 0;
-		if (!baldur_dpu_dp_position(&next, &at) || rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U))
+		if (!canScan() || !baldur_dpu_dp_position(&next, &at) ||
+		    rd32(p0, 0x60U) || rd32(p0, 0U) || rd32(p0, 0x10U))
 			return false;
 		baldur_boot_log("BALDUR-DP: video gen=%u cold=%u frame=%u:%u->%u:%u before=%x\n",
 		                generation, unsigned(cold), fc, line, next, at, before);
@@ -278,7 +282,7 @@
 				++reads;
 			}
 			if (!dpMirror::claim(dpMirror::Ready, dpMirror::Flipping)) {
-				IOSleep(1);
+				dpMirror::waitReady();
 				continue;
 			}
 			const uint64_t beginFlip = dpMirror::nowUs();
@@ -304,23 +308,100 @@
 		                (unsigned)current());
 	}
 
+	// WindowServer owns the second display. Keep it alive across idle
+	// desktops. Retire the old slot only after the hardware latch.
+	void runDesktop()
+	{
+		IOLockLock(st->lock);
+		if (!current() || !st->desktop || (st->changing && st->wantMode != modeIndex)) {
+			IOLockUnlock(st->lock);
+			return;
+		}
+		st->shownMode = modeIndex;
+		st->deskBase = dpFrames->getVirtualAddress();
+		st->backSlot = 1;
+		st->changing = st->queued = false;
+		st->online = true;
+		IOLockWakeup(st->lock, &st->changing, false);
+		IOLockUnlock(st->lock);
+		const bool attached = baldur_external_attach();
+		baldur_boot_log("BALDUR-DP: independent gen=%u mode=%u attached=%u\n",
+		                generation, modeIndex, unsigned(attached));
+		unsigned flips = 0, irq = 0, misses = 0, reads = 0;
+		uint64_t nextCheck = 0;
+		while (attached && canScan()) {
+			IOLockLock(st->lock);
+			if (!current() || !st->desktop || st->changing) {
+				IOLockUnlock(st->lock);
+				break;
+			}
+			const unsigned notices = st->serviceIrqs;
+			const bool pending = st->queued;
+			const uint32_t slot = st->backSlot;
+			const uint64_t now = dpMirror::nowUs();
+			const bool check = now >= nextCheck || notices != irq;
+			if (!check && !pending) {
+				uint64_t dl = 0;
+				clock_interval_to_deadline(20U, NSEC_PER_MSEC, &dl);
+				IOLockSleepDeadline(st->lock, &st->queued, dl, THREAD_UNINT);
+			}
+			IOLockUnlock(st->lock);
+			if (check) {
+				uint8_t s[8] = {};
+				const bool sampled = dpcd(true, 0x200, s, sizeof(s));
+				if (!current()) break;
+				// Treat AUX, alignment and RX as a single health check.
+				// Pause flips during transient errors. HPD low cancels at once.
+				if (!sampled || (s[2] & 0x77U) != 0x77U || !(s[4] & 1U) || !(s[5] & 1U)) {
+					if (++misses == 3U) {
+						baldur_boot_log("BALDUR-DP: independent lost aux=%u lane=%02x align=%02x rx=%02x\n",
+						                unsigned(sampled), s[2], s[4], s[5]);
+						break;
+					}
+					IOSleep(50);
+					continue;
+				}
+				++reads;
+				irq = notices;
+				misses = 0;
+				nextCheck = now + 500000ULL;
+			}
+			if (!pending) continue;
+			if (!canScan() || !baldur_dpu_dp_flip(slot)) break;
+			IOLockLock(st->lock);
+			st->backSlot ^= 1U;
+			st->queued = false;
+			IOLockUnlock(st->lock);
+			++flips;
+		}
+		IOLockLock(st->lock);
+		st->online = false;
+		while (st->writing) IOLockSleep(st->lock, &st->queued, THREAD_UNINT);
+		st->deskBase = 0;
+		st->queued = false;
+		IOLockUnlock(st->lock);
+		baldur_boot_log("BALDUR-DP: independent end gen=%u flips=%u rx=%u\n", generation, flips, reads);
+	}
+
 	/* A short HPD pulse is acknowledged by PAN. Only this worker can
 	 * operate AUX. Sample sink status also without an interrupt, so the
 	 * source's VIDEO_READY cannot be mistaken for sink lane lock. */
 	bool monitorPattern(unsigned lanes, bool scan = false)
 	{
 		uint32_t seen = 0;
-		unsigned lost = 0, reads = 0, locked = 0;
+		unsigned lost = 0, reads = 0, locked = 0, syncReads = 0;
 		bool retry = false, offered = false;
 		unsigned flips = 0, switchTick = 0U, limit = scan ? 401U : 600U;
 		for (unsigned tick = 0; tick < limit && current(); ++tick) {
 			IOSleep(50);
 			IOLockLock(st->lock);
 			const uint32_t irq = st->serviceIrqs;
-			const unsigned request = current() && st->canSwitch ? st->switchRequested : 0U;
+			const bool cancelled = external && !st->desktop;
+			const unsigned request = external && !cancelled && tick >= 19U ? 11U :
+			                         current() && st->canSwitch ? st->switchRequested : 0U;
 			if (request) { st->canSwitch = false; st->switchRequested = 0; }
 			IOLockUnlock(st->lock);
-			if (!current() || !patClocked()) break;
+			if (cancelled || !current() || !patClocked()) break;
 			if (scan && (!canScan() || __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE))) break;
 			const bool flip = scan && tick > switchTick && (tick - switchTick) % 40U == 0U;
 			if (!request && !flip && seen == irq && !lost && tick && tick != 19 &&
@@ -336,6 +417,7 @@
 			                    (lanes == 2U || (s[3] & 0x77U) == 0x77U) && (s[4] & 1U);
 			++reads;
 			locked += (unsigned)synced;
+			if (synced && (s[5] & 1U)) ++syncReads;
 			if (reads <= 12U || tick + 1 == limit || !synced || scan)
 				baldur_boot_log("BALDUR-DP: sink gen=%u tick=%u irq=%u vec=%02x lane=%02x/%02x align=%02x rx=%02x lock=%u main=%x\n",
 				                generation, tick + 1, irq, s[1], s[2], s[3], s[4], s[5],
@@ -350,9 +432,14 @@
 			}
 			lost = 0;
 			if (request) {
+				if (external && !(s[5] & 1U) && tick < 49U) continue;
 				if (!(s[5] & 1U) || !selectScanout()) {
 					if (missedRx) nextRequest = request;
 					baldur_boot_log("BALDUR-DP: INTF0 start refused gen=%u\n", generation);
+					break;
+				}
+				if (request == 11U) {
+					runDesktop();
 					break;
 				}
 				if (request == 3U) {
@@ -368,7 +455,7 @@
 					break;
 				}
 				++flips;
-			} else if (!scan && !offered && tick >= 19U && tick < 580U && locked >= 2U && (s[5] & 1U) &&
+			} else if (!external && !video().patternOnly() && !scan && !offered && tick >= 19U && tick < 580U && locked >= 2U && (s[5] & 1U) &&
 			           hbrRate == 0x14U && lanes == 2U && canScan()) {
 				IOLockLock(st->lock);
 				if (current()) st->canSwitch = offered = true;
@@ -380,6 +467,9 @@
 		st->canSwitch = false;
 		st->switchRequested = 0;
 		IOLockUnlock(st->lock);
+		if (video().patternOnly())
+			baldur_boot_log("BALDUR-DP: UHD rx=%u/%u lock=%u kHz=%u\n",
+			                syncReads, reads, locked, video().t.pclk_khz);
 		if (scan) baldur_boot_log("BALDUR-DP: INTF0 gen=%u flips=%u current=%u\n",
 		                          generation, flips, (unsigned)current());
 		baldur_boot_log("BALDUR-DP: stream gen=%u locked=%u/%u irq=%u lost=%u current=%u\n",
@@ -394,12 +484,15 @@
 		/* R41 sustained 1080p60 on HBR2 x2 after losing lock on x4.
 		 * Try that first. Only a direct four-lane plug can take x4. */
 		const unsigned available = caps[2] & 31U;
-		// Train only the assigned pair in the shared test. Keep the
-		// USB2 UTMI clock and do not fall back to HBR/HBR2 x4.
+		// Only the explicit pin C test may request x4 on the UTMI host.
+		// Never use an FHD fallback TU with an UHD timing.
 		const bool four = !st->shared && direct && available >= 4U;
-		const unsigned lanes = four && (profile || caps[1] < 0x14U) ? 4U : 2U;
-		const unsigned rate = lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
-		if ((st->shared && (profile || rate != 0x14U || lanes != 2U)) ||
+		const unsigned lanes = quad ? video().lanes() : four && (profile || caps[1] < 0x14U) ? 4U : 2U;
+		const unsigned rate = quad ? video().rate() :
+		                      lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
+		if ((quad && (!direct || ev.pin_assign != 3U || profile || directRequest)) ||
+		    (rate == 0x1eU && (caps[0] < 0x14U || !(caps[3] & 0x80U))) ||
+		    (!quad && st->shared && (profile || rate != 0x14U || lanes != 2U)) ||
 		    (!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||
 		    (profile && (!four || caps[1] < 0x14U))) {
 			baldur_boot_log("BALDUR-DP: unsupported mux=%u pin=%u rev=%02x rate=%02x lanes=%u\n",
@@ -407,7 +500,7 @@
 			return false;
 		}
 		const auto &timing = video().t;
-		if ((modeIndex != baldurVideo::FHD && (rate != 0x14U || lanes != 2U)) || !advertised()) {
+		if ((modeIndex != baldurVideo::FHD && (rate != video().rate() || lanes != video().lanes())) || !advertised()) {
 			baldur_boot_log("BALDUR-DP: TPG skipped, no route/EDID match for %ux%u@%u\n",
 			                timing.width, timing.height, timing.refresh_hz);
 			return false;
@@ -428,7 +521,8 @@
 			const bool ready = startPattern(lanes, rate, directRequest != 0);
 			if (ready && directRequest) {
 				if (selectScanout(true)) {
-					if (directRequest == 3U) runMirror();
+					if (directRequest == 11U) runDesktop();
+					else if (directRequest == 3U) runMirror();
 					else (void)monitorPattern(lanes, true);
 				} else {
 					baldur_boot_log("BALDUR-DP: INTF0 direct refused gen=%u\n", generation);

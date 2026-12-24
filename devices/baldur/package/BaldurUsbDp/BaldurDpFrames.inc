@@ -47,6 +47,13 @@
 			return false;
 		}
 
+		if (external) {
+			if (video().bpp != 4U || width != video().t.width) { framesRelease(); return false; }
+			memset(reinterpret_cast<void *>(va), 0, length);
+			__asm__ volatile("dsb sy" ::: "memory");
+			return current();
+		}
+
 		/* 5x7 Y, 7 and 0, leftmost pixel in bit 4. Expand straight into
 		 * the write-combined mapping with a single forward pass per slot. */
 		static constexpr uint8_t glyphs[3][7] = {

@@ -48,6 +48,19 @@ inline bool claim(unsigned was, unsigned to)
 }
 inline bool stopping() { return __atomic_load_n(&m.stopping, __ATOMIC_ACQUIRE); }
 
+// Register before rechecking Ready. A completion racing with assert_wait
+// either wakes this worker or is visible to the acquire load. Keep a short
+// timeout for HPD, idle sink polling and cancellation without a new frame.
+void waitReady()
+{
+	if (assert_wait_timeout(reinterpret_cast<event_t>(&m.phase), THREAD_UNINT,
+	                        1U, NSEC_PER_MSEC) != THREAD_WAITING) return;
+	if (__atomic_load_n(&m.phase, __ATOMIC_ACQUIRE) == Ready || stopping())
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	else
+		thread_block(THREAD_CONTINUE_NULL);
+}
+
 void start(uintptr_t base, unsigned mode)
 {
 	m.mode = mode;
@@ -118,6 +131,7 @@ void finishGpu(uint64_t sequence, int result)
 		__atomic_store_n(&m.gpu, false, __ATOMIC_RELEASE);
 	}
 	if (!claim(Gpu, result ? Ready : Free)) (void)claim(Draining, Off);
+	else if (result) thread_wakeup(reinterpret_cast<event_t>(&m.phase));
 }
 
 // Copy the completed, unrotated BGRA surface into the inactive external
@@ -159,5 +173,6 @@ void offer(const void *src, uint64_t bytes, uint32_t stride, uint32_t w, uint32_
 	m.totalUs += us;
 	++m.copies;
 	__atomic_store_n(&m.phase, Ready, __ATOMIC_RELEASE);
+	thread_wakeup(reinterpret_cast<event_t>(&m.phase));
 }
 } // namespace dpMirror

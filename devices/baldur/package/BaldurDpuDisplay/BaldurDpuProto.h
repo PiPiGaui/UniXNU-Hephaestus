@@ -234,6 +234,7 @@ void baldur_dpu_log_dp_route(uint32_t generation);
  * including failed setup and HPD loss. No call from interrupt context. */
 bool baldur_dpu_dp_available(void);
 bool baldur_dpu_dp_begin(uint32_t generation, unsigned mode);
+bool baldur_dpu_dp_sample(uint32_t *frame, uint32_t *line);
 bool baldur_dpu_dp_position(uint32_t *frame, uint32_t *line);
 bool baldur_dpu_dp_flip(uint32_t slot);
 void baldur_dpu_dp_end(void);
