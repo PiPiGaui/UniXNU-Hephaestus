@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Build with ARC, -I <UniXNU>/drivers/GopFramebuffer and Foundation, Metal, IOKit.
 // Run as root for the GOP hand-off. Both test directions use anonymous pages.
-// BALDUR_ROTATE_STARTUP=1 marks Metal startup stages on stderr.
+// BALDUR_ROTATE_STARTUP=1 marks Metal startup and summarizes the six test
+// warmups or the first 120 completed handoffs. No per-frame startup logging.
 // --test-reverse --compare [--depth=3] benchmarks the original three kernels.
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_TEST_SOURCE=managed|always|shared --test-reverse compares known
@@ -352,7 +353,7 @@ CardEdges readCard(const volatile uint32_t *out, size_t pitch, bool reverse) {
 // Never add scheduled handlers or waits to collect them.
 struct RotationTrace {
     size_t core;
-    uint64_t poll, commit, returned, ready;
+    uint64_t poll, sourced, commit, returned, ready;
     uint64_t commitCPU, returnedCPU, readyCPU, notifyCPU, doneCPU;
     id<MTLCommandBuffer> command;
 
@@ -417,7 +418,57 @@ struct StartupTrace {
     }
 };
 
+// Keep only scalar totals and one complete slowest sample. The six disjoint
+// wall intervals span receipt to handoff, excluding the wait for work. Source
+// includes validation and lookup. Post includes any optional output sampling.
+// Thread CPU time overlaps commit and is never added to the wall intervals.
+struct StartupWindow {
+    uint64_t sums[6] = {}, worst[6] = {};
+    uint64_t total = 0, peak = 0, imports = 0, cpuCommit = 0, peakCPU = 0;
+    unsigned count = 0, failed = 0, invalid = 0, slow16 = 0, slow48 = 0;
+    unsigned slowImports = 0, peakFrame = 0, peakImport = 0;
+
+    void add(const RotationTrace &t, bool ok, uint64_t imported, uint64_t begin,
+             uint64_t notify, uint64_t done) {
+        ++count;
+        const bool newImport = imported != imports;
+        imports = imported;
+        if (!ok) { ++failed; return; }
+        const uint64_t mark[] = {begin, t.sourced, t.commit, t.returned, t.ready, notify, done};
+        for (unsigned i = 0; i < 6; ++i)
+            if (mark[i + 1] < mark[i]) { ++invalid; return; }
+        const uint64_t ns = done - begin;
+        const uint64_t cpu = t.returnedCPU >= t.commitCPU ? t.returnedCPU - t.commitCPU : 0;
+        total += ns;
+        cpuCommit += cpu;
+        if (ns >= 16000000) { ++slow16; slowImports += newImport; }
+        if (ns >= 48000000) ++slow48;
+        for (unsigned i = 0; i < 6; ++i) {
+            sums[i] += mark[i + 1] - mark[i];
+            if (ns > peak) worst[i] = mark[i + 1] - mark[i];
+        }
+        if (ns > peak) {
+            peak = ns;
+            peakCPU = cpu;
+            peakFrame = count;
+            peakImport = newImport;
+        }
+    }
+
+    void report(const char *phase) const {
+        fprintf(stderr, "rotate: startup-window phase=%s n=%u failed=%u invalid=%u imports=%llu "
+                "ge16=%u ge48=%u ge16_import=%u total_ns=%llu source_encode_commit_wait_post_ack_ns="
+                "%llu/%llu/%llu/%llu/%llu/%llu cpu_commit_ns=%llu "
+                "peak_frame=%u peak_import=%u peak_ns=%llu peak_parts_ns=%llu/%llu/%llu/%llu/%llu/%llu "
+                "peak_cpu_commit_ns=%llu\n",
+                phase, count, failed, invalid, imports, slow16, slow48, slowImports, total,
+                sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], cpuCommit,
+                peakFrame, peakImport, peak, worst[0], worst[1], worst[2], worst[3], worst[4], worst[5], peakCPU);
+    }
+};
+
 struct Rotator {
+    StartupTrace startup;
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
@@ -437,7 +488,6 @@ struct Rotator {
 
     bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
         kernel = chosen;
-        StartupTrace startup;
         if (!validPlane(address, bytes, stride, H, W) || (vectorPitch(kernel) && (stride & 15))) return false;
 #ifdef BALDUR_NATIVE_STANDALONE
         // Test one frontend in a fresh process, never replace the system driver.
@@ -533,6 +583,7 @@ struct Rotator {
             !validPlane(s.address, s.bytes, s.stride, W, H) || !output ||
             (vectorPitch(kernel) && (s.stride & 15))) return nil;
         id<MTLBuffer> src = source(s);
+        if (trace && startup.enabled) trace->sourced = now();
         if (!src) return nil;
         id<MTLCommandBuffer> command = [queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
@@ -738,13 +789,27 @@ int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned 
             if (!targets[i]) return 1;
         }
         // Compile, import all mappings, and warm the queue before starting the clock.
+        StartupWindow warmup;
+        gpu.startup.mark("warmup");
         for (unsigned i = 0; i < 6; ++i) @autoreleasepool {
             const unsigned s = i % depth;
-            if (!Rotator::complete(gpu.submit(plane[s].swap, targets[s]))) {
+            RotationTrace timing{};
+            const uint64_t start = gpu.startup.enabled ? now() : 0;
+            const bool ok = Rotator::complete(gpu.submit(plane[s].swap, targets[s], 0, 0,
+                                                         gpu.startup.enabled ? &timing : nullptr));
+            if (gpu.startup.enabled) {
+                timing.ready = now();
+                // Anonymous pages have no postprocessing or kernel handoff.
+                warmup.add(timing, ok, gpu.imports, start, timing.ready, timing.ready);
+                if (!i && ok) gpu.startup.mark("first-complete");
+            }
+            if (!ok) {
+                if (gpu.startup.enabled) warmup.report("warmup");
                 fprintf(stderr, "rotate: warmup failed kernel=%s slot=%u\n", kernelName(kernel), s);
                 return 1;
             }
         }
+        if (gpu.startup.enabled) warmup.report("warmup");
         // Reuse the same imports with different CPU pixels. Stale reads and
         // no-op dispatches must both fail even after a successful warmup.
         for (unsigned i = 0; i < depth; ++i) {
@@ -965,6 +1030,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     uint64_t latency[interval] = {};
     static_assert(interval == 120, "update the rotation HUD protocol for a new sample size");
     BaldurRotationStats stats(true);
+    StartupWindow startup;
     uint64_t windowStart = 0, previousErrors = 0;
     const NGPWait wait = {500};
     fprintf(stderr, "rotate: waiting for %ux%u BGRX frames\n", W, H);
@@ -986,10 +1052,11 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         if (kr) return failed("wait", kr);
         if (size != expected) return failed("swap size", kIOReturnBadArgument);
         const uint64_t begin = now();
+        const bool timed = profile || gpu.startup.enabled;
         if (summarize && pthread_cpu_number_np(&timing.core)) timing.core = SIZE_MAX;
         bool ok = false;
         @try {
-            ok = gpu.run(frame, profile ? &timing : nullptr);
+            ok = gpu.run(frame, timed ? &timing : nullptr);
         } @catch (NSException *exception) {
             fprintf(stderr, "rotate: Metal exception: %s\n", exception.reason.UTF8String);
         }
@@ -1025,7 +1092,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         const bool wroteDP = ok && frame.layout != 0;
         const NGPComplete done = {swap.sequence, ok ? 0u : uint32_t(kIOReturnError), wroteDP ? 1u : 0u};
         if (profile) timing.notifyCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
-        const uint64_t notify = profile ? now() : 0;
+        const uint64_t notify = timed ? now() : 0;
         kr = IOConnectCallStructMethod(connection, NGP_METHOD_COMPLETE_SWAP, &done, sizeof done, nullptr, nullptr);
         if (kr) return failed("complete", kr);
         const uint64_t returned = now();
@@ -1050,6 +1117,13 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
             fprintf(stderr, "rotate: DP submission failed, using ordinary swaps\n");
         }
         const uint64_t ns = returned - begin;
+        if (gpu.startup.enabled) {
+            startup.add(timing, ok, gpu.imports, begin, notify, returned);
+            if (startup.count == interval) {
+                startup.report("service");
+                gpu.startup.enabled = false;
+            }
+        }
         if (frames % interval == 0)
             windowStart = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         latency[frames % interval] = ns;
