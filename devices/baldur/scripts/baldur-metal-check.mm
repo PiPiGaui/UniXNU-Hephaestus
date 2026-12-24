@@ -607,7 +607,24 @@ static void distribution(const char *kind, std::vector<double> &v, double period
     } else puts("");
 }
 
-static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace) {
+// Integer points from the target display's top left. This also works for
+// external displays whose AppKit origins are negative or vertically offset.
+static bool parseWindowRect(const char *arg, NSRect &rect) {
+    long v[4];
+    for (unsigned i=0; i<4; ++i) {
+        if (*arg<'0' || *arg>'9') return false;
+        char *end = nullptr;
+        v[i] = strtol(arg,&end,10);
+        if (v[i]>65535 || *end!=(i==3 ? '\0' : ',')) return false;
+        arg = end+1;
+    }
+    if (!v[2] || !v[3]) return false;
+    rect = NSMakeRect(v[0],v[1],v[2],v[3]);
+    return true;
+}
+
+static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
+                      NSRect cover, NSRect region) {
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
@@ -636,12 +653,25 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (!target || !std::isfinite(hz) || hz<=0 || hz>1000) return 2;
     if (pace && pace > hz + .5) return 2;
     if (pace) hz = pace;
-    printf("window producer_hz=%.3f backdrop=%d\n",hz,int(backdrop));
+    const NSRect frame = target.frame;
+    auto convert = [&](NSRect r) {
+        return NSMakeRect(NSMinX(frame)+r.origin.x, NSMaxY(frame)-NSMaxY(r),
+                          r.size.width, r.size.height);
+    };
+    const bool partial = !NSIsEmptyRect(cover);
+    const NSRect mask = partial ? convert(cover) : frame;
+    const NSRect area = NSIsEmptyRect(region) ? target.visibleFrame : convert(region);
+    if (!NSContainsRect(frame,mask) || !NSContainsRect(frame,area) ||
+        area.size.width<200 || area.size.height<200) return 2;
+    const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    printf("window producer_hz=%.3f backdrop=%d cover=%.0f,%.0f,%.0f,%.0f region=%.0f,%.0f,%.0f,%.0f\n",
+           hz,int(backdrop),cover.origin.x,cover.origin.y,cover.size.width,cover.size.height,
+           NSMinX(area)-NSMinX(frame),NSMaxY(frame)-NSMaxY(area),area.size.width,area.size.height);
     // Occlude existing windows without touching their layout or display mode.
     // Both trial windows leave the mouse and foreground application alone.
     NSWindow *under = nil;
-    if (backdrop) {
-        under = [[NSWindow alloc] initWithContentRect:target.frame
+    if (backdrop || partial) {
+        under = [[NSWindow alloc] initWithContentRect:mask
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         under.releasedWhenClosed = NO;
         under.level = NSFloatingWindowLevel-1;
@@ -652,7 +682,6 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         [under orderFrontRegardless];
         [under displayIfNeeded];
     }
-    const NSRect area = target.visibleFrame;
     const double width = std::min(840.,area.size.width*.55);
     const double height = std::min(500.,area.size.height*.55);
     NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height)
@@ -719,6 +748,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     }
     NSDictionary *finalCounts = readPerf();
     NSDictionary *lastFence = readCounters("hw.baldur_gpu_irq");
+    const pid_t after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    printf("window focus_same=%d\n",front>0 && after>0 ? int(front==after) : -1);
     [w orderOut:nil];
     [w close];
     [under orderOut:nil];
@@ -1333,14 +1364,20 @@ int main(int argc, char **argv) { @autoreleasepool {
             return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
         }
         if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
-            // panel-window [no-shadow] [--seconds=N] [--backdrop] [--pace=Hz], likewise external-window.
+            // Both window probes accept [--backdrop | --cover=x,y,w,h]
+            // and [--region=x,y,w,h] in addition to timing and shadow flags.
+            NSRect cover = NSZeroRect, region = NSZeroRect;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
             unsigned seconds = 12;
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
-                else if (!backdrop && !strcmp(argv[i],"--backdrop")) backdrop = true;
-                else if (!pace && !strncmp(argv[i],"--pace=",7)) {
+                else if (!backdrop && NSIsEmptyRect(cover) && !strcmp(argv[i],"--backdrop")) backdrop = true;
+                else if (!backdrop && NSIsEmptyRect(cover) && !strncmp(argv[i],"--cover=",8)) {
+                    if (!parseWindowRect(argv[i]+8,cover)) return 2;
+                } else if (NSIsEmptyRect(region) && !strncmp(argv[i],"--region=",9)) {
+                    if (!parseWindowRect(argv[i]+9,region)) return 2;
+                } else if (!pace && !strncmp(argv[i],"--pace=",7)) {
                     char *end = nullptr;
                     long value = strtol(argv[i]+7,&end,10);
                     if (!end || *end || value<1 || value>1000) return 2;
@@ -1353,7 +1390,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                     timed = true;
                 } else return 2;
             }
-            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace);
+            return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,cover,region);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));

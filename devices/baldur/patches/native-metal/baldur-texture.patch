@@ -1,0 +1,156 @@
+Baldur A840 texture descriptor fingerprint, applied after baldur-a840.patch.
+Cache the private shape portion only. Recompute every runtime layout input.
+Based on UniXNU/NativeMetal, objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e93dc7e..9801421 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11494,6 +11494,8 @@ static void nm_v2_register_spi_protocols(void);
+     BOOL _pinnedParentTexture;
+     uint64_t _cachedA740DescGpuVa;
+     uint64_t _cachedA740DescKey;
++    uint64_t _baldurDescPrefix;
++    uintptr_t _baldurDescOwner;
+     // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
+     // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
+     std::atomic<uint8_t> _cachedA740DescState;
+@@ -11524,13 +11526,13 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+ // OPD2511 M4.2: full descriptor-input fingerprint. The old cache key only checked _res.gpu_va,
+ // so a VA reuse or any stride/format/mip/layer/swizzle mutation could keep sampling with a stale
+ // descriptor. Mix every input consumed by _packA740Descriptor (and the small-half fixup).
+-static inline uint64_t nm_v2_a740_desc_key(const NMV2Texture *t) {
++static inline uint64_t baldur_desc_prefix(const NMV2Texture *t, uint64_t va, uint64_t planeVa) {
+     uint64_t h = 1469598103934665603ULL;
+     const auto mix = [&h](uint64_t v) {
+         h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+     };
+-    mix(t->_res.gpu_va);
+-    mix(t->_plane1Res.gpu_va);
++    mix(va);
++    mix(planeVa);
+     mix(t->_desc ? (uint64_t)t->_desc.width : 0ULL);
+     mix(t->_desc ? (uint64_t)t->_desc.height : 0ULL);
+     mix(t->_desc ? (uint64_t)t->_desc.depth : 0ULL);
+@@ -11538,6 +11540,13 @@ static inline uint64_t nm_v2_a740_desc_key(const NMV2Texture *t) {
+     mix(t->_desc ? (uint64_t)t->_desc.mipmapLevelCount : 0ULL);
+     mix(t->_desc ? (uint64_t)t->_desc.textureType : 0ULL);
+     mix(t->_desc ? (uint64_t)t->_desc.sampleCount : 0ULL);
++    return h;
++}
++
++static inline uint64_t baldur_desc_suffix(const NMV2Texture *t, uint64_t h) {
++    const auto mix = [&h](uint64_t v) {
++        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++    };
+     mix(t->_hwDescWidth);
+     mix(t->_hwDescHeight);
+     mix(t->_hwDescStride);
+@@ -11561,6 +11570,21 @@ static inline uint64_t nm_v2_a740_desc_key(const NMV2Texture *t) {
+     return h;
+ }
+
++// The render encoder has acquired state 2. For an ordinary texture the
++// seven shape properties are read from our private descriptor copy. Only
++// reuse that part of the fingerprint for the same object and address.
++// Rehash hardware overrides, row/layer layout, format, swizzle and LOD.
++// A view, an external surface or a second plane always takes the full path.
++static inline uint64_t baldur_render_desc_key(const NMV2Texture *t) {
++    const uint64_t va = t->_res.gpu_va;
++    const uint64_t planeVa = t->_plane1Res.gpu_va;
++    if (t->_baldurDescOwner && t->_baldurDescOwner == (uintptr_t)(__bridge const void *)t->_desc &&
++        t->_cachedA740DescGpuVa == va && !planeVa) {
++        return baldur_desc_suffix(t, t->_baldurDescPrefix);
++    }
++    return baldur_desc_suffix(t, baldur_desc_prefix(t, va, planeVa));
++}
++
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+ @public
+     NMV2Lock _lock;
+@@ -17929,7 +17953,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+ }
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+-    const uint64_t descKey = nm_v2_a740_desc_key(self);
++    const uint64_t va = _res.gpu_va, planeVa = _plane1Res.gpu_va;
++    const uintptr_t owner = (!_parentTexture && !_parentBuffer && !_iosurface && !_iosurfaceShadowRoot &&
++                             !_heap && !_xr10FP16 && !planeVa && _nmPixelFormat != 0)
++        ? (uintptr_t)(__bridge const void *)_desc : 0;
++    const uint64_t prefix = baldur_desc_prefix(self, va, planeVa);
++    const uint64_t descKey = baldur_desc_suffix(self, prefix);
+     const uint8_t cacheState = _cachedA740DescState.load(std::memory_order_acquire);
+     if (cacheState == 2u && _cachedA740DescKey == descKey) {
+         nm_a740_copy_descriptor(outDwords, _cachedA740Descriptor);
+@@ -17982,7 +18011,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+         _cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
+         nm_a740_copy_descriptor(_cachedA740Descriptor, localDesc);
+-        _cachedA740DescGpuVa = _res.gpu_va;
++        _cachedA740DescGpuVa = va;
++        _baldurDescPrefix = prefix;
++        _baldurDescOwner = owner;
+         _cachedA740DescKey = descKey;
+         _cachedA740DescState.store(2u, std::memory_order_release);
+     }
+@@ -37906,7 +37937,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 BOOL packedOk = NO;
+                 if (tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
+                     tex->_res.gpu_va != 0ULL &&
+-                    tex->_cachedA740DescKey == nm_v2_a740_desc_key(tex)) {
++                    tex->_cachedA740DescKey == baldur_render_desc_key(tex)) {
+                     nm_a740_copy_descriptor(dstDesc, tex->_cachedA740Descriptor);
+                     packedOk = YES;
+                 } else {
