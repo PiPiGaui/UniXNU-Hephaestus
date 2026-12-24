@@ -89,6 +89,11 @@ struct DpState {
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
 	unsigned shownMode, wantMode, backSlot;
+	// A fault is local to this attachment. Release and recreate the
+	// logical display if the active mode fails after WindowServer's ACK.
+	bool reconnect, haveStable;
+	unsigned stableMode;
+	bool starved[baldurVideo::Count+BALDUR_DP_MAX_MODES];
 	uintptr_t deskBase;
 	IOMemoryMap *desktopSlots; // one WC mapping, lifetime of the worker
 	IOMemoryDescriptor *scanout; // lifetime of the DP worker, log entry only
@@ -163,6 +168,7 @@ static IOMemoryMap *mapDesktopSlots()
 
 static bool desktopSupported(const DpState *st, unsigned index)
 {
+	if (index >= baldurVideo::Count+st->extraCount || st->starved[index]) return false;
 	const auto &v = st->plan(index);
 	if (!v.largeDesktop()) return true;
 	if (!st->desktopSlots || !st->shared || !st->testPattern ||
@@ -645,6 +651,8 @@ void parseEdidModes(DpState *st)
 		st->extraCount = 0;
 		for (unsigned i = 0; i < st->modeCount; ++i)
 			if (dpPlan::build(st->modes[i], st->extra[st->extraCount])) ++st->extraCount;
+		memset(st->starved,0,sizeof(st->starved));
+		st->haveStable = st->reconnect = false;
 		st->planGeneration = gen;
 	}
 	const unsigned maxPair = st->alt.mux_mode == 2U ? 4U : 2U;
@@ -782,7 +790,13 @@ void dpWorkerThread(void *arg, wait_result_t)
 				if (probe.modeIndex != st->wantMode) {
 					st->videoMode = st->wantMode;
 					st->dirty = true;
-				} else if (probe.modeIndex != st->shownMode) {
+				} else if (probe.modeIndex != st->shownMode && desktopSupported(st,st->shownMode)) {
+					// A failed set-mode leaves the family without a new
+					// swap on this build, even once the old stream is live.
+					// Force one logical detach/re-attach, as in dp-stop /
+					// dp-extend. Only exclude proven supply failures.
+					st->reconnect = true;
+					if (probe.mdpReject) st->starved[probe.modeIndex]=true;
 					st->videoMode = st->wantMode = st->shownMode;
 					st->dirty = true;
 					baldur_boot_log("BALDUR-DP: external rollback mode=%u\n", st->shownMode);
@@ -1086,7 +1100,10 @@ extern "C" bool baldur_dp_is_ready(void)
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st) return false;
 	IOLockLock(st->lock);
-	const bool plugged = st->desktop && st->alt.connected && (st->online || st->changing);
+	// tbExtHotplug is the sole consumer. A full detach discards the old
+	// mode IDs and pending requests before publishing a fresh snapshot.
+	const bool plugged = !st->reconnect && st->desktop && st->alt.connected && (st->online || st->changing);
+	st->reconnect = false;
 	IOLockUnlock(st->lock);
 	return plugged;
 }

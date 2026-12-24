@@ -236,6 +236,7 @@ bool baldur_dpu_dp_available(void);
 bool baldur_dpu_dp_sample(uint32_t *frame, uint32_t *line);
 bool baldur_dpu_dp_position(uint32_t *frame, uint32_t *line);
 bool baldur_dpu_dp_check_feed(void);
+bool baldur_dpu_dp_feed_lost(void);
 bool baldur_dpu_dp_flip(uint32_t slot);
 void baldur_dpu_dp_end(void);
 

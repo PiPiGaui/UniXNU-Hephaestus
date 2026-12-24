@@ -48,6 +48,9 @@ int      baldur_wcn_vote_pcie0_phy_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_vrm(const char *name, const char *alt_name,
                          uint32_t mv, uint32_t mode, bool enable);
 int baldur_rpmh_vote_clk(const char *name, const char *alt_name, bool enable);
+/* Serialized DP worker only. Release after restoring the original MDP clock,
+ * including cleanup of an unsuccessful boost. May sleep. */
+bool baldur_rpmh_mdp_boost(bool enable);
 int baldur_rpmh_vote_audio_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_usb_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_camera_rails(bool rear, bool enable);

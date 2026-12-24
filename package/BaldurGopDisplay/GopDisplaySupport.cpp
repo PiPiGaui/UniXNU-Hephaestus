@@ -289,6 +289,11 @@ constexpr uintptr_t kLegacySwapNotifyDispatchFixture = 0xfffffe000ac2e678ull;
 constexpr uintptr_t kLegacyRefreshPropertiesFixture = 0xfffffe000ac329d0ull;
 constexpr uintptr_t kLegacySwapInfoDispatchFixture = 0xfffffe000ac2e844ull;
 constexpr unsigned kLegacyNotifyObjectOffset = 0x2108;
+// 26C5035r, same Legacy family as the adjacent swap senders. See
+// UniXNU-sheng/scripts/legacy-display-26C5035r.json and caihong
+// PadDpuScanout.inc (padNotifyRelbuf, notification type 7).
+constexpr uintptr_t kLegacyRelbufDispatchFixture = 0xfffffe000ac2e780ull;
+constexpr unsigned kLegacyRelbufHeadOffset = 0x2098;
 
 bool gIoavProbed;
 bool gIoavReady;
@@ -1714,24 +1719,35 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
     return color;
 }
 
-// Optional GPU fence / trace hooks from NativeLegacyDisplay.cpp.
-//
-// M3 has no Adreno hardware driver archive for the SM8850P: the desktop runs
-// on NativeSoftGpu + NativeSoftMetal and the GOP CPU copy path.  This archive
-// therefore owns the fallback stubs unconditionally - the fence hooks report
-// "not known" (so gpuWrote() always decides with the CPU copy path) and the
-// trace hooks are disabled.  A future Baldur Adreno driver archive would
-// define the real pair; this block is then the one to remove.
+// Called on the family completion path after the current, non-dropped
+// request has released its source. The external DPU owns a separate copy.
+// The caller already honors legacy-relbuf-info=0.
 extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint32_t swapID,
                                                              uint64_t time1, uint64_t time2)
 {
-    (void)display;
-    (void)swapID;
-    (void)time1;
-    (void)time2;
-    return kIOReturnSuccess;
+    if (!display || !swapID) return kIOReturnBadArgument;
+    static uint32_t skipped, delivered, failed;
+    uintptr_t head = 0;
+    memcpy(&head, (const uint8_t *)display + kLegacyRelbufHeadOffset, sizeof(head));
+    if (!head) {
+        if (__atomic_add_fetch(&skipped, 1U, __ATOMIC_RELAXED) == 1U)
+            printf("BALDUR GopDisplay: no release client\n");
+        return kIOReturnNotReady;
+    }
+    using Fn = IOReturn (*)(void *, uint32_t, uint64_t, uint64_t);
+    const auto send = legacyFamilyFunction<Fn>(kLegacyRelbufDispatchFixture);
+    const auto result = send ? send(display, swapID, time1, time2) : kIOReturnUnsupported;
+    if (result == kIOReturnSuccess) {
+        if (__atomic_add_fetch(&delivered, 1U, __ATOMIC_RELAXED) == 1U)
+            printf("BALDUR GopDisplay: release live swap=%u\n", swapID);
+    } else if (__atomic_add_fetch(&failed, 1U, __ATOMIC_RELAXED) == 1U) {
+        printf("BALDUR GopDisplay: release failed rc=%x\n", unsigned(result));
+    }
+    return result;
 }
 
+// The A840 archive supplies the strong global fence hooks. Optional weak
+// hooks must never claim that a source is complete without a real fence.
 extern "C" __attribute__((weak)) bool native_adreno_fences(uint32_t *submitted, uint32_t *retired)
 {
     (void)submitted;
