@@ -1385,6 +1385,67 @@ def add_dp_mirror(board_hook):
                '    bool cancelSwapsAfterTimeout() override {\n        tbPlaneDrop();\n        tbMirrorBlank();\n')
 
 
+def transform_presenter(source):
+    # Leave the pinned framework unchanged. Existing clients use selectors
+    # 0..3 and the normal 48-byte swap. Selector 4 is opt-in on the log entry.
+    text = source.read_text()
+    def hook(old, new):
+        nonlocal text
+        if text.count(old) != 1:
+            raise SystemExit('Unrecognized NativeGOPPresenter anchor: ' + old[:72])
+        text = text.replace(old, new)
+
+    hook('#include "NativeGOPWire.h"', '''#include "NativeGOPWire.h"
+struct BaldurMirrorSwap { NGPSwap swap; uint32_t layout, slot; };
+static_assert(sizeof(BaldurMirrorSwap)==56, "Baldur mirror ABI");
+extern "C" IOMemoryDescriptor *baldur_dp_scanout_memory(void) __attribute__((weak_import));
+extern "C" unsigned baldur_dp_gpu_acquire(uint64_t,uint32_t *) __attribute__((weak_import));
+extern "C" void baldur_dp_gpu_finish(uint64_t,int) __attribute__((weak_import));''')
+    hook('bool opened=false;', 'bool opened=false,mirrorMapped=false;')
+    hook('uint64_t timeoutMs,NGPSwap *);', 'uint64_t timeoutMs,NGPSwap *,BaldurMirrorSwap *mirror=nullptr);')
+    hook('uint64_t timeoutMs,NGPSwap *out) {', 'uint64_t timeoutMs,NGPSwap *out,BaldurMirrorSwap *mirror) {')
+    hook('out->reserved=id;', '''out->reserved=id;
+    // This gate also protects complete/abandon. No DP worker locks here.
+    if(mirror && format==NGP_BGRX8888 && width==3040 && height==1904 && stride>=3040*4 &&
+       !(stride&3) && stride<=out->bytes/height && &baldur_dp_gpu_acquire && &baldur_dp_gpu_finish)
+        mirror->layout=baldur_dp_gpu_acquire(sequence,&mirror->slot);''')
+    hook('completeSwap(uint64_t sequence,int status);', 'completeSwap(uint64_t sequence,int status,bool mirrored=false);')
+    hook('completeSwap(uint64_t sequence,int status) {', 'completeSwap(uint64_t sequence,int status,bool mirrored) {')
+    hook('auto done=swap;swap={};\n    IOLockUnlock(gate);\n    OSSafeReleaseNULL(done.map);done.memory->release();',
+         '''auto done=swap;swap={};
+    if(&baldur_dp_gpu_finish)baldur_dp_gpu_finish(sequence,!status && mirrored ? 1 : 0);
+    IOLockUnlock(gate);
+    OSSafeReleaseNULL(done.map);done.memory->release();''')
+    hook('gpuClient=false;\n    auto done=swap;', '''gpuClient=false;
+    if(&baldur_dp_gpu_finish)baldur_dp_gpu_finish(swap.sequence,-1);
+    auto done=swap;''')
+    hook('NGPWait q={};NGPSwap swap={};memcpy(&q,a->structureInput,sizeof(q));', '''NGPWait q={};NGPSwap swap={};memcpy(&q,a->structureInput,sizeof(q));
+    if(a->structureOutputSize==sizeof(BaldurMirrorSwap)) {
+        if(!__atomic_load_n(&client->mirrorMapped,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+        BaldurMirrorSwap pair={};
+        IOReturn rc=client->controller->waitSwap(client->task,q.timeout_ms,&pair.swap,&pair);
+        if(rc==kIOReturnSuccess)memcpy(a->structureOutput,&pair,sizeof(pair));
+        return rc;
+    }''')
+    hook('client->controller->completeSwap(q.sequence,(int)q.status);',
+         'client->controller->completeSwap(q.sequence,(int)q.status,q.reserved==1);')
+    hook('{completeAction,0,sizeof(NGPComplete),0,0}};', '''{completeAction,0,sizeof(NGPComplete),0,0},
+                                                    {waitAction,0,sizeof(NGPWait),0,sizeof(BaldurMirrorSwap)}};''')
+    hook('if(selector>=4)', 'if(selector>=5)')
+    hook('if(type>NGP_MEMORY_SCANOUT_RW || !options || !memory)return kIOReturnBadArgument;', '''
+    if(!options || !memory || type>2)return kIOReturnBadArgument;
+    if(type==2) {
+        if(!opened || !controller || !controller->online || !controller->gpuMode ||
+           !&baldur_dp_scanout_memory)return kIOReturnUnsupported;
+        *memory=baldur_dp_scanout_memory();
+        if(!*memory)return kIOReturnUnsupported;
+        *options=(*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+        __atomic_store_n(&mirrorMapped,true,__ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }''')
+    return text
+
+
 def main():
     device, tree, framework, _ = resolve_context()
     gop_dir = framework / 'drivers/GopFramebuffer'
@@ -1428,12 +1489,14 @@ def main():
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
+    presenter = output / 'NativeGOPPresenter.cpp'
+    presenter.write_text(transform_presenter(gop_dir / presenter.name))
 
     includes = [output, gop_dir, device / 'package/BaldurGopDisplay', tree / '.cache/xnu-work/osfmk',
                 tree / '.cache/xnu-work/libkern', device / 'package']
     objects = []
     for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),
-                              (gop_dir / 'NativeGOPPresenter.cpp', [])):
+                              (presenter, [])):
         obj = output / (path.stem + '.o')
         command = build_compile_cmd(cpp_record, path, obj, includes, extra_flags)
         command = ['--target=arm64e-apple-ios27.0' if v.startswith('--target=') else v for v in command]
@@ -1584,6 +1647,7 @@ def main():
         tree / 'scripts/legacy-display-26C5035r.json',
         output / 'OriginalLegacyFramebufferABI.h',
         gen_display,
+        presenter,
         output / 'GopDisplayTraits.h',
         output / 'GopDisplayTraits.cpp',
     ]

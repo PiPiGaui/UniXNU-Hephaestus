@@ -3116,9 +3116,28 @@ static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed
 static uint64_t gpu_stat_fast, gpu_stat_fallback;
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
+enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u };
+static bool gpu_touch_enabled;
 static uint64_t gpu_last_submit_abs;
 static uint32_t gpu_reuse_lines;
 static uint64_t gpu_reuse_count, gpu_resubmit_count;
+
+/* Keep the GMU transaction in the DCVS thread. A touch and a submit can
+ * wake it concurrently and neither reason should overwrite the other. */
+static void
+gpu_dcvs_wake(uint32_t reason)
+{
+	if (!__atomic_fetch_or(&gpu_dcvs_kick, reason, __ATOMIC_RELEASE)) {
+		thread_wakeup(&gpu_dcvs_chan);
+	}
+}
+
+void baldur_a840_kick_touch(void);
+void
+baldur_a840_kick_touch(void)
+{
+	if (__atomic_load_n(&gpu_touch_enabled, __ATOMIC_ACQUIRE)) gpu_dcvs_wake(GPU_KICK_TOUCH);
+}
 
 static void
 gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
@@ -3429,7 +3448,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		last = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
 		const bool observe = baldur_a840_writers_enabled();
-		const uint64_t posted = observe ? mach_absolute_time() : 0;
+		const uint64_t posted = mach_absolute_time();
 		if (observe) {
 			gpu_note_writes(client, (uint32_t)*fence, accesses, count, complete);
 		}
@@ -3453,13 +3472,14 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		gpu_clients[client].fence = (uint32_t)*fence;
 		gpu_clients[client].has_fence = true;
 		gpu_clients[client].reset = false;
-		uint64_t gap;
-		absolutetime_to_nanoseconds(t0 - gpu_last_submit_abs, &gap);
-		if (gpu_last_submit_abs && gap >= 50ull * NSEC_PER_MSEC) {
-			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELAXED);
-			thread_wakeup(&gpu_dcvs_chan);
+		/* t0 precedes gpu_lock, so concurrent callers can acquire it in
+		 * reverse timestamp order. Use serialized doorbells for idle gaps. */
+		if (gpu_last_submit_abs && posted > gpu_last_submit_abs) {
+			uint64_t gap;
+			absolutetime_to_nanoseconds(posted - gpu_last_submit_abs, &gap);
+			if (gap >= 50ull * NSEC_PER_MSEC) gpu_dcvs_wake(GPU_KICK_RESUME);
 		}
-		gpu_last_submit_abs = t0;
+		gpu_last_submit_abs = posted;
 		uint64_t ns;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 		gpu_stat_ns += ns;
@@ -4057,6 +4077,7 @@ uint32_t baldur_a840_thermal_top;
 uint32_t baldur_a840_body_top;
 extern uint32_t baldur_thermal_settings(void) __attribute__((weak_import));
 extern int32_t baldur_cpu_temp_dc(void) __attribute__((weak_import));
+extern uint32_t baldur_cpu_thermal_tier(void) __attribute__((weak_import));
 
 /* A single DCVS writer. Readers never touch MMIO or call into the governor.
  * Low to high: signed deci-C (32), source (8), tier (8), effective MHz (16). */
@@ -4171,6 +4192,27 @@ gpu_thermal_limit(const struct gpu_thermal_state *s)
 #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
 #define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
 #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
+#define DCVS_WAKE_HZ        826000000u
+#define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
+
+enum gpu_boost_reason {
+	GPU_BOOST_NONE, GPU_BOOST_WAKE, GPU_BOOST_TOUCH, GPU_BOOST_QUEUE, GPU_BOOST_BUSY, GPU_BOOST_BURST,
+	GPU_BOOST_COUNT
+};
+
+/* One static-screen update can produce two submissions (WindowServer
+ * and rotation). A single newly posted fence on an idle wake is expected.
+ * Recheck within one tick and promote any outstanding work immediately. */
+static enum gpu_boost_reason
+gpu_pick_boost(uint32_t kicks, uint32_t submitted, uint32_t depth, uint64_t busy_ns, uint64_t ns)
+{
+	const bool wake = (kicks & GPU_KICK_RESUME) != 0;
+	if (kicks & GPU_KICK_TOUCH) return GPU_BOOST_TOUCH;
+	if (depth > 1 || (depth && !wake)) return GPU_BOOST_QUEUE;
+	if (busy_ns * 4 >= ns) return GPU_BOOST_BUSY;
+	if (submitted >= (wake ? 3u : 2u)) return GPU_BOOST_BURST;
+	return wake ? GPU_BOOST_WAKE : GPU_BOOST_NONE;
+}
 
 static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
 
@@ -4282,20 +4324,29 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	    gpu_opps[cur - 1].hz / 1000000);
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
 	uint64_t run_ns = 0, boost_until = 0, boost_hz = 0;
+	bool light_wake = false;
+	uint32_t reasons[GPU_BOOST_COUNT] = { 0 }, max_depth = 0, long_heads = 0;
+	uint64_t clipped_ns = 0;
 	uint32_t last_issued = baldur_a840_issued();
 	uint32_t head = 0;
 	uint64_t head_ns = 0, head_busy_ns = 0;
-	bool tracking = false;
+	bool tracking = false, report_retire = false;
 	struct gpu_head_sample first = { 0 };
 	uint64_t max_step = 0;
 	uint32_t stage = 0, n16 = 0, n48 = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = { 0 };
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
+	__atomic_store_n(&gpu_touch_enabled, performance == 1u, __ATOMIC_RELEASE);
 	for (;;) {
 		uint64_t deadline;
 		clock_interval_to_deadline(DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
-		thread_block(THREAD_CONTINUE_NULL);
+		/* Pick up a kick arriving while we were issuing the previous vote. */
+		if (__atomic_load_n(&gpu_dcvs_kick, __ATOMIC_ACQUIRE)) {
+			(void)clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 		gpu_fault_check();
 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
 		uint64_t ns, since;
@@ -4309,22 +4360,33 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		win_busy += busy_ns;
 		win_ns += ns;
 		at_level[cur] += ns;
+		const uint32_t kicks = __atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_ACQUIRE);
 		const uint32_t retired_now = gpu_retired();
-		const bool pending = (int32_t)(gpu_seqno - retired_now) > 0;
-		const bool active = busy_ns > 0 || pending;
 		const uint32_t issued_now = baldur_a840_issued();
 		/* A client whose wait expired can be queued behind another client.
 		 * Use the existing DCVS samples, never read registers or take a
 		 * blocking lock from the timeout/submit path. Only count complete
 		 * intervals between observations of the same outstanding fence. */
 		const bool queued = (int32_t)(issued_now - retired_now) > 0;
+		const uint32_t depth = queued ? issued_now - retired_now : 0;
+		max_depth = MAX(max_depth, depth);
+		const bool active = busy_ns > 0 || queued;
 		if (!queued || !tracking || head != retired_now + 1U) {
+			/* Bound time from our first sighting to retirement. This is
+			 * one stall per head, irrespective of how many clients waited. */
+			if (tracking && report_retire && (int32_t)(retired_now - head) >= 0) {
+				printf("[BALDUR-A840] pending head=%u retired_to=%u from_first_us=%llu..%llu busy_before_last_us=%llu\n",
+				    head, retired_now, (unsigned long long)(head_ns / 1000),
+				    (unsigned long long)((head_ns + ns + 999) / 1000), (unsigned long long)(head_busy_ns / 1000));
+			}
 			head = retired_now + 1U;
 			tracking = queued;
+			report_retire = false;
 			stage = 0;
 			head_ns = head_busy_ns = max_step = 0;
 			if (observe && queued) first = gpu_head_sample(cur);
-		} else if (stage < 2u) {
+		} else {
+			if (head_ns < 48ull * NSEC_PER_MSEC && head_ns + ns >= 48ull * NSEC_PER_MSEC) long_heads++;
 			head_ns += ns;
 			head_busy_ns += busy_ns;
 			max_step = MAX(max_step, ns);
@@ -4342,14 +4404,17 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				strlcpy(name, known && gpu_clients[owner].used ? gpu_clients[owner].name : "?", sizeof(name));
 				lck_mtx_unlock(&gpu_lock);
 				const bool irq = __atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE);
+				const uint32_t cpu_tier = baldur_cpu_thermal_tier ? baldur_cpu_thermal_tier() : 0xffu;
 				if (!observe) {
+					report_retire = true;
 					printf("[BALDUR-A840] pending head=%u issued=%u client=%d (%s) ibs=%u "
-					    "observed_us=%llu busy_us=%llu MHz=%u irq=%u\n", head, issued_now, owner, name, ibs,
+					    "observed_us=%llu busy_us=%llu MHz=%u irq=%u tier_cpu/gpu=%u/%u depth=%u\n", head, issued_now, owner, name, ibs,
 					    (unsigned long long)(head_ns / 1000), (unsigned long long)(head_busy_ns / 1000),
-					    gpu_opps[cur - 1].hz / 1000000, (unsigned)irq);
+					    gpu_opps[cur - 1].hz / 1000000, (unsigned)irq, cpu_tier, thermal.tier, depth);
 				} else {
 					const uint32_t hit = stage == 1u ? ++n16 : ++n48;
 					if (hit <= (stage == 1u ? 4u : 12u) || !(hit % (stage == 1u ? 128u : 16u))) {
+						report_retire = stage == 2u;
 						const struct gpu_head_sample last = gpu_head_sample(cur);
 						const uint32_t mask = (uint32_t)(gpu_bufs[0].bytes / 4) - 1u;
 						uint64_t age, gap;
@@ -4357,7 +4422,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 						absolutetime_to_nanoseconds(post.gap, &gap);
 						printf("[BALDUR-A840] pending head=%u issued=%u client=%d (%s) ibs=%u "
 						    "ms=%u #%u source_offer/writer/tail=%u/%u/%u obs/busy/step_us=%llu/%llu/%llu age/gap_us=%llu/%llu reset=%u "
-						    "voteMHz=%u/%u/%u end=%u br=%u/%u/+%u bv=%u/%u/+%u bvseq=%u/%u/+%u irq=%u\n",
+						    "voteMHz=%u/%u/%u end=%u br=%u/%u/+%u bv=%u/%u/+%u bvseq=%u/%u/+%u irq=%u tier_cpu/gpu=%u/%u depth=%u\n",
 						    head, issued_now, owner, name, ibs, stage == 1u ? 16u : 48u, hit,
 						    post.offer, post.writer, post.tail,
 						    (unsigned long long)(head_ns / 1000), (unsigned long long)(head_busy_ns / 1000),
@@ -4365,25 +4430,30 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 						    (unsigned long long)(gap / 1000), (unsigned)post.reset, post.mhz, first.mhz, last.mhz,
 						    post.end, first.br, last.br, (last.br - first.br) & mask,
 						    first.bv, last.bv, (last.bv - first.bv) & mask, first.bv_seq, last.bv_seq,
-						    last.bv_seq - first.bv_seq, (unsigned)irq);
+						    last.bv_seq - first.bv_seq, (unsigned)irq, cpu_tier, thermal.tier, depth);
 					}
 				}
 			}
 		}
-		const bool burst = issued_now - last_issued >= 2u;
+		const uint32_t submitted = issued_now - last_issued;
 		last_issued = issued_now;
-		const bool kick = __atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED);
-		/* At native resolution the compositor and rotate client submit on
-		 * adjacent fences. Stay at the top OPP across frames, vote the paired
-		 * DDR level, then return to the regular idle policy. Caps apply below. */
-		if (kick || (performance == 1u && (burst || pending || busy_ns * 4 >= ns))) {
+		absolutetime_to_nanoseconds(t, &since);
+		const enum gpu_boost_reason reason = gpu_pick_boost(kicks, submitted, depth, busy_ns, ns);
+		reasons[reason]++;
+		if (kicks & GPU_KICK_RESUME) boosts++;
+		if (performance == 1u && reason == GPU_BOOST_WAKE) {
+			/* Do not shorten an overlapping interaction or queue boost. */
+			if (since >= boost_until || light_wake) {
+				light_wake = true;
+				boost_hz = DCVS_WAKE_HZ;
+				boost_until = since + DCVS_WAKE_NS;
+			}
+		} else if (performance == 1u ? reason != GPU_BOOST_NONE : (kicks & GPU_KICK_RESUME) != 0) {
+			light_wake = false;
 			boost_hz = performance == 1u ? gpu_opps[top - 1].hz :
 			    MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
-			absolutetime_to_nanoseconds(t, &since);
 			boost_until = since + DCVS_BOOST_NS;
-			if (kick) boosts++;
 		}
-		absolutetime_to_nanoseconds(t, &since);
 		const uint32_t floor = since < boost_until ? gpu_level_for(boost_hz, top) : 1;
 		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 2 / ns;
 		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
@@ -4403,7 +4473,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		} else {
 			uint64_t idle;
 			absolutetime_to_nanoseconds(t - idle_since, &idle);
-			if (idle >= DCVS_IDLE_NS && cur != initial) {
+			if (light_wake && since >= boost_until) {
+				light_wake = false;
+				want = initial;
+			} else if (idle >= DCVS_IDLE_NS && cur != initial) {
 				want = initial;
 			}
 		}
@@ -4413,7 +4486,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		thermal.elapsed_ns += ns;
 		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC) gpu_thermal_sample(&thermal, top);
 		const uint32_t cap = gpu_thermal_limit(&thermal);
-		want = MIN(MAX(want, floor), cap);
+		want = MAX(want, floor);
+		if (want > cap) clipped_ns += ns;
+		want = MIN(want, cap);
 		if (want != cur) {
 			if (gpu_vote(want)) {
 				hold = want > cur ? 1 : 0;
@@ -4437,11 +4512,15 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				}
 				at_level[l] = 0;
 			}
-			if (dcvs_logs < 3u || changes || boosts || failed || win_busy > 0) {
+			if (dcvs_logs < 3u || changes || boosts || failed || win_busy > 0 || long_heads || reasons[GPU_BOOST_TOUCH]) {
 				dcvs_logs++;
 				printf("[BALDUR-A840] DCVS: busy %llu%%, MHz:time%s, %u changes, %u boosts, %u failed, now %u MHz\n",
 				    (unsigned long long)(win_busy * 100 / win_ns), used, changes, boosts, failed,
 				    gpu_opps[cur - 1].hz / 1000000);
+				printf("[BALDUR-A840] DCVS: sample_wake/touch/queue/busy/burst=%u/%u/%u/%u/%u max_depth=%u head48=%u clip_pm=%u\n",
+				    reasons[GPU_BOOST_WAKE], reasons[GPU_BOOST_TOUCH], reasons[GPU_BOOST_QUEUE],
+				    reasons[GPU_BOOST_BUSY], reasons[GPU_BOOST_BURST], max_depth, long_heads,
+				    (unsigned)(clipped_ns * 1000 / win_ns));
 				if (gpu_client_limit >= GPU_R8_CLIENTS && lck_mtx_try_lock(&gpu_lock)) {
 					unsigned active_clients = 0, ws_count = 0, ws_fence = 0;
 					for (unsigned i = 0; i < gpu_client_limit; ++i) {
@@ -4459,6 +4538,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 				}
 			}
 			win_busy = win_ns = 0;
+			clipped_ns = 0;
+			max_depth = long_heads = 0;
+			memset(reasons, 0, sizeof(reasons));
 			changes = failed = boosts = 0;
 		}
 	}

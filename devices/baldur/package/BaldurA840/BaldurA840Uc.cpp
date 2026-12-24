@@ -48,14 +48,14 @@ extern "C" void proc_selfname(char *, int);
 
 #if BALDUR_A840_GOP_PRESENTER
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+extern "C" IOMemoryDescriptor *baldur_dp_scanout_memory(void) __attribute__((weak_import));
 
 /* Look up an existing whole-descriptor mapping only. Never create a mapping
  * here, or let a partially overlapping range reach the VM wiring path. */
 static IOReturn
-baldur_find_scanout(task_t owner, uint64_t address, uint64_t bytes,
+baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, uint64_t bytes,
     IOMemoryDescriptor **out, IOByteCount *offset)
 {
-	IOMemoryDescriptor *memory = native_gop_handoff_memory();
 	if (!memory) {
 		return kIOReturnSuccess;
 	}
@@ -391,7 +391,10 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		IOByteCount offset = 0;
 		IOMemoryDescriptor *md = nullptr;
 #if BALDUR_A840_GOP_PRESENTER
-		IOReturn lookup = baldur_find_scanout(task_, a.address, a.bytes, &md, &offset);
+		IOReturn lookup = baldur_find_scanout(native_gop_handoff_memory(), task_, a.address, a.bytes, &md, &offset);
+		if (lookup == kIOReturnSuccess && !md && &baldur_dp_scanout_memory) {
+			lookup = baldur_find_scanout(baldur_dp_scanout_memory(), task_, a.address, a.bytes, &md, &offset);
+		}
 		if (lookup != kIOReturnSuccess) {
 			return lookup;
 		}

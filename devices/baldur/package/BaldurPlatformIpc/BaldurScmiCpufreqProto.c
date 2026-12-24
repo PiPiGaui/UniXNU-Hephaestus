@@ -415,7 +415,14 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		uint32_t delta = gpu_submits - g->gpu_win_start_submits;
 		uint64_t dt    = now_ms - g->gpu_win_start_ms;
 		g->last_gpu_hint = gpu_submits;
-		if (delta >= 8U) {
+		/* For a cold animation, measure from the most recent idle sample.
+		 * Four submissions in 40 ms exceed the existing 85/s threshold.
+		 * A lone WindowServer/rotation pair cannot take this shortcut. */
+		const bool cold = adaptive && !screen_off && !gpu_was_active;
+		if (cold && delta == 0U) {
+			g->gpu_win_start_ms = now_ms;
+			g->gpu_rate_hz = 0U;
+		} else if (delta >= 8U || (cold && delta >= 4U && dt && dt <= 40ULL)) {
 			uint64_t rate = (dt > 0ULL) ? ((uint64_t)delta * 1000ULL) / dt : ((uint64_t)delta * 4U);
 			g->gpu_rate_hz = (rate > 10000ULL) ? 10000U : (uint32_t)rate;
 			if (!screen_off) {

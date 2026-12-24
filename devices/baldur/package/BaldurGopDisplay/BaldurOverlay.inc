@@ -8,13 +8,16 @@ struct TbPlane {
     NativeLegacyDisplay *owner;
     const OriginalLegacySwapRequest *pending;
     baldur_dpu_overlay next;
-    unsigned slot, submits, rejects, retries;
+    unsigned slot, submits, rejects, retries, flipsLeft, surfaces, cursorOnly;
     bool enabled, active, pulse, testNext, remove, advertised, verified, cursor;
+    bool probe, cursorCaps;
 };
 static TbPlane &tbPlane() { static TbPlane p={};return p; }
-void tbPublishLayers(bool second) {
+bool tbPlaneAsleep() const {
+    return gPanelBlanked || __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE);
+}
+void tbPublishLayers(bool second,bool cursor=false) {
     auto &p=tbPlane();
-    const bool cursor=p.owner==this && p.cursor;
     OSDictionary *layers=OSDictionary::withCapacity(2);
     OSNumber *count=OSNumber::withNumber(second?2ULL:1ULL,32);
     bool ok=layers && count && layers->setObject("MaxNumLayers",count);
@@ -25,7 +28,7 @@ void tbPublishLayers(bool second) {
         ok=ok && setProperty("IOMFBDisableFlip",kOSBooleanTrue) && setProperty("SupportRelbufInfoCb",1ULL,32);
     } else if(p.owner==this) {
         removeProperty("IOMFBDisableFlip");
-        if(cursor) {
+        if(p.cursor) {
             removeProperty("IOMFBRGBMultiPlaneSupportKey");
             removeProperty("IOMFBRGBSupportsCursorOnSCLregionKey");
         }
@@ -33,20 +36,26 @@ void tbPublishLayers(bool second) {
     // Publish the layer count last. Never accept a detached swap on partial setup.
     ok=ok && setProperty("IOMFBNumLayers",layers);
     OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
-    if(p.owner==this)p.advertised=second && ok;
+    if(p.owner==this){p.advertised=second && ok;p.cursorCaps=p.advertised && cursor;}
     if(second && !ok)tbPublishLayers(false);
 }
 void tbPlaneReport(const char *op) {
     auto &p=tbPlane();char diag[256]={};
     baldur_dpu_format_overlay(diag,sizeof diag);
-    printf("BALDUR GopDisplay: plane2 %s latched=%u rejects=%u active=%u %s\n",op,p.submits,p.rejects,(unsigned)p.active,diag);
+    printf("BALDUR GopDisplay: plane2 %s latched=%u rejects=%u active=%u surfaces=%u cursor_only=%u %s\n",
+           op,p.submits,p.rejects,(unsigned)p.active,p.surfaces,p.cursorOnly,diag);
 }
-void tbPlaneDrop(bool timerFiring=false) {
+void tbPlaneDrop(bool timerFiring=false,bool hideOnly=false) {
     auto &p=tbPlane();if(p.owner!=this)return;
-    p.pending=nullptr;
-    if(p.timer && !timerFiring)p.timer->cancelTimeout();
+    p.pending=nullptr;p.flipsLeft=0;
+    // Hiding a cursor must not cancel the independent capability timeout.
+    const bool keepProbe=hideOnly && p.probe && p.enabled && p.advertised && !tbPlaneAsleep();
+    if(!keepProbe) {
+        if(p.probe){p.probe=false;tbPublishLayers(false);}
+        if(p.timer && !timerFiring)p.timer->cancelTimeout();
+    }
     if(p.active && !baldur_dpu_overlay_disable()){
-        p.enabled=false;tbPublishLayers(false);
+        p.enabled=p.probe=false;tbPublishLayers(false);
         if(p.timer && p.retries++<3)p.timer->setTimeoutMS(50);
         tbPlaneReport("restore-error");return;
     }
@@ -54,12 +63,26 @@ void tbPlaneDrop(bool timerFiring=false) {
 }
 static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
     auto &p=tbPlane();
-    if(p.owner==owner && (p.pulse || p.retries)){
-        const bool test=p.pulse;
-        printf("BALDUR GopDisplay: plane2 timer begin\n");
+    if(p.owner!=owner)return;
+    if(p.probe){
         p.owner->tbPlaneDrop(true);
-        if(!p.active){p.verified=test && p.enabled;p.owner->tbPlaneReport("disabled");}
+        p.owner->tbPlaneReport("cursor-expired");
+        return;
     }
+    if(!p.pulse && !p.retries)return;
+    const bool testing=p.pulse && p.enabled && !p.owner->tbPlaneAsleep();
+    if(testing && p.flipsLeft && !p.pending) {
+        if(!p.owner->tbPlaneCopy(nullptr,nullptr,true,false,p.flipsLeft & 1u) ||
+           !baldur_dpu_overlay_present(&p.next)) {
+            p.owner->tbPlaneFault();return;
+        }
+        p.slot^=1u;++p.submits;--p.flipsLeft;
+        if(!p.flipsLeft)p.owner->tbPlaneReport("flip-complete");
+        if(p.timer->setTimeoutMS(400)==kIOReturnSuccess)return;
+    }
+    const bool complete=testing && !p.flipsLeft;
+    p.owner->tbPlaneDrop(true);
+    if(!p.active){p.verified=complete;p.owner->tbPlaneReport("disabled");}
 }
 void tbPlaneStop() {
     auto &p=tbPlane();if(p.owner!=this)return;
@@ -81,7 +104,7 @@ void tbProbeCursor() {
     p.slot^=1u;p.active=true;tbPlaneDrop();
     if(p.active || !p.enabled || !baldur_dpu_overlay_ready())return;
     p.verified=p.cursor=true;
-    tbPublishLayers(true);
+    tbPublishLayers(true,true);
     tbPlaneReport(p.advertised?"cursor-ready":"cursor-unavailable");
 }
 void tbPlaneStart() {
@@ -114,7 +137,7 @@ static uint32_t tbPlaneWord(const OriginalLegacySwapRequest *r,unsigned offset) 
 static OSObject *tbPlaneSurface(const OriginalLegacySwapRequest *r) {
     OSObject *obj=nullptr;memcpy(&obj,reinterpret_cast<const uint8_t *>(r)+kRequestSurfaces+sizeof(obj),sizeof(obj));return obj;
 }
-struct TbGeometry { uint32_t src[4],dst[4]; IOMemoryDescriptor *mem; uint64_t base,pitch; bool hidden; };
+struct TbGeometry { uint32_t src[4],dst[4],flip; IOMemoryDescriptor *mem; uint64_t base,pitch; bool hidden; };
 // A hotspot can put the upper-left corner outside the logical display.
 // Clip one-to-one pixels before rotation. Keep source and destination aligned.
 static bool tbClipCursor(TbGeometry &g) {
@@ -126,18 +149,22 @@ static bool tbClipCursor(TbGeometry &g) {
         const int64_t limit=i?BALDUR_GOP_PANEL_WIDTH:BALDUR_GOP_PANEL_HEIGHT;
         if(end<=0 || pos>=limit){g.hidden=true;return true;}
         const int64_t start=pos<0?0:pos;
-        a[i]+=uint32_t(start-pos);d[i]=uint32_t(start);
-        a[i+2]=d[i+2]=uint32_t((end>limit?limit:end)-start);
+        const int64_t stop=end>limit?limit:end;
+        a[i]+=uint32_t((g.flip&(1u<<i))?end-stop:start-pos);d[i]=uint32_t(start);
+        a[i+2]=d[i+2]=uint32_t(stop-start);
     }
     return true;
 }
 bool tbPlaneLayout(const OriginalLegacySwapRequest *r,OSObject *s,TbGeometry &g) {
     if(!s || !s->metaCast("IOSurface") || native_legacy_surface_format(s)!=0x42475241 ||
        native_legacy_surface_planes(s)>1 || tbPlaneWord(r,0x268+4)&4U)return false;
+    // Same layer flags as the Caihong IOMFB frontend. Apply X/Y reflection
+    // in logical surface coordinates, before panel rotation.
+    g.flip=tbPlaneWord(r,0x268+4)&3U;
     auto *b=reinterpret_cast<const uint8_t *>(r);
     memcpy(g.src,b+kRequestRect0+16,16);memcpy(g.dst,b+kRequestRect1+16,16);
     auto *a=g.src,*d=g.dst;
-    if(tbPlane().cursor) {
+    if(tbPlane().cursorCaps) {
         if(!tbClipCursor(g))return false;
         if(g.hidden)return true;
     }
@@ -158,21 +185,25 @@ bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
     if(!p.advertised || !p.enabled || p.owner!=this || !tbLandscape || tbHalfSize || s[2] || s[3] ||
        ((u&0x80000000U) ? tbPlaneWord(r,kRequestMasks+8)!=0xff000000U : tbPlaneWord(r,kRequestMasks+8)!=0U) ||
        ((u|c)&~0x8000000fu) || (c&~u) || ((u&12u)&~c) || !(u&3u) ||
-       (s[0] && !(u&1u) && !(p.cursor && u==2u)) || (s[1] && !(u&2u)) ||
+       (s[0] && !(u&1u) && !(p.cursorCaps && u==2u)) ||
        tbPlaneWord(r,kRequestDims)!=BALDUR_GOP_PANEL_HEIGHT || tbPlaneWord(r,kRequestDims+4)!=BALDUR_GOP_PANEL_WIDTH ||
        tbPlaneWord(r,kRequestOptions) || tbPlaneWord(r,kRequestOptions+4) || tbPlaneWord(r,kRequestOptions+8))return false;
     TbGeometry g={};
-    if(!s[1] || tbPlaneLayout(r,s[1],g))return true;
+    // An unchanged slot can contain the previous ID, not an owned IOSurface.
+    if(!(u&2u) || !s[1] || tbPlaneLayout(r,s[1],g))return true;
     if(!p.rejects++)printf("BALDUR GopDisplay: plane2 refused fmt=%x mask=%x/%x src=%ux%u dst=%ux%u\n",
         s[1]->metaCast("IOSurface")?native_legacy_surface_format(s[1]):0,u,c,g.src[2],g.src[3],g.dst[2],g.dst[3]);
     // Reject this shape before accepting ownership. Future requests should
     // be composed to the primary. Keep the last good image until replaced.
-    p.enabled=false;tbPublishLayers(false);
+    // Only the requested format failed. Keep the verified manual test and
+    // allow a subsequent explicit probe without rebooting the tablet.
+    tbPublishLayers(false);
+    if(p.probe && !p.active){p.probe=false;p.timer->cancelTimeout();}
     return false;
 }
 // Transpose the detached surface only. Flip addresses never alias the active
 // DMA slot. The source is no longer read after the swap completes.
-bool tbPlaneCopy(const OriginalLegacySwapRequest *r,OSObject *s,bool test,bool transparent=false) {
+bool tbPlaneCopy(const OriginalLegacySwapRequest *r,OSObject *s,bool test,bool transparent=false,bool invert=false) {
     auto &p=tbPlane();TbGeometry g={};
     p.remove=false;
     const uint32_t *src=nullptr;
@@ -193,14 +224,18 @@ bool tbPlaneCopy(const OriginalLegacySwapRequest *r,OSObject *s,bool test,bool t
     if(test) {
         volatile uint32_t *pixels=dst;
         for(unsigned j=0;j<d[2];j++)for(unsigned i=0;i<d[3];i++)
-            pixels[j*(stride/4)+i]=transparent?0u:(j<192?0xff00d0ffu:0xffff8500u);
+            pixels[j*(stride/4)+i]=transparent?0u:((j<192)!=invert?0xff00d0ffu:0xffff8500u);
     } else {
         const unsigned pitch=unsigned(g.pitch/4);
         for(unsigned y=0;y<d[3];y+=16)for(unsigned x=0;x<d[2];x+=16) {
             const unsigned w=d[2]-x<16?d[2]-x:16,h=d[3]-y<16?d[3]-y:16;
             for(unsigned i=x;i<x+w;++i) {
                 auto *line=dst+(tbFlipped?i:d[2]-1-i)*(stride/4);
-                for(unsigned j=y;j<y+h;++j)line[tbFlipped?d[3]-1-j:j]=src[j*pitch+i];
+                const unsigned sx=(g.flip&1u)?d[2]-1-i:i;
+                for(unsigned j=y;j<y+h;++j) {
+                    const unsigned sy=(g.flip&2u)?d[3]-1-j:j;
+                    line[tbFlipped?d[3]-1-j:j]=src[sy*pitch+sx];
+                }
             }
         }
     }
@@ -217,12 +252,18 @@ void tbPlaneFault() {
 void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     auto &p=tbPlane();if(p.pending!=r || p.owner!=this)return;
     p.pending=nullptr;
-    if(p.remove){tbPlaneDrop();return;}
+    if(tbPlaneAsleep()){tbPlaneDrop();return;}
+    if(p.remove || (!p.testNext && !p.advertised)){tbPlaneDrop(false,true);return;}
     if(!baldur_dpu_overlay_present(&p.next)){tbPlaneFault();return;}
     p.slot^=1u;p.active=true;p.pulse=p.testNext;p.submits++;
-    if(p.pulse)p.timer->setTimeoutMS(4000);else if(p.timer)p.timer->cancelTimeout();
-    if(p.pulse || p.submits<=2 || !(p.submits%120)) {
-        const bool cursorOnly=p.cursor && tbPlaneWord(r,kRequestMasks)==2u;
+    const bool cursorOnly=p.cursorCaps && tbPlaneWord(r,kRequestMasks)==2u;
+    if(p.pulse) {
+        p.verified=false;
+        if(p.timer->setTimeoutMS(p.flipsLeft?400:4000)!=kIOReturnSuccess){tbPlaneDrop();return;}
+    } else {
+        ++p.surfaces;if(cursorOnly)++p.cursorOnly;
+    }
+    if(p.pulse || p.surfaces<=2 || !(p.surfaces%120) || (cursorOnly && p.cursorOnly==1)) {
         tbPlaneReport(p.pulse?"test":(cursorOnly?"cursor-only":"surface"));
     }
 }
@@ -234,22 +275,34 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
     if(p.enabled && p.pending!=r) {
         const unsigned mode=baldur_overlay_take_test();
         if(mode==4 || mode==5)baldur_pacing_set_irq(mode==5);
-        if(mode==2 && p.verified && !p.active){tbPublishLayers(true);tbPlaneReport("detach-on");}
-        if(mode==3){tbPublishLayers(false);if(p.active)tbPlaneDrop();tbPlaneReport("detach-off");}
-        const bool asleep=p.cursor && (gPanelBlanked || __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE));
+        const bool asleep=tbPlaneAsleep();
+        if(asleep && p.probe)tbPlaneDrop();
+        if(mode==3){tbPublishLayers(false);tbPlaneDrop();tbPlaneReport("detach-off");}
+        if((mode==2 || mode==6) && p.verified && !p.active && !p.advertised && !asleep) {
+            if(mode==6 && p.timer && p.timer->setTimeoutMS(15000)==kIOReturnSuccess) {
+                // Retain the cursor-only request guard until stop: an already
+                // validated swap may outlive the advertised capability.
+                p.probe=p.cursor=true;
+                tbPublishLayers(true,true);
+                if(!p.advertised)tbPlaneDrop();
+                tbPlaneReport(p.advertised?"cursor-probe":"cursor-unavailable");
+            } else if(mode==2) {
+                tbPublishLayers(true);tbPlaneReport("detach-on");
+            }
+        }
         OSObject *s=second && p.advertised && !asleep?tbPlaneSurface(r):nullptr;
-        const bool test=mode==1 && p.timer && !p.active && !s && !gPanelBlanked && (mask&1u) && !p.advertised;
+        const bool test=(mode==1 || mode==7) && p.timer && !p.active && !s && !asleep && (mask&1u) && !p.advertised;
         if(s || test) {
             if(s && !gpuWrote(r)){transferred=true;return true;}
             if(!tbPlaneCopy(r,s,test))tbPlaneFault();
-            else {p.pending=r;p.testNext=test;}
-        } else if(p.active && ((second && !p.pulse) || gPanelBlanked)) {
+            else {p.pending=r;p.testNext=test;p.flipsLeft=test && mode==7?9:0;}
+        } else if(p.active && (((second || !p.advertised) && !p.pulse) || asleep)) {
             p.pending=r;p.remove=true;
         }
     }
     // Even a previously validated, now withdrawn cursor must retire exactly
     // once. Never pass its stale desktop ID to the full-frame/blank path.
-    if((p.advertised && !(mask&1U) && second) || (p.cursor && mask==2u)) {
+    if(second && !(mask&1U)) {
         transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
         finishTransfer(r,false,mach_absolute_time());return true;
     }

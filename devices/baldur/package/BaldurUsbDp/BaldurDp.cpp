@@ -29,6 +29,7 @@
 #include "../BaldurPlatformIpc/BaldurGccArbiter.h"
 #include "BaldurQmpV8Tables.h"
 #include "BaldurUsbDp.h"
+#include "BaldurDpVideo.h"
 
 namespace {
 
@@ -78,7 +79,8 @@ struct DpState {
 	uint32_t generation, serviceIrqs;
 	bool dirty, testPattern, shared, retry, running;
 	bool canSwitch;
-	unsigned switchRequested;
+	unsigned switchRequested, videoMode;
+	IOMemoryDescriptor *scanout; // lifetime of the DP worker, log entry only
 	unsigned profile;
 	uint8_t edid[512];
 	DpRxCaps receiver;
@@ -246,7 +248,8 @@ struct AuxProbe {
 	uint32_t generation;
 	uintptr_t gcc, cc, dp, qmp, link, p0;
 	uint8_t caps[16];
-	uint32_t hostRails;
+	uint32_t hostRails, modeIndex;
+	const baldurVideo::Mode &video() const { return baldurVideo::modes[modeIndex]; }
 	uint32_t oldCfg, oldAux, oldPd, oldBias, oldMask, oldAuxCfg[10], oldCom[6];
 	uint32_t oldCtrl, oldTimeout, oldLimits, oldPhy, oldReset;
 	uint8_t fsaEn, fsaSel;
@@ -572,6 +575,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		const bool retry = st->retry;
 		AuxProbe probe = {};
 		probe.st = st;
+		probe.modeIndex = st->videoMode;
 		probe.generation = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
 		IOLockUnlock(st->lock);
 		baldur_boot_log("BALDUR-DP: gen=%u connected=%u irq=%u mux=%u pin=%u reverse=%u\n",
@@ -619,7 +623,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 				                m.pclk_khz, probe.generation);
 			if (st->testPattern && probe.current()) {
 				step = "TPG";
-				linkLost = probe.runPattern(ev, edid, profile);
+				linkLost = probe.runPattern(ev, profile);
 			}
 		}
 		probe.restore();
@@ -665,6 +669,26 @@ void dpWorkerThread(void *arg, wait_result_t)
 
 } /* namespace */
 
+// Same physical slots as framesPrepare. The descriptor is retained by the
+// always-on worker, its privileged presenter client and any live A840 BO.
+extern "C" IOMemoryDescriptor *baldur_dp_scanout_memory(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !st->scanout) return nullptr;
+	st->scanout->retain();
+	return st->scanout;
+}
+
+extern "C" unsigned baldur_dp_gpu_acquire(uint64_t seq, uint32_t *slot)
+{
+	return dpMirror::acquireGpu(seq, slot);
+}
+
+extern "C" void baldur_dp_gpu_finish(uint64_t seq, int result)
+{
+	dpMirror::finishGpu(seq, result);
+}
+
 extern "C" bool baldur_dp_mirror_wants_frame(void) { return dpMirror::wants(); }
 
 extern "C" void baldur_dp_mirror_offer(const void *src, uint64_t bytes, uint32_t stride,
@@ -700,6 +724,7 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		}
 	} else if (changed) {
 		st->profile = 0;
+		st->videoMode = baldurVideo::FHD;
 		st->canSwitch = false;
 		st->switchRequested = 0;
 		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
@@ -721,12 +746,14 @@ extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !st->testPattern) return false;
 	IOLockLock(st->lock);
-	const bool idle = action == 1U && !st->running;
+	// A different timing always starts a fresh probe after full teardown.
+	const bool idle = (action == 1U || action == 4U || action == 5U) && !st->running;
 	const bool change = (action == 2U || action == 3U) && st->running && st->canSwitch && !st->switchRequested;
 	const bool ok = st->alt.connected && !st->dirty && (idle || change);
 	if (ok && change) {
 		st->switchRequested = action;
 	} else if (ok) {
+		st->videoMode = action == 4U ? baldurVideo::Fast : action == 5U ? baldurVideo::QHD : baldurVideo::FHD;
 		st->profile = st->serviceIrqs = 0U;
 		st->retry = false;
 		st->dirty = true;
@@ -752,6 +779,10 @@ baldur_dp_start(bool shared_usb2)
 	st->lock = IOLockAlloc();
 	thread_t th = nullptr;
 	if (st->lock && kernel_thread_start(dpWorkerThread, st, &th) == KERN_SUCCESS) {
+		unsigned overlay = 0;
+		if (st->testPattern && PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) && overlay == 1U)
+			st->scanout = IOMemoryDescriptor::withPhysicalAddress(BALDUR_DPU_OVERLAY_FIRST,
+			                  2U * BALDUR_DPU_OVERLAY_SLOT_BYTES, kIODirectionInOut);
 		reportSink(st, "disconnected");
 		__atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
 		thread_deallocate(th);
