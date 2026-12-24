@@ -1724,7 +1724,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
                               cover,region,material,over,steps);
         }
-        if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
+        if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1") || !strcmp(argv[2],"2")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
         for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)
             if (!strcmp(argv[1],dpOps[i])) return requestDisplay(CFSTR("BaldurDpPattern"), i);
