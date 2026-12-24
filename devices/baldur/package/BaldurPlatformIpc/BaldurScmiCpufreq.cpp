@@ -35,7 +35,7 @@ struct FcMap {
 };
 
 struct GovernorWindow {
-	uint32_t samples, sub12ms, maxGapUs, maxKickUs;
+	uint32_t samples, sub12ms, maxGapUs, maxKickUs, heldCooling;
 	uint64_t sampleUs, limitedUs;
 	uint64_t readUs[WUJI_SCMI_MAX_DOMAINS], topUs[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t mhzUs[WUJI_SCMI_MAX_DOMAINS];
@@ -305,6 +305,8 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	int32_t channel[2] = { -1, -1 };
 	uint32_t valid[2] = {};
 	int32_t maxTemp = WUJI_TSENS_INVALID_DC;
+	static_assert(WUJI_TSENS1_COUNT <= 16 && WUJI_TSENS3_COUNT <= 16, "TSENS bank masks");
+	uint32_t hottestBit = 0U;
 	for (uint32_t td = 0U; td < WUJI_SCMI_MAX_DOMAINS; td++) {
 		int32_t hottest = WUJI_TSENS_INVALID_DC;
 		if (gCf.tsensWin[td].va32) {
@@ -313,7 +315,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 				const int32_t dc = wuji_tsens_decode_status(raw);
 				/* Track the actual VALID bit even when the signed reading
 				 * equals the governor's sentinel. Lowest channel wins ties. */
-				if (raw & WUJI_TSENS_VALID_BIT) {
+				if (raw != UINT32_MAX && (raw & WUJI_TSENS_VALID_BIT)) {
 					if (!valid[td] || dc > hot[td]) {
 						hot[td] = dc;
 						channel[td] = (int32_t)s;
@@ -324,8 +326,12 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 			}
 		}
 		gCf.cpuTempDc[td] = hottest;
-		if (hottest > maxTemp) maxTemp = hottest;
+		if (hottest > maxTemp) {
+			maxTemp = hottest;
+			hottestBit = 1U << (16U * td + (uint32_t)channel[td]);
+		}
 	}
+	tflags |= wuji_cpufreq_tsens_flags(&gCf.gov, valid[0] | (valid[1] << 16), hottestBit);
 	if ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
 		tflags |= WUJI_THERM_SCREEN_OFF;
 	}
@@ -371,6 +377,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	const uint64_t elapsedUs = ns / 1000ULL;
 	if (collect) {
 		++w.samples;
+		if (gCf.gov.held_cooling) ++w.heldCooling;
 		if (elapsedUs < 12000ULL) ++w.sub12ms;
 		w.sampleUs += elapsedUs;
 		if (gCf.gov.therm_tier) w.limitedUs += elapsedUs;
@@ -445,10 +452,10 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		       gCf.busy[0], gCf.busy[1], gCf.domains[0].cur_mhz, gCf.domains[1].cur_mhz,
 		       gCf.domains[0].hw_get_raw, gCf.domains[1].hw_get_raw, gCf.peak[0], gCf.peak[1],
 		       gCf.cpuTempDc[0], gCf.cpuTempDc[1], gCf.gov.therm_tier, touchEv, gCf.gov.set_err);
-		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u sub12ms=%u\n",
+		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u sub12ms=%u held_cooling=%u\n",
 		       ratio(w.mhzUs[0], w.readUs[0]), ratio(w.mhzUs[1], w.readUs[1]),
 		       ratio(w.topUs[0] * 1000U, w.readUs[0]), ratio(w.topUs[1] * 1000U, w.readUs[1]),
-		       ratio(w.limitedUs * 1000U, w.sampleUs), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost, w.sub12ms);
+		       ratio(w.limitedUs * 1000U, w.sampleUs), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost, w.sub12ms, w.heldCooling);
 		w = {};
 		gCf.reportAt = now;
 		gCf.peak[0] = gCf.peak[1] = 0;

@@ -120,6 +120,7 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_LIMITED            0x2U
 #define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
+#define WUJI_THERM_HOLD_COOL          (1U << 9)
 
 /* First tier is adjustable in whole degrees C. All tiers retain 3 C hysteresis. */
 #define WUJI_THERM_TIER1_MIN_C        55U
@@ -151,6 +152,8 @@ struct wuji_cpufreq_gov {
 	uint8_t  therm_tier;      /* 0=cool, 1=adjustable, 2=76C, 3=82C */
 	uint8_t  legacy_boost;    /* tb-cpu-r27=1 restores the original mode 3 policy */
 	uint8_t  tier1_c;         /* first tier entry point in whole degrees C */
+	bool     held_cooling;    /* a colder tier was deferred on this sample */
+	uint32_t hotspot_bit;     /* local channel in each 16-bit bank, zero until observed */
 	uint64_t last_touch_ms;
 	uint64_t peak_until_ms[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t gpu_sample_ms;
@@ -191,6 +194,8 @@ void     wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
                                            const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
                                            uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
                                            uint16_t busy_pm_out[WUJI_SCMI_MAX_DOMAINS]);
+uint32_t wuji_cpufreq_tsens_flags(struct wuji_cpufreq_gov *g,
+                                   uint32_t valid_mask, uint32_t hottest_bit);
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
                                uint32_t num_domains);
