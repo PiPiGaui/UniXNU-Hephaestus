@@ -270,13 +270,22 @@ void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     }
 }
 bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
-    auto &p=tbPlane();if(p.owner!=this)return false;
+    auto &p=tbPlane();
+    const bool owner=p.owner==this;
+    // The default DP-capable panel has no overlay owner. Only a live,
+    // full-size primary may switch its wait strategy without that owner.
+    const bool pace=primary && logicalPM && tbLandscape && !tbHalfSize &&
+        (owner || !p.owner) && !tbPlaneAsleep();
+    unsigned mode=0;
+    if(p.pending!=r && (pace || (owner && p.enabled))) {
+        mode=baldur_overlay_take_test();
+        if(pace && (mode==4 || mode==5))baldur_pacing_set_irq(mode==5);
+    }
+    if(!owner)return false;
     const auto mask=tbPlaneWord(r,kRequestMasks);
     const bool second=mask&2u;
     if(!p.enabled && p.active && (mask&1U)){p.pending=r;p.remove=true;}
     if(p.enabled && p.pending!=r) {
-        const unsigned mode=baldur_overlay_take_test();
-        if(mode==4 || mode==5)baldur_pacing_set_irq(mode==5);
         const bool asleep=tbPlaneAsleep();
         if(asleep && p.probe)tbPlaneDrop();
         if(mode==3){tbPublishLayers(false);tbPlaneDrop();tbPlaneReport("detach-off");}
