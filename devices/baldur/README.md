@@ -6,16 +6,14 @@
 
 ## 简体中文
 
-**联想给了它两个 USB-C 口，我们又给它加了一个 Dock。**
+UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目，由 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发和维护。设备树、内核配置和驱动使用板名 `baldur`。
 
-Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发的拯救者 Y700 五代 macOS 移植，名字取自希腊神话中的火神。
-
-拿在手里，双指滚动、捏合缩放、三指切换。回到桌前，长边接显示器，短边接键鼠，直接把窗口拖到外屏。两种用法共用一个启动项。
+当前版本支持横屏桌面、原生多点触控与 USB-C 外接显示。默认启动项支持显示器热插拔，长边接口输出 DisplayPort 信号时，短边接口可同时连接 USB 键盘和鼠标。
 
 > [!IMPORTANT]
 > 目前是开发版。下文实测来自一台 **16 GB + 512 GB 的 TB323FU**。这台机器使用单系统布局，macOS 占用 Android 的 `userdata` 分区，写入会清除原有用户数据。仓库只提供源码和构建配置，不分发系统镜像、密钥或厂商固件。
 
-### 测试机
+### 硬件与系统配置
 
 | 部件 | 规格与运行配置 |
 | --- | --- |
@@ -25,16 +23,16 @@ Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://g
 | 系统 | macOS 27.3 `26C5035r` · XNU `12377.121.6` · 4 KiB CPU 页 |
 | 无线与输入 | WCN7860 · 联咏 NT36536 多点触控 · 双 USB-C |
 
-### 最近做到了哪一步
+### 主要适配进展
 
 - **桌面**　[原生 Metal 试验](records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
 - **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
-- **调度**　[R65b](records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先用两颗 Prime，繁忙时可以转到另外六颗核心。固定单线程整数负载快了约 20%，[八线程成绩](records/2026-12-24-r66.md)仍在追赶旧版。
-- **供电**　[R68b](records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。需要正常快充时，关掉这个开关即可。
+- **调度**　[R65b](records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先调度至两颗 Prime 核心，繁忙时可转至六核簇。高优先级单线程整数测试的吞吐量较 R64 提高约 20%，[R66b 八线程 CoreMark 中位数](records/2026-12-24-r66.md)仍低于 R64。
+- **供电**　[R68b](records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。关闭该选项可恢复原充电策略。
 
-### 120 Hz 跑起来怎么样？
+### 高刷新率与窗口移动实测
 
-显示器的输入读数、驱动换帧次数和应用帧率分开记。以下数字取自不同版本的指定负载。
+下表记录外屏锁存或内屏缓冲交换的实测速率。显示器输入刷新率为链路参数，应用渲染帧率需单独测量。跨版本数据仅用于说明各项测试的表现。
 
 | 测试场景 | 实机读数 | 计数方式 |
 | --- | ---: | --- |
@@ -44,7 +42,7 @@ Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://g
 | [R68b](records/2026-12-24-r68.md) · CPU 并发负载，隐藏「登录项」设置窗口 | 118.33 次/秒 | 内屏缓冲交换，小电流维持，GPU 独立温控试验 |
 | [R68b](records/2026-12-24-r68.md) · 再次显示同一设置窗口 | 73.32 次/秒 | 同上，移窗调用 P95 达 10.30 ms |
 
-火神的压力测试，居然是打开「系统设置」。普通充电时也能复现这次掉帧，接下来要分别测量窗口合成、提交等待和 GPU 旋转的耗时。
+R68b 在两个 CPU 负载进程并发运行时，显示「系统设置 → 通用 → 登录项」窗口会伴随内屏交换速率下降。普通充电与小电流维持两种状态下均可复现。窗口合成、提交等待和 GPU 旋转各阶段的耗时仍需独立测量。
 
 ### 硬件支持
 
@@ -64,7 +62,7 @@ Hephaestus 是 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://g
 
 ### 源码导航
 
-| 想了解什么 | 从这里开始 |
+| 模块 | 源码与文档 |
 | --- | --- |
 | 板级配置与固件 | [board.toml](board.toml) · [内核配置](configs/) · [固件清单](proprietary-files.txt) |
 | CPU、内屏与外设 | [CPU](package/BaldurArmCpu/) · [DPU](package/BaldurDpuDisplay/) · [USB-C、DP 与电池](package/BaldurUsbDp/) |
@@ -254,8 +252,6 @@ R42 在 PG27UCDM 上显示了独立 DPU 色卡，9 次换址成功，关闭外�
 
 ## English
 
-**Lenovo gave the Y700 two USB-C ports. We added a Dock.**
-
 Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](https://github.com/UniXNU/UniXNU) port of macOS 27.3 (`26C5035r`) to the Lenovo Legion Tab Y700 Gen 5. The board name in the source tree is `baldur`.
 
 > [!WARNING]
@@ -265,7 +261,7 @@ Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](ht
 
 The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 GB of RAM and 512 GB of UFS storage. XNU `12377.121.6` uses 4 KiB CPU pages.
 
-| Area | What works on the tablet | Open work |
+| Subsystem | Verified behavior | Limitations |
 | --- | --- | --- |
 | Tablet | 3040 × 1904 landscape desktop, GPU rotation, brightness, five simultaneous touches, scrolling, pinch and three-finger gestures | Hardware VSync, automatic DPU plane assignment and compressed scanout |
 | Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge | Bluetooth HCI timeouts, audio playback and recording, sleep and wake |
@@ -273,7 +269,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 | Graphics | WindowServer and the rotation service ran on the experimental NativeMetal driver. The previous backend remains available | App compatibility, fast window movement and sustained frame pacing |
 | Power | XNU Edge scheduling across two clusters, adjustable CPU and GPU thresholds, battery telemetry and opt-in PD charging control | GPU policy still uses CPU temperatures by default. Other chargers and sustained loads need testing |
 
-### What the counters say
+### Display and charging measurements
 
 - [R60](records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
 - [R68b](records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
