@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **光标分层**　[R89](records/2026-12-25-r89.md) 修正光标探测后部分副层请求误触主屏状态的问题。离线回放通过，未部署。
 - **着色器编译**　[R88](records/2026-12-25-r88.md) 减少 A840 的重复编译。228 组构建机输出一致，已编译，未部署。
 - **启动长帧**　[R87](records/2026-12-25-r87.md) 可选记录旋转启动的六段耗时。旧真机记录回放与构建机像素验证通过，未部署。
 - **内屏时序**　[R86](records/2026-12-25-r86.md) 修正内屏 120 Hz 对照档的像素时钟描述。构建机回放通过，默认调度和外屏保持原状。
@@ -193,9 +194,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R88 的实测索引与早期移植结果</summary>
+<summary>R38 至 R89 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R89 光标与主屏状态](records/2026-12-25-r89.md)。记录掩码组合与跨探测到期的回放。
 
 [R88 A840 编译与缓存](records/2026-12-25-r88.md)。记录等价重试、主机编译耗时及缓存互读。
 
@@ -329,6 +332,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R89](records/2026-12-25-r89.md) fixes primary blank and wake handling for cursor-only updates in host replay. Hardware tests are pending.
 - [R88](records/2026-12-25-r88.md) skips duplicate A840 shader retries. All 228 host comparisons produced identical output. Device tests are pending.
 - [R87](records/2026-12-25-r87.md) adds optional rotation startup timing. Historical replay and host pixel checks passed. Device tests are pending.
 - [R86](records/2026-12-25-r86.md) fixes the internal 120 Hz test profile in host replay. Default scheduling and external EDID are unchanged.

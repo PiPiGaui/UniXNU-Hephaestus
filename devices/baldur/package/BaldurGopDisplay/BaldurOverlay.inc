@@ -134,6 +134,10 @@ void tbPlaneStart() {
 static uint32_t tbPlaneWord(const OriginalLegacySwapRequest *r,unsigned offset) {
     uint32_t v;memcpy(&v,reinterpret_cast<const uint8_t *>(r)+offset,4);return v;
 }
+// Classify the two owned slots just as the retirement path does. Clearing
+// unused slots or updating the background does not supply a new desktop.
+// This does not relax the separate stale-ID check in tbPlaneValidate.
+static bool tbPlaneOnlySecond(uint32_t mask) { return (mask&3u)==2u; }
 static OSObject *tbPlaneSurface(const OriginalLegacySwapRequest *r) {
     OSObject *obj=nullptr;memcpy(&obj,reinterpret_cast<const uint8_t *>(r)+kRequestSurfaces+sizeof(obj),sizeof(obj));return obj;
 }
@@ -254,7 +258,7 @@ void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     if(p.remove || (!p.testNext && !p.advertised)){tbPlaneDrop(false,true);return;}
     if(!baldur_dpu_overlay_present(&p.next)){tbPlaneFault();return;}
     p.slot^=1u;p.active=true;p.pulse=p.testNext;p.submits++;
-    const bool cursorOnly=p.cursorCaps && tbPlaneWord(r,kRequestMasks)==2u;
+    const bool cursorOnly=p.cursorCaps && tbPlaneOnlySecond(tbPlaneWord(r,kRequestMasks));
     if(p.pulse) {
         p.verified=false;
         if(p.timer->setTimeoutMS(p.flipsLeft?400:4000)!=kIOReturnSuccess){tbPlaneDrop();return;}
@@ -300,7 +304,7 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
     }
     // Even a previously validated, now withdrawn cursor must retire exactly
     // once. Never pass its stale desktop ID to the full-frame/blank path.
-    if(second && !(mask&1U)) {
+    if(tbPlaneOnlySecond(mask)) {
         transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
         finishTransfer(r,false,mach_absolute_time());return true;
     }
