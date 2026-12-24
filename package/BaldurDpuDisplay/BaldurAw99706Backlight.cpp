@@ -441,9 +441,11 @@ public:
 		if (dict->getObject("HephaestusThermalStatus") || dict->getObject("HephaestusThermalVersion"))
 			return kIOReturnBadArgument;
 		if (OSNumber *test = OSDynamicCast(OSNumber, dict->getObject("BaldurOverlayTest"))) {
-			const unsigned action = test->unsigned32BitValue();
+			const uint64_t action = test->unsigned64BitValue();
 			if (action < 1 || action > 7) return kIOReturnBadArgument;
-			if (!baldur_dpu_overlay_ready()) return kIOReturnNotReady;
+			// Poll/IRQ select how the primary waits. They never program a
+			// second plane, including when DP owns the other display path.
+			if (action != 4 && action != 5 && !baldur_dpu_overlay_ready()) return kIOReturnNotReady;
 			uint64_t dt;
 			nanoseconds_to_absolutetime(1500000000ULL, &dt);
 			__atomic_store_n(&gBaldurOverlayTest, ((mach_absolute_time() + dt) & ~7ULL) | action, __ATOMIC_RELEASE);

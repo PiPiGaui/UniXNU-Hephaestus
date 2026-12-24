@@ -828,11 +828,11 @@ struct GopTiming {
     }
     unsigned retired, gaps[6];
     unsigned intfStep[2][4], idleGaps, unsampled;
-    unsigned fast, votes, edges, raced, timeout, unavailable, polled;
+    unsigned fast, votes, edges, raced, timeout, unavailable, polled, switches;
     unsigned rechecked, rejoined;
 } gTiming;
 uint64_t gRotationStart;
-bool gPacingRequested, gPacingActive;
+bool gPacingRequested, gPacingActive, gPacingOverride;
 unsigned gPacingBackoff;
 uint32_t gPacingSeq;
 uint64_t gPacingWaitTicks, gScanoutBudgetTicks;
@@ -842,12 +842,12 @@ volatile uint32_t *scanoutCtl(void)
     if (gScanoutMapTried) return gScanoutCtl;
     gScanoutMapTried = true;
     unsigned mode = 0;
-    if (PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 1) {
+    if (!gPacingOverride && PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 1)
         gPacingRequested = true;
-        // The boot panel runs at 120 Hz independently of the advertised rate.
-        nanoseconds_to_absolutetime(9000000ull, &gPacingWaitTicks);
-        nanoseconds_to_absolutetime(kScanoutWaitPolls * kScanoutWaitPollUs * 1000ull, &gScanoutBudgetTicks);
-    }
+    // Keep polling by default. A later IRQ request needs both deadlines
+    // even when the boot menu did not select tb-vbl.
+    nanoseconds_to_absolutetime(9000000ull, &gPacingWaitTicks);
+    nanoseconds_to_absolutetime(kScanoutWaitPolls * kScanoutWaitPollUs * 1000ull, &gScanoutBudgetTicks);
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
         kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
     if (!desc) return nullptr;
@@ -905,9 +905,15 @@ void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start)
 // wait strategies against the same panel, clocks and WindowServer instance.
 extern "C" void baldur_pacing_set_irq(bool enabled)
 {
-    if (!gPacingWaitTicks) return;
-    gPacingActive = gPacingRequested = enabled;
-    gPacingBackoff = 0;
+    // A request can precede the first scanoutCtl(). Do not start voting
+    // until prepareScanout has observed a successful landscape rotation.
+    gPacingOverride = true;
+    if (gPacingRequested != enabled) {
+        ++gTiming.switches;
+        gPacingRequested = enabled;
+        gPacingBackoff = 0;
+        if (!enabled) gPacingActive = false;
+    }
     printf("BALDUR GopDisplay: tb-vbl requested=%u\n", unsigned(enabled));
 }
 // The two frame-counter reads can straddle one DSI boundary. When the
@@ -979,7 +985,7 @@ static bool prepareScanout(uint64_t start)
         readScanoutPair(ctl, left, right);
         const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
         if (gScanoutCounterValid && moved && !(scanoutWord(ctl, kCtlFlushStatus) & 0x3u)) {
-            if (!poll && gPacingActive) ++gTiming.fast;
+            if (!poll) ++gTiming.fast;
             gScanoutCounter[0] = left;
             gScanoutCounter[1] = right;
             gScanoutMisses = 0;
@@ -993,10 +999,8 @@ static bool prepareScanout(uint64_t start)
             waitScanoutVblank(ctl, start);
             continue; // Always verify both counters and CTL after the wake.
         }
-        if (gPacingActive) {
-            if (mach_absolute_time() - start >= gScanoutBudgetTicks) break;
-            ++gTiming.polled;
-        }
+        if (gPacingActive && mach_absolute_time() - start >= gScanoutBudgetTicks) break;
+        ++gTiming.polled;
         IODelay(kScanoutWaitPollUs);
     }
     /* The counters did not move. Take the frame anyway: a dropped swap shows up as a stutter,
@@ -1656,11 +1660,10 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
            t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],
            t.intfStep[1][0], t.intfStep[1][1], t.intfStep[1][2], t.intfStep[1][3],
            t.idleGaps, t.unsampled, t.rechecked, t.rejoined);
-    if (gPacingRequested)
-        printf("BALDUR GopDisplay: tb-vbl active=%u fast=%u votes=%u edges=%u raced=%u "
-               "timeouts=%u unavailable=%u polls=%u backoff=%u\n",
-               (unsigned)gPacingActive, t.fast, t.votes, t.edges, t.raced, t.timeout,
-               t.unavailable, t.polled, gPacingBackoff);
+    printf("BALDUR GopDisplay: tb-vbl active=%u fast=%u votes=%u edges=%u raced=%u "
+           "timeouts=%u unavailable=%u polls=%u backoff=%u requested=%u switches=%u prepares=%u\n",
+           (unsigned)gPacingActive, t.fast, t.votes, t.edges, t.raced, t.timeout,
+           t.unavailable, t.polled, gPacingBackoff, (unsigned)gPacingRequested, t.switches, t.wait.count);
     unsigned v[7];
     for (unsigned i = 0; i < 7; ++i) v[i] = __atomic_load_n(&gVsyncEvents[i], __ATOMIC_RELAXED);
     const char *state = !hz ? "no-timer" : !client ? "no-client" : !armed ? "not-armed" :
