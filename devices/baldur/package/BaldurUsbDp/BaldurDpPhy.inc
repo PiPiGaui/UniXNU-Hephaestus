@@ -16,7 +16,7 @@
 	 * overwritten by the rate table or multiple swing adjustments. */
 	uint32_t hbrValues[80], hbrPd, hbrCfg;
 	uint16_t hbrOffsets[80];
-	unsigned hbrCount;
+	unsigned hbrCount, hbrLanes, hbrRate;
 	bool hbrFull, hbrRoot, hbrLinkVote, hbrIntfVote;
 
 	void hbrWrite(uint32_t offset, uint32_t value)
@@ -38,8 +38,9 @@
 	bool driveLink(unsigned swing, unsigned pre)
 	{
 		if (!hbrCount || !current() || swing > 3U || pre > 3U - swing) return false;
-		const uint32_t drive = kBaldurDpSwingHbr23[swing][pre];
-		const uint32_t emp = kBaldurDpPreHbr23[swing][pre];
+		const bool hbr = hbrRate == 0x0aU;
+		const uint32_t drive = hbr ? kBaldurDpSwingHbrRbr[swing][pre] : kBaldurDpSwingHbr23[swing][pre];
+		const uint32_t emp = hbr ? kBaldurDpPreHbrRbr[swing][pre] : kBaldurDpPreHbr23[swing][pre];
 		if (drive == 0xffU || emp == 0xffU) return false;
 		for (unsigned i = 0; i < 2U; ++i) {
 			const uint32_t tx = i ? BALDUR_QMP8_DP_TX1_OFF : BALDUR_QMP8_DP_TX0_OFF;
@@ -60,15 +61,21 @@
 
 	bool phyLinkOn(bool reverse, unsigned lanes, unsigned rate)
 	{
-		if ((lanes != 2U && lanes != 4U) || rate != 0x14U || hbrCount || !qmp || !cc || !current())
+		/* Match the three VIC 16 transport configurations in patTiming(). */
+		const bool hbr = rate == 0x0aU;
+		if (!(hbr && lanes == 4U) && !(rate == 0x14U && (lanes == 2U || lanes == 4U)))
 			return false;
+		if (hbrCount || !qmp || !cc || !current()) return false;
 		if ((rd32(cc, kHbrLink) | rd32(cc, kHbrIntf) | rd32(cc, kHbrCmd)) & 1U) {
 			baldur_boot_log("BALDUR-DP: DPTX0 link clock busy\n");
 			return false;
 		}
+		hbrRate = rate;
+		hbrLanes = lanes;
 		hbrPd = rd32(qmp, kHbrPhy + BALDUR_QMP_DP_PHY_PD_CTL);
 		for (const auto &r : kBaldurQmpN4DpSerdes) hbrWrite(kHbrPll + r.off, r.val);
-		for (const auto &r : kBaldurQmpDpHbr2) hbrWrite(kHbrPll + r.off, r.val);
+		const auto &pll = hbr ? kBaldurQmpDpHbr : kBaldurQmpDpHbr2;
+		for (const auto &r : pll) hbrWrite(kHbrPll + r.off, r.val);
 		for (unsigned i = 0; i < 2U; ++i) {
 			const uint32_t tx = i ? BALDUR_QMP8_DP_TX1_OFF : BALDUR_QMP8_DP_TX0_OFF;
 			for (const auto &r : kBaldurQmpV6DpTx) hbrWrite(tx + r.off, r.val);
@@ -90,7 +97,9 @@
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_AUX_CFG2, 0xa4U);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_TX01_LANE_CTL, 5U);
 		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_TX23_LANE_CTL, 5U);
-		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_VCO_DIV, 2U);
+		/* qmp_v3_configure_dp_clocks: 2700/2 or 5400/4 feeds 1350 MHz
+		 * to PIXEL0 in both cases. The link symbol clock follows the PLL. */
+		hbrWrite(kHbrPhy + BALDUR_QMP_DP_PHY_VCO_DIV, hbr ? 1U : 2U);
 		const uint32_t cfg = kHbrPhy + BALDUR_QMP_DP_PHY_CFG;
 		hbrWrite(cfg, 1U);
 		hbrWrite(cfg, 5U);
@@ -113,8 +122,9 @@
 		(void)waitMask(qmp, kHbrStatus, 2U, 2U, 20U, 500U);
 		const uint32_t ready = rd32(qmp, kHbrReady), common = rd32(qmp, kHbrCommon);
 		const uint32_t status = rd32(qmp, kHbrStatus), status8 = rd32(qmp, kHbrPhy + 0x114U);
-		baldur_boot_log("BALDUR-DP: HBR2x%u PLL ready=%x cmn=%x PHY=%x/%x pd=%x reverse=%u old-layout=%x/%x\n",
-		                lanes, ready, common, status, status8, pd, (unsigned)reverse, rd32(qmp, kHbrPll + 0x1f8U),
+		baldur_boot_log("BALDUR-DP: %sx%u PLL ready=%x cmn=%x PHY=%x/%x pd=%x reverse=%u old-layout=%x/%x\n",
+		                hbr ? "HBR" : "HBR2", lanes, ready, common, status, status8, pd, (unsigned)reverse,
+		                rd32(qmp, kHbrPll + 0x1f8U),
 		                rd32(qmp, kHbrPll + 0x1d0U));
 		if (!current() || !(ready & 1U) || !((status | status8) & 2U)) return false;
 		for (unsigned i = 0; i < 2U; ++i) {
@@ -139,8 +149,9 @@
 		wr32(cc, kHbrIntf, rd32(cc, kHbrIntf) | 1U);
 		(void)waitMask(cc, kHbrIntf, kClockOff, 0U, 100U, 5U);
 		(void)waitMask(cc, kHbrCmd, 1U, 0U, 200U, 5U);
-		baldur_boot_log("BALDUR-DP: HBR2 RCG=%08x/%08x LINK=%08x INTF=%08x\n",
-		                rd32(cc, kHbrCmd), rd32(cc, kHbrCfg), rd32(cc, kHbrLink), rd32(cc, kHbrIntf));
+		baldur_boot_log("BALDUR-DP: %s RCG=%08x/%08x LINK=%08x INTF=%08x\n",
+		                hbr ? "HBR" : "HBR2", rd32(cc, kHbrCmd), rd32(cc, kHbrCfg),
+		                rd32(cc, kHbrLink), rd32(cc, kHbrIntf));
 		return current() && linkClocked() && (rd32(cc, kHbrCfg) & kHbrFields) == 0x101U;
 	}
 
@@ -164,5 +175,6 @@
 			wr32(qmp, hbrOffsets[hbrCount], hbrValues[hbrCount]);
 		}
 		wr32(qmp, kHbrPhy + BALDUR_QMP_DP_PHY_PD_CTL, hbrPd);
+		hbrLanes = hbrRate = 0U;
 		hbrFull = false;
 	}

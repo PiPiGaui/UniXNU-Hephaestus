@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AuxProbe internals. Only used for the isolated HBR2 pattern on two or four lanes.
+// AuxProbe internals. Only used for the isolated 1080p60 pattern on two or four lanes.
 // See the TB323FU Linux DP clock-order patches and SM8850 IcelandDp S3.
 
 	uint8_t savedConfig[9], savedPower, savedAssr;
@@ -145,7 +145,7 @@
 		return false;
 	}
 
-	bool train(bool reverse, unsigned lanes, const char *&stage)
+	bool train(bool reverse, unsigned lanes, unsigned rate, const char *&stage)
 	{
 		stage = "sink snapshot";
 		if (!dpcd(true, 0x100, savedConfig, sizeof(savedConfig)) ||
@@ -160,7 +160,7 @@
 		if (!put(0x600, (savedPower & ~7U) | 1U)) return false;
 		IOSleep(2);
 		stage = "PHY/PLL clocks";
-		if (!phyLinkOn(reverse, lanes, 0x14) || !current() || !linkClocked()) return false;
+		if (!phyLinkOn(reverse, lanes, rate) || !current() || !linkClocked()) return false;
 		stage = "mainlink";
 		savedControl = rd32(link, 0);
 		savedState = rd32(link, 4);
@@ -179,8 +179,8 @@
 		wr32(link, 8, 0x4107U | ((lanes - 1U) << 4) | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
 		wr32(link, 0x38, 0xe4U);
 		uint8_t coding[] = { (uint8_t)((caps[3] & 1) ? 0x10 : 0), 1 };
-		stage = "sink HBR2";
-		if (!put(0x101, (uint8_t)(lanes | (enhanced ? 0x80U : 0U))) || !put(0x100, 0x14) ||
+		stage = "sink bandwidth";
+		if (!put(0x101, (uint8_t)(lanes | (enhanced ? 0x80U : 0U))) || !put(0x100, (uint8_t)rate) ||
 		    !dpcd(false, 0x107, coding, 2) || (assr && !put(0x10a, 1))) return false;
 		unsigned swing = 0, pre = 0;
 		const unsigned eq = (caps[3] & 0x80) ? 4 : (caps[2] & 0x40) ? 3 : 2;
@@ -238,12 +238,19 @@
 		return retry && current();
 	}
 
-	bool runPattern(const BaldurDpAltEvent &ev, const uint8_t *base)
+	bool runPattern(const BaldurDpAltEvent &ev, const uint8_t *base, unsigned profile)
 	{
 		const bool direct = ev.mux_mode == 2 && (ev.pin_assign == 3 || ev.pin_assign == 5);
 		const bool dock = ev.mux_mode == 3 && (ev.pin_assign == 4 || ev.pin_assign == 6);
-		const unsigned lanes = direct ? 4U : 2U;
-		if ((!direct && !dock) || caps[0] < 0x12 || caps[1] < 0x14 || (caps[2] & 31U) < lanes) {
+		/* All three profiles carry the same 148.5 MHz RGB888 mode.
+		 * HBR x4 reduces per-lane rate. HBR2 x2 only uses lanes 0/1
+		 * when a marginal pair prevents clock recovery on all four. */
+		const unsigned available = caps[2] & 31U;
+		const bool four = direct && available >= 4U;
+		const unsigned lanes = four && profile < 2U ? 4U : 2U;
+		const unsigned rate = lanes == 4U && (profile == 1U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
+		if ((!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||
+		    (!four && profile) || (profile == 1U && caps[1] < 0x14U)) {
 			baldur_boot_log("BALDUR-DP: unsupported mux=%u pin=%u rev=%02x rate=%02x lanes=%u\n",
 			                ev.mux_mode, ev.pin_assign, caps[0], caps[1], caps[2] & 31U);
 			return false;
@@ -260,11 +267,11 @@
 		link = st->link.va;
 		p0 = st->p0.va;
 		bool retry = false;
-		baldur_boot_log("BALDUR-DP: starting HBR2 x%u 1080p60 test\n", lanes);
+		baldur_boot_log("BALDUR-DP: starting 1080p60 rate=%02x lanes=%u profile=%u\n", rate, lanes, profile);
 		const char *stage = "start";
-		if (train(ev.reverse, lanes, stage)) {
-			baldur_boot_log("BALDUR-DP: trained HBR2 x%u, starting P0\n", lanes);
-			const bool ready = startPattern(lanes);
+		if (train(ev.reverse, lanes, rate, stage)) {
+			baldur_boot_log("BALDUR-DP: trained rate=%02x lanes=%u, starting P0\n", rate, lanes);
+			const bool ready = startPattern(lanes, rate);
 			if (ready) {
 				baldur_boot_log("BALDUR-DP: TPG ready for 30s\n");
 				IOLockLock(st->lock);
@@ -278,7 +285,10 @@
 				                (unsigned)patClockOwned, (unsigned)patConfigured, (unsigned)current());
 			}
 			stopPattern();
-		} else baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());
+		} else {
+			retry = controllerChanged && (!strcmp(stage, "clock recovery") || !strcmp(stage, "equalization"));
+			baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());
+		}
 		if (current() && sinkChanged) {
 			(void)put(0x102, 0);
 			(void)dpcd(false, 0x103, savedConfig + 3, lanes);

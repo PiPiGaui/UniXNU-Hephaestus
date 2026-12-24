@@ -66,7 +66,8 @@ struct DpState {
 	MmioWin gcc, qmp, dispCc, dp, tcsr, link, p0;
 	BaldurDpAltEvent alt;
 	uint32_t generation, serviceIrqs;
-	bool dirty, testPattern, shared, retry;
+	bool dirty, testPattern, shared, retry, running;
+	unsigned profile;
 	uint8_t edid[128];
 	unsigned edidLen, modeCount;
 	BaldurDpTiming modes[BALDUR_DP_MAX_MODES];
@@ -453,8 +454,11 @@ void dpWorkerThread(void *arg, wait_result_t)
 	auto *st = static_cast<DpState *>(arg);
 	for (;;) {
 		IOLockLock(st->lock);
+		st->running = false;
 		while (!st->dirty) IOLockSleep(st->lock, &st->dirty, THREAD_UNINT);
 		st->dirty = false;
+		st->running = true;
+		const unsigned profile = st->profile;
 		const BaldurDpAltEvent ev = st->alt;
 		const bool retry = st->retry;
 		AuxProbe probe = {};
@@ -465,7 +469,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		                probe.generation, (unsigned)ev.connected, (unsigned)ev.hpd_irq,
 		                (unsigned)ev.mux_mode, (unsigned)ev.pin_assign, (unsigned)ev.reverse);
 		if (!ev.connected) continue;
-		IOSleep(retry ? 500U : 100U);
+		IOSleep(retry || profile ? 500U : 100U);
 		if (!probe.current()) continue;
 		uint8_t edid[128] = {};
 		const bool held = st->shared && baldur_usb_aux_acquire(&probe.hostRails);
@@ -503,7 +507,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 				                m.pclk_khz, probe.generation);
 			if (st->testPattern && probe.current()) {
 				step = "TPG";
-				linkLost = probe.runPattern(ev, edid);
+				linkLost = probe.runPattern(ev, edid, profile);
 			}
 		}
 		probe.restore();
@@ -511,14 +515,21 @@ void dpWorkerThread(void *arg, wait_result_t)
 		if (!probe.current())
 			baldur_boot_log("BALDUR-DP: gen=%u superseded at %s, probe released\n", probe.generation, step);
 		else if (linkLost) {
-			/* Three consecutive valid samples lost lock. A single fresh
-			 * probe may retrain, always after complete clock/PHY release. */
+			/* Restart only after controller, PLL and AUX cleanup. A full
+			 * plug gets at most three combinations. A D/F dock must never
+			 * borrow the USB lanes, even if its receiver advertises four. */
 			IOLockLock(st->lock);
 			if (probe.current()) {
-				if (!retry) st->dirty = st->retry = true;
-				reportSink(st, retry ? "link-lost" : "retraining");
-				baldur_boot_log("BALDUR-DP: sink lost lock gen=%u retry=%u\n",
-				                probe.generation, (unsigned)!retry);
+				const bool full = ev.mux_mode == 2U && (probe.caps[2] & 31U) >= 4U &&
+				                  probe.caps[1] >= 0x14U;
+				const bool next = full ? profile < 2U : !retry;
+				if (next) {
+					if (full) ++st->profile;
+					st->dirty = st->retry = true;
+				}
+				reportSink(st, next ? "retraining" : "link-lost");
+				baldur_boot_log("BALDUR-DP: training gen=%u profile=%u retry=%u\n",
+				                probe.generation, profile, (unsigned)next);
 			}
 			IOLockUnlock(st->lock);
 		} else if (!ok) {
@@ -562,6 +573,7 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 			IOLockWakeup(st->lock, &st->dirty, false);
 		}
 	} else if (changed) {
+		st->profile = 0;
 		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
 		st->alt = *ev;
 		st->edidLen = st->modeCount = 0U;
@@ -572,6 +584,24 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		IOLockWakeup(st->lock, &st->dirty, false);
 	}
 	IOLockUnlock(st->lock);
+}
+
+/* One explicit replay of the isolated pattern. Never queue behind
+ * a live stream or upgrade the normal USB/AUX mode to transmitter. */
+extern "C" bool baldur_dp_repeat_pattern(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !st->testPattern || st->shared) return false;
+	IOLockLock(st->lock);
+	const bool ok = st->alt.connected && !st->running && !st->dirty;
+	if (ok) {
+		st->profile = st->serviceIrqs = 0U;
+		st->retry = false;
+		st->dirty = true;
+		IOLockWakeup(st->lock, &st->dirty, false);
+	}
+	IOLockUnlock(st->lock);
+	return ok;
 }
 
 extern "C" void
