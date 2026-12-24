@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **着色器编译**　[R88](devices/baldur/records/2026-12-25-r88.md) 减少 A840 的重复编译。228 组构建机输出一致，已编译，未部署。
 - **启动长帧**　[R87](devices/baldur/records/2026-12-25-r87.md) 可选记录旋转启动的六段耗时。旧真机记录回放与构建机像素验证通过，未部署。
 - **内屏时序**　[R86](devices/baldur/records/2026-12-25-r86.md) 修正内屏 120 Hz 对照档的像素时钟描述。构建机回放通过，默认调度和外屏保持原状。
 - **内屏扫描**　[R85](devices/baldur/records/2026-12-25-r85.md) 增加双路计数复核，性能工具分别报告扫描率和交换率。已编译并完成构建机回放，未部署。
@@ -137,6 +138,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R88](devices/baldur/records/2026-12-25-r88.md) skips duplicate A840 shader retries. All 228 host comparisons produced identical output. Device tests are pending.
 - [R87](devices/baldur/records/2026-12-25-r87.md) adds optional rotation startup timing. Historical replay and host pixel checks passed. Device tests are pending.
 - [R86](devices/baldur/records/2026-12-25-r86.md) fixes the internal 120 Hz test profile in host replay. Default scheduling and external EDID are unchanged.
 - [R85](devices/baldur/records/2026-12-25-r85.md) rechecks paired DSI counters and reports panel scan rates separately from swaps. Build and host replay passed. Device tests are pending.

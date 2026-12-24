@@ -1,0 +1,115 @@
+Skip redundant A840 AIR hoist variants on top of baldur-a840.patch.
+Adapted from Sharky Wang's UniXNU/NativeMetal #124 and #126 (4740f045, 7790b0f2).
+Only the hoist counters and retry decisions are adopted. Keep the full
+global-address retry and all correctness fallbacks. No wall-clock limit.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include "air_to_nir_internal.hpp"
++#include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+
+@@ -577,11 +578,11 @@
+ // reconstructs the exact uniform guard inside the hardware preamble (shps..shpe) and
+ // loads all values ONCE per wave into constant RAM c[] with ZERO fault risk when cond==0.
+-void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
+-    if (legacy_v34_mode()) return;
++uint32_t hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max_scalars_override = 0u) {
++    if (legacy_v34_mode()) return 0u;
+     static const bool s_enable = []() {
+         const char *e = std::getenv("NM_AIR_NO_UNIFORM_IF_HOIST");
+         return !e || !e[0] || e[0] == '0';
+     }();
+-    if (!s_enable) return;
++    if (!s_enable) return 0u;
+
+     auto is_u32_ext_simple = [](nir_def *d) -> bool {
+@@ -1186,4 +1187,5 @@
+         nir_opt_dce(nir);
+     }
++    return total_hoisted_scalars;
+ }
+
+@@ -11350,5 +11352,13 @@
+             : nullptr;
+     mark_speculatable_global_const_loads(nir);
+-    hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
++    const uint32_t initial_hoisted_scalars =
++        hoist_uniform_if_const_loads(nir, /*aggressive=*/true);
++    // The A840 path forces W64, so even tiny fragment shaders qualify
++    // for the conservative retry. Don't compile it when nothing moved.
++    const bool prune_hoist = chip_id == NM_AIR_CHIP_ADRENO_840;
++    if (prune_hoist && initial_hoisted_scalars == 0u && pre_hoist_nir) {
++        ralloc_free(pre_hoist_nir);
++        pre_hoist_nir = nullptr;
++    }
+     mark_speculatable_global_const_loads(nir);
+     // Keep a pre-lower_global_to_ir3_base_offset clone for Compute/Fragment shaders so if
+@@ -11802,9 +11812,11 @@
+             (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+         if (check_cons) {
+-            // Try progressively tighter mid-budget aggressive hoists (160, then 80 scalars)
++            // Try progressively tighter aggressive hoists (160, 120, 96, 64 scalars)
+             // when aggressive hoisting spilled or blew up register footprint (e.g. SNL FS228
+             // jumping to regs=48 / 4 waves), adopting a mid variant ONLY when it improves spill
+             // or wave occupancy. Always still check conservative fallback below if max_reg > 24.
+             auto try_mid_budget = [&](uint32_t scalar_cap) {
++                // An equal or larger cap would accept exactly the same loads.
++                if (prune_hoist && initial_hoisted_scalars <= scalar_cap) return;
+                 nir_shader *mid_nir = nir_shader_clone(nullptr, pre_hoist_nir);
+                 mark_speculatable_global_const_loads(mid_nir);
