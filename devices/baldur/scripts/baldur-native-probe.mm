@@ -13,9 +13,10 @@
 #include <vector>
 
 // Exercise rasterization and CPU readback without creating a layer or presenting.
-enum class Scene { Squares, Strips, Layers, Textures12 };
+enum class Scene { Squares, Strips, Layers, Textures12, Buffers };
 static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                   Scene scene = Scene::Squares, unsigned widePasses = 156) {
+    const bool buffers = scene == Scene::Buffers;
     const bool wide = scene == Scene::Textures12;
     const bool layers = wide || scene == Scene::Layers;
     const bool strips = scene != Scene::Squares;
@@ -33,7 +34,21 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     )msl";
     // A wider resource working set exercises the batch planner separately
     // from the two-texture desktop probe. Each byte depends on three slots.
-    if (wide) source = [source stringByAppendingString:@R"msl(
+    if (buffers) source = [source stringByAppendingString:@R"msl(
+        struct Out { float4 position [[position]]; float2 key; };
+        vertex Out bufferedCorner(uint id [[vertex_id]], constant uint2& a [[buffer(0)]]) {
+            Out result;
+            result.position = float4(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f, 0, 1);
+            result.key = float2(a);
+            return result;
+        }
+        fragment float4 bufferedPixel(Out p [[stage_in]], constant uint2& b [[buffer(0)]]) {
+            uint2 xy = uint2(p.position.xy) & 63u;
+            uint2 a = uint2(p.key + 0.5f);
+            return float4((uint4(a,b) + uint4(xy,xy.yx)) & 255u) / 255.f;
+        }
+    )msl"];
+    else if (wide) source = [source stringByAppendingString:@R"msl(
         #define TEX(n) texture2d<float, access::read> t##n [[texture(n)]]
         fragment float4 sampleTwelve(float4 p [[position]], TEX(0), TEX(1), TEX(2), TEX(3),
                                      TEX(4), TEX(5), TEX(6), TEX(7), TEX(8), TEX(9), TEX(10), TEX(11)) {
@@ -60,8 +75,9 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     auto lib = [gpu newLibraryWithSource:source options:nil error:&error];
     if (!lib) return baldurNativeError(21, "MSL-render", error.description.UTF8String);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:@"corner"];
-    d.fragmentFunction = [lib newFunctionWithName:(wide ? @"sampleTwelve" : layers ? @"samplePair" : @"squares")];
+    d.vertexFunction = [lib newFunctionWithName:(buffers ? @"bufferedCorner" : @"corner")];
+    d.fragmentFunction = [lib newFunctionWithName:(buffers ? @"bufferedPixel" :
+        wide ? @"sampleTwelve" : layers ? @"samplePair" : @"squares")];
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     auto pipeline = [gpu newRenderPipelineStateWithDescriptor:d error:&error];
     if (!pipeline) return baldurNativeError(22, "render-pipeline", error.description.UTF8String);
@@ -75,8 +91,9 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
     // Four sweeps of 92 sources with different partners. Change both bindings
     // across frames so a stale tile fails even if it came from the same draw.
     constexpr unsigned pool = 192;
-    const unsigned count = wide ? pool : 92, draws = wide ? 864 : 4*count, passes = wide ? widePasses : 66;
-    if (layers && (!passes || passes > draws || w != 512 || h*2 != draws)) return baldurNativeError(28, "layers-size");
+    const unsigned count = wide ? pool : 92, draws = buffers ? 720 : wide ? 864 : 4*count;
+    const unsigned passes = buffers ? 144 : wide ? widePasses : 66;
+    if ((layers || buffers) && (!passes || passes > draws || w != 512 || h*2 != draws)) return baldurNativeError(28, "layers-size");
     auto textureFor = [](unsigned frame, unsigned draw, unsigned slot) {
         return (7*draw + 13*frame + slot*(17 + 2*((draw/pool)%2))) % pool;
     };
@@ -84,6 +101,33 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
         unsigned a = (draw + 13*frame) % count;
         return std::make_pair(a, (a + 1 + 17*(draw/count)) % count);
     };
+    // Five draws per pass. Rebind the same object at changing offsets,
+    // then change objects. In alternate passes freeze one stage, change
+    // both, or share a table across stages. Both use slot zero.
+    constexpr unsigned tableCount = 8, rowBytes = 256;
+    id<MTLBuffer> tables[tableCount] = {};
+    auto binding = [](unsigned i, unsigned col, unsigned stage) {
+        const unsigned mode = (col/5)%4;
+        if (mode == stage) col -= col%5;
+        const unsigned shift = mode == 3 ? 0 : stage*5;
+        const unsigned table = (i + (col/5)*3 + (col%5 >= 3 ? 2 : 0) + shift) % tableCount;
+        // In the first warm-up also replace an object at the exact same offset.
+        if (i == 0 && col%5 == 3) --col;
+        const unsigned row = (i*17 + col*(stage ? 37u : 23u) + stage*59) & 255u;
+        return std::make_pair(table,row);
+    };
+    if (buffers) {
+        for (unsigned n=0; n<tableCount; ++n) {
+            tables[n] = [gpu newBufferWithLength:256*rowBytes options:MTLResourceStorageModeShared];
+            if (!tables[n] || !tables[n].contents) return baldurNativeError(29, "buffer-table");
+            auto *base = static_cast<uint32_t *>(tables[n].contents);
+            for (unsigned row=0; row<256; ++row) {
+                base[row*rowBytes/4] = 1+n;
+                base[row*rowBytes/4+1] = row;
+            }
+        }
+        printf("stage=buffers tables=%u passes=%u draws=%u\n",tableCount,passes,draws);
+    }
     id<MTLTexture> inputs[pool] = {};
     if (layers) {
         td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -124,12 +168,22 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
             if (!enc) return baldurNativeError(24, "render-encoder");
             [enc setRenderPipelineState:pipeline];
-            const unsigned first = layers ? band*draws/passes : 0;
-            const unsigned end = layers ? (band+1)*draws/passes : (strips ? 6u : 1u);
+            const unsigned first = (layers || buffers) ? band*draws/passes : 0;
+            const unsigned end = (layers || buffers) ? (band+1)*draws/passes : (strips ? 6u : 1u);
             for (unsigned col = first; col < end; ++col) {
-                if (layers) {
+                if (layers || buffers) {
                     [enc setScissorRect:MTLScissorRect{(col%8)*64u,(col/8)*4u,64u,4u}];
-                    if (wide) {
+                    if (buffers) {
+                        auto [v,vr] = binding(i,col,0);
+                        auto [f,fr] = binding(i,col,1);
+                        if (col%5 == 2) {
+                            [enc setVertexBufferOffset:vr*rowBytes atIndex:0];
+                            [enc setFragmentBufferOffset:fr*rowBytes atIndex:0];
+                        } else {
+                            [enc setVertexBuffer:tables[v] offset:vr*rowBytes atIndex:0];
+                            [enc setFragmentBuffer:tables[f] offset:fr*rowBytes atIndex:0];
+                        }
+                    } else if (wide) {
                         for (unsigned slot = 0; slot < 12; ++slot)
                             [enc setFragmentTexture:inputs[textureFor(i,col,slot)] atIndex:slot];
                     } else {
@@ -185,9 +239,14 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
             for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
                 const unsigned phase = strips ? i + y/4 + x/64 : i;
                 uint32_t wanted = (((x>>4) ^ (y>>4) ^ phase) & 1) ? 0xffff0000u : 0xff00ff00u;
-                if (layers) {
+                if (layers || buffers) {
                     const unsigned draw = (y/4)*8 + x/64;
-                    if (wide) {
+                    if (buffers) {
+                        auto [v,vr] = binding(i,draw,0);
+                        auto [f,fr] = binding(i,draw,1);
+                        wanted = (((fr+(x&63))&255u)<<24) | ((1+v+(x&63))<<16) |
+                                 (((vr+(y&63))&255u)<<8) | (1+f+(y&63));
+                    } else if (wide) {
                         auto byte = [&](unsigned channel, unsigned coord) {
                             auto idAt = [&](unsigned slot) { return textureFor(i,draw,slot)+1; };
                             return (idAt(channel) + 3*idAt(channel+4) + 7*idAt(channel+8) + (coord&63)) & 255u;
@@ -506,7 +565,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -525,6 +584,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
             else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,Scene::Strips);
             else if (!strcmp(argv[2], "layers")) rc = render(gpu,512,184,120,Scene::Layers);
+            else if (!strcmp(argv[2], "buffers")) rc = render(gpu,512,360,120,Scene::Buffers);
             else if (!strcmp(argv[2], "textures12")) rc = render(gpu,512,432,120,Scene::Textures12);
             // Only the pass boundaries vary. Draw order, inputs, output, load
             // actions after the first clear and submission count stay fixed.
