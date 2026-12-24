@@ -265,6 +265,38 @@ static int layers(id<MTLDevice> gpu) {
 // Read the existing R61 counters only at measurement boundaries. A missing
 // sysctl leaves the app timing usable on earlier builds.
 static NSDictionary *readPerf();
+// R75 IRQ counters span all GPU clients. Samples can straddle an ISR or
+// another command, so report monotonic deltas without implying a frame ID.
+static NSDictionary *readCounters(const char *name);
+static NSString *fenceSummary(NSDictionary *first, NSDictionary *last, bool detail) {
+    if (!first && !last) return nil;
+    NSString *invalid = detail ? @"window-fence valid=0" : @"Fence --";
+    if (!first || !last || ![first[@"mode"] isEqual:last[@"mode"]] ||
+        ![first[@"stop"] isEqual:last[@"stop"]]) return invalid;
+    NSArray<NSString *> *names = @[@"Poll", @"Observe", @"IRQ"];
+    NSInteger mode = [last[@"mode"] integerValue];
+    if (mode < 0 || mode >= (NSInteger)names.count) return invalid;
+    auto delta = [&](NSString *key) {
+        return [last[key] longLongValue] - [first[key] longLongValue];
+    };
+    NSArray *keys = @[@"fences", @"empty", @"poll", @"wait", @"early", @"timer_pending",
+                      @"timer_done", @"fallbacks", @"wake_n", @"wake_ns", @"wake_ge200us",
+                      @"switches", @"switch_pending"];
+    for (NSString *key in keys)
+        if (!first[key] || !last[key] || delta(key)<0) return invalid;
+    const long long n=delta(@"wake_n");
+    NSString *label = [last[@"stop"] intValue] ? @"Stopped" : names[mode];
+    NSString *wake = n ? [NSString stringWithFormat:@"%.1f",delta(@"wake_ns")/(1000.*n)] : @"--";
+    if (!detail) {
+        if (mode==0) return [NSString stringWithFormat:@"Fence %@    waits +%lld",label,delta(@"poll")];
+        return [NSString stringWithFormat:@"Fence %@ +%lld    wake %@ µs",label,delta(@"fences"),wake];
+    }
+    NSMutableString *result=[NSMutableString stringWithFormat:
+        @"window-fence valid=1 mode=%ld stop=%d wake_avg_us=%@",long(mode),[last[@"stop"] intValue],wake];
+    for (NSString *key in keys) [result appendFormat:@" %@=%lld",key,delta(key)];
+    return result;
+}
+
 struct DisplayCounts {
     long long us, panel, dp, under;
 };
@@ -647,7 +679,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     [w orderFrontRegardless];
     [w displayIfNeeded];
     [CATransaction flush];
-    NSDictionary *first = nil;
+    NSDictionary *first = nil, *firstFence = nil;
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
     const double begin=ms(),end=begin+(seconds+1)*1000.;
@@ -663,7 +695,10 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         if (now<next || now>=end) continue;
         if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
         const double t=(now-begin)/1000.;
-        if (t>=1 && !last) first = readPerf();
+        if (t>=1 && !last) {
+            firstFence = readCounters("hw.baldur_gpu_irq");
+            first = readPerf();
+        }
         const double following=begin+(std::floor((now-begin)/period)+1)*period;
         const double a=ms();
         [w setFrameOrigin:NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)))];
@@ -683,6 +718,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         ++moved;
     }
     NSDictionary *finalCounts = readPerf();
+    NSDictionary *lastFence = readCounters("hw.baldur_gpu_irq");
     [w orderOut:nil];
     [w close];
     [under orderOut:nil];
@@ -692,6 +728,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (valid && !ticks.empty()) {
         reportCounts("window-loop",displayCounts(first),displayCounts(finalCounts));
         reportWindowGPU(first,finalCounts);
+        NSString *line = fenceSummary(firstFence,lastFence,true);
+        if (line) puts(line.UTF8String);
     }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
@@ -1156,6 +1194,7 @@ static int traceThermal(unsigned seconds) {
 static int monitor(bool show, unsigned seconds) {
     NSDictionary *prev=readPerf();
     if (!prev) { fputs("hw.baldur_dvfs unavailable or not ready (requires R61)\n",stderr); return 2; }
+    NSDictionary *prevFence=readCounters("hw.baldur_gpu_irq");
     BaldurRotationStats rotation(false);
     NSPanel *hud=nil;
     NSTextField *label=nil;
@@ -1166,7 +1205,8 @@ static int monitor(bool show, unsigned seconds) {
         NSScreen *screen=NSScreen.mainScreen;
         if (!screen) return 2;
         const NSRect f=screen.visibleFrame;
-        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-207,420,191)
+        const CGFloat height=prevFence ? 213 : 191;
+        hud=[[NSPanel alloc] initWithContentRect:NSMakeRect(NSMaxX(f)-436,NSMaxY(f)-height-16,420,height)
             styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
         hud.releasedWhenClosed=NO;
@@ -1178,7 +1218,7 @@ static int monitor(bool show, unsigned seconds) {
         hud.level=NSFloatingWindowLevel+1;
         hud.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary;
         label=[NSTextField wrappingLabelWithString:@"Y700    Sampling…"];
-        label.frame=NSMakeRect(14,8,392,175);
+        label.frame=NSMakeRect(14,8,392,height-16);
         label.font=[NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightMedium];
         label.textColor=NSColor.whiteColor;
         [hud.contentView addSubview:label];
@@ -1198,6 +1238,10 @@ static int monitor(bool show, unsigned seconds) {
                mean/1000.,p95/1000.,high ? @"UI" : @"other"]
             : @"Rotate avg/p95 --";
         info=[info stringByAppendingFormat:@"\n%@",line];
+        NSDictionary *nowFence=readCounters("hw.baldur_gpu_irq");
+        NSString *irq=fenceSummary(prevFence,nowFence,false);
+        if (irq) info=[info stringByAppendingFormat:@"\n%@",irq];
+        prevFence=nowFence;
         label.stringValue=info;
         if (show) [hud displayIfNeeded];
         printf("%u  %s",i+1,[[info stringByReplacingOccurrencesOfString:@"\n" withString:@"  "] UTF8String]);

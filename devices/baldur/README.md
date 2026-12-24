@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **GPU 完成中断**　[R75](records/2026-12-25-r75.md) 已在 Adreno 840 上验证中断唤醒和切回轮询。离屏旋转耗时下降，复杂桌面移窗仍有长帧。默认保留轮询。
 - **桌面合成**　[R74](records/2026-12-25-r74.md) 用相同轨迹比较不同背景下的内屏移窗。原桌面平均每秒交换 102.86 次，遮住背景窗口后为 119.75 次。复杂桌面仍有掉帧。
 - **内屏移窗**　[R72](records/2026-12-25-r72.md) 在 Adreno 840 原生 Metal 会话中按画面更新节奏调整旋转线程优先级。四轮各 36 秒，内屏平均交换率由 90.33 提高至 92.61 次/秒。HUD 新增旋转耗时均值和 P95。
 - **内屏调度**　[R71](records/2026-12-24-r71.md) 在系统设置前台移窗时，单独提高旋转线程的调度优先级。R71b 由系统服务启动，四轮各 36 秒，内屏交换率均值从 93.39 提高到 96.54 次/秒。该轮保留原调度策略。
@@ -180,13 +181,15 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R74 的实测索引与早期移植结果</summary>
+<summary>R38 至 R75 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
 
+[R75 GPU 完成中断](records/2026-12-25-r75.md)。包含中断路由、像素回读、离屏并发及屏幕共享下的移窗对照。
+
 [R74 桌面合成与旋转交付](records/2026-12-25-r74.md)。包含 Iceland 显示路径对照、移窗测试和 CPU/GPU 交替写入回读。
 
-[R73 副层请求恢复](records/2026-12-25-r73.md)。已完成主机回放和镜像核验，尚未部署。
+[R73 副层请求恢复](records/2026-12-25-r73.md)。修复已包含在 R75 中，第二层尚待实机回归。
 
 [R72 自适应调度与性能浮窗](records/2026-12-25-r72.md)。包含内屏移窗对照、持续负载、合成画面与缓存试验。
 
@@ -288,6 +291,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R75](records/2026-12-25-r75.md) verified opt-in Adreno 840 fence interrupts and a return to polling. Offscreen rotation took less time, but moving windows on a busy desktop still showed long frames. Polling remains the default.
 - [R74](records/2026-12-25-r74.md) measured 102.86 internal swaps/s with the desktop visible and 119.75 with the same window moving over an opaque background. Frame pacing on a busy desktop remains open.
 - [R72](records/2026-12-25-r72.md) adjusts rotation thread QoS during sustained motion on Adreno 840 NativeMetal V2. Four 36-second window movement runs averaged 90.33 internal swaps/s with inherited QoS and 92.61 with adaptive QoS. The HUD now shows mean and P95 host rotation latency.
 - [R71](records/2026-12-24-r71.md) measured ten stages of internal display delivery. In four 36-second window movement tests under launchd, interactive QoS for the rotation thread raised the mean from 93.39 to 96.54 swaps/s. R71b kept this setting opt-in.
