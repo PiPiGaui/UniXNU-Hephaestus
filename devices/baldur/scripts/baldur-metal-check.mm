@@ -267,10 +267,41 @@ static NSDictionary *readPerf();
 struct DisplayCounts {
     long long us, panel, dp, under;
 };
-static DisplayCounts displayCounts() {
-    NSDictionary *v = readPerf();
+static DisplayCounts displayCounts(NSDictionary *v = readPerf()) {
     return { [v[@"display_us"] longLongValue], [v[@"panel_swaps"] longLongValue],
              [v[@"dp_latches"] longLongValue], [v[@"dp_under"] longLongValue] };
+}
+
+// The A840 worker samples the global GMU busy counter asynchronously. Use
+// the exact same two snapshots as display-delta and expose the edge skew.
+// No extra polling or GPU synchronization in the window animation loop.
+static void reportWindowGPU(NSDictionary *a, NSDictionary *b) {
+    NSArray *keys = @[@"stamp_us",@"elapsed_us",@"busy_us",@"samples",@"backlog",
+                      @"issued",@"retired",@"head16",@"head48",@"gpu_clip_us"];
+    auto delta = [&](NSString *k) { return [b[k] longLongValue]-[a[k] longLongValue]; };
+    for (NSString *k in keys) {
+        if (!a[k] || !b[k] || delta(k)<0) {
+            printf("window-gpu valid=0 counter=%s\n",k.UTF8String);
+            return;
+        }
+    }
+    const long long start = [a[@"display_us"] longLongValue]-[a[@"stamp_us"] longLongValue];
+    const long long stop = [b[@"display_us"] longLongValue]-[b[@"stamp_us"] longLongValue];
+    const long long elapsed = delta(@"elapsed_us"), busy = delta(@"busy_us");
+    const long long samples = delta(@"samples"), queued = delta(@"backlog");
+    // Reject stalled sampling, counter resets and discontinuities (e.g. sleep).
+    // Active polling is typically 8–24 ms. Bound both age and missing time.
+    const bool valid = start>=0 && stop>=0 && start<=50000 && stop<=50000 &&
+        elapsed>0 && busy<=elapsed && samples>0 && queued<=samples &&
+        delta(@"display_us")>0 && std::abs(delta(@"stamp_us")-elapsed)<=50000;
+    printf("window-gpu valid=%d edge_us=%lld/%lld elapsed_us=%lld",int(valid),start,stop,elapsed);
+    if (valid) {
+        printf(" busy_us=%lld busy_pct=%.2f issued=%lld retired=%lld samples=%lld"
+               " backlog=%lld head16=%lld head48=%lld gpu_clip_us=%lld",
+               busy,100.*busy/elapsed,delta(@"issued"),delta(@"retired"),samples,queued,
+               delta(@"head16"),delta(@"head48"),delta(@"gpu_clip_us"));
+    }
+    putchar('\n');
 }
 static void reportCounts(const char *phase, DisplayCounts a, DisplayCounts b) {
     if (!a.us || b.us<=a.us || b.panel<a.panel || b.dp<a.dp || b.under<a.under) {
@@ -596,7 +627,7 @@ static int moveWindow(bool external, bool shadow) {
     [w orderFrontRegardless];
     [w displayIfNeeded];
     [CATransaction flush];
-    DisplayCounts first = {};
+    NSDictionary *first = nil;
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t(13*hz)+1);
     const double begin=ms(),end=begin+13000.;
@@ -612,7 +643,7 @@ static int moveWindow(bool external, bool shadow) {
         if (now<next || now>=end) continue;
         if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
         const double t=(now-begin)/1000.;
-        if (t>=1 && !last) first = displayCounts();
+        if (t>=1 && !last) first = readPerf();
         const double following=begin+(std::floor((now-begin)/period)+1)*period;
         const double a=ms();
         [w setFrameOrigin:NSMakePoint(round(cx+dx*sin(2*M_PI*.85*t)),round(cy+dy*cos(2*M_PI*.55*t)))];
@@ -631,12 +662,15 @@ static int moveWindow(bool external, bool shadow) {
         next=following;
         ++moved;
     }
-    DisplayCounts finalCounts = displayCounts();
+    NSDictionary *finalCounts = readPerf();
     [w orderOut:nil];
     [w close];
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
     distribution("window-loop",ticks,period);
-    if (valid && !ticks.empty()) reportCounts("window-loop",first,finalCounts);
+    if (valid && !ticks.empty()) {
+        reportCounts("window-loop",displayCounts(first),displayCounts(finalCounts));
+        reportWindowGPU(first,finalCounts);
+    }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
     return valid && !ticks.empty() ? 0 : 3;
@@ -1067,8 +1101,12 @@ static int traceThermal(unsigned seconds) {
     // The optional probe publishes separately at 100 ms. Its timestamp,
     // not the polling rate or the preceding DVFS sample, identifies repeats.
     NSArray<NSString *> *gpuss=@[@"mode",@"sample_us",@"age_us",@"hot_dC",@"channel",@"valid",@"full"];
+    NSArray<NSString *> *queue=@[@"busy_us",@"gpu_age_us",@"samples",@"issued",@"retired",
+                                @"depth",@"backlog",@"head16",@"head48",@"panel_swaps",
+                                @"dp_latches",@"dp_under",@"bw_vote_kBps"];
     printf("wall_ms,%s",[keys componentsJoinedByString:@","].UTF8String);
     for (NSString *k in gpuss) printf(",gpuss_%s",k.UTF8String);
+    for (NSString *k in queue) printf(",%s",k.UTF8String);
     putchar('\n');
     const double start=ms(), stop=start + seconds*1000.;
     for (double next=start; next<stop; next+=20.) @autoreleasepool {
@@ -1085,6 +1123,7 @@ static int traceThermal(unsigned seconds) {
         }
         NSDictionary *g=readCounters("hw.baldur_gpuss");
         for (NSString *k in gpuss) printf(",%s",[(g[k] ?: @"") UTF8String]);
+        for (NSString *k in queue) printf(",%s",[(d[k] ?: @"") UTF8String]);
         putchar('\n');
         const double lag=ms()-next;
         if (lag>=20.) next+=floor(lag/20.)*20.;

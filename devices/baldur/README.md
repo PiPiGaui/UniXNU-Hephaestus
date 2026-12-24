@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **命令编码**　[R69](records/2026-12-24-r69.md) 将 A840 的寄存器范围检查改为编译期生成的位图索引。270338 项对照结果一致。在设置窗口可见的移窗测试中，每帧后台命令提交阶段的耗时从约 3.8–4.0 ms 降至 1.7–1.9 ms。
 - **桌面**　[原生 Metal 试验](records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
 - **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
 - **调度**　[R65b](records/2026-12-24-r65.md) 启用 XNU Edge，交互任务优先调度至两颗 Prime 核心，繁忙时可转至六核簇。高优先级单线程整数测试的吞吐量较 R64 提高约 20%，[R66b 八线程 CoreMark 中位数](records/2026-12-24-r66.md)仍低于 R64。
@@ -42,7 +43,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 | [R68b](records/2026-12-24-r68.md) · CPU 并发负载，隐藏「登录项」设置窗口 | 118.33 次/秒 | 内屏缓冲交换，小电流维持，GPU 独立温控试验 |
 | [R68b](records/2026-12-24-r68.md) · 再次显示同一设置窗口 | 73.32 次/秒 | 同上，移窗调用 P95 达 10.30 ms |
 
-R68b 在两个 CPU 负载进程并发运行时，显示「系统设置 → 通用 → 登录项」窗口会伴随内屏交换速率下降。普通充电与小电流维持两种状态下均可复现。窗口合成、提交等待和 GPU 旋转各阶段的耗时仍需独立测量。
+[R69 同场景对照](records/2026-12-24-r69.md)采用相同的 CPU 代理温控策略，保持「系统设置 → 通用 → 登录项」可见。单独移窗时，内屏由 R68b 的 78.00 次交换/秒提高到 88.84–89.67 次/秒。并发运行两个 CPU 任务时，由 75.09 提高到 84.50–85.17 次/秒。开机初期仍有长帧，外屏性能尚未复测。
 
 ### 硬件支持
 
@@ -54,7 +55,7 @@ R68b 在两个 CPU 负载进程并发运行时，显示「系统设置 → 通�
 | USB 与 Wi-Fi | 可用 | 两个口分别通过键鼠换口测试，长边 DP 与短边键鼠可共存。Wi-Fi 已用于 SSH 和无线更新 |
 | DisplayPort | 部分可用 | 已验证直连镜像和独立扩展，PG27UCDM 扩展实测含 1440p120、4K60、4K120。4K120 为 RGB 6 bpc，切换可能回退。4K240 只读到时序 |
 | DPU 分层 | 实验 | [跨双路 DSI 叠层、换址和撤层](records/2026-12-24-r47.md)通过。自动分层曾黑屏，日常单层启动。UBWC 压缩直出待验 |
-| NativeMetal | 实验 | 已跑通系统桌面、离屏读回和部分应用测试。仍在验证复杂窗口、长帧和图形兼容性 |
+| NativeMetal | 实验 | 系统桌面、计算及离屏绘制通过。Safari 出现过一次 Canvas 2D 读回异常，重启应用后未复现 |
 | CPU 与温控 | 部分可用 | 8 核运行，CPU 和 GPU 可分别设置降频起点。[11 路 GPU 测温](records/2026-12-24-r67.md)已验证，日常 GPU 策略仍参考 CPU 热点 |
 | 电池与 PD | 部分可用 | 可读电量、温度和电流。自动旁路默认关闭，通过限制电池充电电流维持小电流，尚未确认电池物理隔离。R67 接电后曾意外重启一次，原因待查 |
 | 蓝牙与音频 | 调试中 | 蓝牙控制器可识别，HCI 仍会超时。CoreAudio 已接入，扬声器播放和麦克风录音待验 |
@@ -175,9 +176,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R68b 的实测索引与早期移植结果</summary>
+<summary>R38 至 R69 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R69 原生图形命令编码与移窗](records/2026-12-24-r69.md)。包含系统插件实测、温控对照、首次读回异常和回退基线。
 
 [R68b PD 旁路与插拔](records/2026-12-24-r68.md)。原装 PPS 充电头实测支持小电流维持、拔线恢复和重新接入。控制面板新增独立开关。
 
@@ -271,6 +274,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R69](records/2026-12-24-r69.md) reduced CPU time spent encoding A840 commands. Moving a window over System Settings reached 88.84–89.67 internal buffer swaps/s, up from 78.00 on R68b. An initial Safari Canvas 2D readback failed once and passed on subsequent launches.
 - [R60](records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
 - [R68b](records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
 

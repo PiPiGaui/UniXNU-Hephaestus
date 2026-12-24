@@ -11,7 +11,8 @@
 #include <vector>
 
 // Exercise rasterization and CPU readback without creating a layer or presenting.
-static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
+static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
+                  bool strips = false) {
     NSString *source = @R"msl(
         #include <metal_stdlib>
         using namespace metal;
@@ -53,12 +54,21 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
     for (unsigned i = 0; i < warmup + frames; i++) @autoreleasepool {
         const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         auto cb = [q commandBuffer];
-        auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-        if (!enc) return baldurNativeError(24, "render-encoder");
-        [enc setRenderPipelineState:pipeline];
-        [enc setFragmentBytes:&i length:sizeof(i) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
+        // Reproduce the encoder count and scissor changes of a busy desktop
+        // without depending on WindowServer. Each band must survive later loads.
+        for (unsigned band = 0; band < (strips ? 66u : 1u); ++band) {
+            pass.colorAttachments[0].loadAction = band ? MTLLoadActionLoad : MTLLoadActionClear;
+            auto enc = [cb renderCommandEncoderWithDescriptor:pass];
+            if (!enc) return baldurNativeError(24, "render-encoder");
+            [enc setRenderPipelineState:pipeline];
+            for (unsigned col = 0; col < (strips ? 6u : 1u); ++col) {
+                if (strips) [enc setScissorRect:MTLScissorRect{col*64u,band*4u,64u,4u}];
+                const unsigned phase = i + band + col;
+                [enc setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [enc endEncoding];
+        }
         const auto encoded = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [cb commit];
         const auto submitted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -72,15 +82,17 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames) {
             commit.push_back(submitted - encoded);
             wait.push_back(finished - submitted);
         }
-        if (i < 2 || i+1 == frames+warmup) {
+        if (strips || i < 2 || i+1 == frames+warmup) {
             [target getBytes:pixels.data() bytesPerRow:w*4 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
             unsigned mismatches = 0;
             for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
-                uint32_t wanted = (((x>>4) ^ (y>>4) ^ i) & 1) ? 0xffff0000u : 0xff00ff00u;
+                const unsigned phase = strips ? i + y/4 + x/64 : i;
+                uint32_t wanted = (((x>>4) ^ (y>>4) ^ phase) & 1) ? 0xffff0000u : 0xff00ff00u;
                 if (pixels[y*w+x] != wanted) ++mismatches;
             }
-            printf("stage=render-readback i=%u pixels=%u mismatches=%u first=%08x\n",
-                   i,w*h,mismatches,pixels[0]);
+            if (!strips || mismatches || i+1 == frames+warmup)
+                printf("stage=render-readback i=%u pixels=%u mismatches=%u first=%08x\n",
+                       i,w*h,mismatches,pixels[0]);
             if (mismatches) return baldurNativeError(26, "render-readback");
         }
     }
@@ -372,7 +384,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -389,6 +401,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);
             else if (!strcmp(argv[2], "indexed")) rc = maskChain(gpu,0,false,true);
             else if (!strcmp(argv[2], "draw")) rc = render(gpu,256,128,1);
+            else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,true);
             else if (!strcmp(argv[2], "1080p")) rc = render(gpu,1920,1080,120);
             else if (!strcmp(argv[2], "4k")) rc = render(gpu,3840,2160,120);
             else return baldurNativeError(2,"mode");

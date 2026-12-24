@@ -294,10 +294,45 @@ index 3480ec9..8ff15b0 100644
 -    }
  }
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 31e58e1..8e03c8e 100644
+index 31e58e1..39fc125 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -346,15 +346,16 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+@@ -14,6 +14,6 @@ namespace nm::pm4 {
+ bool a8xx_reg_cp_protected(uint32_t reg) {
+     // IcelandA840Protect[54] verbatim from IcelandA840HwInit.h (CP_PROTECT_GLOBAL values).
+-    static const uint32_t kIcelandA840Protect[54] = {
++    static constexpr uint32_t kIcelandA840Protect[54] = {
+         0x0e6c0008u, 0x022c03b4u, 0x807c0440u, 0x017c0580u, 0x847c05e0u, 0x0014074au,
+         0x006c0759u, 0x80280775u, 0x00000789u, 0x004c078cu, 0x80a40800u, 0x82bc0837u,
+         0x032408e7u, 0x830c08ecu, 0x894009b1u, 0x80200c07u, 0x00040ce0u, 0x00000df0u,
+@@ -24,10 +24,20 @@ bool a8xx_reg_cp_protected(uint32_t reg) {
+         0x80fd8400u, 0x04fd8440u, 0xfffd8580u, 0xfffdb400u, 0x91ddf400u, 0x141df878u,
+         0x8ca5f930u, 0xfffdfd80u, 0x81fe7800u, 0x0e167880u, 0x80267882u, 0x80027c06u,
+     };
+-    for (uint32_t e : kIcelandA840Protect) {
+-        const uint32_t base = e & 0x3FFFFu;
+-        const uint32_t mask_len = (e >> 18u) & 0x1FFFu;
+-        if (reg >= base && reg <= base + mask_len) return true;
+-    }
+-    return false;
++    // PM4 packets query the same offsets during sizing, validation and
++    // emission. Index the original inclusive ranges at compile time. The
++    // largest possible offset is an 18-bit base plus a 13-bit length.
++    static constexpr uint32_t end = (1u << 18) + (1u << 13);
++    struct Index { uint64_t words[end / 64]; };
++    static constexpr Index blocked = [] {
++        Index result{};
++        for (uint32_t e : kIcelandA840Protect) {
++            const uint32_t base = e & 0x3FFFFu;
++            const uint32_t last = base + ((e >> 18u) & 0x1FFFu);
++            for (uint32_t r = base; r <= last; ++r)
++                result.words[r >> 6] |= uint64_t{1} << (r & 63u);
++        }
++        return result;
++    }();
++    return reg < end && ((blocked.words[reg >> 6] >> (reg & 63u)) & 1u);
+ }
+@@ -346,15 +356,16 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
      // TPL1_DBG_ECO_CNTL*/RB_CCU_CNTL), then switch to CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE.
      if (limits_.emit_ib1_preamble) {
          const uint32_t mode0 = 0u;
@@ -322,7 +357,7 @@ index 31e58e1..8e03c8e 100644
          st = ensure_a740_3d_static_init();
          if (st != NM_EMIT_OK) {
              return st;
-@@ -2920,7 +2921,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+@@ -2920,7 +2931,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
              return NM_EMIT_ERR_INVALID_ARGUMENT;
          }
      }
@@ -333,7 +368,7 @@ index 31e58e1..8e03c8e 100644
      enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
      if (state.constlen_vec4s > 256) {
          ram_mode = CONSTLEN_512;
-@@ -3069,7 +3072,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
+@@ -3069,7 +3082,7 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
      compute_state_.thread128 = thread128;
      compute_state_.wg_tile_height = want_h;
      compute_state_.wg_rast_z_first = want_z_first;
@@ -343,10 +378,24 @@ index 31e58e1..8e03c8e 100644
          .threadmode = MULTI,
          .halfregfootprint = compute_state_.half_regs,
 diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
-index 34486f5..73d5edf 100644
+index 34486f5..2025d1f 100644
 --- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
-@@ -830,6 +830,8 @@
+@@ -559,4 +559,13 @@
+ int main(int argc, char **argv) {
++    // Compare the production index against the independent linear reference.
++    for (uint32_t r = 0; r <= 0x42000u; ++r) {
++        if (nm::pm4::a8xx_reg_cp_protected(r) != a8xx_cp_protect_hit(r, nullptr)) {
++            std::fprintf(stderr, "A840 register filter mismatch at 0x%x\n", r);
++            return 1;
++        }
++    }
++    if (nm::pm4::a8xx_reg_cp_protected(UINT32_MAX)) return 1;
++    std::puts("PASS: A840 register filter matches all 270338 reference queries");
+     // ---------- A8XX sampler descriptor layout (a8xx_descriptors.xml) ----------
+     NmA740SamplerDescParams sp{};
+     sp.min_filter = NM_A740_FILTER_LINEAR;
+@@ -830,6 +839,8 @@ int main(int argc, char **argv) {
      }
      st = w.sync_compute_threadsize(true, 4u);
      if (st != NM_EMIT_OK) return 5;
@@ -355,7 +404,7 @@ index 34486f5..73d5edf 100644
      nm::pm4::SegmentedBatch seg{};
      st = w.finish(seg);
      if (st != NM_EMIT_OK) return 6;
-@@ -866,6 +868,13 @@
+@@ -866,6 +877,13 @@ int main(int argc, char **argv) {
          return v;
      };
      uint32_t rv = 0;
@@ -369,7 +418,7 @@ index 34486f5..73d5edf 100644
      // Bindless invalidate (M2.2 bug fix): SP_GFX_BINDLESS_INVALIDATE 0xab08 + SP_CS_BINDLESS_INVALIDATE 0xa9c0
      rv = must_reg(0xab08u); assert(rv == 0xFFu);
      rv = must_reg(0xa9c0u); assert(rv == 0xFFu);
-@@ -1239,6 +1248,34 @@
+@@ -1239,6 +1257,34 @@ int main(int argc, char **argv) {
          check_pso("immutable", false);
          check_pso("binning", true);
 
