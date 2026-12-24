@@ -299,11 +299,24 @@ wuji_scmi_probe_perf(const struct wuji_scmi_transport *tr,
 int32_t
 wuji_tsens_decode_status(uint32_t raw_reg)
 {
-	if ((raw_reg & WUJI_TSENS_VALID_BIT) == 0U) {
+	if (raw_reg == UINT32_MAX || (raw_reg & WUJI_TSENS_VALID_BIT) == 0U) {
 		return WUJI_TSENS_INVALID_DC;
 	}
 	/* 12-bit signed two's-complement temperature in decidegrees C (0.1 C). */
 	return (int32_t)((raw_reg & 0xFFFU) << 20) >> 20;
+}
+
+/* A missing hotspot can look like an abrupt cooldown. Require one more
+ * observation of the replacement before relaxing a limit. A persistent
+ * single-channel loss must not pin us to an old reading. No reading at
+ * all, on the other hand, supplies no evidence of cooling. */
+uint32_t
+wuji_cpufreq_tsens_flags(struct wuji_cpufreq_gov *g, uint32_t valid_mask, uint32_t hottest_bit)
+{
+	if (!(hottest_bit & valid_mask)) return WUJI_THERM_HOLD_COOL;
+	const bool missing = g->hotspot_bit && !(g->hotspot_bit & valid_mask);
+	g->hotspot_bit = hottest_bit;
+	return missing ? WUJI_THERM_HOLD_COOL : 0U;
 }
 
 void
@@ -478,7 +491,10 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		if (tier < 1U) tier = 1U;
 	}
 
-	/* Step down only once temperature cools to/below each tier's hysteresis clear point. */
+	/* Always accept heating and emergency hints. Only a trustworthy
+	 * cooling observation may relax a limit, including a multi-tier drop. */
+	const uint8_t hot_tier = tier;
+	const bool measured = cpu_temp_dc != WUJI_TSENS_INVALID_DC;
 	if (tier == 3U && !flag_emerg && cpu_temp_dc <= WUJI_THERM_TIER3_CLEAR_DC) {
 		tier = 2U;
 	}
@@ -488,11 +504,13 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (tier == 1U && !flag_lim && cpu_temp_dc <= tier1_clear_dc) {
 		tier = 0U;
 	}
+	g->held_cooling = tier < hot_tier && (!measured || (thermal_flags & WUJI_THERM_HOLD_COOL));
+	if (g->held_cooling) tier = hot_tier;
 	g->therm_tier = tier;
 
 	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
 	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
-	bool gpu_heavy    = gpu_active && (g->gpu_rate_hz >= 85U) && (cpu_temp_dc < tier1_enter_dc) && (tier == 0U);
+	bool gpu_heavy    = measured && gpu_active && (g->gpu_rate_hz >= 85U) && (cpu_temp_dc < tier1_enter_dc) && (tier == 0U);
 
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + 60ULL);
 	bool any_step_down = false;
