@@ -39,7 +39,7 @@
 extern "C" int32_t baldur_a840_temp_dc(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_temp_source(void) __attribute__((weak_import));
 extern "C" bool baldur_dp_repeat_pattern(unsigned action) __attribute__((weak_import));
-extern "C" bool baldur_dp_set_external_flush(bool enabled) __attribute__((weak_import));
+extern "C" bool baldur_dp_set_external_flush(unsigned mode) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
 
@@ -417,12 +417,12 @@ public:
 		}
 		if (OSObject *request = dict->getObject("BaldurExtFlush")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
-			if (!value || value->unsigned64BitValue() > 1U) return kIOReturnBadArgument;
+			if (!value || value->unsigned64BitValue() > 2U) return kIOReturnBadArgument;
 			if (!&baldur_dp_set_external_flush) return kIOReturnUnsupported;
 			// Serialize the policy and its registry readback, without
 			// waiting for the current frame or touching panel power.
 			if (__atomic_exchange_n(&settingExtFlush, true, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
-			const bool ok = baldur_dp_set_external_flush(value->unsigned32BitValue() != 0);
+			const bool ok = baldur_dp_set_external_flush(value->unsigned32BitValue());
 			if (ok) setProperty("BaldurExtFlush", value);
 			__atomic_store_n(&settingExtFlush, false, __ATOMIC_RELEASE);
 			return ok ? kIOReturnSuccess : kIOReturnNotReady;

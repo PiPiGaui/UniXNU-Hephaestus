@@ -78,7 +78,11 @@ bool     baldur_dp_get_active_mode(struct BaldurDpTiming *out);
 bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
 /* The external workloop submits BGRA pixels. Only the DP worker
  * owns the physical slots, AUX transactions and hardware transitions. */
-bool baldur_dp_set_external_flush(bool enabled);
+bool baldur_dp_set_external_flush(unsigned mode);
+#if defined(NATIVE_LEGACY_MACOS)
+__attribute__((weak_import))
+#endif
+int baldur_dp_flush_pinned(const uint32_t *pages, unsigned count, unsigned bytes);
 /* True means the complete source range was maintained synchronously.
  * False leaves all cache maintenance to the caller, as on older builds. */
 #if defined(NATIVE_LEGACY_MACOS)

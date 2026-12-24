@@ -23,6 +23,7 @@
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
+#include <vm/memory_types.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/sched_prim.h>
@@ -38,6 +39,7 @@
 #include "BaldurDpVideo.h"
 
 extern "C" boolean_t pmap_valid_page(ppnum_t);
+extern "C" unsigned int pmap_cache_attributes(ppnum_t);
 extern "C" int get_preemption_level(void);
 extern "C" void flush_dcache64(addr64_t, unsigned, int);
 
@@ -87,7 +89,8 @@ struct DpRxCaps {
 // the slot lock. An unplug or a policy change cannot cancel an active job.
 struct DesktopFlush {
 	thread_call_t call;
-	bool enabled, busy;
+	unsigned mode;
+	bool busy;
 	addr64_t address;
 	unsigned bytes, next, assisted;
 };
@@ -1231,12 +1234,47 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	return done;
 }
 
-extern "C" bool baldur_dp_set_external_flush(bool enabled)
+extern "C" bool baldur_dp_set_external_flush(unsigned mode)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || (enabled && !st->flush.call)) return false;
-	__atomic_store_n(&st->flush.enabled, enabled, __ATOMIC_RELEASE);
+	if (!st || mode > 2U || (mode == 1U && !st->flush.call)) return false;
+	__atomic_store_n(&st->flush.mode, mode, __ATOMIC_RELEASE);
 	return true;
+}
+
+// The display owns the sorted page set until the complete source has been
+// maintained. No pin, allocation, mapping or asynchronous helper here.
+// Return 0 for the existing policies, -1 for full virtual fallback, or the
+// number of physical ranges synchronously cleaned AND invalidated.
+extern "C" int baldur_dp_flush_pinned(const uint32_t *pages, unsigned count, unsigned bytes)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || __atomic_load_n(&st->flush.mode, __ATOMIC_ACQUIRE) != 2U) return 0;
+	if (!pages || !count || count > 16384 || (count << 12) != bytes ||
+	    !ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level()) return -1;
+
+	// tbExtReadPages rounds each physical segment outwards. Equality of
+	// the page span and the exact byte count rules out any partial page.
+	// Check all ranges before issuing even one maintenance operation.
+	constexpr unsigned maxPages = 64; // bound each request to 256 KiB
+	unsigned ranges = 0, run = 0;
+	for (unsigned i = 0; i < count; ++i) {
+		const uint32_t page = pages[i];
+		if (!page || (i && page <= pages[i-1]) || !pmap_valid_page(page) ||
+		    pmap_cache_attributes(page) != VM_WIMG_DEFAULT) return -1;
+		if (!i || page != pages[i-1] + 1U || run == maxPages) {
+			if (++ranges > count/2) return -1;
+			run = 0;
+		}
+		++run;
+	}
+	for (unsigned i = 0; i < count;) {
+		unsigned n = 1;
+		while (n < maxPages && i+n < count && pages[i+n] == pages[i]+n) ++n;
+		flush_dcache64(addr64_t(pages[i]) << 12, n << 12, true);
+		i += n;
+	}
+	return int(ranges);
 }
 
 // Like Caihong's PadA750CacheRanges worker, join before exposing the result.
@@ -1245,7 +1283,7 @@ extern "C" bool baldur_dp_set_external_flush(bool enabled)
 extern "C" bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helperBytes, bool *canceled)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || !__atomic_load_n(&st->flush.enabled, __ATOMIC_ACQUIRE)) return false;
+	if (!st || __atomic_load_n(&st->flush.mode, __ATOMIC_ACQUIRE) != 1U) return false;
 	auto &job = st->flush;
 	const addr64_t address = reinterpret_cast<addr64_t>(src);
 	if (!job.call || !src || !helperBytes || !canceled || (address & 4095U) ||

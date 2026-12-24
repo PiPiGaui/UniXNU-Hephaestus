@@ -14,6 +14,8 @@ uint32_t tbExtTarget;
 struct TbExtPerf {
     uint64_t flushUs, copyUs, headUs;
     unsigned flushJobs, flushShared, flushCanceled, flushHelperKiB, flushMax;
+    unsigned physical, physPages, physRanges, physFallback;
+    uint64_t physUs;
     unsigned layer, fence, busy, activate, missed, wakes, phased;
     unsigned gpuFrames, gpuUs, gpuMax, depthMax, unavailable;
     unsigned slotFrames, slotUs, slotMax;
@@ -293,7 +295,8 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         }
         tbExtStage=TbExtStage::Ready;
     }
-    IOMemoryMap *map=tbExtMap(f);
+    TbExtPages *pinned=nullptr;
+    IOMemoryMap *map=tbExtMap(f,&pinned);
     if(!map)return false;
     const uintptr_t start=map->getVirtualAddress();
     if(start>UINTPTR_MAX-f.base || start+f.base>UINTPTR_MAX-f.bytes)return false;
@@ -304,13 +307,26 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         const uint64_t startUs=nowUs();
         unsigned helper=0;
         bool canceled=false;
-        if(&baldur_dp_external_flush && baldur_dp_external_flush(pixels,unsigned(f.bytes),&helper,&canceled)) {
+        // Reuse only the fence path's existing pin on this exact map.
+        // Sorting preserves a set of whole pages. Crops, partial spans and
+        // unpinned or aliased surfaces use the original virtual range.
+        const bool exact=pinned && pinned->memory==f.memory && pinned->base==f.base &&
+            pinned->bytes==f.bytes && !ticket.scaled && !((start|f.base|f.bytes)&4095u);
+        const int ranges=&baldur_dp_flush_pinned ?
+            baldur_dp_flush_pinned(exact?pinned->pfns:nullptr,exact?pinned->count:0,unsigned(f.bytes)):0;
+        if(ranges>0) {
+            ++tbExtPerf.physical;
+            tbExtPerf.physPages+=pinned->count;
+            tbExtPerf.physRanges+=unsigned(ranges);
+        } else if(!ranges && &baldur_dp_external_flush && baldur_dp_external_flush(pixels,unsigned(f.bytes),&helper,&canceled)) {
             ++tbExtPerf.flushJobs;
             if(helper && helper<f.bytes)++tbExtPerf.flushShared;
             if(canceled)++tbExtPerf.flushCanceled;
             tbExtPerf.flushHelperKiB+=helper>>10;
         } else flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
         const unsigned elapsed=unsigned(nowUs()-startUs);
+        if(ranges>0)tbExtPerf.physUs+=elapsed;
+        if(ranges<0)++tbExtPerf.physFallback;
         tbExtPerf.flushUs+=elapsed;
         if(elapsed>tbExtPerf.flushMax)tbExtPerf.flushMax=elapsed;
         tbExtStage=TbExtStage::Flushed;
@@ -413,6 +429,10 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: flush=%u jobs=%u shared=%u canceled=%u helper_avg_kib=%u max_us=%u\n",
                       tbExtFrames,p.flushJobs,p.flushShared,p.flushCanceled,
                       p.flushJobs?p.flushHelperKiB/p.flushJobs:0U,p.flushMax);
+                if(p.physical || p.physFallback)
+                    IOLog("BALDUR-EXTDISP: pinned=%u frames=%u pages=%u ranges=%u fallback=%u avg_us=%u\n",
+                          tbExtFrames,p.physical,p.physPages,p.physRanges,p.physFallback,
+                          p.physical?unsigned(p.physUs/p.physical):0U);
                 if(p.samples)
                     IOLog("BALDUR-EXTDISP: fences=%u samples=%u trim=%u writer=%u clear=%u unknown=%u busy=%u hit=%u miss=%u fail=%u avg_us=%u max_us=%u\n",
                           tbExtFrames,p.samples,p.trimmed,p.writer,p.clear,p.unknown,p.contended,
