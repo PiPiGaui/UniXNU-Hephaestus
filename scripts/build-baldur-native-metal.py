@@ -61,6 +61,24 @@ def addon(path):
 
 
 
+def edge_menu(menu):
+    """The R54 template predates the two-cluster XNU scheduler."""
+    # 0008 already enforces this vnode floor on >=2 GiB. DarwinBoot
+    # consumes window-auto before XNU starts, so retain both memory options.
+    old = " kern.maxvnodes=65536 "
+    lines = [s for s in menu.splitlines() if s.startswith('args = "')]
+    if len(lines) != 2:
+        raise ValueError("expected the two original R54 command lines")
+    for line in lines:
+        args = line[len('args = "'):].removesuffix('"').split()
+        for key in ("window-auto=0", "memory-outside=2", old.strip()):
+            if [v for v in args if v.split("=")[0] == key.split("=")[0]] != [key]:
+                raise ValueError(f"missing or ambiguous R54 argument {key}")
+        if any(v.startswith("armcpu-edge=") for v in args):
+            raise ValueError("unexpected armcpu-edge override")
+    return menu.replace(old, " armcpu-edge=1 ")
+
+
 def dual_menu(menu):
     # The two low-resolution DP buffers alias the manual overlay test buffers.
     # Keep that experiment on its own entry while touch stays on for every entry.
@@ -111,7 +129,7 @@ def dual_plugin(out, new):
     record("GPUBundles/" + name + ".publish", 0o644, b"1\n")
 
 
-def merge_r54(base, scripts, dual=False):
+def merge_r54(base, scripts, dual=False, edge=False):
     original = checked(base / "orig.GPU", "8c33661520a0fbda91e730e2a358d588b2bb65e3f696ee459bb2af9976ef4b7d")
     trust = checked(base / "orig.TRU", "74237f2d74f632cbd10a1e13a9eccbbb55a47aad41622a476a2ee9e7175b4d39")
     old, new = addon(original), addon(Path("gpu-only.addon"))
@@ -150,6 +168,8 @@ def merge_r54(base, scripts, dual=False):
     menu = (base / "unixnu.toml").read_text()
     if menu.count("tu-debug=sysmem tu-cb=0") != 2:
         raise ValueError("expected both R54 entries")
+    if edge:
+        menu = edge_menu(menu)
     if dual:
         Path("unixnu.toml").write_text(dual_menu(menu))
         return
@@ -162,9 +182,10 @@ def main():
     for key in ("tree", "native", "patch-dir", "out", "r54"):
         parser.add_argument("--"+key, type=lambda p: Path(p).resolve(), required=key != "r54")
     parser.add_argument("--dual", action="store_true", help="keep R54 and add a NativeMetal boot entry")
+    parser.add_argument("--edge", action="store_true", help="enable ArmCpu completion on an Edge kernel (R65+)")
     args = parser.parse_args()
-    if args.dual and not args.r54:
-        parser.error("--dual needs --r54")
+    if (args.dual or args.edge) and not args.r54:
+        parser.error("--dual and --edge require --r54")
     scripts, out = args.tree / "scripts", args.out
     patches = [checked(args.patch_dir / k, v) for k, v in PATCHES.items()]
     out.mkdir(parents=True, exist_ok=False)
@@ -196,7 +217,7 @@ def main():
         "--prefix", "GPUBundles", "--allow-no-shader-cache", "gpu-only.addon",
         env=dict(os.environ, COPYFILE_DISABLE="1", ADRENO_PLUGIN_DIR=str(out)))
     if args.r54:
-        merge_r54(args.r54, scripts, args.dual)
+        merge_r54(args.r54, scripts, args.dual, args.edge)
 
 
 if __name__ == "__main__":
