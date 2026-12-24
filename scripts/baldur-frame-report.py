@@ -118,6 +118,59 @@ def window_load(lines, display):
     print("window-load", *parts, f"edge_us={start}/{stop}")
 
 
+def window_dvfs(lines, display):
+    if not any(line.startswith("window-dvfs ") for line in lines):
+        return
+    row = one(lines, "window-dvfs ")
+    parts = []
+    if row["gpu_elapsed_us"] != "--":
+        dt = int(row["gpu_elapsed_us"])
+        gpu = one(lines, "window-gpu ")
+        if dt <= 0 or gpu["valid"] != "1" or dt != int(gpu["elapsed_us"]):
+            raise ValueError("mismatched GPU vote interval")
+        if row["gpu_vote_us"] != "--":
+            votes = [tuple(map(int, item.split(":"))) for item in row["gpu_vote_us"].split(",")]
+            if (votes[0][0] != 0 or any(t < 0 for _, t in votes) or
+                    any(x[0] >= y[0] for x, y in zip(votes, votes[1:])) or
+                    abs(sum(t for _, t in votes) - dt) > len(votes)):
+                raise ValueError("invalid GPU vote distribution")
+            # Zero denotes no confirmed vote. Do not average it as a clock.
+            known = sum(t for mhz, t in votes if mhz)
+            if known:
+                parts.append(f"gpu_vote_mean_mhz={sum(mhz*t for mhz, t in votes)/known:.2f}")
+            parts.append(f"gpu_vote_coverage_pct={100*min(known, dt)/dt:.2f}")
+            parts.append("gpu_vote_pct=" + ",".join(
+                f"{mhz}:{100*min(t, dt)/dt:.2f}" for mhz, t in votes if t))
+        if row["extra_bw_us"] != "--":
+            extra = int(row["extra_bw_us"])
+            if not 0 <= extra <= dt + 1:
+                raise ValueError("invalid extra bandwidth interval")
+            parts.append(f"extra_bw_pct={100*min(extra, dt)/dt:.2f}")
+    if row["cpu_elapsed_us"] != "--":
+        dt = int(row["cpu_elapsed_us"])
+        start, stop = map(int, row["cpu_edge_us"].split("/"))
+        if (dt <= 0 or not 0 <= start <= 50000 or not 0 <= stop <= 50000 or
+                abs(dt - int(display["elapsed_us"]) - start + stop) > 1):
+            raise ValueError("mismatched CPU read interval")
+        times, means = (row[k].split("/") for k in ("cpu_read_us", "cpu_mean_mhz"))
+        if len(times) != 2 or len(means) != 2:
+            raise ValueError("expected two CPU clusters")
+        for cluster, time, mhz in zip(("6c", "2p"), times, means):
+            if time == mhz == "--":
+                continue
+            us = int(time)
+            if not 0 <= us <= dt + 1 or (not us and mhz != "--"):
+                raise ValueError("invalid CPU read coverage")
+            if us:
+                avg = float(mhz)
+                if not 0 < avg < float("inf"):
+                    raise ValueError("invalid CPU read average")
+                parts.append(f"cpu_{cluster}_mean_mhz={avg:.2f}")
+            parts.append(f"cpu_{cluster}_coverage_pct={100*min(us, dt)/dt:.2f}")
+    if parts:
+        print("window-residency", *parts)
+
+
 def card_report(lines, steps, segment, slow):
     screen = one(lines, "window id=")
     scene = one(lines, "window producer_hz=")
@@ -257,6 +310,7 @@ def report(path, rotation, markers=None, profile=None):
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
     window_load(lines, display)
+    window_dvfs(lines, display)
     window_pool(lines)
     distribution("app", gaps, True)
     distribution("past-due", [max(0, b["start"]-a["due"]) for a, b in zip(x, x[1:])])
