@@ -4,7 +4,8 @@
 
 Run panel-window or external-window with --steps. For the internal display,
 supply --rotation from BALDUR_ROTATE_TRACE=1 on the same boot and during
-the same test. Use --iomfb separately for a ktrace trace -f S0x3180
+the same test. Add BALDUR_ROTATE_CARD=1 for R84 default panel-window
+edge samples. Use --iomfb separately for a ktrace trace -f S0x3180
 --ndjson capture with the R75 internal screen only. --match-iomfb pairs
 one R83 window log with a shorter capture inside its measured interval
 on the same boot, using continuous ticks in the callback. None of these streams
@@ -63,7 +64,20 @@ def distribution(name, values, cadence=False, show_mean=False):
 def load_rotation(path):
     # Keep a single trace from a single service lifetime.
     with path.open(encoding="utf-8") as f:
-        rows = samples(f, "rotate: trace ", "seq dp ok audit poll start notify done")
+        rows = []
+        tracking = False
+        for line in f:
+            if line.startswith("rotate: trace "):
+                rows.extend(samples((line,), "rotate: trace ",
+                                    "seq dp ok audit poll start notify done", "ready"))
+            elif line.startswith("rotate: card "):
+                card = fields(line)
+                if (not rows or "sampled" in rows[-1] or int(card["seq"]) != rows[-1]["seq"]):
+                    raise ValueError("card sequence mismatch")
+                rows[-1].update({k: int(card[k]) for k in ("sampled", "x", "bottom")})
+                tracking = True
+    if tracking and any("sampled" not in r or "ready" not in r for r in rows):
+        raise ValueError("incomplete card trace")
     times = [r["done"] for r in rows]
     if len(rows) < 2 or any(a >= b for a, b in zip(times, times[1:])):
         raise ValueError("missing or unordered rotation trace")
@@ -101,10 +115,74 @@ def window_load(lines, display):
     print("window-load", *parts, f"edge_us={start}/{stop}")
 
 
+def card_report(lines, steps, segment, slow):
+    screen = one(lines, "window id=")
+    scene = one(lines, "window producer_hz=")
+    if (screen["pixels"] != "3040x1904" or float(screen["scale"]) != 2 or
+            scene["region"] != "0,45,1520,828" or scene["cover"] != "0,0,0,0" or
+            scene["backdrop"] != "0" or "card_x" not in steps[0]):
+        raise ValueError("card tracking requires the R84 default panel-window layout")
+
+    # Accept only positions requested by this test in the last 100 ms.
+    # A match proves neither unique frame identity nor physical scanout.
+    starts = [step["move"] for step in steps]
+    positions = [(step["card_x"]*2, step["card_bottom"]*2) for step in steps]
+    # Preheat destinations are not in the step log. Exclude the first
+    # matching horizon so a pending warm-up frame cannot spoil every run.
+    first = bisect_left([row["sampled"] for row in segment], starts[0]+100_000_000)
+    if len(segment)-first < 2:
+        raise ValueError("not enough card samples after warm-up")
+    observations, costs = [], []
+    for row in segment[first:]:
+        sample = row["sampled"]
+        if not row["start"] <= row["ready"] <= sample <= row["notify"]:
+            raise ValueError("card sampled outside the completed rotation")
+        costs.append(sample-row["ready"])
+        a = bisect_left(starts, sample-100_000_000)
+        b = bisect_right(starts, sample)
+        pos = (row["x"], row["bottom"])
+        valid = (28 <= pos[0] <= 1340 and 1024 <= pos[1] <= 1746 and pos in positions[a:b])
+        observations.append((sample, pos if valid else None))
+
+    # Adjacent pairs only. Never bridge a missed or uncertain observation.
+    changes, repeats, unknown = [], [], []
+    for (t, x), (u, y) in zip(observations, observations[1:]):
+        if t >= u:
+            raise ValueError("unordered output observations")
+        if x is None or y is None:
+            unknown.append(u)
+        elif x == y:
+            repeats.append(u)
+        else:
+            changes.append(u)
+    print(f"rotated-card samples={len(observations)} warmup={first} unmatched={sum(p is None for _, p in observations)}"
+          f" changed={len(changes)} repeated={len(repeats)} unknown_pairs={len(unknown)}")
+    distribution("ready-to-card", costs)
+    if not unknown:
+        duration = observations[-1][0]-observations[0][0]
+        print(f"card-changes-per-s={1e9*len(changes)/duration:.2f}")
+        distribution("card-change-interval", [b-a for a, b in zip(changes, changes[1:])])
+    # Count a pair only if both samples lie inside the long interval.
+    times = [t for t, _ in observations]
+    covered = same = uncertain = 0
+    for t, u, _ in slow:
+        left = bisect_left(times, t)
+        if left+1 >= len(times) or times[left+1] > u:
+            continue
+        lo = times[left]
+        if bisect_right(unknown, u) > bisect_right(unknown, lo):
+            uncertain += 1
+            continue
+        covered += 1
+        same += bisect_right(changes, u) == bisect_right(changes, lo)
+    print(f"card-app-ge48 total={len(slow)} covered={covered} uncertain={uncertain}"
+          f" unchanged={same} changed={covered-same}")
+
+
 def report(path, rotation, markers=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
-                "peak type subtype", "peak_begin peak_end")
+                "peak type subtype", "peak_begin peak_end", "card_x card_bottom")
     whole = one(lines, "window-loop ")
     display = one(lines, "display-delta phase=window-loop ")
     if (len(x) < 2 or len(x) != int(whole["n"]) + 1 or
@@ -173,6 +251,10 @@ def report(path, rotation, markers=None):
             moved = [a for _, _, a in slow if (a["type"], a["subtype"]) == (13, 4)]
             print(f"app-ge48 window_moved_peak={len(moved)} other_or_none={len(slow)-len(moved)}")
     if rotation:
+        if "sampled" in segment[0]:
+            if int(display["dp_latches"]):
+                raise ValueError("card tracking requires only the internal panel")
+            card_report(lines, x, segment, slow)
         pairs = list(zip(segment, segment[1:]))
         # 'done' is the return of COMPLETE_SWAP. The trace field named
         # 'returned' refers to Metal commit and is deliberately unused.

@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R84 adds opt-in test card tracking and Metal startup diagnostics. Only host validation completed. Tablet access stalled during the unchanged baseline test. Last observed GPU queue was empty. See records/2026-12-25-r84.md.",
   "R83 aligned movement and dispatch intervals with internal display callbacks. All 35 fully covered application gaps of at least 48 ms contained three callbacks. Distinct visible positions remain unverified. See records/2026-12-25-r83.md.",
   "R82 deployed the R81 native bundle on the R75 kernel. Seven processes mapped it. Safari and Core Image checks passed. Sixteen window trials included 127 application intervals of at least 48 ms. Two planner variants stayed experimental. See records/2026-12-25-r82.md.",
   "R81 gated hardware pass profiling on A840 after a sampled submission stalled the shared queue. An ordinary restart recovered the R77 desktop. The R81 bundle passed isolated regression tests. CPU clean range counters and 45 trials did not justify changing chunk sizes. See records/2026-12-25-r81.md.",
