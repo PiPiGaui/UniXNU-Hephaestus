@@ -24,7 +24,9 @@
 #include <libkern/c++/OSData.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/sched_prim.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
 #include "../BaldurHardware.h"
@@ -36,6 +38,8 @@
 #include "BaldurDpVideo.h"
 
 extern "C" boolean_t pmap_valid_page(ppnum_t);
+extern "C" int get_preemption_level(void);
+extern "C" void flush_dcache64(addr64_t, unsigned, int);
 
 namespace {
 
@@ -78,8 +82,42 @@ struct DpRxCaps {
 	uint8_t dsc[16], fec, dscValid, fecValid;
 };
 
+// A single call object shares the lifetime of the built-in DP worker.
+// The helper touches only the source and never needs the IOMFB gate or
+// the slot lock. An unplug or a policy change cannot cancel an active job.
+struct DesktopFlush {
+	thread_call_t call;
+	bool enabled, busy;
+	addr64_t address;
+	unsigned bytes, next, assisted;
+};
+
+static unsigned flushBlocks(DesktopFlush &job)
+{
+	// Both threads can finish all remaining work if the other is delayed.
+	// Page-aligned chunks share no cache lines. Keep the final partial chunk.
+	constexpr unsigned block = 2U << 20;
+	unsigned total = 0;
+	for (;;) {
+		const unsigned off = __atomic_fetch_add(&job.next, block, __ATOMIC_RELAXED);
+		if (off >= job.bytes) break;
+		const unsigned n = job.bytes - off < block ? job.bytes - off : block;
+		flush_dcache64(job.address + off, n, false);
+		total += n;
+	}
+	return total;
+}
+
+static void flushWorker(thread_call_param_t context, thread_call_param_t)
+{
+	auto &job = *static_cast<DesktopFlush *>(context);
+	const unsigned bytes = flushBlocks(job);
+	__atomic_store_n(&job.assisted, bytes, __ATOMIC_RELEASE);
+}
+
 struct DpState {
 	IOLock *lock;
+	DesktopFlush flush;
 	MmioWin gcc, qmp, dispCc, dp, tcsr, link, p0;
 	BaldurDpAltEvent alt;
 	uint32_t generation, serviceIrqs;
@@ -1054,6 +1092,8 @@ baldur_dp_start(bool shared_usb2)
 			                  2U * BALDUR_DPU_OVERLAY_SLOT_BYTES, kIODirectionInOut);
 		if (st->shared && st->scanout) {
 			st->desktopSlots = mapDesktopSlots();
+			if (st->desktopSlots)
+				st->flush.call = thread_call_allocate_with_priority(flushWorker, &st->flush, THREAD_CALL_PRIORITY_USER);
 			baldur_boot_log("BALDUR-DP: large desktop slots mapped=%u\n", unsigned(st->desktopSlots != nullptr));
 		}
 		reportSink(st, "disconnected");
@@ -1189,6 +1229,43 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	const bool done = st->desktop && st->online && !st->changing && st->shownMode == index;
 	IOLockUnlock(st->lock);
 	return done;
+}
+
+extern "C" bool baldur_dp_set_external_flush(bool enabled)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || (enabled && !st->flush.call)) return false;
+	__atomic_store_n(&st->flush.enabled, enabled, __ATOMIC_RELEASE);
+	return true;
+}
+
+// Like Caihong's PadA750CacheRanges worker, join before exposing the result.
+// Here both threads clean AND invalidate the external CPU view after the
+// producer fence. Neither thread infers coherence from a completed fence.
+extern "C" bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helperBytes, bool *canceled)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !__atomic_load_n(&st->flush.enabled, __ATOMIC_ACQUIRE)) return false;
+	auto &job = st->flush;
+	const addr64_t address = reinterpret_cast<addr64_t>(src);
+	if (!job.call || !src || !helperBytes || !canceled || (address & 4095U) ||
+	    bytes < (16U << 20) || bytes > (64U << 20) || address > UINTPTR_MAX - bytes ||
+	    !ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() ||
+	    __atomic_exchange_n(&job.busy, true, __ATOMIC_ACQUIRE)) return false;
+
+	job.address = address;
+	job.bytes = bytes;
+	job.next = job.assisted = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	thread_call_enter(job.call);
+	flushBlocks(job);
+	// All blocks have been claimed. Cancel a still-queued helper or wait
+	// for its last claim before returning the source mapping to the caller.
+	*canceled = thread_call_cancel_wait(job.call);
+	*helperBytes = __atomic_load_n(&job.assisted, __ATOMIC_ACQUIRE);
+	job.address = 0;
+	__atomic_store_n(&job.busy, false, __ATOMIC_RELEASE);
+	return true;
 }
 
 // The source is WindowServer's *external* surface, never the panel. Pin

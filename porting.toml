@@ -4,13 +4,13 @@ schema_version = 1
 name = "baldur"
 soc = "SM8850P"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. The R45 macOS 27.3 test confirmed 3040x1904 landscape, direct multitouch, 8 CPUs, about 13 GiB RAM and a persistent 430 GiB Data volume. PG27UCDM displayed an unlocked 1080p60 desktop once in five handoffs with USB devices attached. R46 adds experimental video modes, Metal scaling and dual-DSI layer checks. R47 passed full boot readback and dual-DSI manual flips. User-confirmed 1440p60 mirroring on PG27UCDM with keyboard and mouse active. The normal profile remains single-layer and probe-only for DP."
+summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default build profile targets iPadOS 27.0.1. The tested macOS 27.3 profile has landscape multitouch, 8 CPUs, about 13 GiB usable RAM and a persistent 430 GiB Data volume. R57 unified touch and hotplug. R60 confirmed NativeMetal desktop operation in a one-boot trial, including 3840x2160 120 Hz extended desktop at 2x. Fast window motion still misses frames. Keep the fallback driver available."
 
 [[area]]
 id = "configuration"
 status = "host-verified"
 components = ["SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
-paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md"]
+paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md", "records/2026-12-24-*.md", "TODO.md"]
 inputs = [
   "The framework at 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009 resolved both profiles. unixnu.lock pins XNU 12377.121.6 at ac9718fb1af618d5ce8678d0dc6e8a58f252216f.",
   "The TB323FU test unit reported ZUXOS 2.0.12.043. The upstream inventory and GPU firmware hashes describe 2.0.12.088. The platform has 16 GiB RAM, 512 GB UFS and a 1904 x 3040 dual-DSI LCD.",
@@ -206,6 +206,8 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R57 and later macOS images run touch and external hotplug together. Keep the separate DPU overlay entry for manual tests. Query the active display mode, point scale and monitor independently.",
+  "R61 compares external-window with and without a window shadow. Correlate each run with complete DP latch batches and the WindowServer submission profile. Use metrics for unattended sampling. The visible HUD has its own compositor cost.",
   "R47 normal profile. Dual DSI manual overlay latched the first slot plus nine alternating updates on both halves with zero rejects. Removal cleared both addresses in 8269 us. Display link callbacks at 164.82 per second do not prove a physical 165 Hz scan rate.",
   "R47 keeps the pattern alive to the next INTF0 vertical blank after slot zero latches. If sync stays absent with equalization intact, a single retrain can start INTF0 without a pattern. Require RX sync across distinct frames.",
   "R46 replaces the live P0 cut with acknowledged idle, INTF0 slot latch, a new SEND_VIDEO edge and two consecutive RX sync samples across advancing scanout. The 1080p120 and 1440p60 modes require an exact EDID match on HBR2 x2. Manual plane-flip checks both DSI counters and active DMA addresses. Cursor advertisement expires after 15 seconds. R46 kept internal rotation running. The sink confirmed sync during TPG only.",
@@ -225,6 +227,8 @@ findings = [
   "R33 matched CTL0 and LM0/1 with two 952-pixel VIGs at stage 5. The compositor reported MaxNumLayers=2. An explicit DMA test latched once after wake, followed by a disconnect without a confirmed detach. After reboot into the same profile, all 403 foreground Metal submissions finished and the user saw the moving foreground over a static background. The extra request counter was still zero.",
   "R34 tested an independent 384x256 cyan/orange layer twice. DMA0/1 on stage 6 crossed the dual-DSI boundary above a moving card. Both tests restored the original mixers and passed readback in 7.039 and 7.033 ms. The user confirmed visual stacking and removal. In two 5000 ms samples each link advanced exactly once per swap for 600 swaps.",
   "With MaxNumLayers=2 the fullscreen Space ran 624 base and 368 foreground submissions. An edge-to-edge 3040x1904 borderless case ran 523 and 314. Both completed, but neither produced an additional display surface. The boot default and the final running declaration are one layer.",
+  "R60 NativeMetal trial, 3840x2160 120 Hz 2x. Two runs with only the external Metal animation sustained 119.99 and 119.92 DP latches/s. Two simultaneous animations sustained 108.10 and 108.36 external latches/s. Ordinary AppKit window movement in the same session produced only 69.40 and 67.66 with shadows, 71.59 and 72.05 without.",
+  "R54 established 4K120 at RGB 6 bpc over a four-lane direct link. R53 confirmed 1440p120. Timings depend on EDID and negotiated bandwidth.",
   "R47 PG27UCDM. Ten of eleven scanout attempts synced. Three card trials completed nine flips each and six 60 s desktop trials passed 120 checks each. One session was interrupted by HPD low, another timed out while waiting for blanking. All eleven restored 67 words. Monitor read 120 at 1080p120. The confirmed GPU window latched 2873 flips in 60 s including idle time.",
   "R46 on PG27UCDM. Five 1080p60 handoffs plus one each at 1440p60 and 1080p120. All 14 initial and retry samples reported a new source video event. Receiver sync stayed low until timeout. All seven first slots latched and all 67 configuration words were restored each time. No desktop trial followed.",
   "R45 on PG27UCDM, same attachment throughout. Four mirror handoffs saw 0x77 lane lock and alignment without receiver sync. The fifth acquired sync in 740 us and displayed the unlocked desktop. In 60 s there were 1647 flips, 120 successful sink checks, no sampled underrun and 67 restored words. The intervening two-card control passed 18 of 18 checks.",
@@ -241,7 +245,7 @@ completion = [
   "A known frame appears with correct geometry and colors through GOP, then the OS console/boot UI renders and backlight/brightness control works.",
 ]
 limits = [
-  "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips and repeatable external output remain unverified. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
+  "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips, cold boot with a display and suspend/resume remain unverified on the current image. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
 ]
 next_action = [
   "Keep the mode 2 single-layer boot. Run plane-flip before the timed cursor probe with a physical USB mouse. Check both DSI counters, the first accepted slot 1 request and DMA latch and restore logs. Check all four edges, the seam, cursor hide, sleep and fallback.",
@@ -306,7 +310,7 @@ evidence = [
 id = "gpu"
 status = "implemented"
 components = ["ArmSmmu4K", "AdrenoPM4", "AdrenoMetal", "Adreno740", "AdrenoFirmware", "Sm8550Platform"]
-paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py", "scripts/baldur-gpu-rotate.mm", "scripts/baldur-metal-check.mm", "patches/adreno-metal/**"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py", "scripts/baldur-gpu-rotate.mm", "scripts/baldur-metal-check.mm", "patches/adreno-metal/**", "patches/native-metal/**", "scripts/build-baldur-native-metal.py", "scripts/baldur-native-probe.mm", "scripts/BaldurNativeDevice.h"]
 inputs = [
   "SM8850P with Adreno 840v2 (gen80200). The four board-specific GMU, SQE, AQE and ZAP firmware inputs are identified by SHA-256 in proprietary-files.txt.",
 ]
@@ -318,6 +322,8 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R60 one-boot A840 NativeMetal trial. WindowServer and baldur-rotate both loaded BaldurNativeMetal. Rotation sampled 33536 pixels with zero mismatches. The fallback bundle remains installed. A successful command alone does not validate the displayed image.",
+  "R61 adds a padded premultiplied BGRA Core Image readback and cumulative CPU firmware readback, GMU busy time, vote residency, thermal and display counters. Requested GPU levels are not measured clocks.",
   "R47 temporary GPU client delivered 1870 and 2873 frames at 1080p120 and 1418 frames at 1440p60 with zero CPU scaling copies. These windows had different motion and idle durations. The original rotation service was restored.",
   "R46 on device. WindowServer queue head 6377 was observed for 51.063 to 68.843 ms with depth three, GPU at 1000 MHz and first-tier CPU/GPU caps. Two Metal runs verified 262144 floats each. Core Image and 10782720 anonymous mirror pixels had no mismatches.",
   "R46 --test-mirror on the R45 Adreno 840 verified 10782720 external pixels across both slots and both layouts in anonymous memory with zero panel or guard errors. The optional extended presenter grants one inactive slot per sequence. Live scanout import and latch are pending. DCVS separates short idle resumes from touch, queue, busy and burst boosts.",

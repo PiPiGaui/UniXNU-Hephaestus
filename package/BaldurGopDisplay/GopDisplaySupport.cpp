@@ -1440,8 +1440,8 @@ extern "C" void native_legacy_gpu_fallback_observed(int status)
     printf("BALDUR GopDisplay: GPU rotate fallback status=%x\n", status);
 }
 
-extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
-                                           uint64_t interval)
+extern "C" bool baldur_gop_send_vsync(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                      uint64_t interval)
 {
     /* The family's own display-refresh sender. The render server paces its
      * display timer by these messages; pl46's no-op left it without a vblank. */
@@ -1454,7 +1454,7 @@ extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, ui
             printf("BALDUR GopDisplay: vsync sender unavailable (display=%p slide=%llx), clients get no vblank\n",
                    (void *)display, (unsigned long long)gIoavSlide);
         }
-        return;
+        return false;
     }
     if (!gVsyncLogged) {
         gVsyncLogged = true;
@@ -1463,6 +1463,13 @@ extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, ui
     }
     send(display, timestamp, continuousTime, interval);
     gVsyncDelivered = gVsyncDelivered + 1;
+    return true; // The family sender returns void. This counts dispatches.
+}
+
+extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime,
+                                           uint64_t interval)
+{
+    (void)baldur_gop_send_vsync(display, timestamp, continuousTime, interval);
 }
 
 extern "C" bool native_legacy_set_refresh_properties(void *display)
@@ -1498,8 +1505,15 @@ extern "C" void native_legacy_vsync_observed(unsigned event, unsigned)
     if (event < 7) __atomic_fetch_add(&gVsyncEvents[event], 1u, __ATOMIC_RELAXED);
 }
 
+static uint64_t gPanelSwaps;
+extern "C" uint64_t baldur_panel_swaps(void)
+{
+    return __atomic_load_n(&gPanelSwaps, __ATOMIC_RELAXED);
+}
+
 extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool client, bool armed, bool irq)
 {
+    __atomic_fetch_add(&gPanelSwaps, 1ULL, __ATOMIC_RELAXED);
     static uint64_t window, last;
     static uint32_t prevIntf[2];
     static bool prevFresh;
@@ -1721,6 +1735,19 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t de
     return color;
 }
 
+using BaldurRelbufSender = IOReturn (*)(void *, uint32_t, uint64_t, uint64_t);
+extern "C" bool baldur_gop_relbuf_available(void)
+{
+    return legacyFamilyFunction<BaldurRelbufSender>(kLegacyRelbufDispatchFixture) != nullptr;
+}
+
+extern "C" bool baldur_gop_relbuf_client(const void *display)
+{
+    uintptr_t head = 0;
+    if (display) memcpy(&head, (const uint8_t *)display + kLegacyRelbufHeadOffset, sizeof(head));
+    return head != 0;
+}
+
 // Called on the family completion path after the current, non-dropped
 // request has released its source. The external DPU owns a separate copy.
 // The caller already honors legacy-relbuf-info=0.
@@ -1729,15 +1756,12 @@ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint
 {
     if (!display || !swapID) return kIOReturnBadArgument;
     static uint32_t skipped, delivered, failed;
-    uintptr_t head = 0;
-    memcpy(&head, (const uint8_t *)display + kLegacyRelbufHeadOffset, sizeof(head));
-    if (!head) {
+    if (!baldur_gop_relbuf_client(display)) {
         if (__atomic_add_fetch(&skipped, 1U, __ATOMIC_RELAXED) == 1U)
             printf("BALDUR GopDisplay: no release client\n");
         return kIOReturnNotReady;
     }
-    using Fn = IOReturn (*)(void *, uint32_t, uint64_t, uint64_t);
-    const auto send = legacyFamilyFunction<Fn>(kLegacyRelbufDispatchFixture);
+    const auto send = legacyFamilyFunction<BaldurRelbufSender>(kLegacyRelbufDispatchFixture);
     const auto result = send ? send(display, swapID, time1, time2) : kIOReturnUnsupported;
     if (result == kIOReturnSuccess) {
         if (__atomic_add_fetch(&delivered, 1U, __ATOMIC_RELAXED) == 1U)
