@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build an isolated A840 NativeMetal plugin and probes on the UniXNU macOS host.
+
+Optional --r54 contains the original orig.GPU, orig.TRU and unixnu.toml.
+No board configuration, system installation or boot partition is changed.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import struct
+import subprocess
+import sys
+import zlib
+
+DEVICE = Path(__file__).resolve().parents[1]
+NATIVE = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+# ly666hhh/Mac27-for-OPPOpad5pro @ a957a9043d022c2d741e245d2c3c7dc59fbcf851
+PATCHES = {
+    "0016-a840-on-7b8620c.patch": "3bd52bd5653c2918afdad6165727fd0674c65928343047cc5934d3e8a4877cc7",
+    "0019-a840-m6.3-a8xx-mip-null-sampler-descriptors.patch": "1651d91e3f0c12ba92517c069f9ae997d1dd569b303c26fc224caf77974c9eed",
+    "0020-a840-ubwc6-fixes.patch": "dc826fee6104003592e7d12b85b0a9cf3487ee8927738b79f81b8cbcc979be05",
+    "0021-a840-m6.5-ycbcr-drag-webkit.patch": "3fc4fce61bb22a53334556374596786ff29ed465bb883bd66ac30aaa52dcef6f",
+}
+
+
+def run(*args, **kw):
+    subprocess.run(args, check=True, **kw)
+
+
+def checked(path, digest):
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"unexpected input: {path}")
+    return path
+
+
+def addon(path):
+    """Keep existing file records including compression, permissions and alignment."""
+    data = path.read_bytes()
+    magic, count, flags, size = struct.unpack_from("<8sIIQ", data)
+    if magic != b"NGPUADD2" or flags or size != len(data):
+        raise ValueError(f"unexpected addon header: {path}")
+    at, files = 24, {}
+    for _ in range(count):
+        start = at
+        length, _, raw, packed = struct.unpack_from("<IIQQ", data, at)
+        at += 24
+        if not 1 < length <= 160 or data[at + length - 1]:
+            raise ValueError("invalid addon path")
+        name = data[at:at + length - 1].decode()
+        at += (length + 7) & ~7
+        if name in files or len(zlib.decompress(data[at:at + packed])) != raw:
+            raise ValueError(name)
+        at += (packed + 7) & ~7
+        files[name] = data[start:at]
+    if at != size:
+        raise ValueError("unexpected addon length")
+    return files
+
+
+def merge_r54(base, scripts):
+    original = checked(base / "orig.GPU", "8c33661520a0fbda91e730e2a358d588b2bb65e3f696ee459bb2af9976ef4b7d")
+    trust = checked(base / "orig.TRU", "74237f2d74f632cbd10a1e13a9eccbbb55a47aad41622a476a2ee9e7175b4d39")
+    old, new = addon(original), addon(Path("gpu-only.addon"))
+    def gpu(name):
+        return (name.startswith(("GPUBundles/NativeAdrenoMetal.", "Applications/Shader Cache.app/"))
+                or name == "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist")
+    keep = {k: v for k, v in old.items() if not gpu(k)}
+    if len(keep) != 33 or len(new) != 6 or not all(map(gpu, new)):
+        raise ValueError("unexpected GPU package layout")
+    body = b"".join(new.values()) + b"".join(keep.values())
+    result = Path("native.GPU")
+    result.write_bytes(struct.pack("<8sIIQ", b"NGPUADD2", len(new)+len(keep), 0, 24+len(body)) + body)
+    if addon(result) != {**new, **keep}:
+        raise ValueError("addon round trip failed")
+
+    # Preserve the three OS modules byte for byte. Replace the entire owner module.
+    data = trust.read_bytes()
+    _, a, b, c, d = struct.unpack_from("<5I", data)
+    Path("base.TRU").write_bytes(struct.pack("<4I", 3, a-4, b-4, c-4) + data[a:d])
+    hashes = runpy.run_path(str(scripts / "build-boot-runtime.py"))["addon_hashes"]
+    before = hashes(original, Path("audit-old"))
+    after = hashes(result, Path("audit-native"))
+    if before != [data[i:i+20].hex() for i in range(d+24, len(data), 24)] or len(after) != 13:
+        raise ValueError("unexpected owner module")
+    run(sys.executable, scripts / "trust-append-module.py", "base.TRU", "native.TRU", *after)
+    if Path("native.TRU").read_bytes()[a:d] != data[a:d]:
+        raise ValueError("OS trust modules changed")
+    run("codesign", "--verify", "--strict", "audit-native/GPUBundles/NativeAdrenoMetal.bundle")
+    menu = (base / "unixnu.toml").read_text()
+    if menu.count("tu-debug=sysmem tu-cb=0") != 2:
+        raise ValueError("expected both R54 entries")
+    menu = menu.replace("tu-debug=sysmem tu-cb=0 ", "", 1)
+    Path("unixnu.toml").write_text(menu.replace("tu-debug=sysmem tu-cb=0", "baldur-a840-watch=1"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("tree", "native", "patch-dir", "out", "r54"):
+        parser.add_argument("--"+key, type=lambda p: Path(p).resolve(), required=key != "r54")
+    args = parser.parse_args()
+    scripts, out = args.tree / "scripts", args.out
+    patches = [checked(args.patch_dir / k, v) for k, v in PATCHES.items()]
+    out.mkdir(parents=True, exist_ok=False)
+    os.chdir(out)
+    src = out / "NativeMetal"
+    run("git", "clone", "-q", "--no-checkout", "--no-hardlinks", args.native, src)
+    run("git", "checkout", "-q", "--detach", NATIVE, cwd=src)
+    for patch in patches:
+        run("git", "apply", "--whitespace=nowarn", patch, cwd=src)
+    # 0016 carries the new test in CRLF. Keep the board patch LF and reviewable.
+    test = src / "cpp/pm4-a740/tests/pm4_a8xx_test.cpp"
+    test.write_bytes(test.read_bytes().replace(b"\r\n", b"\n"))
+    run("git", "apply", DEVICE / "patches/native-metal/baldur-a840.patch", cwd=src)
+    run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
+        "run_pm4_a8xx_tests; run_pm4_a8xx_tests(Path.cwd())", cwd=src)
+    bundle = out / "NativeAdrenoMetal.bundle"
+    run(sys.executable, scripts / "build-native-metal-plugin.py", "--target", "macos27",
+        "--pagesize", "4096", "--source", src, "--out", bundle, "--work", out / "work",
+        "--no-seed-cache", cwd=args.tree)
+    run("codesign", "--verify", "--strict", bundle)
+    for source, target in (("baldur-native-probe.mm", "baldur-native-probe"), ("baldur-gpu-rotate.mm", "rotate-ab")):
+        run("xcrun", "--sdk", "macosx", "clang++", "-target", "arm64e-apple-macos27.0",
+            "-O2", "-std=c++17", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal",
+            "-framework", "IOKit", "-I", args.tree / "drivers/GopFramebuffer", "-DBALDUR_NATIVE_STANDALONE=1",
+            DEVICE / "scripts" / source, "-o", target)
+        run("codesign", "--force", "--sign", "-", "--pagesize", "4096", target)
+        run("codesign", "--verify", "--strict", target)
+    run(sys.executable, scripts / "make-gpu-addon.py", "--publish", "--no-daemon",
+        "--prefix", "GPUBundles", "--allow-no-shader-cache", "gpu-only.addon",
+        env=dict(os.environ, COPYFILE_DISABLE="1", ADRENO_PLUGIN_DIR=str(out)))
+    if args.r54:
+        merge_r54(args.r54, scripts)
+
+
+if __name__ == "__main__":
+    main()
