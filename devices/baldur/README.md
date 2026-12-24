@@ -6,6 +6,8 @@
 
 ## 实机进度
 
+[R38 与 R39 对照记录](records/2026-12-24-r38-r39.md) 包括两版启动镜像的校验值、温控保存与恢复、内屏黑屏对照、长帧和 HDMI 热插拔。
+
 测试机为国行 16 GiB + 512 GB 版本，出厂系统记录为 ZUXOS 2.0.12.043。上游[硬件记录](device/host-probe-20261220.txt)和 [GPU 固件哈希](proprietary-files.txt)来自 2.0.12.088。以下结果来自开发机本地构建，不保证直接使用公开仓库和其他固件版本可以复现。
 
 | 部分 | 已经验证 | 仍需处理 |
@@ -18,7 +20,7 @@
 
 ### USB-C 与外屏
 
-正常启动项沿用 `usb=2 baldur-usb-cdc=0`，省略 `dp` 时自动检测长边口的 DP Alt Mode。USB 2.0 主机负责键鼠。收到有效的 HPD 后，驱动核对 PHY 状态，再读取显示器的基础 EDID。带 HDMI 的扩展坞可以同时提供 USB 设备和视频转接，拔掉 HDMI 时只清理显示器信息。该路径仍需实测，不能保证两个物理口同时承载独立的 USB 数据流。
+正常启动项沿用 `usb=2 baldur-usb-cdc=0`，省略 `dp` 时自动检测长边口的 DP Alt Mode。USB 2.0 主机负责键鼠。收到有效的 HPD 后，驱动核对 PHY 状态，再读取显示器的基础 EDID。带 HDMI 的扩展坞可以同时提供 USB 设备和视频转接，拔掉 HDMI 时只清理显示器信息。R38 在长边口同时识别了 PD2706 的 USB 2.0 Hub 和 4K60 模式，断开后已清除 EDID。R39 通过同一只扩展坞读取了 HDMI 显示器的 1440 × 900 模式，插入 HDMI 后键鼠仍可操作，拔出后 5 个 USB 设备的编号不变。两个物理口同时传输 USB 数据仍待验证。
 
 在 macOS 中核对热插拔代次和显示器状态。
 
@@ -30,7 +32,7 @@ ioreg -r -n IOResources -d 1 -l | grep -E 'BaldurDP(State|Generation|BaseEDID)|B
 
 ### 显示诊断
 
-R38 开发镜像的正常启动项使用 `dpu-overlay=3`。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。
+**R38 的 `dpu-overlay=3` 试验曾两次出现内屏黑屏，包含一次未接外设的启动。R39 将常用项调回 `dpu-overlay=2`，默认单层。** 模式 3 仅供排查。在显示服务注册前，驱动先试挂并撤下跨双路 DSI 的透明图层，确认硬件状态恢复后才公布双层能力。只有观测到真实的独立提交，才能确认系统使用了第二层。日志项保留单层。参考 [iDroid 的独立光标更新处理](https://github.com/tiann/iDroid/commit/67c0fa516d5b725977e644e70aba8aec89af78bb) 和 [Linux DPU13 的当前扫描地址定义](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp_v13.c#L57-L67)。
 
 在 GPU 日志中，`source_offer/writer/tail` 记录首次观测到的旋转请求编号、最近的候选写入序号和当时的队尾。三处物理页采样只用于关联事件，不能证明两个缓冲区完全独立。频率字段是请求值。
 
@@ -43,6 +45,8 @@ R38 开发镜像的正常启动项使用 `dpu-overlay=3`。在显示服务注册
 ```sh
 sh scripts/build-hephaestus-thermal.sh "$PWD/out"
 ```
+
+R38 已实测命令行保存 68/69 °C，重启后两值自动恢复，重置后回到 70/70 °C。实测时 GPU 策略参考 CPU 最高温。
 
 在应用中调节两条滑杆并点「保存」。首次或再次保存时 macOS 会要求管理员授权。应用立即回读两项生效值，把启动参数写入 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist`。开机时只运行一次恢复命令。退出窗口不影响控制，移动或删除应用前请点「恢复默认」移除开机配置。命令行也可操作。
 
