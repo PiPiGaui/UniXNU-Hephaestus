@@ -3,7 +3,8 @@
  * TB323FU: DP Alt Mode on the long edge (SoCCP port 0).
  * dp=1 logs PAN/HPD only. dp=2 (default on the USB2-only host) probes
  * after a valid HPD. Only the isolated usb=0 dp=2 tb-tpg=1 test drives
- * a 1080p pattern. Neither path programs the DPU or a framebuffer.
+ * a 1080p pattern. The independent DPU test additionally requires
+ * an explicit request during a stable two-lane test stream.
  *
  * Register sources: baldur-dp.dtsi, gcc-/dispcc-kaanapali.c, dp_reg.h,
  * dp_aux.c, qmp_v4_dp_aux_init, SM8850 IcelandDp.c S2. Board-specific
@@ -13,6 +14,7 @@
 #include <string.h>
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -67,6 +69,7 @@ struct DpState {
 	BaldurDpAltEvent alt;
 	uint32_t generation, serviceIrqs;
 	bool dirty, testPattern, shared, retry, running;
+	bool canSwitch, switchRequested;
 	unsigned profile;
 	uint8_t edid[128];
 	unsigned edidLen, modeCount;
@@ -412,6 +415,7 @@ struct AuxProbe {
 
 #include "BaldurDpPhy.inc"
 #include "BaldurDpPattern.inc"
+#include "BaldurDpFrames.inc"
 #include "BaldurDpTrain.inc"
 };
 
@@ -454,7 +458,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 	auto *st = static_cast<DpState *>(arg);
 	for (;;) {
 		IOLockLock(st->lock);
-		st->running = false;
+		st->running = st->canSwitch = st->switchRequested = false;
 		while (!st->dirty) IOLockSleep(st->lock, &st->dirty, THREAD_UNINT);
 		st->dirty = false;
 		st->running = true;
@@ -574,6 +578,7 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 		}
 	} else if (changed) {
 		st->profile = 0;
+		st->canSwitch = st->switchRequested = false;
 		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
 		st->alt = *ev;
 		st->edidLen = st->modeCount = 0U;
@@ -588,13 +593,17 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 
 /* One explicit replay of the isolated pattern. Never queue behind
  * a live stream or upgrade the normal USB/AUX mode to transmitter. */
-extern "C" bool baldur_dp_repeat_pattern(void)
+extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !st->testPattern || st->shared) return false;
 	IOLockLock(st->lock);
-	const bool ok = st->alt.connected && !st->running && !st->dirty;
-	if (ok) {
+	const bool idle = action == 1U && !st->running;
+	const bool change = action == 2U && st->running && st->canSwitch && !st->switchRequested;
+	const bool ok = st->alt.connected && !st->dirty && (idle || change);
+	if (ok && change) {
+		st->switchRequested = true;
+	} else if (ok) {
 		st->profile = st->serviceIrqs = 0U;
 		st->retry = false;
 		st->dirty = true;

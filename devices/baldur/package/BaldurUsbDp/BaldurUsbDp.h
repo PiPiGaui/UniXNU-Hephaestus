@@ -64,7 +64,7 @@ int baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse);
 
 /* PMIC GLINK AltMode event delivery from BaldurUsb -> BaldurDp */
 void baldur_dp_notify_altmode(const struct BaldurDpAltEvent *ev);
-bool baldur_dp_repeat_pattern(void);
+bool baldur_dp_repeat_pattern(unsigned action);
 
 /* DisplayPort 1.4 & DPU v13.0 INTF_0 external scanout API */
 void     baldur_dp_start(bool shared_usb2);

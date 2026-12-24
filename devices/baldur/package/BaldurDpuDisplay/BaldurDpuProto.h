@@ -229,6 +229,13 @@ uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
 /* Read-only snapshot. Caller holds the current HPD generation and DP pixel clock. */
 void baldur_dpu_log_dp_route(uint32_t generation);
 
+/* Isolated 1080p60 DP test. The sole DP worker fills both 10 MiB splash
+ * slots before begin (slot 0). Keep PIXEL0 and MDSS clocked until end,
+ * including failed setup and HPD loss. No call from interrupt context. */
+bool baldur_dpu_dp_begin(uint32_t generation);
+bool baldur_dpu_dp_flip(uint32_t slot);
+void baldur_dpu_dp_end(void);
+
 /* Backlight curve helpers (16.16 fixed-point nits / milliNits / slider -> 12-bit 0..4095) */
 uint16_t baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits);
 uint16_t baldur_bl_millinits_to_level(int32_t milli_nits, uint32_t max_nits);
