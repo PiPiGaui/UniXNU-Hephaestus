@@ -803,6 +803,29 @@ struct GopDuration {
 };
 struct GopTiming {
     GopDuration swap, wait, rotation;
+    GopDuration queue, setup, scan, preOffer, client, gate, finish, dequeue, family, tail;
+    GopDuration overlap, next;
+    unsigned rejected, idle;
+    void record(const BaldurPanelTimes &p, uint64_t end, uint64_t last) {
+        if (!p.ordered(end)) { ++rejected; return; }
+        // The next request can be validated inside the previous completion.
+        // This signed distance is diagnostic, not another part of swap time.
+        if (last && last <= end) {
+            if (p.validated < last) overlap.add(last - p.validated);
+            else if (GopDuration::us(p.validated - last) > 100000) ++idle;
+            else next.add(p.validated - last);
+        }
+        queue.add(p.head - p.validated);
+        setup.add(p.prepare - p.head);
+        scan.add(p.prepared - p.prepare);
+        preOffer.add(p.offer - p.prepared);
+        client.add(p.callback - p.offer);
+        gate.add(p.gated - p.callback);
+        finish.add(p.retire - p.gated);
+        dequeue.add(p.parent - p.retire);
+        family.add(p.returned - p.parent);
+        tail.add(end - p.returned);
+    }
     unsigned retired, gaps[6];
     unsigned intfStep[2][4], idleGaps, unsampled;
     unsigned fast, votes, edges, raced, timeout, unavailable, polled;
@@ -1512,7 +1535,8 @@ extern "C" uint64_t baldur_panel_swaps(void)
     return __atomic_load_n(&gPanelSwaps, __ATOMIC_RELAXED);
 }
 
-extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool client, bool armed, bool irq)
+extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool client, bool armed, bool irq,
+                                      const BaldurPanelTimes *times)
 {
     __atomic_fetch_add(&gPanelSwaps, 1ULL, __ATOMIC_RELAXED);
     static uint64_t window, last;
@@ -1520,6 +1544,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
     static bool prevFresh;
     const uint64_t now = mach_absolute_time();
     if (validated && validated <= now) gTiming.swap.add(now - validated);
+    if (times) gTiming.record(*times, now, last);
     if (last) {
         const uint64_t gap = GopDuration::us(now - last);
         ++gTiming.gaps[gap <= 7000 ? 0 : gap <= 11000 ? 1 : gap <= 18000 ? 2 :
@@ -1554,6 +1579,20 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
            t.swap.avgUs(), t.swap.maxUs(), t.wait.count, t.wait.avgUs(), t.wait.maxUs(),
            t.rotation.count, t.rotation.avgUs(), t.rotation.maxUs(),
            t.gaps[0], t.gaps[1], t.gaps[2], t.gaps[3], t.gaps[4], t.gaps[5]);
+    // Only successful, normally retired GPU panel swaps have a complete trace.
+    if (t.queue.count || t.rejected) {
+        printf("BALDUR GopDisplay: stages n=%u rejected=%u avg/max_us queue=%llu/%llu setup=%llu/%llu "
+               "scan=%llu/%llu preoffer=%llu/%llu client=%llu/%llu gate=%llu/%llu finish=%llu/%llu "
+               "dequeue=%llu/%llu family=%llu/%llu tail=%llu/%llu\n",
+               t.queue.count, t.rejected, t.queue.avgUs(), t.queue.maxUs(), t.setup.avgUs(), t.setup.maxUs(),
+               t.scan.avgUs(), t.scan.maxUs(), t.preOffer.avgUs(), t.preOffer.maxUs(),
+               t.client.avgUs(), t.client.maxUs(), t.gate.avgUs(), t.gate.maxUs(),
+               t.finish.avgUs(), t.finish.maxUs(), t.dequeue.avgUs(), t.dequeue.maxUs(),
+               t.family.avgUs(), t.family.maxUs(), t.tail.avgUs(), t.tail.maxUs());
+        printf("BALDUR GopDisplay: arrival count:avg/max_us overlap=%u:%llu/%llu next=%u:%llu/%llu idle=%u\n",
+               t.overlap.count, t.overlap.avgUs(), t.overlap.maxUs(),
+               t.next.count, t.next.avgUs(), t.next.maxUs(), t.idle);
+    }
     printf("BALDUR GopDisplay: intf_steps_0_1_2_3plus left=%u/%u/%u/%u right=%u/%u/%u/%u "
            "submit_idle_gt100ms=%u unsampled=%u\n",
            t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],

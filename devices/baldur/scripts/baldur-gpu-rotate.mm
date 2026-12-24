@@ -5,7 +5,9 @@
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
 // BALDUR_ROTATE=tile4 opts in to vectorized tiling. Explicit CLI choices win.
 // Live scanout always serializes completion against its one physical buffer.
-// BALDUR_ROTATE_TRACE=1 reports per-offer host and CPU timing after
+// BALDUR_ROTATE_QOS=interactive requests interactive QoS on the serving
+// thread only. The service inherits its launch policy by default.
+// BALDUR_ROTATE_TRACE=1 samples the receiving CPU and reports timing after
 // COMPLETE_SWAP and cumulative device counters every 120 offers if available.
 // --test-mirror verifies both DP layouts on anonymous memory. --mirror opts
 // into the board's per-swap slot grant when the DP mapping is available.
@@ -13,6 +15,8 @@
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <signal.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -243,6 +247,7 @@ bool validPlane(uint64_t address, uint64_t bytes, uint64_t pitch, uint32_t w, ui
 // including prior GPU work.
 // Never add scheduled handlers or waits to collect them.
 struct RotationTrace {
+    size_t core;
     uint64_t poll, commit, returned, ready;
     uint64_t commitCPU, returnedCPU, readyCPU, notifyCPU, doneCPU;
     id<MTLCommandBuffer> command;
@@ -284,12 +289,12 @@ struct RotationTrace {
         }
         fprintf(stderr, "rotate: trace seq=%llu dp=%u ok=%d audit=%d poll=%llu start=%llu commit=%llu "
                 "returned=%llu ready=%llu notify=%llu done=%llu worker=%llu queued=%llu finished=%llu "
-                "cpuCommit=%llu cpuWait=%llu cpuNotify=%llu\n",
+                "cpuCommit=%llu cpuWait=%llu cpuNotify=%llu core=%zu\n",
                 frame.swap.sequence, frame.layout, int(ok), int(audited), poll, start, commit,
                 returned, ready, notify, done, worker, queued, finished,
                 returnedCPU >= commitCPU ? returnedCPU - commitCPU : 0,
                 readyCPU >= returnedCPU ? readyCPU - returnedCPU : 0,
-                doneCPU >= notifyCPU ? doneCPU - notifyCPU : 0);
+                doneCPU >= notifyCPU ? doneCPU - notifyCPU : 0, core);
     }
 };
 
@@ -650,8 +655,14 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
     // import. This is a rotation check, not verification of panel scanout.
     const char *audit = getenv("BALDUR_ROTATE_AUDIT");
     const bool sample = audit && !strcmp(audit, "1");
+    const char *qos = getenv("BALDUR_ROTATE_QOS");
+    if (qos && !strcmp(qos, "interactive")) {
+        const int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (rc) fprintf(stderr, "rotate: cannot set interactive QoS (%d)\n", rc);
+    }
     const char *trace = getenv("BALDUR_ROTATE_TRACE");
     const bool profile = trace && !strcmp(trace, "1");
+    if (profile) fprintf(stderr, "rotate: thread qos=%u\n", unsigned(qos_class_self()));
     uint64_t checked = 0, different = 0, badFrames = 0;
     bool mirror = false;
     if (dpAddress) {
@@ -685,6 +696,7 @@ int serve(io_connect_t connection, const NGPMode &mode, mach_vm_address_t addres
         if (kr) return failed("wait", kr);
         if (size != expected) return failed("swap size", kIOReturnBadArgument);
         const uint64_t begin = now();
+        if (profile && pthread_cpu_number_np(&timing.core)) timing.core = SIZE_MAX;
         bool ok = false;
         @try {
             ok = gpu.run(frame, profile ? &timing : nullptr);
