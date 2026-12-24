@@ -1269,11 +1269,17 @@ def add_landscape_mode(text):
     a = text.index('        return true;\n    }\n    // CoreAnimation reads how many layers')
     b = text.index('    bool startDisplay(IOService *provider)', a)
     text = text[:a] + '        tbPlaneStart();\n        return true;\n    }\n#include "BaldurOverlay.inc"\n' + text[b:]
-    # NativeLegacyDisplay::note can run with GPU tracing enabled. The
-    # primary pointer on a cursor-only request is not an updated IOSurface.
+    # An untouched slot can hold an old ID, even for a rejected request.
+    # Check the update mask before tracing or validating the primary.
     board_hook('            if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));',
-               '            if(request && !(tbPlane().cursor && tbPlaneWord(request,kRequestMasks)==2u))'
+               '            if(request && (tbPlaneWord(request,kRequestMasks)&1u))'
                'memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));')
+    # A detached update must pass through tbPlaneKick in queue order.
+    # Direct lookahead only understands complete primary frames.
+    board_hook('        if(!next || !isValidated(next))return;\n',
+               '        if(!next || !isValidated(next))return;\n'
+               '        const uint32_t updated=tbPlaneWord(next,kRequestMasks);\n'
+               '        if(!(updated&1u) || ((updated&2u) && tbPlane().owner==this))return;\n')
     board_hook('        if(presentNotDue(request))return;\n',
                '        if(presentNotDue(request) || tbPlaneKick(request))return;\n')
     board_hook('if(early==1 && retireSwap(request,true,0))', 'if(early==1 && !tbPlane().pending && retireSwap(request,true,0))')
@@ -1291,6 +1297,7 @@ def add_landscape_mode(text):
                'static_cast<NativeLegacyDisplay *>(o)->tbPlaneDrop();return kIOReturnSuccess;},this);__atomic_store_n(&native_legacy_panel_off,')
     board_hook('            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
+               '            if(!(word(kRequestMasks)&1u))surface=nullptr;\n'
                '            const bool pair=tbPlaneValidate(request,surfaces);\n'
                '            if(tbPlane().cursor && word(kRequestMasks)==2u) {\n'
                '                surface=nullptr;reason=6;accepted=pair;\n'
