@@ -1,0 +1,35 @@
+# Never commit proprietary firmware, device dumps, Apple binaries, personal
+# device identifiers (CPUID/serial), private keys or unpacked build outputs.
+#
+# Local overrides and upstream checkouts
+/local.toml
+/unixnu.local.toml
+/upstream/
+/dumps/
+/out/
+/build/
+/.cache/
+/tools/bin/
+
+# Proprietary firmware inputs (keep them in the ignored .cache/firmware/)
+/firmware/vendor/
+*.img
+*.bin
+*.mbn
+*.elf
+*.fw
+*.ipsw
+*.dmg
+*.fd
+*.dtb
+*.age
+*.key
+age.key
+
+# Compiled / temporary files
+__pycache__/
+*.pyc
+.DS_Store
+records/*.tmp
+records/**/*.adt
+tools/pinfile

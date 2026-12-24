@@ -1,0 +1,631 @@
+schema_version = 1
+
+[device]
+name = "baldur"
+soc = "SM8850P"
+os_profile = "ipados-27.0.1-24A446"
+summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 GB UFS). The default profile targets iPadOS 27.0.1. Local macOS 27.3 build R35 reached the interactive 3040x1904 landscape desktop. R34 displayed and removed an independent test layer. Automatic layer assignment remains unconfirmed. R19 reported 12.98 GiB of RAM, a 430 GiB Data volume, battery status and USB keyboard and mouse input on either port, one dock at a time. R18 read the external display's EDID without producing an image. R37 adds isolated external link training diagnostics."
+
+[[area]]
+id = "configuration"
+status = "host-verified"
+components = ["SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
+paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md"]
+inputs = [
+  "The framework at 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009 resolved both profiles. unixnu.lock pins XNU 12377.121.6 at ac9718fb1af618d5ce8678d0dc6e8a58f252216f.",
+  "The TB323FU test unit reported ZUXOS 2.0.12.043. The upstream inventory and GPU firmware hashes describe 2.0.12.088. The platform has 16 GiB RAM, 512 GB UFS and a 1904 x 3040 dual-DSI LCD.",
+]
+configuration = [
+  "Format 2 uses local feeds soc/sm8850 and package. Both profiles set 4096-byte CPU pages.",
+  "ipados-27.0.1-24A446 selects baldur_ipados27_defconfig and iPad17,3 (J820AP). Patches run in arch, SoC, OS and device order.",
+  "macos-27.3-26C5035r selects baldur_macos_defconfig and Mac17,11 (K114cAP). The pre-OS device patches follow the architecture series. The OS series precedes patches/xnu/core/series.",
+]
+procedure = [
+  "From the framework checkout, run unixnu status --json with -D ../UniXNU-baldur and each full --os profile. Compare the resolved component graph, kernel archives, page size, patch paths and target partition.",
+  "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
+]
+findings = [
+  "With device revision 4d5d1c8 the macOS override resolves 10 components and 186 patches. The iPadOS default resolves 16 components and 111 patches. Each listed patch file was present.",
+  "The macOS profile inserts native_owner_macos_materialize_library_apple before patch 0013 adds the board hook. That call is part of the required kern_exec.c context.",
+  "Patch 0009 touches serial_console.c on both systems. Check the console_mirror context separately when changing the shared hunk.",
+  "The macOS board profile requests touch-panel=1, ca-triple-buffer=1 and vsync=165. The last value sets the software scheduling ceiling. The two panel interfaces measured about 120 Hz. The profile sets owned_memory_floor to 0x9fe000000 for the 8 GiB bootstrap window and uses patch 0017 to adopt usable runs outside that window.",
+]
+completion = [
+  "Both profiles resolve their intended dependencies and apply all patches in order on a clean source tree. The device record covers all selected components and changed paths.",
+]
+limits = [
+  "Configuration resolution does not apply patches. The P0 report records an earlier iPadOS build plan and predates the macOS changes in this fork.",
+]
+next_action = [
+  "Replay both patch series against the pinned XNU tree and retain the first failure with its framework and device commits.",
+]
+evidence = [
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "python -B unixnu status --json --os macos-27.3-26C5035r -D ../UniXNU-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Resolved macOS 26C5035r with the standalone userdata layout and 21 kernel archive entries." },
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "python -B unixnu status --json --os ipados-27.0.1-24A446 -D ../UniXNU-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Resolved iPadOS 24A446 with the unixnu partition and 13 kernel archive entries." },
+  { kind = "source", reference = "board.toml", result = "Selects profile-specific patch series, archive plans and storage layouts." },
+  { kind = "source", reference = "patches/xnu/core/0013-baldur-source-storage-and-services-hooks.patch", result = "Matches the macOS library materialization call before the board-specific code." },
+  { kind = "source", reference = "https://github.com/buhuisi/UniXNU-baldur/blob/79c035eeaf789785fc4566c6850cba1ce188f8ed/porting.toml", result = "Upstream P0 and P1 build history, including the earlier iPadOS archive and display fixture changes." },
+]
+
+[[area]]
+id = "firmware"
+status = "implemented"
+components = ["DarwinBoot"]
+paths = ["firmware/**", "scripts/sync-uefi-baldur.py", "scripts/build-uefi.sh", "scripts/extract-gen80200-firmware.py", "docker/**", "proprietary-files.txt", "scripts/inject-baldur-firmware.py"]
+inputs = [
+  "Project-Silicium/Mu-Silicium at 08e225dcf92bf954fae48ac6eda3d2d572191d12 with its submodules.",
+  "The TB323FU xbl_config_a layout specifies FD_BASE 0xc6900000, FD_SIZE 0x300000, UEFI stack 0xC6E0D000 (0x40000), framebuffer 0xFC800000 + 0x2B00000 (1904x3040, stride 7616, a8r8g8b8), boot_a limit 100663296 bytes.",
+]
+configuration = [
+  "The board.toml firmware section sets config = \"baldur\", dsc = \"Platforms/Lenovo/baldurPkg/baldur.dsc\", fd = \"Build/baldurPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd\", fd_base = \"0xc6900000\", fd_size = \"0x00300000\", boot_partition_max_bytes = 100663296, preflight = [\"scripts/sync-uefi-baldur.py\"].",
+  "The firmware build selects BALDUR_PHASE=2 and BUILDID_STRING=baldur-macos27. The FD occupies 0x300000 bytes at 0xc6900000.",
+]
+procedure = [
+  "Use scripts/sync-uefi-baldur.py to copy the open board overlay into the firmware checkout. The package preflight also runs this step.",
+  "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
+]
+findings = [
+  "The platform package preserves the existing panel scanout. Stock Qualcomm DXE binaries can disable the clocks that sustain it.",
+  "The phase-2 BaldurPayloadDxe library list binds ExtractGuidedSectionLib to the MdePkg DXE implementation alongside LzmaCustomDecompressLib. The package still uses the existing 3 MiB FD region.",
+  "The local macOS 27.3 (26C5035r) image b1051d1ff14ed438 reached a visible desktop. Image identifiers in this record are boot image SHA-256 prefixes.",
+]
+completion = [
+  "Firmware image builds from a clean format-2 checkout, enters UniXNU through BootShim/DarwinBoot, publishes the framebuffer and preserves the documented memory reservations inside the 3 MiB FD window.",
+]
+limits = [
+  "A matching clean source revision and full firmware handoff log are missing for the local images. The gen80200 digests in proprietary-files.txt refer to the upstream 2.0.12.088 extraction. The 2.0.12.043 files require independent verification.",
+]
+next_action = [
+  "Build the FD from pinned checkouts and save its hash with the exact boot image, profile and menu parameters.",
+]
+evidence = [
+  { kind = "source", reference = "firmware/Platforms/Lenovo/baldurPkg/baldur.dsc", result = "Defines the board-specific UEFI modules." },
+  { kind = "source", reference = "scripts/sync-uefi-baldur.py", result = "Stages the overlay in the Mu-Silicium checkout." },
+  { kind = "source", reference = "scripts/inject-baldur-firmware.py", result = "Names the additional local touchscreen and audio firmware inputs." },
+]
+
+[[area]]
+id = "cpu"
+status = "implemented"
+components = ["ArmDTPlatform", "ArmCpu"]
+paths = ["soc/sm8850/dts/sm8850.dtsi", "soc/sm8850/include/sm8850_hw.h", "soc/sm8850/patches/xnu-12377/**", "soc/sm8850/configs/sm8850.config", "dts/baldur.dts", "configs/baldur_ipados27_defconfig", "package/BaldurArmCpu/**", "scripts/build-baldur-armcpu.py"]
+inputs = [
+  "The eight Oryon cores use cluster 0 MPIDRs 0x0, 0x100, 0x200, 0x300, 0x400, 0x500 (6 cores) and cluster 1 MPIDR 0x10000, 0x10100 (2 cores, Aff2 = 1).",
+  "PSCI method smc, GICv3 distributor 0x17000000 (0x10000), redistributors 0x17080000 (0x200000, stride 0x40000), arch timer 19.2 MHz (scaled macOS timebase 24 MHz), IPI SGI 1.",
+]
+configuration = [
+  "soc/sm8850/configs/sm8850.config enables ARM_DT_PLATFORM, ARMCPU, NATIVE_ARCH_TIMER and NATIVE_PAN. sm8850.dtsi defines the 19.2 MHz timer and GIC.",
+  "The default iPadOS series uses the SoC virtual timer and power-context patches. The macOS series supplies its own board patches and uses timebase-hz=24000000.",
+]
+procedure = [
+  "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
+]
+findings = [
+  "The architecture series already includes the AFF2 mask change. Reapplying the original SoC patch caused a context conflict in machine_routines.c. The two remaining SoC patches are specific to the iPadOS build plan.",
+  "Both board profiles select the local ArmCpu archive. A desktop image alone cannot confirm that every core reached the scheduler.",
+]
+completion = [
+  "All 8 CPUs reach the scheduler checkpoint and timer/IPI handling works on every enabled core. All patches apply in order without conflicts.",
+]
+limits = [
+  "No complete per-core interrupt and timer log is available for either profile.",
+]
+next_action = [
+  "Compare the observed affinity and timer rate for CPUs 6 and 7 with the low cluster, then check IPI delivery on all cores.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurArmCpu/ArmCpu.cpp", result = "Provides the board CPU implementation." },
+  { kind = "source", reference = "soc/sm8850/patches/xnu-12377/series", result = "Lists the two SoC patches in the iPadOS chain." },
+]
+
+[[area]]
+id = "memory"
+status = "implemented"
+components = ["ArmSmmu4K"]
+paths = ["dts/baldur.dts", "soc/sm8850/dts/sm8850.dtsi", "device/memory-map-baseline.txt", "hardware.toml", "patches/xnu/core/0017-baldur-outside-bank.patch"]
+inputs = [
+  "The 16 GiB model has a contiguous 13 GiB high bank at 0x8c0000000..0xc0000000. The lower banks contain firmware reservations listed in device/memory-map-baseline.txt.",
+  "splash_region 0xfc800000..0xff300000 (0x2b00000), APPS SMMU 0x15000000 (0x200000), UFS SID 0x60, USB SID 0x40, GMU SID 0x5.",
+]
+configuration = [
+  "The board.hardware table sets dram_base = \"0x8c0000000\", apps_smmu = \"0x15000000\", apps_smmu_size = \"0x200000\", framebuffer_base = \"0xfc800000\", framebuffer_aperture = \"0x2b00000\".",
+  "The payload.adt table sets owned_memory_size = \"0x200000000\" (8 GiB inside the 13 GiB high bank), owned_memory_excluded_ranges = 64, owned_memory_outside_ranges = 64.",
+  "Component ArmSmmu4K provides 4 KiB GPU/IOMMU page tables beside the 4 KiB CPU pages. The memory section of hardware.toml describes the high DDR bank.",
+]
+procedure = [
+  "Cross-check dts/baldur.dts memory and reserved-memory nodes against device/memory-map-baseline.txt and hardware.toml.",
+  "On device, dump the UEFI memory map to confirm the owned-memory window stays inside 0x8c0000000..0xc0000000 and avoids lcp_dare.",
+]
+findings = [
+  "On y700g5-macos M2 the kernel ran with 13 GiB mapped and owned_memory_size = 0x200000000 (8 GiB). The baseline file confirms the high bank 0x8c0000000..0xc0000000 has no holes.",
+  "The macOS override reserves low DMA windows at 0xb0000000 for Wi-Fi and 0xd0000000 for audio. The 8 GiB bootstrap range remains in the high bank.",
+  "R18 and R19 entry 1 used window-auto=0 memory-outside=2. XNU added 4.984375 GiB from the high bank after bootstrap. sysctl hw.memsize reported 13941866496 bytes (12.984375 GiB).",
+]
+completion = [
+  "The DTS compiles and XNU boots with the documented carve-outs preserved and every declared DMA master reaches its buffer through the configured SMMU stream.",
+]
+limits = [
+  "Per-master DMA translation and isolation have yet to be measured. A successful root mount cannot validate the Wi-Fi, GPU or USB mappings.",
+]
+next_action = [
+  "Compare the UEFI map and ADT reservations for the exact image, then check each stream ID against observed DMA addresses.",
+]
+evidence = [
+  { kind = "source", reference = "patches/xnu/core/0017-baldur-outside-bank.patch", result = "Allows XNU to adopt up to 5 GiB outside the bootstrap range on this 4 KiB page layout." },
+]
+
+[[area]]
+id = "storage"
+status = "implemented"
+components = ["VerifiedRoot"]
+paths = ["package/BaldurUfs/**", "package/BaldurSourceStorage/**", "scripts/build-baldur-source-storage.py", "scripts/win-edl-setup-lun0-unixnu.py", "configs/baldur_macos_defconfig"]
+inputs = [
+  "UFS host ufshc@1d84000, PHY 0x1d80000, IRQ SPI 265, APPS SMMU SID 0x60, LUN 0 with 4 KiB logical blocks.",
+  "Compare the device GPT to the selected profile before using the generated image. The two profiles use incompatible layouts.",
+]
+configuration = [
+  "The default iPadOS profile targets unixnu at LBAs 39216128 through 123871226 with 64 GiB of Data.",
+  "The macOS 27.3 (26C5035r) override targets userdata at LBAs 5661480 through 123346687 with 128 GiB of Data. The kernel argument baldur-root-partition=userdata matches that target. Both layouts use 4096-byte LBAs.",
+]
+procedure = [
+  "Compare the resolved partition, block size and bounds to the test device. Check UFS link and read results before examining APFS mount messages and launchd.",
+]
+findings = [
+  "The local macOS image 4be16839ccac55da showed APFS mounting and launchd before the platform abort. This confirms progress past the mount stage for that image only.",
+  "R18 expanded the existing APFS Data container from 128 to 430 GiB and retained the volume UUID. diskutil verifyVolume passed. On R19, /System/Volumes/Data still reported 430 GiB.",
+]
+completion = [
+  "The intended root mounts, the expected userland starts and a Data file persists over a clean reboot.",
+]
+limits = [
+  "The standalone macOS layout overlaps Android user data. Neither Data persistence nor the default iPadOS root has a matching full test log.",
+]
+next_action = [
+  "Capture the root volume selection and mount result with the image hash on a clean build. Check Data persistence separately.",
+]
+evidence = [
+  { kind = "source", reference = "board.toml", result = "Defines separate target partitions for the default and override profiles." },
+  { kind = "source", reference = "package/BaldurUfs/NativeUfs.cpp", result = "Implements UFS access." },
+  { kind = "source", reference = "package/BaldurSourceStorage/SourceStorage.cpp", result = "Provides the macOS storage startup path." },
+]
+
+[[area]]
+id = "display"
+status = "implemented"
+components = ["GopFramebuffer"]
+paths = ["package/BaldurGopDisplay/**", "scripts/build-baldur-gop-display.py", "scripts/baldur_archive_util.py", "scripts/legacy-display-26C5035r.json", "package/BaldurSoftMetal/**", "dts/baldur.dts", "package/BaldurDpuDisplay/**", "scripts/build-baldur-dpu-display.py", "scripts/org.unixnu.baldur-rotate.plist"]
+inputs = [
+  "CSOT 1904 x 3040 dual-DSI panel. The GOP framebuffer uses 7616 bytes per row in a8r8g8b8 format at 0xfc800000 with a 0x2b00000 aperture.",
+]
+configuration = [
+  "The macOS 27.3 (26C5035r) profile includes GOP and DPU archives. Both published profiles request dpu-scanout=2. Refresh-rate arguments describe requests only.",
+]
+procedure = [
+  "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
+]
+findings = [
+  "Local boot image b1051d1ff14ed438 displayed the macOS desktop with dpu-scanout=1. The screen responded to the power button. An earlier dpu-scanout=2 attempt left the screen black.",
+  "The previous iPadOS archive audit found 168 IOService slots and 211 legacy slots. The macOS fixture uses a different base prefix, so the build script checks relative slots.",
+  "R5 published 1904x3040 and ran WindowServer with NativeAdrenoMetal. The operator reports slow icon loading and low frame rate. The icon-cache generation job exited successfully and its recorded GPU build digest matched the installed bundle.",
+  "R6 booted into landscape on TB323FU. The operator confirmed correct tap positions. The GOP remains in panel orientation and the desktop is rotated during the copy. Display timing arguments match R5.",
+  "R6 reported 3040x1904 via IORegistry. Three active windows of 19, 8 and 33 CPU copies averaged 47420, 60890 and 55148 microseconds per copy. These measurements exclude GPU fence waits and include the keyboard overlay when visible.",
+  "R7 at 1520x952 points and 2x backing reduced desktop writes using tile comparisons but still showed 60-74 ms copies in multiple active intervals. R8 offers tb-land=2 for a 1520x952 source upscaled 2x during rotation. The keyboard stays at full physical resolution.",
+  "R9 removed downsampling from all entries. The tablet reports 1520x952 points at scale 2. UI surfaces are 3040x1904, stride 12288, scaled=0. Three busy periods averaged 36.1, 35.4 and 34.3 ms for CPU rotation and writes.",
+  "R10 integrates the framework NativeGOPPresenter and a Metal compute client for whole BGRX frames. It uses the original CPU path without a client, for overlays, nonzero plane offsets, gamma conversion and unsupported formats. Boot entry 2 does not start the presenter.",
+  "The first R10 fast drag completed 480 transfers, zero failures and zero abandoned frames. The last three groups of 120 averaged 3132, 2932 and 2691 us from userspace receipt through completion. This excludes swap acquisition and is not display FPS. The physical stride was 7616 bytes and the source stride was 12288 bytes.",
+  "The launchd job org.unixnu.baldur-rotate took over after the interactive test ended. Its executable is /Library/UniXNU/baldur-rotate, with stderr at /var/log/baldur-rotate.log. Boot entry 6 on R11 leaves the presenter off.",
+  "R10 logged 1680 completed transfers, zero failed and zero abandoned before reboot. R11 uses the identical kernel and selects immediate dragging in entry 1 and held dragging in entry 2.",
+  "R19 entry 1 used tb-land=3 and dpu-scanout=1. The GPU rotation log reached 8640 completed transfers with zero failures or abandonments. These counters measure copies only.",
+  "R31 used both DSI counters and an interrupt vote when a frame boundary was still pending. Its first 30 votes saw 30 edges without timeouts. In one busy 600-swap window, 584 passed immediately and 16 requested an interrupt. The window lasted 6144 ms versus 4983 ms in a prior R30 run.",
+  "R33 matched CTL0 and LM0/1 with two 952-pixel VIGs at stage 5. The compositor reported MaxNumLayers=2. An explicit DMA test latched once after wake, followed by a disconnect without a confirmed detach. After reboot into the same profile, all 403 foreground Metal submissions finished and the user saw the moving foreground over a static background. The extra request counter was still zero.",
+  "R34 tested an independent 384x256 cyan/orange layer twice. DMA0/1 on stage 6 crossed the dual-DSI boundary above a moving card. Both tests restored the original mixers and passed readback in 7.039 and 7.033 ms. The user confirmed visual stacking and removal. In two 5000 ms samples each link advanced exactly once per swap for 600 swaps.",
+  "With MaxNumLayers=2 the fullscreen Space ran 624 base and 368 foreground submissions. An edge-to-edge 3040x1904 borderless case ran 523 and 314. Both completed, but neither produced an additional display surface. The boot default and the final running declaration are one layer.",
+  "R35 entry 1 reached the interactive landscape desktop with one published layer and on-demand display interrupts. The GPU observer sampled pending writes before offering frames to the rotation service. These samples did not change buffer retention or swap retirement.",
+]
+completion = [
+  "A known frame appears with correct geometry and colors through GOP, then the OS console/boot UI renders and backlight/brightness control works.",
+]
+limits = [
+  "A known hardware overlay is verified. Automatic UI detachment, rotation-target page flips and external output remain unverified. The physical panel uses two 952-pixel halves of one 1904x3040 image.",
+]
+next_action = [
+  "Match the pre-rotation samples to the submitted frame and completion on both interfaces. Verify two-sided latch and rollback before reusing a scanout buffer. Keep MDSS reads gated on active display clocks.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurDpuDisplay/BaldurDpu13.cpp", result = "Implements the board DPU path." },
+  { kind = "source", reference = "scripts/build-baldur-gop-display.py", result = "Builds the GOP archive and validates the display interface against the OS fixture." },
+  { kind = "source", reference = "package/BaldurGopDisplay/GopDisplayProbe.cpp", result = "Provides the early and late legacy display probes." },
+  { kind = "source", reference = "scripts/org.unixnu.baldur-rotate.plist", result = "Defines the launchd job for the separately installed GPU rotation client." },
+]
+
+[[area]]
+id = "input"
+status = "implemented"
+components = ["QcomGeniSpi"]
+paths = ["dts/baldur.dts", "docs/ROADMAP.md", "package/BaldurTouch/**", "scripts/build-baldur-touch.py", "scripts/hid-device-26C5035r.json"]
+inputs = [
+  "The NT36536 uses SPI19 on QUP4 SE0, IRQ GPIO 158, reset GPIO 66 and firmware/novatek_ts_fw.bin from the board's vendor firmware.",
+  "Volume up uses TLMM GPIO 101. Power and volume down use PMK8850 PON. Use TLMM at 0x0f100000 on TB323FU. Reads at 0x0f000000 can reset the board.",
+]
+configuration = [
+  "The macOS override builds BaldurTouch and BaldurHidInput. touch=0 disables both touch and the button worker.",
+  "With touch=1 touch-panel=1 the panel sends direct contacts to macOS. Use the system Accessibility Keyboard for login or attach a physical USB keyboard.",
+  "Use tb-land=3 for the tested reverse landscape orientation at 3040x1904. The physical GOP stays 1904x3040.",
+  "Both normal and verbose modes publish a display-bound Touch Screen (13,4). The standalone pen and hardware buttons retain separate report descriptors. Finger input has no pointer emulation or volume-key mode switch.",
+]
+procedure = [
+  "Check the SPI19 clock mask, chip ID, host-download result and touch reports separately.",
+  "With touch=1 touch-panel=0, verify power and volume keys without starting SPI19 or creating touch, pen or scroll HID services. With touch-panel=1, check the first contact and HID return code.",
+  "Capture SPI clock state, firmware transfer, controller ID and first contact frame. Test the physical keys separately.",
+  "Compare the event service displayUUID with the built-in IOMFBUUID. Check BaldurDirectFrames, BaldurDirectFailures and BaldurDirectMaxContacts alongside one-finger scrolling, title bar dragging, pinch, rotation, switching spaces and releasing fingers in different orders.",
+]
+findings = [
+  "The local macOS 27.3 (26C5035r) desktop build b1051d1ff14ed438 responded to volume and display buttons but did not respond to touch.",
+  "On the macOS 4be16839 build SPI19 DMA initialized with cbcr=0 and the NT36536 probe returned 0 before a platform abort. This does not establish contact tracking.",
+  "On R2 menu item 3 the operator confirmed absolute cursor tracking at macOS login and no reaction to taps. R3 uses mouse reports for clicks and dragging and a separate keyboard HID service for the overlay.",
+  "R3 (2817eecd454b8820) reached macOS login. The operator saw the on-screen keyboard and confirmed a single tap for left click, a two-finger tap for right click and a long press for right click.",
+  "On the R6 landscape desktop the operator confirmed tap position, window dragging in touch-mode=1 and a three-finger upward swipe.",
+  "R10 uses a single signed 16-bit relative XY report and rebases at the last real contact on release. The operator confirmed that a held fast drag tracks the finger. Immediate motion in mode 1 starts a scroll in the first 100 ms. Mode 2 applies the same movement threshold without this wait.",
+  "R11 booted in mode 2. The operator confirmed immediate fast dragging and two-finger scrolling on the desktop. The GPU rotation job started automatically and completed 1320 transfers without reported failure or abandonment.",
+  "R19 used Pen (13,2) with separate mouse and keyboard reports. R21 entry 4 paired a Touch Screen (13,4) with IOMFBUUID. AppleUserHIDEventService reported a 190 x 118 mm surface. WindowServer recorded five paths, 154 downs and 154 ups. The operator confirmed pinch zoom and three-finger Mission Control.",
+]
+completion = [
+  "All three buttons produce the expected HID/PMU events and touches map to the 1904x3040 panel with stable contact IDs.",
+]
+limits = [
+  "The controller and report support ten contacts. Five simultaneous contacts were measured on R21. Pen and iPadOS behavior remain unverified.",
+]
+next_action = [
+  "Check long drag distance at 2x scaling, release on sleep, three-finger down and horizontal swipes for Spaces. Verify pen geometry separately.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurTouch/BaldurTouch.cpp", result = "Configures SPI19 and starts touch and button processing." },
+  { kind = "source", reference = "package/BaldurTouch/BaldurHidInput.cpp", result = "Publishes board input to HID." },
+  { kind = "source", reference = "package/BaldurTouch/BaldurNt36536.c", result = "Encodes ten contact slots, contact count and scan time in a 64-byte report." },
+  { kind = "source", reference = "package/BaldurTouch/BaldurTouch.cpp", result = "SPI19 startup stops before SE access if any requested clock is off. Firmware loading has a separate progress message." },
+]
+
+[[area]]
+id = "gpu"
+status = "implemented"
+components = ["ArmSmmu4K", "AdrenoPM4", "AdrenoMetal", "Adreno740", "AdrenoFirmware", "Sm8550Platform"]
+paths = ["package/BaldurA840/**", "package/BaldurSoftMetal/**", "scripts/build-baldur-a840.py", "scripts/build-baldur-soft-metal.py", "scripts/build-baldur-adreno-metal.py", "scripts/extract-gen80200-firmware.py", "proprietary-files.txt", "configs/baldur_macos_defconfig", "scripts/stage-baldur-a840-mesa.py", "scripts/baldur-gpu-rotate.mm", "scripts/baldur-metal-check.mm", "patches/adreno-metal/**"]
+inputs = [
+  "SM8850P with Adreno 840v2 (gen80200). The four board-specific GMU, SQE, AQE and ZAP firmware inputs are identified by SHA-256 in proprietary-files.txt.",
+]
+configuration = [
+  "AdrenoMetal pulls in Adreno740, AdrenoFirmware and Sm8550Platform as catalog dependencies. The board maps the embedded Adreno740 archive to build-baldur-a840.py for SM8850P hardware.",
+  "Both profiles map the Adreno740 archive requirement to build-baldur-a840.py. The macOS 27.3 (26C5035r) runtime selects m2v with gpu_addon=true. The default iPadOS profile keeps gpu_addon and appsync disabled.",
+]
+procedure = [
+  "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
+]
+findings = [
+  "The dependency graph includes Adreno740 for the shared interface. The device archive supplies the A840 implementation. An on-screen desktop does not establish Metal acceleration.",
+  "A device-local patches/mesa directory previously shadowed the framework patch module. The staging script uses the framework checkout.",
+  "R7 refused the Metal probe and iconservicesagent with 15 active clients. Quitting System Settings released two windows and the identical probe obtained NativeBridgeMetalDevice, Adreno 840. A 256x256 render clear and three 262144-element compute passes matched the CPU reference. Both released slots were used again after reopening Settings.",
+  "R8 tb-gpu=1 keeps the low 4 GiB reserved on the 36-bit SMMU, then assigns four 4 GiB, sixteen 2 GiB and twelve 1 GiB client windows. The 32-bit path retains the original four windows.",
+  "With 20 clients active on R8, the Metal test acquired index 20 and its render and three compute comparisons passed. R9 reached 21 clients with 2419 submissions retired out of 2419 issued.",
+  "The baldur-rotate --test run on R9 used the Adreno 840 on anonymous pages and verified 5788160 pixels plus row padding with zero differences. Mean time was 1615 us across 120 frames, with one source import. This excludes the real swap and panel.",
+  "On R9, the sheng settings probe rendered all 28 NSWorkspace icons. ISIcon at 24 points and 2x with ignoreCache returned fully transparent images for 15 of those. The Core Image blur probe completed with 4096 visible pixels and no nonfinite values.",
+  "R10 with ci-mps=0 returned the identical PNG until the per-user com.apple.iconservices index was moved aside and the agent restarted. Two consecutive runs showed all 56 images with visible pixels and the operator confirmed the actual sidebar was restored. The system icon store and Metal caches were left intact.",
+  "R11 retained the corrected icons across reboot. All 56 images passed again, the PNG matched the previous successful test byte for byte and the operator confirmed the visible icons.",
+  "On R21 the 2048 SMMU tables ran out before the 48-client cap. R27 adds tables in 64-page slabs up to the 36-bit aperture. Four independent client windows completed two passes of 2048 sparse mappings and frees. Tables reached 2728 of 2752 and Safari still showed the same 3840x2160 test JPEG.",
+  "R27 Preview separately failed to compile the Core Image clamp kernel. The default Metal request could not resolve CIKernelMetalLib.h. Supplying the running OS header produced all 262144 expected values on Adreno 840.",
+  "R27 at 3040x1904 and 2x scaling used the tiled transpose on the same physical scanout. The 120-frame offscreen mean dropped from 1471 to 894 us. Both directions and the 7616 and 7680 byte strides matched. Live steady-state rotation averaged about 1.2 ms versus 1.8 ms for scalar in the display-link test.",
+  "R28 removed the per-submit temporary allocations and checks the submitted handle before the address lookup. On R30 the sampled 500-IB batches all used the fast lookup. User-client fence waits can still exceed 49 ms during interactive use.",
+  "R29 passes the two Core Image compiler defines and returns argument and result metadata for generated stitchable functions. Preview and Safari displayed the 3840x2160 Golden Gate JPEG on both R29 and R30. Two R30 CI checks matched all 4096 pixels. Three Metal compute passes matched all 262144 elements each.",
+  "R29 and R30 differ only in the two boot menu refresh settings within the uncompressed payload. At vsync=120, 254 of 600 consecutive swap samples spanned two DSI counts. At vsync=165 two steady R30 windows had 597 and 598 one-count intervals and zero two-count intervals out of 600. Both interfaces still counted about 120 Hz.",
+  "R31 queried 3040x1904 BGRA8 optimal images in two independent Turnip processes. FDL reported 94208 bytes of metadata by default and zero with noubwc. This check did not bind or submit either image. An earlier R30 comparison lost connectivity and did not establish compressed rendering performance or stability.",
+  "R34 repeated the unbound image query. Physical 1904x3040 needs 7680-byte UBWC pitch with a 0x18000 pixel offset. The 3392x2400 reference uses 13568 and 0x26000. Current Y700 linear scanout uses pitch 7616. No compression workload was submitted.",
+  "R34 compared polling with on-demand MDSS interrupts. A 600-swap interval took 5007 ms polling and 5000 ms with interrupts. The latter observed 600 edges for 600 requests without timeout. The display-link callback P95 was 8.37 ms in that run.",
+  "R35 booted with tb-wr=1. Of the first 13500 GPU submissions, 13499 included a manifest and 13479 passed the completeness checks. Of the first 5400 pre-rotation samples, 5044 were idle, 310 had a pending write candidate on matching sampled pages, 41 only had other work, and 5 were lock-busy. R37 adds 16 and 48 ms queue-head observations with BR and BV progress and sampled frequency votes. Two steady R35 600-swap intervals had no pending candidates. In each, both DSI links advanced one count per swap in 5000 ms.",
+  "The R30 native panel exposed MaxNumLayers=1 and census-only, direct=0. The isolated Turnip BGRA test ran 73 passes per case. Automatic mode used sysmem for all single-draw passes and GMEM for 71 of 73 passes with 24 blended draws. All tested images matched, including the first and last readbacks in forced sysmem and forced GMEM modes.",
+]
+completion = [
+  "GPU firmware loads through the addon, PM4 submissions complete over 4 KiB GPU SMMU mappings, fences signal and a known frame renders and presents.",
+]
+limits = [
+  "The GPU still rotates into a single firmware framebuffer at about 120 Hz. The measured interrupts wake pending swaps. A continuously interrupt-driven WindowServer and automatic detachment have not been established.",
+  "R8 through R11 had a 32-client limit. The tb-gpu=2 setting now allows 48. The R13 test reached 36. A client count is not a performance measurement.",
+]
+next_action = [
+  "Correlate matching write candidates with the actual rotation submission, completion and both link latches. Page samples alone cannot authorize early reuse. Confirm rollback and retention before rotating into alternate surfaces. Preserve single-layer fallback for unsupported formats.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurA840/BaldurA840Core.c", result = "Provides A840 hardware setup and GPU clock requests." },
+  { kind = "source", reference = "package/BaldurA840/BaldurA840Uc.cpp", result = "Validates the legacy access manifest when writer observation is enabled." },
+  { kind = "source", reference = "board.toml", result = "Maps the catalog archive to the A840 builder." },
+  { kind = "source", reference = "proprietary-files.txt", result = "Records the TB323FU firmware source and four SHA-256 digests." },
+  { kind = "source", reference = "scripts/stage-baldur-a840-mesa.py", result = "Stages Turnip inputs for m2v." },
+]
+
+[[area]]
+id = "network"
+status = "implemented"
+components = ["QcaBluetooth"]
+paths = ["dts/baldur.dts", "patches/xnu/core/0001-baldur-bootstrap-tables-16g.patch", "package/BaldurWireless/**", "scripts/build-baldur-ath12k.py", "scripts/build-baldur-qca-bluetooth.py", "scripts/build-baldur-wireless.py", "scripts/build-baldur-wifi-userspace.py", "scripts/build-baldur-bluetooth-userspace.py"]
+inputs = [
+  "WCN7860 Wi-Fi on PCIe0 with a 128 MiB DMA pool at 0xb0000000. Bluetooth uses QUP3 SE5 HSUART (SPI 587, SID 0x04c3).",
+]
+configuration = [
+  "macOS 27.3 (26C5035r) sets wifi=3 and bluetooth=1 and includes both userspace builders. iPadOS 27 selects QcaBluetooth but leaves the runtime hooks unset.",
+]
+procedure = [
+  "Check PCIe link, firmware reads, DMA and interrupt counts before testing Wi-Fi traffic.",
+  "Check UART initialization and HCI responses before pairing.",
+]
+findings = [
+  "The Wi-Fi loader searches modem_a then modem_b on UFS LUN 4 through the read-only board adapter.",
+  "R3 generated different addresses for IOEthernetController and wlan_mac.bin. R5 uses wuji_wifi_board_mac for both and retries controller attachment before reporting readiness.",
+  "R5 acquired a DHCP lease. Confirmed matching en0 and neighbor addresses, two gateway replies, an external HTTPS 200 response and an inbound SSH session with live logging.",
+  "R5 honors wifi=3 for the Bluetooth coexistence wait. Power-up and opening cu.BLTH succeeded but bluetoothd timed out waiting for Reset (0x0c03) and Read Local Version (0x1001), then restarted repeatedly.",
+  "R6 tb-bt=1 continued to accept two HCI commands per session. RX remained at 49, TX/RX DMA at 1364/130 and IRQ at 1508 for multiple sessions. Additional periodic wakeups alone did not restore the transport.",
+  "R7 first stalled at LE Set Extended Scan Parameters (0x2041) after 0x2035. In session 8 the transport stopped draining and tb-bt=2 tried one restart. Session 9 returned real reset and version completions, and System Profiler reported Bluetooth On via UART for several minutes. Pairing remains untested.",
+]
+completion = [
+  "Wi-Fi associates and passes traffic in both directions. A Bluetooth peripheral pairs and reconnects.",
+]
+limits = [
+  "Bluetooth cold initialization is inconsistent. Pairing, reconnection and Wi-Fi sleep and wake need separate checks.",
+]
+next_action = [
+  "Compare tb-bt=1 HCI, DMA, IRQ and wake counts at session open and close against bluetoothd timeouts. Verify the same Wi-Fi connection after wake.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurWireless/BaldurWirelessGlue.cpp", result = "Connects the Wi-Fi and Bluetooth startup calls to the board and exports LUN 4 reads." },
+  { kind = "source", reference = "package/BaldurWireless/wuji_wifi_stage2.cpp", result = "Selects the modem slot and reads the firmware store." },
+  { kind = "source", reference = "package/BaldurMacos27Services/BaldurEthernet.cpp", result = "Derives en0 hardware address before the parent starts, using the wireless board helper." },
+]
+
+[[area]]
+id = "audio"
+status = "implemented"
+components = []
+paths = ["docs/ROADMAP.md", "package/BaldurAudio/**", "hal/**", "scripts/build-baldur-audio.py", "scripts/build-baldur-audio-hal.py"]
+inputs = [
+  "ADSP AudioReach, primary MI2S clocks, two AW882xx speaker amplifiers and the WCD9395 microphone codec.",
+]
+configuration = [
+  "macOS 27.3 (26C5035r) requests adsp=2 and audio=2 and packages BaldurAudio.driver for CoreAudio. The iPadOS 27 runtime omits the HAL builder.",
+]
+procedure = [
+  "Check ADSP firmware startup and GLINK registration, then verify MI2S clocks and amplifier IDs.",
+  "Test stereo playback and microphone capture separately.",
+]
+findings = [
+  "The board releases the codec reset on GPIO 161 and starts the audio worker before ADSP startup to register the adsp_apps channel in time.",
+]
+completion = [
+  "Both speaker channels reproduce the 48 kHz test signal, the microphone records a sample, and streams restart cleanly.",
+]
+limits = [
+  "No confirmed DSP handshake, audible playback or microphone recording on this device.",
+]
+next_action = [
+  "Record the GLINK handshake and AudioReach graph result, then compare speaker output with CoreAudio stream activity.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurAudio/BaldurAudioGlue.cpp", result = "Orders codec reset, audio worker startup and ADSP startup." },
+  { kind = "source", reference = "scripts/build-baldur-audio-hal.py", result = "Builds the CoreAudio plug-in from hal/." },
+]
+
+[[area]]
+id = "power"
+status = "implemented"
+components = []
+paths = ["soc/sm8850/patches/xnu-12377/sheng-platform-power.patch", "patches/pre-os/baldur-platform-power-context.patch", "package/BaldurHardware.h", "package/BaldurPlatformIpc/**", "scripts/build-baldur-platform-ipc.py", "package/BaldurUsbDp/**", "scripts/HephaestusThermal.mm", "scripts/build-hephaestus-thermal.sh"]
+inputs = [
+  "RPMh regulator votes, SPMI v8 PMIC access, TLMM, and SCMI performance domains for the two Oryon clusters.",
+]
+configuration = [
+  "The board sets vmm-present=1 and sleep-disabled=1. macOS 27.3 (26C5035r) includes BaldurPlatformIpc. The iPadOS 27 archive list omits it.",
+  "Hephaestus Thermal is a separate macOS application. It checks the backlight service for version 1 of the thermal interface before requesting a change. The GPU policy uses the CPU temperature as a fallback when GPU sensor readings are unavailable.",
+]
+procedure = [
+  "Compare usb=0 with usb=1 on the macOS override. Leave the eUSB2 repeater in its inherited state unless explicitly testing usb-repeater=1.",
+  "Check platform IPC initialization, then compare requested and reported performance levels for each cluster. Track display blanking separately from system sleep.",
+  "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
+]
+findings = [
+  "board.toml supplies cpufreq=1. The board governor reads baldur-cpufreq and initializes its mode to 2 before parsing that argument.",
+  "The v8 SPMI owner window is per bus. Use the bus-local index to check EE0 and the global APID for the channel address. The 4be16839 panic occurred after DWC3 ready. The faulting instruction was not logged.",
+  "On R18, pmset -g batt showed the internal battery switching between charging and discharging. R19 reported a drop from 94% to 90% on battery power. At sample 165 all 825 requests had replies with zero timeouts.",
+  "The R35 CPU governor reported tier 2 during startup. The subsequent thermal-control changes add separate first-tier settings for CPU and GPU. The source bounds these values to 55–73 °C, defaults both to 70 °C and restores the defaults when both inputs are zero. Hephaestus Thermal saves the two thresholds in a one-shot LaunchDaemon and removes it on reset. Persistence and independent sensor readings await device testing.",
+]
+completion = [
+  "Confirm regulator requests and CPU frequency changes, validate battery units and charger state, and record each supported sleep transition.",
+]
+limits = [
+  "Battery calibration, charge limits, thermal control and system suspend remain unverified. The screen button controls display blanking.",
+]
+next_action = [
+  "Compare battery readings with an independent measurement during charging and discharge. Verify thermal settings, readback and reset on a matching kernel. Log sensor values, governor tiers and clock requests under idle and load.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurPowerMgr.cpp", result = "Starts platform IPC and schedules CPU frequency control." },
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurBattery.cpp", result = "Publishes battery capacity, voltage, current and charger state through IOPMPowerSource." },
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurScmiCpufreq.cpp", result = "Parses the board governor mode and accesses SCMI performance domains." },
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurScmiCpufreqProto.h", result = "Defines the first-tier setting range and the fixed upper CPU governor thresholds." },
+  { kind = "source", reference = "package/BaldurDpuDisplay/BaldurAw99706Backlight.cpp", result = "Publishes the thermal control version and reports CPU and GPU sensor and governor values." },
+  { kind = "source", reference = "scripts/HephaestusThermal.mm", result = "Checks the service version and compares returned settings with the requested values." },
+  { kind = "source", reference = "scripts/build-hephaestus-thermal.sh", result = "Builds the arm64 AppKit client and verifies its ad hoc signature." },
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurPowerMgr.cpp", result = "SPMI v8 matches 13-bit PPIDs and checks a single bus-local owner before writing." },
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurUsb.cpp", result = "Direct PMIH0108 access is opt-in and stops on the first transaction failure." },
+]
+
+[[area]]
+id = "usb"
+status = "implemented"
+components = []
+paths = ["package/BaldurUsbDp/**", "package/BaldurUsbCdc/**", "scripts/build-baldur-usb-dp.py", "scripts/build-baldur-usb-cdc.py", "scripts/usb-xdci-26C5035r.json", "scripts/usb-xhci-26C5035r.json"]
+inputs = [
+  "DWC3 at 0x0a600000, SPI 133, SMMU SID 0x40, GPIO 30 USB 2.0 port mux, dual FSA4480 switches and PMIC UCSI.",
+]
+configuration = [
+  "Both profiles include early USB CDC. macOS 27.3 (26C5035r) also selects BaldurUsbDp with usb=1 and dp=3.",
+  "For continuous CDC use baldur-usb-cdc=2 usb=0 dp=0 and check the inherited USB port selection. Use a separate entry with baldur-usb-cdc=0 usb=1 for a dock or mouse.",
+  "For an explicit CDC route on macOS add cdc-port=1 for the side connector or cdc-port=0 for the bottom connector. The board enables clocks and selects GPIO 30 after early log capture starts.",
+]
+procedure = [
+  "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. Test DisplayPort separately on the long edge (port 0).",
+]
+findings = [
+  "A docked mouse produced no pointer response on either USB-C port in local image b1051d1ff14ed438. Image 4be16839ccac55da logged DWC3 ready before a panic. Both identifiers are boot image SHA-256 prefixes.",
+  "The usb argument controls the USB worker independently of early CDC and DisplayPort startup.",
+  "The Windows receiver saw 05c6:9008 in download mode. R2 and R3 desktop boots using the inherited route did not enumerate as 1209:323f. Check the explicit port modes separately.",
+  "The 4be16839 menu disabled CDC in every entry. With CDC=1 the host worker would otherwise quiesce the console. The device transmits buffered data only after SET_CONTROL_LINE_STATE asserts DTR.",
+  "R2 reached WindowServer and reported swap 540 in console mode. Windows detected the preceding 9008 session on the side connector, but no 1209:323f device on either connector during that boot.",
+  "R18 entry 8 (dp=2) detected HPD after reconnecting the long-edge display. AUX read DPCD revision 0x12, maximum rate 0x14 and four lanes. The valid EDID listed 3840x2160 at 60 Hz first. This probe stopped before link training and produced no image (baldur-ssh-20261224-090356.log).",
+  "R19 entry 1 (usb=2) switched the same dock from short to long to short edge (mux 1, 0, 1). Each connection enumerated two hubs, five devices and six HID interfaces. The operator confirmed keyboard and mouse input on both ports (baldur-ssh-20261224-091111.log).",
+]
+completion = [
+  "A mouse enumerates and generates pointer events on each port. A long-edge DisplayPort sink produces an image after reconnect.",
+]
+limits = [
+  "The local images include uncommitted changes. Simultaneous host operation, SuperSpeed throughput, external video output and the earlier panic cause remain unconfirmed.",
+]
+next_action = [
+  "Verify DisplayPort link training and a test pattern on the long edge before attempting desktop output. Capture the fault PC and LR if the earlier panic recurs.",
+  "Record the CDC init result, USB event count, configuration, DTR, lost bytes and the first bytes actually received on the computer.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurUsb.cpp", result = "Controls DWC3 roles and provides a separate clock and GPIO 30 setup path for dedicated CDC without starting the host worker." },
+  { kind = "source", reference = "package/BaldurUsbDp/BaldurDp.cpp", result = "Implements DisplayPort startup and link handling." },
+  { kind = "source", reference = "package/BaldurUsbCdc/baldur_usb_cdc.c", result = "Buffers early output, reports enumeration state on the console and polls during the final panic drain." },
+  { kind = "source", reference = "package/BaldurUsbCdc/Dwc3.c", result = "Exposes a single CDC ACM function, arms the control data stage after SETUP and waits for DTR before bulk output." },
+]
+
+[[area]]
+id = "camera"
+status = "implemented"
+components = []
+paths = ["package/BaldurCamera/**", "scripts/build-baldur-camera.py", "scripts/usb-uvc-26C5035r.json"]
+inputs = [
+  "Rear S5KJNS on CCI0 and CSIPHY3, front GC08A8 on CCI2 and CSIPHY2, sensor reset lines and 19.2 MHz master clocks.",
+]
+configuration = [
+  "macOS 27.3 (26C5035r) sets cam=1 and includes BaldurCamera. The default iPadOS 27 profile omits this archive.",
+]
+procedure = [
+  "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
+]
+findings = [
+  "The RAW10 conversion selects GRBG for the rear sensor and RGGB for the front sensor. Each stream needs its own color check.",
+]
+completion = [
+  "Both cameras deliver changing frames with correct colors and can restart after closing the capture application.",
+]
+limits = [
+  "Sensor detection, frame DMA and macOS camera capture remain unverified.",
+]
+next_action = [
+  "Record CCI reads for the expected rear ID 0x38ee and front ID 0x08a8 before testing streaming.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurCamera/BaldurCamss.cpp", result = "Handles sensor startup and RAW10 to YUY2 conversion." },
+  { kind = "source", reference = "package/BaldurCamera/BaldurVirtualUvc.cpp", result = "Defines the virtual UVC interface for macOS." },
+]
+
+[[area]]
+id = "packaging"
+status = "implemented"
+components = []
+paths = ["configs/**", "scripts/package.sh", "scripts/sync-uefi-baldur.py", "patches/**", ".github/workflows/**", "porting.toml", "records/p0/**", "package/BaldurMacos27Services/**", "scripts/build-baldur-macos27-services.py"]
+inputs = [
+  "A recursive UniXNU checkout, Mu-Silicium, matching OS inputs and a local platform seed. The firmware preflight copies this device overlay.",
+]
+configuration = [
+  "scripts/package.sh maps --os macos to macos-27.3-26C5035r and --os 27 to ipados-27.0.1-24A446. The workflow passes the selected GPU backend explicitly.",
+  "The macOS image uses a 256 MiB payload budget and UEFI chunks for the ramdisk. The board boot image limit is 100663296 bytes. The iPadOS payload budget is 176 MiB.",
+]
+procedure = [
+  "Run the command previews in records/2026-12-23-host.md. For the macOS m2v target, stage the Mesa inputs as shown in README.md.",
+  "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
+]
+findings = [
+  "The dry runs selected the expected profiles. The wrapper prints 16k for both OS aliases unless explicitly overridden, while both base defconfigs disable CONFIG_XNU_ARM64_16K_PAGES. The parsed board page size is 4096.",
+  "The macOS services can load a requested A840 firmware file before the precache pass finishes. The Ethernet service obtains its initial address from the board Wi-Fi provider before association. The m2v builder applies four device patches to its private AdrenoMetal checkout.",
+]
+completion = [
+  "A clean build produces the payload and a boot image within the partition limit. Verify the generated kernel page size and archive set.",
+]
+limits = [
+  "The 2026-12-23 host checks covered command selection. The local desktop and panic images cannot be reproduced from these checks alone.",
+]
+next_action = [
+  "Build the macOS override on a supported host from a clean revision. Keep the build log, final kernel config and image hashes together.",
+]
+evidence = [
+  { kind = "host", reference = "records/2026-12-23-host.md", command = "bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur", revision = "4d5d1c84eede23c2b9b778871a1766c41430d6fb", result = "Preview selected macos-27 and m2v. No image was built." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Specifies the firmware checkout, staging and package arguments." },
+  { kind = "source", reference = "scripts/package.sh", result = "Resolves the profile and invokes unixnu release." },
+  { kind = "source", reference = "scripts/build-baldur-adreno-metal.py", result = "Stages the Core Image header, cache, asynchronous compilation and reflection patches." },
+]
+
+[[area]]
+id = "diagnostics"
+status = "implemented"
+components = []
+paths = ["scripts/probe-device.sh", "scripts/win-edl-readonly.py", "scripts/win-edl-flash-verified.py", "scripts/unpack-xbl.py", "scripts/pack-m3-stage2-boot.py", "tools/ci_audit.py", "docs/**", "device/**", "package/BaldurEarlyConsole/**", "scripts/build-baldur-early-console.py"]
+inputs = [
+  "Stock serial console disabled. Diagnostics rely on the UniXNU/DarwinBoot/BaldurEarlyConsole paths (USB CDC console via DWC3 0x0a600000, qscratch 0x0a6f8800, GCC page 0x139000, IRQ 133, SMMU SID 0x40).",
+  "The stock device baseline is in device/host-probe-20261220.txt. scripts/win-edl-readonly.py is the read-only helper.",
+]
+configuration = [
+  "board.toml [payload] kernel_args carry baldur-early-console=1, baldur-usb-cdc=1, stderr-log=1, debug=0x14e.",
+  "tools/ci_audit.py performs offline repo checks. The M2, M3 and M4 documents under docs/ describe logging and handoff.",
+]
+procedure = [
+  "python3 tools/ci_audit.py (offline).",
+  "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
+]
+findings = [
+  "Local macOS 27.3 (26C5035r) boot image 4be16839ccac55da logged APFS, launchd, NT36536 probe rc=0 and DWC3 ready before ESR 0x96000010. The visible caller identifies the panic path. The offending instruction remains unknown.",
+  "The local panic image had early CDC disabled while the USB host worker remained enabled. These are separate controls.",
+  "The later local boot image 9103401debbc2dad returned to Fastboot before the UniXNU menu. This result provides no evidence about kernel driver behavior.",
+  "R35 reports manifest coverage in groups of 500 GPU submissions and samples the queue before rotation. Display intervals count swaps independently. A matching pending write candidate alone cannot establish a dropped frame.",
+]
+completion = [
+  "Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result. Firmware and kernel logs are captured from first boot.",
+]
+limits = [
+  "These observations refer to local images by SHA-256 prefix. They lack a clean matching source commit and a full public capture, so no device-verified status is assigned.",
+  "The macOS early console showed ESR 0x96000010 after DWC3 ready. The old panic caller identified the exception handler only. The new saved PC and LR report has not been tested on a device.",
+]
+next_action = [
+  "If a platform abort recurs, capture PC, LR, ESR and FAR on a verbose boot and resolve them against that exact kernel.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurEarlyConsole/baldur_early_console.c", result = "Provides the board early console." },
+  { kind = "source", reference = "scripts/probe-device.sh", result = "Collects baseline Android device information." },
+  { kind = "source", reference = "patches/xnu/core/0016-baldur-platform-abort-pc.patch", result = "Reports saved PC and LR alongside ESR and FAR in the macOS platform error handler." },
+]
+
+[[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = ["docs/ROADMAP.md"]
+inputs = [
+  "TB323FU is a Wi-Fi tablet with no SIM in the test configuration.",
+]
+configuration = [
+  "No baseband component is selected in board.toml components.include. The modem region 0x8aa00000 seen in the stock /memory map belongs to the SoC firmware layout and is not used by this port.",
+]
+procedure = [
+  "Check the model before selecting radio components.",
+]
+findings = [
+  "The stock firmware still reserves modem-related carve-outs (mpss_region 0x8aa00000, q6_mpss_dtb). Keep these firmware regions reserved.",
+]
+completion = [
+  "The Wi-Fi variant needs no cellular service.",
+]
+limits = [
+  "No modem firmware extraction, QRTR/QMI, SIM or data session work is planned for TB323FU.",
+]
+next_action = [
+  "No cellular bring-up is planned for this model.",
+]
+evidence = []

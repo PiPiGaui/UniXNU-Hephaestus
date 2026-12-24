@@ -1,0 +1,9 @@
+schema_version = 2
+
+[soc]
+name = "sm8850"
+codename = "kaanapali"
+description = "Qualcomm SM8850 / SM8850P (Snapdragon 8 Elite Gen 5) local transition layer for UniXNU-baldur (TB323FU)"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform"]

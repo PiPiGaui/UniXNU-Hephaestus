@@ -1,0 +1,26 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..71c0a2d 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1023,4 +1023,21 @@ static NSData *compileMetalSource(NSString *source,NSString *arguments,NSString
+  if(gDumpTessellation && [source containsString:@"[[patch"])
+   dumpText([NSString stringWithFormat:@"\n=== native-metal tessellation source (options %@) ===\n%@\n=== end ===\n",arguments,source]);
++#if TARGET_OS_OSX
++ // The in-memory Metal request has no CoreImage framework header search path.
++ // Expand only the system CIKL include, before hashing the source for the cache.
++ // Use the running OS header (not a copy from an SDK), once per client.
++ if([source containsString:@"CIKernelMetalLib.h"]) {
++  static NSString *ciHeader;
++  static dispatch_once_t once;
++  dispatch_once(&once,^{
++   ciHeader=[NSString stringWithContentsOfFile:@"/System/Library/Frameworks/CoreImage.framework/Headers/CIKernelMetalLib.h"
++                                        encoding:NSUTF8StringEncoding error:nullptr];
++  });
++  if(ciHeader.length) {
++   source=[source stringByReplacingOccurrencesOfString:@"#include \"CIKernelMetalLib.h\"" withString:ciHeader];
++   source=[source stringByReplacingOccurrencesOfString:@"#include <CIKernelMetalLib.h>" withString:ciHeader];
++  }
++ }
++#endif
+  NSData *text=[source dataUsingEncoding:NSUTF8StringEncoding];
+  const char *options=arguments.UTF8String;

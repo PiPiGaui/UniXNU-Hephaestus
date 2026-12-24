@@ -1,0 +1,83 @@
+# Hephaestus · 联想拯救者 Y700 五代
+
+[PiPiGaui](https://github.com/PiPiGaui) 维护的 **macOS 27.3（26C5035r）** 实验移植，面向 Lenovo Legion Tab Y700 Gen 5（TB323FU、SM8850P、Adreno 840）。项目名取自希腊神话中的锻造之神。设备树、驱动和构建配置继续使用板名 `baldur`。
+
+[项目首页](https://github.com/PiPiGaui/UniXNU-Hephaestus) · [独立设备分支](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) · [适配记录](porting.toml) · [板级配置](board.toml) · [实测方法](scripts/baldur-metal-check.mm)
+
+## 实机进度
+
+测试机为国行 16 GiB + 512 GB 版本，出厂系统记录为 ZUXOS 2.0.12.043。上游[硬件记录](device/host-probe-20261220.txt)和 [GPU 固件哈希](proprietary-files.txt)来自 2.0.12.088。以下结果来自开发机本地构建，不保证直接使用公开仓库和其他固件版本可以复现。
+
+| 部分 | 已经验证 | 仍需处理 |
+| --- | --- | --- |
+| 桌面和输入 | R35 横屏 3040 × 1904，2× 缩放，原生多点触屏，双指缩放、滚动、三指手势 | 继续测更多应用的触控行为 |
+| 图形与显示 | R34 双路 DSI 上的独立 DMA 层跨中线叠加与撤层均成功两次。R35 两段各 600 次交换均用时 5 秒 | 应用自动拆层尚未观测到。横屏仍需 GPU 旋转。压缩直出尚未验证 |
+| GPU 同步 | 13500 次提交收到 13499 份写入清单，其中 13479 份通过完整性检查 | 留有 WindowServer 长帧，写入采样只用于观测 |
+| 接口与电源 | 两个 USB-C 口分别通过扩展坞键鼠及换口测试。Wi-Fi、亮度和电池读数可用 | 长边 DP 曾读取显示器信息，桌面输出未打通。蓝牙仍有通信超时 |
+| 内存与存储 | macOS 报告约 13 GiB，测试机 Data 卷 430 GiB | 固件和设备保留区不能分配给应用。分区边界因设备而异 |
+
+### Hephaestus Thermal
+
+新内核提供独立的 CPU、GPU 第一档温度设置，范围 55–73 °C。没有安装客户端或保存过策略时，内核使用 70、76、82 °C 三档，降温 3 °C 解除对应档位。后两档和硬件保护常驻。GPU 独立测温尚需验证，默认按 CPU 最高温调节 GPU 上限。应用会标明温度来源。
+
+在构建 Mac 上执行下列命令，将生成的应用拷贝到平板 `/Applications/Hephaestus Thermal.app`。需要带温控接口的内核，R35 及更早版本无法使用此控制面板。
+
+```sh
+sh scripts/build-hephaestus-thermal.sh "$PWD/out"
+```
+
+在应用中调节两条滑杆并点「保存」。首次或再次保存时 macOS 会要求管理员授权。应用立即回读两项生效值，把启动参数写入 `/Library/LaunchDaemons/io.github.pipigaui.hephaestus.thermal.plist`。开机时只运行一次恢复命令。退出窗口不影响控制，移动或删除应用前请点「恢复默认」移除开机配置。命令行也可操作。
+
+```sh
+tool="/Applications/Hephaestus Thermal.app/Contents/MacOS/HephaestusThermal"
+"$tool" status
+sudo "$tool" set 68 70
+sudo "$tool" reset
+```
+
+## 配置与构建
+
+本仓库使用 UniXNU Format 2。同一份 [board.toml](board.toml) 保留两个系统配置，均基于 [XNU 12377.121.6](unixnu.lock)，CPU 页大小为 4 KiB。
+
+| 系统 | 配置 | 内核配置 | 目标分区 |
+| --- | --- | --- | --- |
+| macOS 27.3，当前开发重点 | `macos-27.3-26C5035r` | [baldur_macos_defconfig](configs/baldur_macos_defconfig) | `userdata`，单系统布局 |
+| iPadOS 27.0.1，仓库默认，未验证实机启动 | `ipados-27.0.1-24A446` | [baldur_ipados27_defconfig](configs/baldur_ipados27_defconfig) | `unixnu`，独立分区 |
+
+**两种布局不能混用。** macOS 目标与 Android 用户数据分区重叠，写入会破坏原数据。分区范围只对应这台测试机的布局，操作前需核对 GPT 并保留完整备份。仓库不分发系统镜像、厂商固件、设备标识或密钥。
+
+### 检查配置
+
+将本仓库与 [UniXNU 框架](https://github.com/UniXNU/UniXNU) 并排检出，框架需包含子模块。以下命令从本仓库根目录运行，使用 Python 3.11 或更新版本。
+
+```sh
+python3 tools/ci_audit.py
+python3 ../UniXNU/scripts/porting-record.py check --device .
+python3 ../UniXNU/unixnu status --json --os macos-27.3-26C5035r -D .
+bash scripts/package.sh --dry-run --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
+```
+
+`--dry-run` 只预览命令。通用脚本对 macOS 27 和 iPadOS 27 显示默认标签 `16k`，本板的两个基础 defconfig 均关闭了 `CONFIG_XNU_ARM64_16K_PAGES`，请同时核对解析结果与最终内核配置。
+
+### macOS 打包入口
+
+按 [构建指南](https://unixnu.com/zh/building) 准备工具链、匹配的系统输入和本地平台参数。将 [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium/tree/08e225dcf92bf954fae48ac6eda3d2d572191d12) 及子模块放在 `../uefi-baldur`。GPU 固件清单见 [proprietary-files.txt](proprietary-files.txt)，触控和音频还需要[本地固件工具](scripts/inject-baldur-firmware.py)列出的输入。固件文件放在 `.cache/firmware/`。
+
+```sh
+python3 scripts/stage-baldur-a840-mesa.py --unixnu ../UniXNU
+bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi ../uefi-baldur
+```
+
+完整参数、Data 初始化和依赖安装见 [package 工作流](.github/workflows/package.yml)。以上是开发用构建入口，完整打包和真机复现仍需用同一提交重新验证。
+
+### 板级限制
+
+- 不同版本的固件文件、内存映射和分区布局需要单独核对。不能直接用 2.0.12.088 的哈希为 2.0.12.043 的固件文件做验证。
+- TLMM 实测基址为 `0x0F100000`。访问厂商设备树中的 `0x0F000000` 可能导致复位。显示时钟开启前不要读取 MDSS `0x09800000`。
+- 保留开源 [UEFI 覆盖层](firmware/)，避免引入会关闭屏幕扫描时钟的原厂 DXE。帧缓冲区采用 write-combine 映射。
+
+## 协作与来源
+
+复现问题时，请注明设备型号、固件版本、框架和设备仓库的提交、启动镜像哈希、启动参数及最后一段日志。提交板级改动时，按[设备适配记录规范](https://unixnu.com/zh/porting/records)同步更新对应区域，区分源码实现、主机检查和实机结果。
+
+感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 提供通用框架，也感谢 [buhuisi](https://github.com/buhuisi/UniXNU-baldur) 的 Y700 五代设备仓库和早期移植工作。部分 SM8850 平台与外设代码源自 UniXNU-wuji，沿用原有许可和署名。早期的 [M2](docs/M2-CONTRACT.md)、[M3](docs/M3-CONTRACT.md) 和 [M4](docs/M4-CONTRACT.md) 文档记录了移植各阶段的设计。

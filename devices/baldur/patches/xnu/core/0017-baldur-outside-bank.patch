@@ -1,0 +1,23 @@
+Allow TB323FU to adopt the first part of its 13 GiB high bank after
+the usual 8 GiB bootstrap. Keep the general 4 GiB ceiling elsewhere.
+The loader reports free runs, then XNU filters reservations and probes
+each page. The existing lower VA bound still applies.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -699,8 +699,13 @@
+ 	if (high > gPhysBase) {
+ 		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	}
+-	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
+-	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
++	/* Only the supported 4K, 8+5 GiB layout has been budgeted for the larger aperture. */
++	const bool baldur_bank = wanted == 2 && PAGE_SHIFT == 12 &&
++	    gDramBase == 0x8c0000000ULL && gDramSize == 0x340000000ULL &&
++	    gPhysSize == 0x200000000ULL && gPhysBase >= 0x9fe000000ULL &&
++	    gPhysBase <= 0xa00000000ULL;
++	const pmap_paddr_t budget = (pmap_paddr_t)(baldur_bank ? 5 : 4) << 30;
++	if (high <= low || high - low > budget) {
+ 		arm_vm_outside_count = 0;
+ 		return;
+ 	}

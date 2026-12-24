@@ -1,0 +1,236 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * SM8850P (TB323FU / baldur, Kaanapali) DPU v13.0 + Apps-SMMU v500 + AW99706A
+ * pure freestanding C11 register definitions and protocol helpers.
+ *
+ * Register offsets verified against:
+ *   - torvalds/linux drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_13_0_kaanapali.h
+ *   - torvalds/linux drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c & dpu_hw_intf.c
+ *   - torvalds/linux drivers/gpu/drm/msm/registers/display/dsi.xml
+ *   - torvalds/linux drivers/video/backlight/aw99706.c
+ *   - joonhoekim/tb323fu-linux baldur-display.dtsi, baldur-backlight.dtsi, patches 0028/0065/0109/0142
+ */
+#ifndef BALDUR_DPU_PROTO_H
+#define BALDUR_DPU_PROTO_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "BaldurHardware.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- SM8850P MDSS / DPU v13.0 offsets relative to MDSS (0x09800000) ---- */
+#define BALDUR_DPU_MDSS_PA              BALDUR_MDSS_PA
+#define BALDUR_DPU_MDSS_SIZE            0x001C9000ULL
+
+/* VIG0/VIG1 REC0 offsets relative to MDSS (MDP base +0x1000 + sspp_base +0x1000 REC0) */
+#define BALDUR_DPU_VIG0_REC0            0x0002D000U
+#define BALDUR_DPU_VIG1_REC0            0x00036000U
+#define BALDUR_DPU_REC_SIZE             0x0014U /* SRC_SIZE: (height << 16) | pipe_width */
+#define BALDUR_DPU_REC_XY               0x0018U /* SRC_XY:   (y << 16) | x */
+#define BALDUR_DPU_REC_OUT_SIZE         0x001CU
+#define BALDUR_DPU_REC_OUT_XY           0x0020U
+#define BALDUR_DPU_REC_ADDR             0x004CU /* SRC0_ADDR */
+#define BALDUR_DPU_REC_STRIDE           0x005CU /* SRC_YSTRIDE0 */
+
+/* CTL0..CTL5 relative to MDSS (MDP + 0x1F000 -> MDSS + 0x20000, step 0x1000) */
+#define BALDUR_DPU_CTL_BASE             0x00020000U
+#define BALDUR_DPU_CTL_STEP             0x00001000U
+#define BALDUR_DPU_CTL_COUNT            6U
+#define BALDUR_DPU_CTL_LAYER0           0x0000U
+#define BALDUR_DPU_CTL_LAYER1           0x0004U
+#define BALDUR_DPU_CTL_TOP              0x0014U
+#define BALDUR_DPU_CTL_FLUSH            0x0018U
+#define BALDUR_DPU_CTL_START            0x001CU
+#define BALDUR_DPU_CTL_INTF_ACTIVE      0x00F4U
+#define BALDUR_DPU_CTL_FETCH_ACTIVE     0x00FCU
+#define BALDUR_DPU_CTL_INTF_FLUSH       0x0110U
+#define BALDUR_DPU_CTL_PIPE_ACTIVE      0x012CU
+#define BALDUR_DPU_CTL_LAYER_ACTIVE     0x0130U
+
+/* dpu_13_0_kaanapali.h + MDP offset 0x1000, dpu_hw_lm.c v12+,
+ * Kaanapali mixer sub-block in dpu_hw_catalog.c. */
+#define BALDUR_DPU_LM0                  0x00104000U
+#define BALDUR_DPU_LM_STEP              0x00008000U
+#define BALDUR_DPU_LM_SIZE              0x04U
+#define BALDUR_DPU_LM_BG                0x14U
+#define BALDUR_DPU_LM_STAGE0            0x40U
+#define BALDUR_DPU_LM_STAGE_STEP        0x30U
+#define BALDUR_DPU_LM_STAGES            11U
+#define BALDUR_DPU_LM_SRC               0x04U
+#define BALDUR_DPU_LM_EMPTY             0xC0C0U
+
+/* Kaanapali DMA SSPP0/1, REC0 and shared CTL flush bits. See Linux
+ * dpu_hw_sspp_v13.c, dpu_hw_ctl.c and dpu_hw_catalog.c _DMA_SBLK_V13. */
+#define BALDUR_DPU_DMA0                 0x00098000U
+#define BALDUR_DPU_DMA_STEP             0x00009000U
+#define BALDUR_DPU_DMA_REC0             0x00001000U
+#define BALDUR_DPU_FLUSH_LM01           ((1U << 6) | (1U << 7))
+#define BALDUR_DPU_DMA_FLUSH_SHIFT      11U
+#define BALDUR_DPU_OVERLAY_FIRST        (BALDUR_SPLASH_FB_PA + 0x01700000ULL)
+#define BALDUR_DPU_OVERLAY_SLOT_BYTES   0x00A00000U
+
+#define BALDUR_DPU_FLUSH_VIG01          ((1U << 0) | (1U << 1))
+#define BALDUR_DPU_FLUSH_CTL            (1U << 17)
+#define BALDUR_DPU_FLUSH_INTF_SUMMARY   (1U << 31)
+#define BALDUR_DPU_FLUSH_VIG01_CTL      (BALDUR_DPU_FLUSH_VIG01 | BALDUR_DPU_FLUSH_CTL)
+#define BALDUR_DPU_FETCH_VIG01_MASK     ((1U << 16) | (1U << 17))
+
+/* INTF0..INTF3 relative to MDSS (MDP + 0x18D000 -> MDSS + 0x18E000, step 0x1000) */
+#define BALDUR_DPU_INTF_BASE            0x0018E000U
+#define BALDUR_DPU_INTF_STEP            0x00001000U
+#define BALDUR_DPU_INTF_COUNT           4U
+#define BALDUR_DPU_INTF0_BASE           (BALDUR_DPU_INTF_BASE + 0U * BALDUR_DPU_INTF_STEP) /* 0x18E000 DP0 */
+#define BALDUR_DPU_INTF1_BASE           (BALDUR_DPU_INTF_BASE + 1U * BALDUR_DPU_INTF_STEP) /* 0x18F000 DSI0 */
+#define BALDUR_DPU_INTF2_BASE           (BALDUR_DPU_INTF_BASE + 2U * BALDUR_DPU_INTF_STEP) /* 0x190000 DSI1 */
+#define BALDUR_DPU_INTF_TIMING_EN       0x0000U
+#define BALDUR_DPU_INTF_CONFIG          0x0004U
+#define BALDUR_DPU_INTF_HSYNC_CTL       0x0008U
+#define BALDUR_DPU_INTF_VSYNC_PERIOD_F0 0x000CU
+#define BALDUR_DPU_INTF_FRAME_COUNT     0x00ACU
+#define BALDUR_DPU_INTF_LINE_COUNT      0x00B0U
+#define BALDUR_DPU_INTF_INTR_EN         0x01C0U
+#define BALDUR_DPU_INTF_INTR_STATUS     0x01C4U
+#define BALDUR_DPU_INTF_INTR_CLEAR      0x01C8U
+#define BALDUR_DPU_INTF_STATUS          0x026CU
+
+/* SM8850P DPU v13.0 Video-Mode Interrupts (dpu_13_0_kaanapali.h, GICv3 SPI 83 / INTID 115) */
+#define BALDUR_DPU_MDSS_INTID           (BALDUR_MDSS_SPI + 32U) /* 115 */
+#define BALDUR_DPU_MDSS_HW_INTR_STATUS  0x000010U
+#define BALDUR_DPU_MDSS_HW_INTR_MDP     (1U << 0)
+#define BALDUR_DPU_MDSS_HW_INTR_DSI0    (1U << 4)
+#define BALDUR_DPU_MDSS_HW_INTR_DSI1    (1U << 5)
+#define BALDUR_DPU_MDSS_HW_INTR_DP0     (1U << 12)
+
+#define BALDUR_DPU_MDP_INTR2_EN         0x001008U
+#define BALDUR_DPU_MDP_INTR2_STATUS     0x00100CU
+#define BALDUR_DPU_MDP_INTR2_CLEAR      0x00102CU
+#define BALDUR_DPU_MDP_INTR_EN          0x001010U
+#define BALDUR_DPU_MDP_INTR_STATUS      0x001014U
+#define BALDUR_DPU_MDP_INTR_CLEAR       0x001018U
+#define BALDUR_DPU_MDP_HIST_INTR_EN     0x00101CU
+#define BALDUR_DPU_MDP_HIST_INTR_STATUS 0x001020U
+#define BALDUR_DPU_MDP_HIST_INTR_CLEAR  0x001024U
+#define BALDUR_DPU_INTF1_TEAR_INTR_EN   0x0018F800U
+#define BALDUR_DPU_INTF1_TEAR_INTR_CLR  0x0018F808U
+#define BALDUR_DPU_INTF2_TEAR_INTR_EN   0x00190800U
+#define BALDUR_DPU_INTF2_TEAR_INTR_CLR  0x00190808U
+
+/* Exact kaanapali_intf[] bits in MDP_SSPP_TOP0_INTR (MDSS + 0x1010/0x1014/0x1018) */
+#define BALDUR_DPU_IRQ_INTF0_UNDERRUN   (1U << 24) /* External DP0 */
+#define BALDUR_DPU_IRQ_INTF0_VSYNC      (1U << 25) /* External DP0 */
+#define BALDUR_DPU_IRQ_INTF1_UNDERRUN   (1U << 26) /* Internal CSOT NT36523 DSI0 */
+#define BALDUR_DPU_IRQ_INTF1_VSYNC      (1U << 27) /* Internal CSOT NT36523 DSI0 */
+#define BALDUR_DPU_IRQ_INTF2_UNDERRUN   (1U << 28) /* Internal CSOT NT36523 DSI1 */
+#define BALDUR_DPU_IRQ_INTF2_VSYNC      (1U << 29) /* Internal CSOT NT36523 DSI1 */
+
+/* DSI v2.10 controller offsets (6G shift +4 already included) */
+#define BALDUR_DSI_CTRL_OFF             0x0004U
+#define BALDUR_DSI_STATUS_OFF           0x0008U
+#define BALDUR_DSI_ERR_INT_MASK0_OFF    0x010CU
+#define BALDUR_DSI_INT_CTRL_OFF         0x0110U
+#define BALDUR_DSI_INT_CTRL_W1C_MASK    0x51115501U
+
+/* Apps SMMU v500 (0x15000000) — NEVER write CB_TLBIALL (0x618)! */
+#define BALDUR_DPU_SMMU_PA              BALDUR_APPS_SMMU_PA
+#define BALDUR_DPU_SMMU_SIZE            0x00100000ULL
+/* BALDUR_DPU_SMMU_SID (0x0800U) comes from BaldurHardware.h */
+#define BALDUR_DPU_SMMU_SID_ALT         0x1000U
+#define BALDUR_DPU_SMMU_FSR_FAULT       (0x000001FEU | (1U << 30) | (1U << 31))
+#define BALDUR_DPU_SMMU_CBA2R_VA64      1U
+#define BALDUR_DPU_SMMU_CBAR_S1_BYP     ((1U << 16) | (0xFU << 12) | (3U << 8))
+#define BALDUR_DPU_SMMU_SCTLR_ON        ((1U << 12) | (1U << 5) | (1U << 2) | (1U << 1) | (1U << 0))
+#define BALDUR_DPU_SMMU_TCR_64GB        ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 28U)
+#define BALDUR_DPU_SMMU_TCR2_40BIT      (2U | (7U << 15))
+#define BALDUR_DPU_SMMU_MAIR0           (0x44U | (0xFFU << 8) | (0x04U << 16) | (0xF4U << 24))
+#define BALDUR_DPU_SMMU_ASID            0U
+#define BALDUR_DPU_SMMU_CB_TLBIASID     0x0610U
+#define BALDUR_DPU_SMMU_CB_TLBSYNC      0x07F0U
+#define BALDUR_DPU_SMMU_CB_TLBSTATUS    0x07F4U
+
+/* Direct scanout IOVA window: 4 x 32 MiB slots at 0x80000000..0x87FFFFFF */
+#define BALDUR_DPU_SLOT_BASE            0x80000000U
+#define BALDUR_DPU_SLOT_BYTES           (32U << 20)
+#define BALDUR_DPU_SLOTS                4U
+#define BALDUR_DPU_SLOT_PAGES           (BALDUR_DPU_SLOT_BYTES / 0x1000U)
+#define BALDUR_DPU_SLOT_L3_PER_SLOT     (BALDUR_DPU_SLOT_BYTES >> 21)
+#define BALDUR_DPU_PT_L3_FIRST_PAGE     2U
+#define BALDUR_DPU_PT_TOTAL_PAGES       (BALDUR_DPU_PT_L3_FIRST_PAGE + BALDUR_DPU_SLOTS * BALDUR_DPU_SLOT_L3_PER_SLOT)
+
+#define BALDUR_DPU_VSYNC_STORM_LIMIT    64U
+
+/* AW99706A brightness range (2..600 nits typical HBM 28 mA on TB323FU LCD) */
+#define BALDUR_BL_NITS_MIN              2U
+#define BALDUR_BL_NITS_MID              180U
+#define BALDUR_BL_NITS_MAX              600U
+
+struct baldur_dpu_vig_regs {
+	uint32_t addr;
+	uint32_t stride;
+	uint32_t size;
+	uint32_t xy;
+};
+
+struct baldur_dpu_overlay;
+struct baldur_dpu_overlay_rect {
+	uint32_t size, src, dst;
+};
+/* Returns the participating DMA pipe mask, or zero on invalid geometry. */
+uint32_t baldur_dpu_split_overlay(const struct baldur_dpu_overlay *plane, bool shared,
+                                  struct baldur_dpu_overlay_rect out[2]);
+
+struct baldur_dpu_ctl_regs {
+	uint32_t layer0;
+	uint32_t layer1;
+	uint32_t top;
+	uint32_t flush;
+	uint32_t intf_active;
+	uint32_t fetch_active;
+};
+
+struct baldur_dpu_vsync_stats {
+	uint32_t storm_limit;
+	uint32_t spurious_streak;
+	uint32_t spurious_total;
+	uint32_t storm_tripped;
+	uint32_t dt_samples;
+	uint32_t dt_last_us;
+	uint32_t dt_min_us;
+	uint32_t dt_max_us;
+	uint64_t count;
+	uint64_t last_abs;
+	uint64_t last_cont;
+	uint32_t last_frame;
+};
+
+uint64_t baldur_dpu_smmu_leaf(uint64_t pa);
+uint64_t baldur_dpu_smmu_l1_block(uint64_t pa_1g);
+bool     baldur_dpu_validate_vig_pair(uint32_t width, uint32_t height, uint32_t stride,
+                                      uint32_t panel_pa, const struct baldur_dpu_vig_regs vig[2]);
+int      baldur_dpu_pick_active_ctl(const struct baldur_dpu_ctl_regs ctls[BALDUR_DPU_CTL_COUNT]);
+uint32_t baldur_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                                  uint32_t nsmr, uint32_t ncb, uint16_t sid,
+                                  uint32_t *out_smr_idx, uint32_t *out_s2cr);
+uint32_t baldur_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
+                                   uint32_t nsmr, const uint32_t *cb_sctlr, uint32_t ncb);
+bool     baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
+                                   uint32_t panel_pa, uint64_t panel_bytes);
+uint32_t baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,
+                                const uint64_t *pages, unsigned count);
+uint32_t baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz);
+uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
+
+/* Backlight curve helpers (16.16 fixed-point nits / milliNits / slider -> 12-bit 0..4095) */
+uint16_t baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits);
+uint16_t baldur_bl_millinits_to_level(int32_t milli_nits, uint32_t max_nits);
+uint16_t baldur_bl_slider_to_level(int32_t fixed_frac_16_16);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BALDUR_DPU_PROTO_H */

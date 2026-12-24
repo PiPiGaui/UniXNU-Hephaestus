@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Dual Type-C USB 3.2/2.0 (DWC3 + Dual-Port UCSI + GPIO 30 HS Mux + Dual FSA4480
+ * + Runtime-Adopted 26C5035r AppleUSBXDCI/AppleUSBXHCI) & DisplayPort 1.4 Alt-Mode
+ * (mdss_dp0 + QMP v8 4-lane HBR3 + DPU v13.0 CTL_1/INTF_0 + External Display).
+ */
+#ifndef BALDUR_USB_DP_H
+#define BALDUR_USB_DP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* DisplayPort 1.4 timing mode extracted from sink EDID */
+#define BALDUR_DP_MAX_MODES 16U
+
+struct BaldurDpTiming {
+	uint32_t width;
+	uint32_t height;
+	uint32_t refresh_hz;
+	uint32_t pclk_khz;
+	uint16_t h_front_porch;
+	uint16_t h_sync_width;
+	uint16_t h_back_porch;
+	uint16_t v_front_porch;
+	uint16_t v_sync_width;
+	uint16_t v_back_porch;
+	uint8_t  hsync_pos;
+	uint8_t  vsync_pos;
+};
+
+struct BaldurDpAltEvent {
+	bool     connected;
+	bool     hpd_high;
+	bool     hpd_irq;
+	bool     reverse;
+	uint8_t  pin_assign; /* 3=C(4L), 4=D(2L+USB3), 5=E(4L), 6=F(2L+USB3) */
+	uint8_t  mux_mode;   /* 0=none, 1=USB3, 2=DP4L, 3=USB3+DP2L */
+};
+
+typedef void (*BaldurDpHotplugCb)(bool connected, void *ctx);
+
+/* Master bootstrap (called from Macos27Services) */
+void baldur_usb_dp_start(void);
+
+/* Dual Type-C HS Port Mux (TLMM GPIO 30: 0 = bottom port0 USB3+DP, 1 = side port1 USB2.0) */
+void    baldur_usb_set_port_mux(uint8_t port);
+uint8_t baldur_usb_get_port_mux(void);
+
+/* Dual FSA4480 switch on I2C5 (port 0 -> 0x43 bottom, port 1 -> 0x42 side).
+ * mode: 0=USB2 only, 1=DP+USB2 (keeps USB 2.0 switch enabled in ALL DP modes per TB323FU patch 0134). */
+int baldur_fsa4480_set_mode(uint8_t port, uint8_t mode, bool reverse);
+
+/* Kaanapali patch 0213: switch DWC3 QSCRATCH UTMI-as-PIPE before/after 4-lane DP-only mode */
+void baldur_dwc3_set_utmi_pipe(bool utmi_as_pipe);
+
+/* QMP v8 Combo PHY mode coordination between USB3 and DP Alt Mode */
+int baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse);
+
+/* PMIC GLINK AltMode event delivery from BaldurUsb -> BaldurDp */
+void baldur_dp_notify_altmode(const struct BaldurDpAltEvent *ev);
+
+/* DisplayPort 1.4 & DPU v13.0 INTF_0 external scanout API */
+void     baldur_dp_start(void);
+bool     baldur_dp_is_ready(void);
+unsigned baldur_dp_get_edid(uint8_t *out, unsigned max_bytes);
+unsigned baldur_dp_get_modes(struct BaldurDpTiming *out, unsigned max_modes);
+bool     baldur_dp_get_active_mode(struct BaldurDpTiming *out);
+bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
+void     baldur_dp_set_hotplug_cb(BaldurDpHotplugCb cb, void *ctx);
+bool     baldur_dp_dpu_start(const struct BaldurDpTiming *mode, uint32_t iova, uint32_t stride, bool solid_black);
+bool     baldur_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black);
+void     baldur_dp_dpu_stop(void);
+
+/* macOS 27.3 External Display service (second runtime-adopted IOMobileFramebufferLegacy) */
+void baldur_external_display_start(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BALDUR_USB_DP_H */

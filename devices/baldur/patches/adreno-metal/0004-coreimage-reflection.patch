@@ -1,0 +1,183 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 4c87c35..1a91bad 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -731,5 +731,8 @@ static NSOperationQueue *nbPipelineQueue() {
+  static NSOperationQueue *queue=[]() -> NSOperationQueue * {
+   const char *flag=getenv("NATIVE_METAL_ASYNC_PIPELINES");
+-  if(!flag || strcmp(flag,"1") || diagOn() || isRenderServer() || getenv("NATIVE_METAL_PRIMER"))return nil;
++  const char *app=getprogname();
++  const bool interactive=app && (!strcmp(app,"Preview") || !strcmp(app,"Safari") ||
++      !strcmp(app,"com.apple.WebKit.GPU") || !strcmp(app,"System Settings"));
++  if((flag ? strcmp(flag,"1")!=0 : !interactive) || diagOn() || isRenderServer() || getenv("NATIVE_METAL_PRIMER"))return nil;
+   NSOperationQueue *q=[NSOperationQueue new];
+   q.name=@"org.unixnu.metal.pipelines";
+@@ -1049,5 +1052,5 @@ static NSData *compileMetalSource(NSString *source,NSString *arguments,NSString
+  // Expand only the system CIKL include, before hashing the source for the cache.
+  // Use the running OS header (not a copy from an SDK), once per client.
+- if([source containsString:@"CIKernelMetalLib.h"]) {
++ if([source containsString:@"CIKernelMetalLib.h"] && ![arguments containsString:@"-D__BUILDING_RUNTIME_COMPILE_HEADER__"]) {
+   static NSString *ciHeader;
+   static dispatch_once_t once;
+@@ -1908,5 +1911,92 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ 
+ // ---- libraries, functions, states ----
++// CIKL compiles a self-contained Metal source with stitchable entry points.
++// Recover the signature of the generated functions, not of arbitrary MSL.
++// CI asks MTLFunction for arguments and returnType *before* it builds a DAG.
++// A pipeline binding list cannot describe these by-value arguments.
++@interface NBCIType : NSObject
++@property(nonatomic) MTLDataType dataType;
++@property(nonatomic,copy) NSString *typeName;
++@end
++@implementation NBCIType
++@end
++@interface NBCIParameter : NSObject
++@property(nonatomic,copy) NSString *name;
++@property(nonatomic) NSInteger type;
++@property(nonatomic,strong) NBCIType *dataTypeDescription;
++@end
++@implementation NBCIParameter
++@end
++@interface NBCISignature : NSObject
++@property(nonatomic,strong) NBCIType *returnType;
++@property(nonatomic,copy) NSArray<NBCIParameter *> *arguments;
++@end
++@implementation NBCISignature
++@end
++static NBCIType *nbCIType(NSString *name) {
++ static NSDictionary *types;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  types=@{@"float":@(MTLDataTypeFloat),@"vec2":@(MTLDataTypeFloat2),@"vec3":@(MTLDataTypeFloat3),
++          @"vec4":@(MTLDataTypeFloat4),@"float2":@(MTLDataTypeFloat2),@"float3":@(MTLDataTypeFloat3),
++          @"float4":@(MTLDataTypeFloat4),@"half":@(MTLDataTypeHalf),@"half2":@(MTLDataTypeHalf2),
++          @"half3":@(MTLDataTypeHalf3),@"half4":@(MTLDataTypeHalf4),@"int":@(MTLDataTypeInt),
++          @"bool":@(MTLDataTypeBool),@"coreimage::destination":@(MTLDataTypeStruct)};
++ });
++ NSNumber *type=types[name];
++ if(!type)return nil;
++ NBCIType *value=[NBCIType new];value.dataType=(MTLDataType)type.unsignedIntegerValue;
++ if(value.dataType==MTLDataTypeStruct)value.typeName=@"coreimage::Destination";
++ return value;
++}
++static NSDictionary<NSString *,NBCISignature *> *nbCISignatures(NSString *text) {
++ NSRange start=[text rangeOfString:@"namespace __ci_client_namespace__"];
++ if(start.location==NSNotFound)return nil;
++ static NSRegularExpression *entry,*param;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  entry=[NSRegularExpression regularExpressionWithPattern:
++      @"\\[\\[stitchable\\]\\]\\s+(\\w+)\\s+(\\w+)\\s*\\(([^()]*)\\)\\s*\\{" options:0 error:nullptr];
++  param=[NSRegularExpression regularExpressionWithPattern:
++      @"^\\s*(?:const\\s+)?([\\w:]+)\\s+(\\w+)\\s*$" options:0 error:nullptr];
++ });
++ NSMutableDictionary *out=[NSMutableDictionary dictionary];
++ NSRange r=NSMakeRange(start.location,text.length-start.location);
++ for(NSTextCheckingResult *fn in [entry matchesInString:text options:0 range:r]) {
++  NBCISignature *sig=[NBCISignature new];
++  sig.returnType=nbCIType([text substringWithRange:[fn rangeAtIndex:1]]);
++  if(!sig.returnType)return nil;
++  NSString *name=[text substringWithRange:[fn rangeAtIndex:2]];
++  NSString *args=[text substringWithRange:[fn rangeAtIndex:3]];
++  NSMutableArray *bindings=[NSMutableArray array];
++  for(NSString *part in [args componentsSeparatedByString:@","]) {
++   NSTextCheckingResult *m=[param firstMatchInString:part options:0 range:NSMakeRange(0,part.length)];
++   if(!m)return nil;
++   NBCIParameter *arg=[NBCIParameter new];
++   arg.name=[part substringWithRange:[m rangeAtIndex:2]];
++   arg.dataTypeDescription=nbCIType([part substringWithRange:[m rangeAtIndex:1]]);
++   if(!arg.dataTypeDescription)return nil;
++   // macOS 27 Metal binding kinds, measured on native Metal for value and destination.
++   arg.type=arg.dataTypeDescription.dataType==MTLDataTypeStruct?29:18;
++   [bindings addObject:arg];
++  }
++  sig.arguments=bindings;
++  out[name]=sig;
++ }
++ return out.count?out:nil;
++}
++static bool nbCIRuntime(NSString *source, MTLCompileOptions *options) {
++ if(![source containsString:@"__BUILDING_RUNTIME_COMPILE_HEADER__"])return false;
++ SEL sel=sel_registerName("additionalCompilerArguments");
++ if(![options respondsToSelector:sel])return false;
++ id flags=((id (*)(id,SEL))objc_msgSend)(options,sel);
++ if(![flags isKindOfClass:NSString.class])return false;
++ NSArray *words=[flags componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
++ return [words containsObject:@"-D_BUILDING_CORE_IMAGE_LIB_"] &&
++        [words containsObject:@"-D__BUILDING_RUNTIME_COMPILE_HEADER__"];
++}
++
+ @interface NBLibrary : NBObject
++@property(nonatomic,copy) NSDictionary<NSString *,NBCISignature *> *ciSignatures;
+ @property(nonatomic) NmbLibrary *handle;
+ @property(nonatomic,strong) id storage;          // what keeps the metallib's bytes mapped: its functions' bitcode, for stitching
+@@ -1926,4 +2016,16 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ @property(nonatomic,strong) MTLFunctionConstantValues *constantValues;   // specialized with (nil: none), for the zero-rest rebuild of a refused pipeline
+ @end
++@interface NBCIFunction : NBFunction
++@property(nonatomic,strong) NBCISignature *signature;
++@end
++@implementation NBCIFunction
++- (NBCIType *)returnType {return _signature.returnType;}
++- (NSArray *)arguments {return _signature.arguments;}
++@end
++static NBFunction *nbMakeFunction(NBLibrary *library, NSString *name) {
++ NBCISignature *sig=name?library.ciSignatures[name]:nil;
++ if(!sig)return [NBFunction new];
++ NBCIFunction *fn=[NBCIFunction new];fn.signature=sig;return fn;
++}
+ @interface NBFunctionConstant : NSObject
+ @property(nonatomic,copy) NSString *name;
+@@ -2117,5 +2219,5 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
+   return nil;
+  }
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=nbMakeFunction(self,name);function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  function.constantsText=text;function.library=self;function.constantValues=snapshot;if(error)*error=nil;return (id<MTLFunction>)function;
+ }
+@@ -2182,5 +2284,5 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
+   return nil;
+  }
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=nbMakeFunction(self,name);function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  function.library=self;return (id<MTLFunction>)function;
+ }
+@@ -2191,5 +2293,5 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
+                                   nmb_function_new_zero_constants(_handle,name.UTF8String);
+  if(!handle)return nil;
+- NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
++ NBFunction *function=nbMakeFunction(self,name);function.handle=handle;function.name=name;function.sourceName=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
+  function.library=self;
+  return (id<MTLFunction>)function;
+@@ -6455,5 +6557,17 @@ static void reportUnreadableLibrary(NSString *path) {
+  }
+  NSString *warnings=nil,*failure=nil;
+- NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
++ NSString *arguments=compileArguments(options);
++ NSDictionary *signatures=nil;
++ if(nbCIRuntime(source,options)) {
++  signatures=nbCISignatures(source);
++  if(!signatures) {
++   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
++                          userInfo:@{NSLocalizedDescriptionKey:@"Unsupported Core Image stitchable signature"}];
++   return nil;
++  }
++  // Only the two system macros and warning flag. Never forward arbitrary flags.
++  arguments=[arguments stringByAppendingString:@" -w -D_BUILDING_CORE_IMAGE_LIB_ -D__BUILDING_RUNTIME_COMPILE_HEADER__"];
++ }
++ NSData *metallib=compileMetalSource(source,arguments,&warnings,&failure);
+  if(!metallib) {
+   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+@@ -6463,4 +6577,11 @@ static void reportUnreadableLibrary(NSString *path) {
+  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
+  id<MTLLibrary> library=[(id<MTLDevice>)self newLibraryWithData:data error:error];
++ if(signatures && library) {
++  for(NSString *name in library.functionNames)if(!signatures[name]) {
++   if(error)*error=nbError(@"Core Image signature not found for a compiled function");
++   return nil;
++  }
++  ((NBLibrary *)library).ciSignatures=signatures;
++ }
+  // As Metal does: a library compiled with warnings comes with them as a CompileWarning error.
+  if(library && warnings.length && error)

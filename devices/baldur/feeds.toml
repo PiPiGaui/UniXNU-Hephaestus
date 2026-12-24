@@ -1,0 +1,24 @@
+# Local SoC and device package feeds for UniXNU-baldur (TB323FU).
+# Upstream Apple OSS sources come from UniXNU/UniXNU feeds.toml and the
+# profiles/os/ipados-27.0.1-24A446 profile.
+#
+# sm8850 is a local transition layer until a reviewed UniXNU-sm8850-common is
+# published; replace it with a git source pinned to a 40-character commit then.
+[[source]]
+name = "sm8850"
+kind = "soc"
+local = "soc/sm8850"
+
+[[source]]
+name = "baldur"
+kind = "package"
+local = "package"
+
+# Transitive metadata dependency of AdrenoMetal -> Adreno740 (baldur overrides Adreno740
+# via embedded_components with build-baldur-a840.py; zero SM8550 code is compiled/linked).
+[[source]]
+name = "Sm8550Platform"
+kind = "kit"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "507be685956d29a7e0f256f44547b732618c5375"
+path = "kits/Sm8550Platform"
