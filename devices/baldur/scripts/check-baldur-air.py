@@ -29,12 +29,12 @@ def check(condition, message):
 
 
 def shaders():
-    # The native probe builds four related programs by concatenating MSL.
+    # The native probe builds five related programs by concatenating MSL.
     render = re.findall(r'R"msl\((.*?)\)msl"', (HERE / "baldur-native-probe.mm").read_text(), re.S)
     rotate = re.findall(r'R"metal\((.*?)\)metal"', (HERE / "baldur-gpu-rotate.mm").read_text(), re.S)
-    check(len(render) == 5 and len(rotate) == 6, "review probe source selection")
-    yield "ui", "\n".join(render[:4])
-    yield "layers", render[4]
+    check(len(render) == 6 and len(rotate) == 6, "review probe source selection")
+    yield "ui", "\n".join(render[:5])
+    yield "layers", render[5]
     for i, source in enumerate(rotate):
         yield f"rot{i}", source
         if "TB_REVERSE" in source:
@@ -212,7 +212,7 @@ def verify(temp):
                         size += result["ir3_bytes"]
                     check(len(digest) == count and digest == expected, (exe, chip, lib.name, "cache drift"))
                     hits += result["cache_hits"]
-        check(total == 61 and hits == 2 * total, (chip, total, hits))
+        check(total == 63 and hits == 2 * total, (chip, total, hits))
         print(f"{chip} set1={int(set_one)} identical={total} ir3_bytes={size} warm={hits}")
 
 
