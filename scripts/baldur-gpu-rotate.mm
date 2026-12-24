@@ -3,6 +3,9 @@
 // Run as root for the GOP hand-off. Both test directions use anonymous pages.
 // --test-reverse --compare [--depth=3] benchmarks the original three kernels.
 // BALDUR_ROTATE=compare --test-reverse compares tile and tile4 offscreen.
+// BALDUR_TEST_SOURCE=managed|always|shared --test-reverse compares known
+// CPU modifications with per-submit marking and the original shared import.
+// BALDUR_TEST_WRITERS=managed|shared --test-reverse checks CPU/GPU changes.
 // BALDUR_ROTATE=tile4 opts in to vectorized tiling. Explicit CLI choices win.
 // Live scanout always serializes completion against its one physical buffer.
 // The tested A840 NativeMetal V2 device uses adaptive QoS. All other devices
@@ -424,6 +427,8 @@ struct Rotator {
         return slots != nil;
     }
 
+    // Set only by offscreen tests with explicit producer ownership.
+    bool managedTest = false;
     id<MTLBuffer> source(const NGPSwap &s) {
         Entry *victim = sources;
         for (auto &e : sources) {
@@ -434,7 +439,9 @@ struct Rotator {
             if (e.used < victim->used) victim = &e;
         }
         id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:(void *)s.address length:wholePages(s.bytes)
-                                                       options:MTLResourceStorageModeShared deallocator:nil];
+                                                       options:(managedTest ? MTLResourceStorageModeManaged :
+                                                                MTLResourceStorageModeShared) deallocator:nil];
+        if (managedTest && buffer) [buffer didModifyRange:NSMakeRange(0,s.bytes)];
         if (buffer) {
             ++imports;
             if (s.reserved) *victim = {s.reserved, s.address, s.bytes, ++serial, buffer};
@@ -565,12 +572,87 @@ struct TestPages {
     }
 };
 
+// Alternate known writers on an anonymous input. Full overwritten rows
+// include padding. Check every destination pixel after *each* completion,
+// not just the last one. Never import a live WindowServer surface here.
+int testWriters(bool reverse, Kernel kernel, bool managed) {
+    TestPages page;
+    if (!page.init(H,0)) return 1;
+    @autoreleasepool {
+        Rotator gpu{};
+        gpu.managedTest = managed;
+        if (!gpu.start(uintptr_t(page.dst),page.dstBytes,H*4,reverse,kernel)) return 1;
+        id<MTLBuffer> input = gpu.source(page.swap);
+        if (!input) return 1;
+        NSError *err = nil;
+        NSString *code = @R"metal(
+#include <metal_stdlib>
+using namespace metal;
+kernel void pattern(device uint *p [[buffer(0)]],
+                    constant uint &seed [[buffer(1)]],
+                    uint i [[thread_position_in_grid]]) {
+    p[i] = i * 0x9e3779b1u + seed;
+}
+)metal";
+        id<MTLLibrary> lib = [gpu.device newLibraryWithSource:code options:nil error:&err];
+        id<MTLFunction> fn = [lib newFunctionWithName:@"pattern"];
+        id<MTLComputePipelineState> fill = fn ?
+            [gpu.device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (!fill || fill.maxTotalThreadsPerThreadgroup < 128) {
+            fprintf(stderr,"rotate: producer unavailable: %s\n",err ? err.description.UTF8String : "pipeline");
+            return 1;
+        }
+        static_assert((TestPages::sp*H)%128==0);
+        constexpr uint32_t frames = 12;
+        uint64_t errors = 0;
+        for (uint32_t f=0;f<frames;++f) @autoreleasepool {
+            const uint32_t seed = 0x31008712u + f * 0xe6ac57d3u;
+            const bool cpu = f%3==0;
+            if (cpu) {
+                for (uint32_t i=0;i<TestPages::sp*H;++i) page.src[i]=i*0x9e3779b1u+seed;
+                if (managed) [input didModifyRange:NSMakeRange(0,page.srcBytes)];
+            } else {
+                id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (!enc) return 1;
+                [enc setComputePipelineState:fill];
+                [enc setBuffer:input offset:0 atIndex:0];
+                [enc setBytes:&seed length:sizeof(seed) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(TestPages::sp*H/128,1,1)
+                    threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                [enc endEncoding];
+                [cb commit];
+                if (!Rotator::complete(cb)) return 1;
+            }
+            if (!Rotator::complete(gpu.submit(page.swap,gpu.target))) return 1;
+            uint64_t bad = 0;
+            for (uint32_t x=0;x<W;++x) for (uint32_t y=0;y<H;++y) {
+                const uint32_t idx = reverse ? x*H+H-1-y : (W-1-x)*H+y;
+                const uint32_t expected = uint32_t(y*TestPages::sp+x)*0x9e3779b1u+seed;
+                if (page.dst[idx]!=expected) ++bad;
+            }
+            if (bad) fprintf(stderr,"rotate: writer frame=%u cpu=%d bad=%llu\n",f,int(cpu),bad);
+            errors+=bad;
+        }
+        fprintf(stderr,"rotate: writers managed=%d reverse=%d frames=%u pixels=%u errors=%llu imports=%llu\n",
+                int(managed),int(reverse),frames,frames*W*H,errors,gpu.imports);
+        return errors || gpu.imports!=1 ? 1 : 0;
+    }
+}
+
 int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned depth) {
     TestPages plane[3];
     for (unsigned i = 0; i < depth; ++i) if (!plane[i].init(dp, i)) return 1;
     @autoreleasepool {
         Rotator gpu{};
         if (!gpu.start(uintptr_t(plane[0].dst), plane[0].dstBytes, dp * 4, reverse, kernel)) return 1;
+        // Only these anonymous test pages have a known CPU writer. A live
+        // compositor surface can change outside this process.
+        const char *testMode = getenv("BALDUR_TEST_SOURCE");
+        if (testMode && strcmp(testMode,"shared") && strcmp(testMode,"always") && strcmp(testMode,"managed")) return 2;
+        const bool always = testMode && !strcmp(testMode, "always");
+        gpu.managedTest = always || (testMode && !strcmp(testMode, "managed"));
+        fprintf(stderr, "test-source %s\n",gpu.managedTest ? (always?"always":"managed") : "shared");
         id<MTLBuffer> targets[3] = {gpu.target, nil, nil};
         for (unsigned i = 1; i < depth; ++i) {
             targets[i] = [gpu.device newBufferWithBytesNoCopy:plane[i].dst length:wholePages(plane[i].dstBytes)
@@ -591,6 +673,7 @@ int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned 
             TestPages &p = plane[i];
             p.salt = 0x5d1e3ab7u;
             for (size_t j = 0; j < wholePages(p.srcBytes) / 4; ++j) p.src[j] = p.pattern(j);
+            if (gpu.managedTest) [gpu.source(p.swap) didModifyRange:NSMakeRange(0,p.srcBytes)];
             memset(p.dst, 0x5a, wholePages(p.dstBytes));
         }
         id<MTLCommandBuffer> pending[3] = {};
@@ -609,6 +692,7 @@ int testPlane(bool reverse, Kernel kernel, size_t dp, unsigned frames, unsigned 
                 }
                 if (i < frames) {
                     begin[s] = now();
+                    if (always) [gpu.source(plane[s].swap) didModifyRange:NSMakeRange(0,plane[s].srcBytes)];
                     pending[s] = gpu.submit(plane[s].swap, targets[s]);
                     if (!pending[s]) { ok = false; break; }
                 }
@@ -1010,6 +1094,16 @@ int main(int argc, char **argv) {
             }
         }
         if (testing) {
+            if (const char *writers=getenv("BALDUR_TEST_WRITERS")) {
+                if (compare || paired || depth || getenv("BALDUR_TEST_SOURCE") ||
+                    (strcmp(writers,"managed") && strcmp(writers,"shared"))) return usage();
+                @try {
+                    return testWriters(reverse,kernel,!strcmp(writers,"managed"));
+                } @catch (NSException *e) {
+                    fprintf(stderr,"rotate: writers exception: %s\n",e.reason.UTF8String);
+                    return 1;
+                }
+            }
             // --compare retains its original suite. --quad128 is an explicit opt-in.
             const Kernel variants[] = {Kernel::Scalar, Kernel::Tile,
                 kernel == Kernel::Quad128 ? Kernel::Quad128 : Kernel::Quad, Kernel::Tile4};
