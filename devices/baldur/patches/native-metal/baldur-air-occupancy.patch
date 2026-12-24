@@ -1,0 +1,114 @@
+Skip unwinnable A840 occupancy retries after baldur-air-hoist.patch.
+Keep all spill, correctness and safety decisions. No changes to the ISA,
+cache format, wave size, Mesa device data or application-visible limits.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -11802,4 +11802,15 @@
+     }
+
++    // Only for choices ranked by spills, wave width and occupancy. Mesa
++    // clamps max_waves to the device limit and honors IR3_SINGLE_ONLY.
++    // Recheck the winner after each retry. Never prune correctness passes.
++    auto full_single_occupancy = [&]() {
++        return chip_id == NM_AIR_CHIP_ADRENO_840 &&
++               !compiler->info->props.supports_double_threadsize &&
++               sh_opts.api_wavesize == IR3_SINGLE_ONLY && sh_opts.real_wavesize == IR3_SINGLE_ONLY &&
++               v->pvtmem_size == 0u && !v->info.double_threadsize && v->info.max_waves > 0 &&
++               static_cast<unsigned>(v->info.max_waves) == compiler->info->max_waves;
++    };
++
+     // Zero-spill & zero-W128-regression guard for aggressive uniform-if hoisting (v49):
+     // if aggressive hoisting caused private-memory spilling OR dropped a borderline FS from
+@@ -11811,5 +11822,5 @@
+             (v->info.max_reg >= 28) ||
+             (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16);
+-        if (check_cons) {
++        if (check_cons && !full_single_occupancy()) {
+             // Try progressively tighter aggressive hoists (160, 120, 96, 64 scalars)
+             // when aggressive hoisting spilled or blew up register footprint (e.g. SNL FS228
+@@ -11818,5 +11829,5 @@
+             auto try_mid_budget = [&](uint32_t scalar_cap) {
+                 // An equal or larger cap would accept exactly the same loads.
+-                if (prune_hoist && initial_hoisted_scalars <= scalar_cap) return;
++                if ((prune_hoist && initial_hoisted_scalars <= scalar_cap) || full_single_occupancy()) return;
+                 nir_shader *mid_nir = nir_shader_clone(nullptr, pre_hoist_nir);
+                 mark_speculatable_global_const_loads(mid_nir);
+@@ -11883,5 +11894,5 @@
+             }
+         }
+-        if (pre_hoist_nir && check_cons) {
++        if (pre_hoist_nir && check_cons && !full_single_occupancy()) {
+             hoist_uniform_if_const_loads(pre_hoist_nir, /*aggressive=*/false);
+             mark_speculatable_global_const_loads(pre_hoist_nir);
+@@ -11966,4 +11977,5 @@
+     if (pre_licm_nir) {
+         auto needs_licm_fb = [&]() -> bool {
++            if (full_single_occupancy()) return false;
+             return (v->pvtmem_size > 0u) ||
+                    (entry.stage == AirStage::Fragment && !v->info.double_threadsize && v->info.max_reg <= 16) ||
+@@ -12055,4 +12067,5 @@
+     if (pre_f2f32_phi_nir) {
+         const bool already_max_occ =
++            full_single_occupancy() ||
+             (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
+         if (!already_max_occ) {
+@@ -12114,4 +12127,5 @@
+     if (pre_lsr_unroll_nir) {
+         const bool already_max_occ =
++            full_single_occupancy() ||
+             (v->pvtmem_size == 0u && v->info.double_threadsize && v->info.max_waves >= 8);
+         if (!already_max_occ) {

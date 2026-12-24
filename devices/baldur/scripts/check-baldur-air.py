@@ -3,7 +3,8 @@
 """Compare A840 IR3 and cache files offline. No tablet or boot image required.
 
 Use the NativeMetal checkout prepared by build-baldur-native-metal.py
---air-hoist. Revert just that patch in a temporary directory for comparison.
+--air-hoist or --air-occupancy. For the latter, pass --air-occupancy here
+as well to compare with the hoist-only build.
 """
 import argparse
 import hashlib
@@ -90,8 +91,54 @@ def shaders():
         lines.append("}")
     yield "pressure", "\n".join(lines)
 
+    # Dynamic sampling, a half-precision merge, linear and periodic reads.
+    yield "loops", header + """
+fragment float4 maskTrail(float4 p [[position]], texture2d<float> m [[texture(0)]],
+                          constant float &dx [[buffer(0)]], constant uint &count [[buffer(1)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float u = p.x / 64.f, y = p.y / 64.f, step = dx, a = 0.f;
+    #pragma clang loop unroll(disable)
+    for (uint n = count; n != 0u; --n) {
+        float w = m.sample(s, float2(u, y), level(0.f)).r;
+        a = max(a, w);
+        u = fma(p.x, step, u);
+    }
+    return float4(a, a, a, a);
+}
+fragment float4 shadowWeight(float4 p [[position]], device const half *mask [[buffer(0)]],
+                               constant uint &count [[buffer(1)]]) {
+    half weight = half(0.5);
+    float a = p.x;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < count; ++i) {
+        if (a < p.y)
+            weight = mask[i];
+        a = fma(float(weight), a, p.y);
+    }
+    return float4(a);
+}
+fragment float4 lineSum(float4 p [[position]], device const float4 *samples [[buffer(0)]],
+                        constant uint &count [[buffer(1)]]) {
+    float4 acc = p;
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < count; ++i)
+        acc += samples[i];
+    return acc;
+}
+kernel void periodicSum(device const float *src [[buffer(0)]],
+                       device float *dst [[buffer(1)]],
+                       constant uint2 &size [[buffer(2)]],
+                       uint x [[thread_position_in_grid]]) {
+    float total = 0.0;
+    #pragma clang loop unroll(disable)
+    for (uint i = x; i < size.y; ++i)
+        total += src[(i * (x + 1u)) & 255u];
+    dst[x] = total;
+}
+"""
 
-def build(tree, source, mesa, temp):
+
+def build(tree, source, mesa, temp, occupancy):
     sys.path.insert(0, str(tree / "scripts"))
     plugin = runpy.run_path(str(tree / "scripts/build-native-metal-plugin.py"))
     tools = {name: subprocess.check_output(["xcrun", "--find", name], text=True).strip()
@@ -104,8 +151,9 @@ def build(tree, source, mesa, temp):
     before = temp / rel
     before.parent.mkdir(parents=True)
     shutil.copyfile(source / rel, before)
-    subprocess.run(["git", "apply", "--reverse", PATCH], cwd=temp, check=True)
-    check(before.read_bytes() != (source / rel).read_bytes(), "hoist patch was not reversed")
+    patch = PATCH.with_name("baldur-air-occupancy.patch") if occupancy else PATCH
+    subprocess.run(["git", "apply", "--reverse", patch], cwd=temp, check=True)
+    check(before.read_bytes() != (source / rel).read_bytes(), f"{patch.name} was not reversed")
     flags = [tools["clang++"], "-isysroot", tools["sdk"], "-std=c++20", "-O3", "-DNDEBUG",
              "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1", "-DUTIL_ARCH_LITTLE_ENDIAN=1",
              "-DUTIL_ARCH_BIG_ENDIAN=0", "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1",
@@ -164,7 +212,7 @@ def verify(temp):
                         size += result["ir3_bytes"]
                     check(len(digest) == count and digest == expected, (exe, chip, lib.name, "cache drift"))
                     hits += result["cache_hits"]
-        check(total == 57 and hits == 2 * total, (chip, total, hits))
+        check(total == 61 and hits == 2 * total, (chip, total, hits))
         print(f"{chip} set1={int(set_one)} identical={total} ir3_bytes={size} warm={hits}")
 
 
@@ -173,11 +221,12 @@ def main():
     cli.add_argument("--tree", type=Path, required=True)
     cli.add_argument("--source", type=Path, required=True)
     cli.add_argument("--mesa-host", type=Path, help="reuse an existing host build for the same Mesa pin")
+    cli.add_argument("--air-occupancy", action="store_true", help="compare against the hoist-only build")
     args = cli.parse_args()
     with tempfile.TemporaryDirectory(prefix="baldur-air-") as folder:
         temp = Path(folder)
         mesa = args.mesa_host.resolve() if args.mesa_host else temp / "mesa"
-        build(args.tree.resolve(), args.source.resolve(), mesa, temp)
+        build(args.tree.resolve(), args.source.resolve(), mesa, temp, args.air_occupancy)
         verify(temp)
 
 
