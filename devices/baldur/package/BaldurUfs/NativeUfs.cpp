@@ -5,6 +5,13 @@
 #include "BaldurDataWindow.h"
 #include "BaldurSlotAb.h"
 #include <IOKit/IOService.h>
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API && NATIVE_UFS_SM8850 && !NATIVE_UFS_PROBE_ONLY
+#define BALDUR_BOOT_UPDATE 1
+#include "BaldurBootUpdate.h"
+#include <IOKit/IOUserClient.h>
+#include <kern/task.h>
+#include <sys/systm.h>
+#endif
 #include "BaldurUfsIdentity.h"
 #include <libkern/c++/OSSymbol.h>
 static unsigned gRootLun = 0;
@@ -1664,7 +1671,7 @@ static uint32_t be32w (const uint8_t *at)
 
 #if !defined(NATIVE_UFS_PROBE_ONLY) || !NATIVE_UFS_PROBE_ONLY
 // ---- Persistent Data store window (data-persist) ----------------------------------------------------------
-// The only part of this driver that ever writes. The consumer (NativeRamBlock's overlay) asks for a window of the given
+// The consumer (NativeRamBlock's overlay) asks for a window of the given
 // size at the END of the userdata partition. Mode 1 (boot argument data-persist=1) only reads: it proves the window and
 // lets the consumer inspect its header. Mode 2 additionally opens the write window. A window is refused unless it lies inside
 // the partition, clear of the flashed root image plus a 4 MiB guard, and is at most a quarter of the partition.
@@ -2040,6 +2047,217 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
   }
   return 1;
 }
+
+#if defined(BALDUR_BOOT_UPDATE)
+// One owner stages both images in independently allocated 128 KiB pieces.
+// No user-space address survives a call. Only Capture and Commit touch UFS.
+namespace baldurBoot {
+struct TryGuard {
+  bool &busy;
+  bool held;
+  explicit TryGuard (bool &flag) : busy (flag), held (!__atomic_exchange_n (&flag, true, __ATOMIC_ACQUIRE)) {}
+  ~TryGuard () { if (held) __atomic_store_n (&busy, false, __ATOMIC_RELEASE); }
+};
+static bool busy, mediaBusy;
+struct Image {
+  uint8_t *piece[kChunks];
+  bool matches (const uint8_t expected[32]) const {
+    SHA256_CTX ctx;
+    SHA256_Init (&ctx);
+    for (auto p : piece) {
+      if (!p) return false;
+      SHA256_Update (&ctx, p, kChunk);
+    }
+    uint8_t digest[32];
+    SHA256_Final (digest, &ctx);
+    return !memcmp (digest, expected, sizeof (digest));
+  }
+  void clear () {
+    for (auto &p : piece) {
+      if (p) IOFreeData (p, kChunk);
+      p = nullptr;
+    }
+  }
+};
+static struct {
+  task_t owner;
+  Image original, staged;
+  uint8_t *scratch;
+  uint8_t gptDigest[32], expected[32];
+  uint32_t copied, received;
+  bool uploading;
+} session;
+
+static void closeSession ()
+{
+  session.original.clear ();
+  session.staged.clear ();
+  if (session.scratch) IOFreeData (session.scratch, kChunk);
+  if (session.owner) task_deallocate (session.owner);
+  session.owner = nullptr;
+  session.scratch = nullptr;
+  session.copied = session.received = 0;
+  session.uploading = false;
+}
+
+// Always use the existing slot's permanent DMA bounce area. A timed-out
+// command may still own that area, but never any of the session allocations.
+static bool transfer (uint32_t lba, uint32_t blocks, uint8_t *data, bool write = false)
+{
+  static_assert (kChunk == kDataMax, "boot chunk must fit one command slot");
+  const bool gpt = !write && blocks == kGptBlocks && (lba == 1 || lba == kLastLunBlock - kTableBlocks);
+  if (!gpt && (blocks != kSectors || lba < kFirst || lba > kFirst + kBlocks - kSectors ||
+               (lba - kFirst) % kSectors)) return false;
+  if (!gHost.ready || gHost.poisoned || gHostPanic) return false;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  if (gHost.poisoned || gHostPanic) {
+    hostSlotGive (slot, pooled);
+    return false;
+  }
+  const uint32_t bytes = blocks * 4096;
+  const uint8_t cdb[10] = { uint8_t (write ? 0x2a : 0x28), uint8_t (write ? 8 : 0),
+    uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba), 0, 0, uint8_t (blocks), 0 };
+  if (write) {
+    memcpy (slot.data, data, bytes);
+    __atomic_store_n (&gBootWriteLba, lba, __ATOMIC_RELEASE);
+  }
+  uint32_t scsi = 0;
+  IOReturn status;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, kLun, cdb, 10, write ? 1 : 2, bytes, 30000000, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  if (write) __atomic_store_n (&gBootWriteLba, UINT32_MAX, __ATOMIC_RELEASE);
+  else if (status == kIOReturnSuccess) memcpy (data, slot.data, bytes);
+  hostSlotGive (slot, pooled);
+  return status == kIOReturnSuccess;
+}
+
+static bool checkGpt (bool initial)
+{
+  constexpr size_t span = kGptBlocks * 4096;
+  uint8_t *p = session.scratch;
+  if (!transfer (1, kGptBlocks, p) || !transfer (kLastLunBlock - kTableBlocks, kGptBlocks, p + span) ||
+      !validGpt (p, p + span)) return false;
+  SHA256_CTX ctx;
+  uint8_t digest[32];
+  SHA256_Init (&ctx);
+  SHA256_Update (&ctx, p, 2 * span);
+  SHA256_Final (digest, &ctx);
+  if (initial) memcpy (session.gptDigest, digest, sizeof (digest));
+  return !memcmp (session.gptDigest, digest, sizeof (digest));
+}
+
+static IOReturn capture ()
+{
+  session.scratch = static_cast<uint8_t *> (IOMallocData (kChunk));
+  if (!session.scratch) return kIOReturnNoMemory;
+  if (!checkGpt (true)) return kIOReturnNotPermitted;
+  for (uint32_t i = 0; i < kChunks; ++i) {
+    auto &p = session.original.piece[i];
+    p = static_cast<uint8_t *> (IOMallocData (kChunk));
+    if (!p) return kIOReturnNoMemory;
+    if (!transfer (kFirst + i * kSectors, kSectors, p)) return kIOReturnIOError;
+  }
+  session.owner = current_task ();
+  task_reference (session.owner);
+  return kIOReturnSuccess;
+}
+
+static bool compareMedia (const Image &image)
+{
+  for (uint32_t i = 0; i < kChunks; ++i) {
+    if (!transfer (kFirst + i * kSectors, kSectors, session.scratch) ||
+        memcmp (session.scratch, image.piece[i], kChunk)) return false;
+  }
+  return checkGpt (false);
+}
+
+static IOReturn commit ()
+{
+  if (!session.uploading || session.received != kBytes ||
+      !session.staged.matches (session.expected) || !validImage (session.staged.piece)) return kIOReturnBadArgument;
+  // No writes until both GPT copies and all 96 MiB still match Capture.
+  if (!compareMedia (session.original)) return kIOReturnNotPermitted;
+  uint32_t lowest = kChunks;
+  bool written = true;
+  for (uint32_t i = kChunks; i-- > 0;) {
+    if (!memcmp (session.original.piece[i], session.staged.piece[i], kChunk)) continue;
+    lowest = i; // Include an unsuccessful command: some sectors may already be on disk.
+    written = transfer (kFirst + i * kSectors, kSectors, session.staged.piece[i], true);
+    if (!written) break;
+  }
+  if (lowest == kChunks || (written && compareMedia (session.staged))) return kIOReturnSuccess;
+  // Do not issue more I/O to a poisoned controller or a changed GPT.
+  bool restored = checkGpt (false);
+  for (uint32_t i = kChunks; restored && i-- > lowest;) {
+    if (!memcmp (session.original.piece[i], session.staged.piece[i], kChunk)) continue;
+    restored = transfer (kFirst + i * kSectors, kSectors, session.original.piece[i], true);
+  }
+  restored = restored && compareMedia (session.original);
+  IOLog ("BALDUR-BOOT: boot_b update failed, original %s\n", restored ? "restored" : "NOT verified");
+  return restored ? kIOReturnAborted : kIOReturnIOError;
+}
+
+static IOReturn handle (const Request &r)
+{
+  if (r.op == Close) {
+    closeSession ();   // An administrator can reclaim an abandoned upload.
+    return kIOReturnSuccess;
+  }
+  if (r.op != Capture && current_task () != session.owner) return kIOReturnNotPermitted;
+  if (r.op == Capture || r.op == Commit) {
+    TryGuard io (mediaBusy);
+    if (!io.held || __atomic_load_n (&gUfsPmClocksGated, __ATOMIC_ACQUIRE)) return kIOReturnBusy;
+    if (r.op == Capture) {
+      if (session.owner) return kIOReturnBusy;
+      const IOReturn rc = capture ();
+      if (rc != kIOReturnSuccess) closeSession ();
+      return rc;
+    }
+    const IOReturn rc = commit ();
+    closeSession ();
+    return rc;
+  }
+  if (r.op == Begin) {
+    if (session.uploading || session.copied != kBytes || !session.original.matches (r.oldSHA256))
+      return kIOReturnBadArgument;
+    memcpy (session.expected, r.newSHA256, sizeof (session.expected));
+    session.uploading = true;
+    return kIOReturnSuccess;
+  }
+  if (!r.address || r.offset >= kBytes || r.offset % kChunk) return kIOReturnBadArgument;
+  const uint32_t i = r.offset / kChunk;
+  if (r.op == Read && !session.uploading && r.offset == session.copied) {
+    if (copyout (session.original.piece[i], r.address, kChunk)) return kIOReturnVMError;
+    session.copied += kChunk;
+    return kIOReturnSuccess;
+  }
+  if (r.op == Upload && session.uploading && r.offset == session.received) {
+    auto &p = session.staged.piece[i];
+    if (!p) p = static_cast<uint8_t *> (IOMallocData (kChunk));
+    if (!p) return kIOReturnNoMemory;
+    if (copyin (r.address, p, kChunk)) return kIOReturnVMError;
+    session.received += kChunk;
+    return kIOReturnSuccess;
+  }
+  return kIOReturnBadArgument;
+}
+} // namespace baldurBoot
+
+extern "C" IOReturn baldur_ufs_boot_update (const void *data, size_t length)
+{
+  if (!data || length != sizeof (baldurBoot::Request)) return kIOReturnBadArgument;
+  const IOReturn auth = IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator);
+  if (auth != kIOReturnSuccess) return auth;
+  baldurBoot::TryGuard call (baldurBoot::busy);
+  if (!call.held) return kIOReturnBusy;
+  baldurBoot::Request request;
+  memcpy (&request, data, sizeof (request));
+  return baldurBoot::handle (request);
+}
+#endif
 
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
 extern "C" int native_ufs_extra_fault (uint32_t *out)
@@ -3567,6 +3785,10 @@ extern "C" int baldur_ufs_system_sleep (uint32_t suspend)
   static const uint32_t kDelayMask = (1u << 4) | (1u << 5) | (1u << 6);
   if (!gHost.ready || gHost.poisoned || !gHost.hc) return 0;
   if (suspend) {
+#if defined(BALDUR_BOOT_UPDATE)
+    baldurBoot::TryGuard io (baldurBoot::mediaBusy);
+    if (!io.held) return -16;
+#endif
     if (__atomic_load_n (&baldur_ufs_s2idle_clk_gate, __ATOMIC_ACQUIRE) == 0u) return 0;
     if (gUfsPmSavedMask != 0u) return 0;
     if (!gUfsPmGcc) {

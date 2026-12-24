@@ -88,6 +88,7 @@ struct DpState {
 	unsigned switchRequested, videoMode;
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
+	bool followHotplug, resumeOnWake;
 	unsigned shownMode, wantMode, backSlot;
 	// A fault is local to this attachment. Release and recreate the
 	// logical display if the active mode fails after WindowServer's ACK.
@@ -96,7 +97,7 @@ struct DpState {
 	bool starved[baldurVideo::Count+BALDUR_DP_MAX_MODES];
 	uintptr_t deskBase;
 	IOMemoryMap *desktopSlots; // one WC mapping, lifetime of the worker
-	IOMemoryDescriptor *scanout; // lifetime of the DP worker, log entry only
+	IOMemoryDescriptor *scanout; // lifetime of the DP worker, DP entries only
 	unsigned profile;
 	uint8_t edid[512];
 	DpRxCaps receiver;
@@ -786,7 +787,19 @@ void dpWorkerThread(void *arg, wait_result_t)
 			// On failure try the last live mode once. The workloop waits
 			// without holding this lock and never participates in training.
 			IOLockLock(st->lock);
-			if (probe.current() && st->desktop && st->changing) {
+			// HPD may precede USB power or DDC readiness. The desktop path
+			// returns before the diagnostic retry below, so preserve the
+			// pending attachment for one delayed probe of this generation.
+			if (probe.current() && st->desktop && !st->changing && !st->dirty &&
+			    !ok && !probe.directRequest && !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
+				if (!retry && (triedSink || !held)) {
+					st->dirty = st->retry = true;
+					reportSink(st, triedSink ? "edid-retry" : "usb-retry");
+				} else {
+					st->edidLen = st->modeCount = 0U;
+					reportSink(st, step);
+				}
+			} else if (probe.current() && st->desktop && st->changing) {
 				if (probe.modeIndex != st->wantMode) {
 					st->videoMode = st->wantMode;
 					st->dirty = true;
@@ -899,6 +912,46 @@ extern "C" void baldur_dp_mirror_blank(void)
 		__atomic_store_n(&dpMirror::m.stopping, true, __ATOMIC_RELEASE);
 }
 
+// Invalidate pending training and flips before changing routes. Only the
+// AUX worker touches the hardware. An asleep plug records intent without
+// starting the test pattern or publishing a screen that cannot receive frames.
+static void refreshConnectorLocked(DpState *st, const BaldurDpAltEvent *ev)
+{
+	st->profile = 0;
+	st->videoMode = baldurVideo::FHD;
+	st->halfBlank = false;
+	st->resumeOnWake = st->followHotplug && __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE);
+	st->desktop = st->followHotplug && !st->resumeOnWake;
+	st->online = st->changing = false;
+	IOLockWakeup(st->lock, &st->changing, false);
+	IOLockWakeup(st->lock, &st->queued, false);
+	st->canSwitch = false;
+	st->switchRequested = 0;
+	st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
+	st->alt = *ev;
+	st->edidLen = st->modeCount = 0U;
+	__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);
+	st->retry = false;
+	reportSink(st, st->resumeOnWake ? "display-asleep" : ev->connected ? "probing" : (ev->pin_assign ? "hpd-low" : "disconnected"));
+	st->dirty = ev->connected && !st->resumeOnWake;
+	IOLockWakeup(st->lock, &st->dirty, false);
+}
+
+// Some direct displays keep HPD high across standby. Wait for a real wake
+// edge in that case. A physical unplug or an explicit dp-stop cancels it.
+extern "C" void baldur_dp_display_power(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !st->scanout) return;
+	IOLockLock(st->lock);
+	const bool asleep = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0;
+	if (st->followHotplug && st->alt.connected && st->resumeOnWake != asleep) {
+		const auto ev = st->alt;
+		refreshConnectorLocked(st, &ev);
+	}
+	IOLockUnlock(st->lock);
+}
+
 extern "C" void
 baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 {
@@ -919,26 +972,8 @@ baldur_dp_notify_altmode(const BaldurDpAltEvent *ev)
 			IOLockWakeup(st->lock, &st->dirty, false);
 		}
 	} else if (changed) {
-		st->profile = 0;
-		st->videoMode = baldurVideo::FHD;
-		st->halfBlank = false;
-		// Only a physical attachment starts automatic extension. A service
-		// IRQ or dp-stop must never rearm it. The normal menu is AUX-only.
-		st->desktop = ev->connected && st->shared && st->testPattern && st->scanout &&
-		              !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE);
-		st->online = st->changing = false;
-		IOLockWakeup(st->lock, &st->changing, false);
-		IOLockWakeup(st->lock, &st->queued, false);
-		st->canSwitch = false;
-		st->switchRequested = 0;
-		st->serviceIrqs = ev->hpd_irq ? 1U : 0U;
-		st->alt = *ev;
-		st->edidLen = st->modeCount = 0U;
-		__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);
-		st->retry = false;
-		reportSink(st, ev->connected ? "probing" : (ev->pin_assign ? "hpd-low" : "disconnected"));
-		st->dirty = true;
-		IOLockWakeup(st->lock, &st->dirty, false);
+		st->followHotplug = ev->connected && st->shared && st->testPattern && st->scanout;
+		refreshConnectorLocked(st, ev);
 	}
 	IOLockUnlock(st->lock);
 }
@@ -951,7 +986,14 @@ extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 	if (!st || !st->testPattern) return false;
 	IOLockLock(st->lock);
 	if (action == 12U) {
-		const bool was = st->desktop;
+		const bool was = st->desktop || st->followHotplug;
+		if (was) {
+			// An unconsumed hotplug cannot turn into a diagnostic pattern.
+			st->dirty = st->online = st->canSwitch = false;
+			st->switchRequested = 0;
+			__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);
+		}
+		st->followHotplug = st->resumeOnWake = false;
 		st->desktop = st->changing = false;
 		IOLockWakeup(st->lock, &st->changing, false);
 		IOLockWakeup(st->lock, &st->queued, false);
@@ -969,7 +1011,12 @@ extern "C" bool baldur_dp_repeat_pattern(unsigned action)
 	                  (action >= 4U && action <= 10U && mode < baldurVideo::Count &&
 	                  (!baldurVideo::modes[mode].wide() || pinC)));
 	const bool change = (action == 2U || action == 3U) && st->running && st->canSwitch && !st->switchRequested;
-	const bool ok = st->alt.connected && !st->dirty && (idle || change);
+	const bool ok = st->alt.connected && !st->dirty && (idle || change) &&
+	                !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE);
+	if (ok) {
+		st->followHotplug = action == 11U;
+		st->resumeOnWake = false;
+	}
 	if (ok && change) {
 		st->switchRequested = action;
 	} else if (ok) {

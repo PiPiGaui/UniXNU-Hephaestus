@@ -60,7 +60,58 @@ def addon(path):
     return files
 
 
-def merge_r54(base, scripts):
+
+def dual_menu(menu):
+    # The two low-resolution DP buffers alias the manual overlay test buffers.
+    # Keep that experiment on its own entry while touch stays on for every entry.
+    header, touch, verbose = menu.split("[[entry]]")
+    daily = verbose.replace('id = "verbose"', 'id = "xnu"')
+    daily = daily.replace("macOS - Verbose Log", "macOS")
+    daily = daily.replace(" -v baldur-early-console=1 ", " baldur-early-console=0 ")
+    native = verbose.replace('id = "verbose"', 'id = "native"')
+    native = native.replace("macOS - Verbose Log", "macOS - NativeMetal")
+    native = native.replace("tu-debug=sysmem tu-cb=0", "tb-nm=1")
+    overlay = touch.replace('id = "xnu"', 'id = "overlay"')
+    overlay = overlay.replace("macOS - Multi-Touch", "macOS - DPU Overlay Test")
+    if ("dp=2 tb-tpg=2 " not in daily or "dpu-overlay=1 " not in daily
+            or "baldur-early-console=0 " not in daily or "dpu-overlay=2 " not in overlay):
+        raise ValueError("unexpected R54 menu")
+    return "[[entry]]".join([header, daily, verbose, native, overlay])
+
+
+def dual_plugin(out, new):
+    """Use a distinct bundle and executable so both menu choices work on persistent Data."""
+    import plistlib
+    import shutil
+
+    name = "BaldurNativeMetal"
+    bundle = out / (name + ".bundle")
+    shutil.copytree(out / "NativeAdrenoMetal.bundle", bundle)
+    info = bundle / "Contents/Info.plist"
+    plist = plistlib.loads(info.read_bytes())
+    (bundle / "Contents/MacOS" / plist["CFBundleExecutable"]).rename(bundle / "Contents/MacOS" / name)
+    plist.update(CFBundleExecutable=name, CFBundleIdentifier="org.unixnu.baldur.NativeMetal")
+    info.write_bytes(plistlib.dumps(plist))
+    run("codesign", "--force", "--sign", "-", "--pagesize", "4096", bundle)
+    run("codesign", "--verify", "--strict", bundle)
+
+    def record(path, mode, data):
+        def aligned(blob):
+            return blob + bytes(-len(blob) % 8)
+        encoded = path.encode() + b"\0"
+        packed = zlib.compress(data, 9)
+        if len(encoded) > 160:
+            raise ValueError(path)
+        new[path] = (struct.pack("<IIQQ", len(encoded), mode, len(data), len(packed))
+                     + aligned(encoded) + aligned(packed))
+
+    for path in sorted(p for p in bundle.rglob("*") if p.is_file()):
+        record("GPUBundles/" + path.relative_to(out).as_posix(),
+               0o755 if path.parent.name == "MacOS" else 0o644, path.read_bytes())
+    record("GPUBundles/" + name + ".publish", 0o644, b"1\n")
+
+
+def merge_r54(base, scripts, dual=False):
     original = checked(base / "orig.GPU", "8c33661520a0fbda91e730e2a358d588b2bb65e3f696ee459bb2af9976ef4b7d")
     trust = checked(base / "orig.TRU", "74237f2d74f632cbd10a1e13a9eccbbb55a47aad41622a476a2ee9e7175b4d39")
     old, new = addon(original), addon(Path("gpu-only.addon"))
@@ -70,6 +121,9 @@ def merge_r54(base, scripts):
     keep = {k: v for k, v in old.items() if not gpu(k)}
     if len(keep) != 33 or len(new) != 6 or not all(map(gpu, new)):
         raise ValueError("unexpected GPU package layout")
+    if dual:
+        keep, new = old, {}
+        dual_plugin(Path.cwd(), new)
     body = b"".join(new.values()) + b"".join(keep.values())
     result = Path("native.GPU")
     result.write_bytes(struct.pack("<8sIIQ", b"NGPUADD2", len(new)+len(keep), 0, 24+len(body)) + body)
@@ -83,15 +137,22 @@ def merge_r54(base, scripts):
     hashes = runpy.run_path(str(scripts / "build-boot-runtime.py"))["addon_hashes"]
     before = hashes(original, Path("audit-old"))
     after = hashes(result, Path("audit-native"))
-    if before != [data[i:i+20].hex() for i in range(d+24, len(data), 24)] or len(after) != 13:
+    if before != [data[i:i+20].hex() for i in range(d+24, len(data), 24)] or len(after) != (18 if dual else 13):
         raise ValueError("unexpected owner module")
     run(sys.executable, scripts / "trust-append-module.py", "base.TRU", "native.TRU", *after)
     if Path("native.TRU").read_bytes()[a:d] != data[a:d]:
         raise ValueError("OS trust modules changed")
     run("codesign", "--verify", "--strict", "audit-native/GPUBundles/NativeAdrenoMetal.bundle")
+    if dual:
+        if not set(before).issubset(after):
+            raise ValueError("R54 signatures changed")
+        run("codesign", "--verify", "--strict", "audit-native/GPUBundles/BaldurNativeMetal.bundle")
     menu = (base / "unixnu.toml").read_text()
     if menu.count("tu-debug=sysmem tu-cb=0") != 2:
         raise ValueError("expected both R54 entries")
+    if dual:
+        Path("unixnu.toml").write_text(dual_menu(menu))
+        return
     menu = menu.replace("tu-debug=sysmem tu-cb=0 ", "", 1)
     Path("unixnu.toml").write_text(menu.replace("tu-debug=sysmem tu-cb=0", "baldur-a840-watch=1"))
 
@@ -100,7 +161,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("tree", "native", "patch-dir", "out", "r54"):
         parser.add_argument("--"+key, type=lambda p: Path(p).resolve(), required=key != "r54")
+    parser.add_argument("--dual", action="store_true", help="keep R54 and add a NativeMetal boot entry")
     args = parser.parse_args()
+    if args.dual and not args.r54:
+        parser.error("--dual needs --r54")
     scripts, out = args.tree / "scripts", args.out
     patches = [checked(args.patch_dir / k, v) for k, v in PATCHES.items()]
     out.mkdir(parents=True, exist_ok=False)
@@ -132,7 +196,7 @@ def main():
         "--prefix", "GPUBundles", "--allow-no-shader-cache", "gpu-only.addon",
         env=dict(os.environ, COPYFILE_DISABLE="1", ADRENO_PLUGIN_DIR=str(out)))
     if args.r54:
-        merge_r54(args.r54, scripts)
+        merge_r54(args.r54, scripts, args.dual)
 
 
 if __name__ == "__main__":

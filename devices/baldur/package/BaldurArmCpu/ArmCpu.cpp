@@ -24,14 +24,19 @@
 #include <IOKit/IOCPU.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "ArmCpuSleep.h"
+#include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -43,7 +48,9 @@ extern "C" kern_return_t processor_start (processor_t);
 extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
 extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
+extern "C" task_t current_task (void);
 extern "C" kern_return_t thread_terminate (thread_t);
+extern "C" IOReturn baldur_ufs_boot_update (const void *data, size_t length) __attribute__((weak_import));
 
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
@@ -150,6 +157,10 @@ class ArmCpu : public IOCPU {
   bool diagnosePower = false;
   bool secondary = false;
   bool bootInitialized = false;
+  bool bootControlBusy = false;
+  bool bootReasonOwned = false;
+  IOReturn bootControl (unsigned action, uint32_t &raw);
+  void publishBootControl (IOReturn status, uint32_t raw);
   uint32_t logicalId = 0;
   bool mapGic (void);
   bool initDistributor (void);
@@ -166,6 +177,7 @@ class ArmCpu : public IOCPU {
 public:
   IOService *probe (IOService *provider, SInt32 *score) override;
   bool start (IOService *provider) override;
+  IOReturn setProperties (OSObject *properties) override;
   void initCPU (bool boot) override;
   void quiesceCPU (void) override;
   void haltCPU (void) override;
@@ -712,8 +724,10 @@ bool ArmCpu::start (IOService *provider)
   armcpu_registered = 1;
   printf ("[ArmCpu] registered cpu=%u bootInit=%d\n", logicalId, bootInitialized);
   if (!bootInitialized) { initCPU (true); }
-  registerService ();
   installBaldurRestart ();
+  publishBootControl (kIOReturnNotReady, UINT32_MAX);
+  IORegistryEntry::setProperty ("BaldurBootControlVersion", 1ULL, 32);
+  registerService ();
   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
   drainPending ();
   return true;
@@ -815,6 +829,83 @@ static void installBaldurRestart (void)
     printf ("[Baldur] PSCI SYSTEM_RESET installed via %s version=%x\n",
             gRestartHvc ? "hvc" : "smc", static_cast<unsigned> (version));
   }
+}
+
+// TB323FU dtbo_a/b entry 47 (msm 0x295 v2, board 0x2000b): spmi0_bus,
+// pmk8850@0/sdam@7100/restart@48, bits=<1 7>, qcom,reboot-reason.
+// Both vendor_boot qcom-reboot-reason.ko tables (SHA256 4ee0509fd8af...)
+// map "bootloader" to 2. Leave bit 0, PON PS_HOLD and the reset type alone.
+static constexpr uint32_t kBootBus = 0, kBootPpid = 0x071;
+static constexpr uint8_t kBootReg = 0x48, kBootMask = 0xfe, kBootloader = 2U << 1;
+enum { kBootCancel = 0, kBootProbe = 1, kBootPrepare = 2 };
+
+void ArmCpu::publishBootControl (IOReturn status, uint32_t raw)
+{
+  IORegistryEntry::setProperty ("BaldurBootResetReady", PE_halt_restart == baldurRestart, 32);
+  IORegistryEntry::setProperty ("BaldurBootReasonSupported", 1ULL, 32);
+  IORegistryEntry::setProperty ("BaldurBootArmed", bootReasonOwned && raw != UINT32_MAX, 32);
+  IORegistryEntry::setProperty ("BaldurBootReasonRaw", raw, 32);
+  IORegistryEntry::setProperty ("BaldurBootControlStatus", static_cast<uint32_t> (status), 32);
+}
+
+// The caller requests a normal macOS restart only after successful preparation.
+// The SPMI helpers map memory and take locks, so never run them in PE_halt_restart.
+IOReturn ArmCpu::bootControl (unsigned action, uint32_t &raw)
+{
+  if (action == kBootCancel && !bootReasonOwned) { return kIOReturnSuccess; }
+  if (action != kBootCancel && PE_halt_restart != baldurRestart) { return kIOReturnNotReady; }
+
+  uint8_t before = 0;
+  if (baldur_spmi_read8 (kBootBus, kBootPpid, kBootReg, &before)) { return kIOReturnIOError; }
+  raw = before;
+  const uint8_t reason = before & kBootMask;
+  // Never claim a reason set elsewhere. Only undo our own pending request.
+  if (reason != kBootloader) { bootReasonOwned = false; }
+  if (action == kBootProbe) { return kIOReturnSuccess; }
+  const bool prepare = action == kBootPrepare;
+  if (prepare && bootReasonOwned) { return kIOReturnSuccess; }
+  if (prepare ? reason != 0 : !bootReasonOwned) { return kIOReturnBusy; }
+
+  const uint8_t value = (before & ~kBootMask) | (prepare ? kBootloader : 0);
+  const int rc = baldur_spmi_write8 (kBootBus, kBootPpid, kBootReg, value);
+  // On a failed readback allow cancel to retry. Do not advertise an unknown state.
+  if (prepare && !rc) { bootReasonOwned = true; }
+  uint8_t after = 0;
+  raw = UINT32_MAX;
+  IODelay (100);
+  if (baldur_spmi_read8 (kBootBus, kBootPpid, kBootReg, &after)) { return kIOReturnIOError; }
+  raw = after;
+  bootReasonOwned = (after & kBootMask) == kBootloader;
+  return !rc && after == value ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn ArmCpu::setProperties (OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
+  OSObject *request = dict ? dict->getObject ("BaldurBootControl") : nullptr;
+  OSObject *update = dict ? dict->getObject ("BaldurBootUpdate") : nullptr;
+  if (!request && !update) { return IOCPU::setProperties (properties); }
+  if (secondary) { return kIOReturnUnsupported; }
+  const IOReturn auth = IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator);
+  if (auth != kIOReturnSuccess) { return auth; }
+  if (dict->getCount () != 1) { return kIOReturnBadArgument; }
+  OSNumber *number = OSDynamicCast (OSNumber, request);
+  OSData *data = OSDynamicCast (OSData, update);
+  if (request && (!number || number->unsigned64BitValue () > kBootPrepare)) { return kIOReturnBadArgument; }
+  if (update && (!data || data->getLength () != 80 || !data->getBytesNoCopy ())) { return kIOReturnBadArgument; }
+  if (__atomic_exchange_n (&bootControlBusy, true, __ATOMIC_ACQUIRE)) { return kIOReturnBusy; }
+  IOReturn rc;
+  if (update) {
+    // The synchronous UFS handler consumes this request while the dictionary is alive.
+    rc = &baldur_ufs_boot_update ? baldur_ufs_boot_update (data->getBytesNoCopy (), data->getLength ())
+                                : kIOReturnUnsupported;
+  } else {
+    uint32_t raw = UINT32_MAX;
+    rc = bootControl (number->unsigned32BitValue (), raw);
+    publishBootControl (rc, raw);
+  }
+  __atomic_store_n (&bootControlBusy, false, __ATOMIC_RELEASE);
+  return rc;
 }
 
 void ArmCpu::startThread (void *argument, wait_result_t)

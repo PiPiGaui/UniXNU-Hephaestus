@@ -74,7 +74,12 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("IOClass", "AGXAccelerator");
     setProperty("IOProviderClass", "NativeAdrenoGpu");
     setProperty("IOMatchCategory", "AGXAccelerator");
-    setProperty("MetalPluginName", "NativeAdrenoMetal");
+    // Keep the two plugins installed side by side. The default remains the
+    // validated desktop even after booting the native diagnostic entry.
+    uint32_t useNative = 0;
+    PE_parse_boot_argn("tb-nm", &useNative, sizeof(useNative));
+    const char *plugin = useNative == 1 ? "BaldurNativeMetal" : "NativeAdrenoMetal";
+    setProperty("MetalPluginName", plugin);
     setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     setProperty("NativeAdrenoCoherentImports", 0ULL, 32);
     setProperty("NativeAdrenoImportClean", 1ULL, 32);
@@ -83,8 +88,8 @@ bool AGXAccelerator::start(IOService *provider)
                 "MenuBarAgent,SystemUIServer,NotificationCenter,WindowManager,Spotlight,"
                 "talagentd,iconservicesagent,SecurityAgent,com.apple.WebKit.GPU,TextEdit,Terminal,baldur-rotate");
     registerService();
-    printf("BALDUR A840: registered AGXAccelerator on %s (MetalPluginName=NativeAdrenoMetal)\n",
-           provider->getName());
+    printf("BALDUR A840: registered AGXAccelerator on %s (MetalPluginName=%s)\n",
+           provider->getName(), plugin);
     return true;
 }
 

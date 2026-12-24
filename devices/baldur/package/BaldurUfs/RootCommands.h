@@ -312,11 +312,14 @@ static IOReturn hostNop (void)
 }
 
 // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
+// -> host into the DMA data area. Only the store and the boot updater use direction 1.
 // The task tag is the slot's request list entry, unique among the commands in flight. hostScsiIssue builds and rings the command,
 // hostScsiAwait waits for it and checks its response; hostScsiDir runs both.
 #if defined(BALDUR_UFS_DATA_TAIL) && BALDUR_UFS_DATA_TAIL
 static bool hostBaldurDataCommand (uint8_t lun, const uint8_t *cdb, unsigned length, unsigned direction, uint32_t bytes);
+#endif
+#if defined(BALDUR_BOOT_UPDATE)
+static uint32_t gBootWriteLba = UINT32_MAX;
 #endif
 static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
                                uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline, uint32_t *scsiStatus,
@@ -331,6 +334,10 @@ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *
   if (!readSide
 #if defined(BALDUR_UFS_DATA_TAIL) && BALDUR_UFS_DATA_TAIL
       && !hostBaldurDataCommand (lun, cdb, cdbLength, direction, dataBytes)
+#endif
+#if defined(BALDUR_BOOT_UPDATE)
+      && !baldurBoot::allowed (__atomic_load_n (&gBootWriteLba, __ATOMIC_ACQUIRE),
+                               lun, cdb, cdbLength, direction, dataBytes)
 #endif
       )
     return kIOReturnBadArgument;
@@ -581,7 +588,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
 }
 
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+// Ordinary LUN 0 writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
 // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
 // root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
 static bool gStoreOpen = false, gLogOpen = false;
