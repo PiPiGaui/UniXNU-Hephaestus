@@ -2229,6 +2229,9 @@ static uint32_t gpu_post_mhz;
 struct gpu_post {
 	uint64_t at, gap;
 	uint32_t mhz, end;
+	/* First observed rotation offer behind this submission. Tags are
+	 * diagnostic only, never used to bypass fences or retire surfaces. */
+	uint32_t offer, writer, tail;
 	bool reset;
 };
 struct gpu_hist {
@@ -3275,7 +3278,7 @@ enum gpu_writer_result {
 };
 
 static enum gpu_writer_result
-gpu_check_writes(struct gpu_surface_key k, uint32_t submitted, uint32_t retired)
+gpu_check_writes(struct gpu_surface_key k, uint32_t submitted, uint32_t retired, uint32_t *writer)
 {
 	const uint32_t pending = submitted - retired;
 	if (!k.first || !k.mid || !k.last || pending > GPU_HIST) return GPU_WRITER_UNKNOWN;
@@ -3289,7 +3292,11 @@ gpu_check_writes(struct gpu_surface_key k, uint32_t submitted, uint32_t retired)
 			const struct gpu_surface_key *w = &s->imported[j];
 			const unsigned hits = (w->first == k.first) + (w->mid == k.mid) + (w->last == k.last);
 			if (hits && hits != 3) return GPU_WRITER_UNKNOWN;
-			match |= hits == 3;
+			/* Newest to oldest. Keep the last producer in submission order. */
+			if (hits == 3 && !match) {
+				*writer = seq;
+				match = true;
+			}
 		}
 	}
 	return match ? GPU_WRITER_MATCH : GPU_WRITER_OTHER;
@@ -3299,11 +3306,26 @@ void
 baldur_a840_observe_source(uint64_t first, uint64_t mid, uint64_t last)
 {
 	if (!baldur_a840_writers_enabled() || !baldur_a840_ready()) return;
-	static uint32_t samples, buckets[GPU_WRITER_RESULTS];
+	static uint32_t offers, samples, buckets[GPU_WRITER_RESULTS];
+	const uint32_t offer = __atomic_add_fetch(&offers, 1u, __ATOMIC_RELAXED);
 	enum gpu_writer_result result = GPU_WRITER_BUSY;
 	if (lck_mtx_try_lock(&gpu_lock)) {
 		const uint32_t submitted = baldur_a840_issued();
-		result = gpu_check_writes((struct gpu_surface_key){first, mid, last}, submitted, gpu_retired());
+		const uint32_t retired = gpu_retired();
+		uint32_t writer = 0;
+		result = gpu_check_writes((struct gpu_surface_key){first, mid, last}, submitted, retired, &writer);
+		if (result == GPU_WRITER_MATCH || result == GPU_WRITER_OTHER) {
+			/* Track both the writer and other submissions queued in front
+			 * of rotation. Never label an incomplete or aliased manifest. */
+			for (uint32_t i = 0; i < submitted - retired; ++i) {
+				const uint32_t seq = submitted - i;
+				struct gpu_hist *h = &gpu_hist[seq % GPU_HIST];
+				if (h->seq != seq || h->post.offer) continue;
+				h->post.offer = offer;
+				h->post.writer = writer;
+				h->post.tail = submitted;
+			}
+		}
 		lck_mtx_unlock(&gpu_lock);
 	}
 	__atomic_add_fetch(&buckets[result], 1u, __ATOMIC_RELAXED);
@@ -4334,9 +4356,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 						absolutetime_to_nanoseconds(post.at && t > post.at ? t - post.at : 0, &age);
 						absolutetime_to_nanoseconds(post.gap, &gap);
 						printf("[BALDUR-A840] pending head=%u issued=%u client=%d (%s) ibs=%u "
-						    "ms=%u #%u obs/busy/step_us=%llu/%llu/%llu age/gap_us=%llu/%llu reset=%u "
+						    "ms=%u #%u source_offer/writer/tail=%u/%u/%u obs/busy/step_us=%llu/%llu/%llu age/gap_us=%llu/%llu reset=%u "
 						    "voteMHz=%u/%u/%u end=%u br=%u/%u/+%u bv=%u/%u/+%u bvseq=%u/%u/+%u irq=%u\n",
 						    head, issued_now, owner, name, ibs, stage == 1u ? 16u : 48u, hit,
+						    post.offer, post.writer, post.tail,
 						    (unsigned long long)(head_ns / 1000), (unsigned long long)(head_busy_ns / 1000),
 						    (unsigned long long)(max_step / 1000), (unsigned long long)(age / 1000),
 						    (unsigned long long)(gap / 1000), (unsigned)post.reset, post.mhz, first.mhz, last.mhz,

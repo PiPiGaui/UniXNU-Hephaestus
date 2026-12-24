@@ -35,6 +35,7 @@ extern "C" {
 #define BALDUR_DPU_REC_OUT_SIZE         0x001CU
 #define BALDUR_DPU_REC_OUT_XY           0x0020U
 #define BALDUR_DPU_REC_ADDR             0x004CU /* SRC0_ADDR */
+#define BALDUR_DPU_REC_CURRENT_ADDR     0x0064U /* DPU13 CURRENT_SRC0_ADDR, read only */
 #define BALDUR_DPU_REC_STRIDE           0x005CU /* SRC_YSTRIDE0 */
 
 /* CTL0..CTL5 relative to MDSS (MDP + 0x1F000 -> MDSS + 0x20000, step 0x1000) */

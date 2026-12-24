@@ -1287,11 +1287,13 @@ struct SoccpPan {
 	QcomUcsi ucsi;
 	uint8_t ucsiPacket[QCOM_UCSI_MAX_MESSAGE];
 	uint32_t ucsiPending, ucsiWait, ucsiTx, ucsiRx, ucsiMisses;
-	bool ucsiNotify;
+	bool ucsiNotify, dpPending;
+	BaldurDpAltEvent dpEvent;
 	int smpResult, rxResult;
 };
 bool gSoccpPan = false, gSoccpBattery = false;
-bool gSoccpUcsi = false;
+bool gSoccpUcsi = false, gSharedDp = false;
+uint32_t gSharedHostReady = 0U;
 // Only the SoCCP worker owns the UCSI state. Publish a connector number
 // (1 or 2) to the host worker, which owns the physical GPIO30 switch.
 uint32_t gHostConnector = 0;
@@ -1316,6 +1318,7 @@ void soccpState(void *ctx, QcomGlinkChannel *, int up)
 	auto *s = static_cast<SoccpPan *>(ctx);
 	s->readPos = s->writePos = s->outstanding = s->waitTicks = s->enableTries = 0U;
 	s->enabled = false;
+	s->dpPending = false;
 	if (gSoccpUcsi) {
 		__atomic_store_n(&gHostConnector, 0U, __ATOMIC_RELEASE);
 		s->ucsiWait = s->ucsiMisses = 0;
@@ -1376,7 +1379,16 @@ void soccpReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
 			if (s->lastOp == kUcsiOpRead && len != 64U && len != QCOM_UCSI_MAX_MESSAGE) return;
 		}
 		s->ucsiWait = s->ucsiMisses = 0;
+		const bool wasPort0 = u.conns[1].valid && u.conns[1].connected;
 		s->ucsiPending = ucsi_receive(&u, data, len, s->ucsiPacket);
+		/* Physical detach is a fallback if a hub drops PAN with the cable.
+		 * A USB interface or partner change must never take the SBU mux
+		 * away from an active DP partner (TB323FU Linux patch 0147). */
+		if (gSharedDp && wasPort0 && u.conns[1].valid && !u.conns[1].connected) {
+			s->dpPending = false;
+			const BaldurDpAltEvent off = {};
+			baldur_dp_notify_altmode(&off);
+		}
 		if (u.state == kUcsiReady) {
 			const auto &a = u.conns[1], &b = u.conns[2];
 			const bool host0 = a.valid && a.connected && (a.power_dir ||
@@ -1431,7 +1443,25 @@ void soccpReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
 	} else {
 		baldur_boot_log("BALDUR-DP: PAN_ACK queue full\n");
 	}
-	if (!port) baldur_dp_notify_altmode(&ev);
+	/* Acknowledge all notifications, including the USB-only side port.
+	 * Only port 0's DP SVID, a mux exit or a physical removal owns HPD.
+	 * An unrelated USB/PD SVID may arrive after the DP notice on a dock. */
+	if (port) return;
+	if (!gSharedDp) {
+		baldur_dp_notify_altmode(&ev);
+		return;
+	}
+	if (!legacy && svid != 0xff01U && mux != 0U && orientation != 2U) return;
+	if (ev.connected && !((mux == 2U && (ev.pin_assign == 3U || ev.pin_assign == 5U)) ||
+	                      (mux == 3U && (ev.pin_assign == 4U || ev.pin_assign == 6U)))) {
+		baldur_boot_log("BALDUR-DP: ignoring mismatched mux=%u pin=%u\n", mux, (unsigned)ev.pin_assign);
+		return;
+	}
+	/* Keep the latest boot-time HPD until the USB-only xHCI is running.
+	 * A later HPD low cancels the pending probe even before host startup. */
+	s->dpPending = ev.connected && !__atomic_load_n(&gSharedHostReady, __ATOMIC_ACQUIRE);
+	if (s->dpPending) s->dpEvent = ev;
+	else baldur_dp_notify_altmode(&ev);
 }
 
 void soccpCommand(SoccpPan *s)
@@ -1439,6 +1469,10 @@ void soccpCommand(SoccpPan *s)
 	/* USBC_CMD_WRITE_REQ responses carry no request ID. Keep only one
 	 * outstanding command and retain queued ACKs until an intent exists. */
 	if (!s->channel->up) return;
+	if (s->dpPending && __atomic_load_n(&gSharedHostReady, __ATOMIC_ACQUIRE)) {
+		s->dpPending = false;
+		baldur_dp_notify_altmode(&s->dpEvent);
+	}
 	if (s->outstanding) {
 		if (++s->waitTicks < 100U) return;
 		baldur_boot_log("BALDUR-DP: PAN response timeout cmd=%x\n", s->outstanding);
@@ -1446,6 +1480,8 @@ void soccpCommand(SoccpPan *s)
 	}
 	const bool ack = s->readPos != s->writePos;
 	if (!ack && (s->enabled || s->enableTries >= 3U)) return;
+	/* Subscribe after UCSI's initial PPM_RESET. Never delay a PAN_ACK. */
+	if (!ack && gSharedDp && !s->ucsi.ready && s->ucsi.state != kUcsiFailed) return;
 	const unsigned cmd = ack ? kAltCmdPanAck : kAltCmdPanEn;
 	const unsigned port = ack ? s->pending[s->readPos % sizeof(s->pending)] : 0U;
 	uint8_t msg[24] = {};
@@ -1697,6 +1733,10 @@ void soccpThread(void *, wait_result_t)
 		const int poll = qcom_glink_poll(&g);
 		if (poll < 0) {
 			__atomic_store_n(&gHostConnector, 0U, __ATOMIC_RELEASE);
+			if (gSoccpPan) {
+				const BaldurDpAltEvent off = {};
+				baldur_dp_notify_altmode(&off);
+			}
 			soccpReport(s, poll);
 			if (gSoccpBattery) baldur_battery_soccp_tick(0);
 			thread_terminate(current_thread());
@@ -1787,7 +1827,7 @@ void cdcPortWorker(void *arg, wait_result_t)
 
 void usbWorkerThread(void *, wait_result_t)
 {
-	if (gHostProbe) baldur_boot_log("BALDUR-USB: usb=2 HS host in 15s, firmware switches, no repeater writes or DP\n");
+	if (gHostProbe) baldur_boot_log("BALDUR-USB: usb=2 HS host in 15s, auto DP=%u\n", (unsigned)gSharedDp);
 	IOSleep(gHostProbe ? 15000U : 2500U);
 	/* Keep early CDC-ACM running exclusively only if explicitly forced (=2);
 	 * otherwise cleanly quiesce early CDC before claiming DWC3 for USB 3.2/DP. */
@@ -1910,6 +1950,10 @@ void usbWorkerThread(void *, wait_result_t)
 				return;
 			}
 			gRoleApplied = target;
+			if (gSharedDp && target == kRoleHost && gHostObj) {
+				__atomic_store_n(&gSharedHostReady, 1U, __ATOMIC_RELEASE);
+				baldur_boot_log("BALDUR-DP: USB2 host ready, port0 automatic AUX enabled\n");
+			}
 			emptyScanTicks = 0U;
 			native_usb_stats[44] = (uint32_t)gRoleApplied | ((uint32_t)target << 8) | ((uint32_t)gCoreRole << 16);
 			native_usb_stats[45] = native_usb_stats[45] + 1U;
@@ -2069,6 +2113,7 @@ extern "C" int
 baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse)
 {
 	if (!gPhyMuxLock) return -ENODEV;
+	if (gSharedDp) return -EBUSY; /* Never change the xHCI PIPE clock for AUX. */
 	IOLockLock(gPhyMuxLock);
 	__atomic_store_n(&gDpModeActive, dp_active ? 1U : 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDpFourLane, four_lane ? 1U : 0U, __ATOMIC_RELEASE);
@@ -2093,6 +2138,29 @@ baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse)
 	return 0;
 }
 
+/* The HS-only host leaves the USB3 PCS alone and runs on UTMI-as-PIPE.
+ * Recheck the clock source before each AUX probe (board patch 0213).
+ * GPIO30 and the host interrupt path do not take this lock. */
+extern "C" bool
+baldur_usb_aux_acquire(uint32_t *rails)
+{
+	if (!gSharedDp || !rails || !__atomic_load_n(&gSharedHostReady, __ATOMIC_ACQUIRE)) return false;
+	IOLockLock(gPhyMuxLock);
+	const uint32_t cfg = gScratch.va[kQsGenCfg / 4U];
+	*rails = native_usb_stats[9];
+	if (gHostProbe && !gSuperSpeed && !gQmpPhy.va && (cfg & 0x109U) == 9U && *rails == 0xfU)
+		return true;
+	IOLockUnlock(gPhyMuxLock);
+	baldur_boot_log("BALDUR-DP: shared AUX deferred QSCRATCH=%08x rails=%x\n", cfg, *rails);
+	return false;
+}
+
+extern "C" void
+baldur_usb_aux_release(void)
+{
+	IOLockUnlock(gPhyMuxLock);
+}
+
 extern "C" void
 baldur_usb_dp_start(void)
 {
@@ -2104,21 +2172,25 @@ baldur_usb_dp_start(void)
 	(void)PE_parse_boot_argn("baldur-usb-cdc", &cdc, sizeof(cdc));
 	uint32_t usbArg = 0U, dp = 0U, pm = 1U, battery = 1U;
 	(void)PE_parse_boot_argn("usb", &usbArg, sizeof(usbArg));
-	(void)PE_parse_boot_argn("dp", &dp, sizeof(dp));
+	const bool explicitDp = PE_parse_boot_argn("dp", &dp, sizeof(dp));
 	(void)PE_parse_boot_argn("tb-pm", &pm, sizeof(pm));
 	(void)PE_parse_boot_argn("baldur-battery", &battery, sizeof(battery));
 	gHostProbe = (usbArg == 2U);
 
-	/* Battery reads share the PMIC channel but never change USB role
-	 * or request DP. Keep PAN/AUX restricted to isolated dp=1/2 tests. */
-	gSoccpPan = pm && dp && dp <= 2U && !usbArg && !cdc && gPhyMuxLock && gRoleLock;
 	gSoccpBattery = pm && battery;
 	uint32_t uc = 1U;
 	(void)PE_parse_boot_argn("tb-uc", &uc, sizeof(uc));
-	gSoccpUcsi = gHostProbe && pm && uc && !cdc && !dp && gPhyMuxLock && gRoleLock;
+	/* One PMIC_RTR_SOCCP_APPS worker demuxes UCSI, PAN and battery.
+	 * usb=2 never enables the USB3 PCS. dp=0 retains USB-only operation.
+	 * Keep all legacy SS/device modes and CDC isolated from AUX. */
+	const bool allowed = pm && !cdc && gPhyMuxLock && gRoleLock;
+	gSoccpUcsi = allowed && gHostProbe && uc && dp <= 2U;
+	if (!explicitDp && gSoccpUcsi) dp = 2U;
+	gSharedDp = gSoccpUcsi && dp != 0U;
+	gSoccpPan = gSharedDp || (allowed && !usbArg && dp && dp <= 2U);
 	if (dp && !gSoccpPan)
-		baldur_boot_log("BALDUR-DP: isolated probes require tb-pm=1 usb=0 baldur-usb-cdc=0 dp=1 or 2\n");
-	if (gSoccpPan) baldur_dp_start();
+		baldur_boot_log("BALDUR-DP: need tb-pm=1 baldur-usb-cdc=0 dp=1/2 usb=0 or usb=2 tb-uc=1\n");
+	if (gSoccpPan && dp == 2U) baldur_dp_start(gSharedDp);
 	if (gSoccpPan || gSoccpBattery || gSoccpUcsi) {
 		thread_t worker = nullptr;
 		soccpStatus("delayed", 0);
