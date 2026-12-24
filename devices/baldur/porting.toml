@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R103 adds window-aligned cluster readback, GPU vote distribution and DDR request intervals to the motion probe. Host replay only. See records/2026-12-25-r103.md.",
   "R102 adds optional single-viewport clipping with 720 host comparisons. Compiled only, disabled by default. See records/2026-12-25-r102.md.",
   "R101 adds optional CPU-side packet counts for WindowServer and matches capture waits by fence. Host tests passed. Not deployed. See records/2026-12-25-r101.md.",
   "R100 adds optional PM4 packet indexing. Host differential and sanitizer tests passed. Tablet results pending. See records/2026-12-25-r100.md.",

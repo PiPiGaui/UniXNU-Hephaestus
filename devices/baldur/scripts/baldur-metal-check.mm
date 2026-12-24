@@ -277,28 +277,32 @@ static NSDictionary *readCounters(const char *name, bool keepBusy=false);
 static NSDictionary *readPool() {
     return readCounters("hw.baldur_gpu_pool",true);
 }
+
+// Sysctl fields are decimal strings. Never turn a missing or malformed
+// counter into a measured zero, or lose low bits before subtraction.
+static long long counterValue(NSString *s) {
+    if (!s.length || s.length > 19) return -1;
+    const char *p = s.UTF8String;
+    long long v = 0;
+    for (NSUInteger i=0; i<s.length; ++i) {
+        const int digit = p[i]-'0';
+        if (digit<0 || digit>9 || v>(LLONG_MAX-digit)/10) return -1;
+        v = v*10+digit;
+    }
+    return v;
+}
+
 static NSString *poolSummary(NSDictionary *a, NSDictionary *b, bool detail) {
     if (!a && !b) return nil;
     NSString *invalid = detail ? @"valid=0" : @"BO pool --";
     if (!a || !b || ![a[@"carved"] isEqual:b[@"carved"]] ||
         ![a[@"pool_bytes"] isEqual:b[@"pool_bytes"]]) return invalid;
-    auto value = [](NSString *s) -> long long {
-        if (!s.length || s.length > 19) return -1;
-        const char *p = s.UTF8String;
-        long long v = 0;
-        for (NSUInteger i=0; i<s.length; ++i) {
-            const int digit = p[i]-'0';
-            if (digit<0 || digit>9 || v>(LLONG_MAX-digit)/10) return -1;
-            v = v*10+digit;
-        }
-        return v;
-    };
-    const long long carved = value(a[@"carved"]), capacity = value(a[@"pool_bytes"]);
+    const long long carved = counterValue(a[@"carved"]), capacity = counterValue(a[@"pool_bytes"]);
     if (carved<0 || carved>1 || capacity<=0) return invalid;
     NSMutableString *line = detail ? [NSMutableString stringWithFormat:
         @"valid=1 carved=%lld pool_bytes=%lld",carved,capacity] : nil;
     auto delta = [&](NSString *key) {
-        const long long x=value(a[key]), y=value(b[key]);
+        const long long x=counterValue(a[key]), y=counterValue(b[key]);
         if (x<0 || y<x) return -1LL;
         if (detail) [line appendFormat:@" %@=%lld",key,y-x];
         return y-x;
@@ -418,18 +422,21 @@ static void reportWindowClocks(WindowClock first, WindowClock last) {
 // The A840 worker samples the global GMU busy counter asynchronously. Use
 // the exact same two snapshots as display-delta and expose the edge skew.
 // No extra polling or GPU synchronization in the window animation loop.
-static void reportWindowGPU(NSDictionary *a, NSDictionary *b) {
+static long long reportWindowGPU(NSDictionary *a, NSDictionary *b) {
     NSArray *keys = @[@"stamp_us",@"elapsed_us",@"busy_us",@"samples",@"backlog",
                       @"issued",@"retired",@"head16",@"head48",@"gpu_clip_us"];
-    auto delta = [&](NSString *k) { return [b[k] longLongValue]-[a[k] longLongValue]; };
+    auto delta = [&](NSString *k) {
+        const long long x=counterValue(a[k]), y=counterValue(b[k]);
+        return x<0 || y<x ? -1LL : y-x;
+    };
     for (NSString *k in keys) {
         if (!a[k] || !b[k] || delta(k)<0) {
             printf("window-gpu valid=0 counter=%s\n",k.UTF8String);
-            return;
+            return -1;
         }
     }
-    const long long start = [a[@"display_us"] longLongValue]-[a[@"stamp_us"] longLongValue];
-    const long long stop = [b[@"display_us"] longLongValue]-[b[@"stamp_us"] longLongValue];
+    const long long start = counterValue(a[@"display_us"])-counterValue(a[@"stamp_us"]);
+    const long long stop = counterValue(b[@"display_us"])-counterValue(b[@"stamp_us"]);
     const long long elapsed = delta(@"elapsed_us"), busy = delta(@"busy_us");
     const long long samples = delta(@"samples"), queued = delta(@"backlog");
     // Reject stalled sampling, counter resets and discontinuities (e.g. sleep).
@@ -446,11 +453,84 @@ static void reportWindowGPU(NSDictionary *a, NSDictionary *b) {
         // Both residency counters use the same worker intervals as busy_us.
         // A nonzero thermal tier need not reduce the requested frequency.
         for (NSString *key in @[@"cpu_limit_us", @"gpu_limit_us"]) {
-            if (a[key] && b[key] && delta(key)>=0 && delta(key)<=elapsed+1)
+            if (a[key] && b[key] && delta(key)>=0 && delta(key)-elapsed<=1)
                 printf(" %s=%lld",key.UTF8String,delta(key));
         }
     }
     putchar('\n');
+    return valid ? elapsed : -1;
+}
+
+// GPU votes are acknowledged requests, not measured clocks. Keep the
+// kernel's ordered MHz:microseconds table, including 0 (unconfirmed).
+static NSString *windowVotes(NSString *first, NSString *last, long long elapsed) {
+    NSArray *a=[first componentsSeparatedByString:@","], *b=[last componentsSeparatedByString:@","];
+    if (elapsed<=0 || !a.count || a.count!=b.count || ![first hasPrefix:@"0:"]) return @"--";
+    NSMutableArray *votes=[NSMutableArray array];
+    long long total=0, prev=-1;
+    for (NSUInteger i=0; i<a.count; ++i) {
+        NSArray *x=[a[i] componentsSeparatedByString:@":"], *y=[b[i] componentsSeparatedByString:@":"];
+        if (x.count!=2 || y.count!=2 || ![x[0] isEqual:y[0]]) return @"--";
+        const long long mhz=counterValue(x[0]), lo=counterValue(x[1]), hi=counterValue(y[1]);
+        if (mhz<=prev || lo<0 || hi<lo || hi-lo>LLONG_MAX-total) return @"--";
+        prev=mhz;
+        total+=hi-lo;
+        [votes addObject:[NSString stringWithFormat:@"%lld:%lld",mhz,hi-lo]];
+    }
+    // Each cumulative bucket was independently truncated from ns to us.
+    if (std::abs(total-elapsed)>static_cast<long long>(a.count)) return @"--";
+    return [votes componentsJoinedByString:@","];
+}
+
+// Report from the exact same two readPerf snapshots as window-gpu.
+// The CPU governor samples independently. Weight FC_GET by accepted
+// read time and show its coverage of the CPU sample interval (6C/2P).
+static void reportWindowDVFS(NSDictionary *a, NSDictionary *b, long long gpuUs) {
+    auto number=[](long long v) -> NSString * {
+        return v<0 ? @"--" : [NSString stringWithFormat:@"%lld",v];
+    };
+    auto pct=[](long long us, long long dt) -> NSString * {
+        return dt<=0 || us<0 || us-dt>1 ? @"--" :
+            [NSString stringWithFormat:@"%.2f",100.*std::min(us,dt)/dt];
+    };
+    const long long bw0=counterValue(a[@"extra_bw_us"]), bw1=counterValue(b[@"extra_bw_us"]);
+    const long long extra=(gpuUs>0 && bw0>=0 && bw1>=bw0 && bw1-bw0-gpuUs<=1) ? bw1-bw0 : -1;
+    const long long da=counterValue(a[@"display_us"]), db=counterValue(b[@"display_us"]);
+    const long long age0=counterValue(a[@"cpu_age_us"]), age1=counterValue(b[@"cpu_age_us"]);
+    auto sample=[](NSDictionary *s,long long now,long long age) -> long long {
+        if (age<0 || age>50000 || now<=age) return -1;
+        // R66 publishes the same FC_GET generation. Older builds only
+        // expose age, whose subtraction may round up by one microsecond.
+        const long long stamp=counterValue(s[@"cpu_tsens_us"]);
+        if (!s[@"cpu_tsens_us"] || stamp==0) return now-age;
+        if (stamp<0) return -1;
+        return stamp<=now-age && now-age-stamp<=1 ? stamp : -1;
+    };
+    const long long ta=sample(a,da,age0), tb=sample(b,db,age1);
+    const long long span=db>da && ta>0 && tb>ta ? tb-ta : -1;
+    NSArray *ra=[a[@"cpu_read_us"] componentsSeparatedByString:@"/"];
+    NSArray *rb=[b[@"cpu_read_us"] componentsSeparatedByString:@"/"];
+    NSArray *ma=[a[@"cpu_mhz_us"] componentsSeparatedByString:@"/"];
+    NSArray *mb=[b[@"cpu_mhz_us"] componentsSeparatedByString:@"/"];
+    NSString *read[2]={@"--",@"--"}, *mean[2]={@"--",@"--"}, *coverage[2]={@"--",@"--"};
+    if (span>0 && ra.count==2 && rb.count==2 && ma.count==2 && mb.count==2) {
+        for (unsigned d=0; d<2; ++d) {
+            const long long r0=counterValue(ra[d]), r1=counterValue(rb[d]);
+            const long long m0=counterValue(ma[d]), m1=counterValue(mb[d]);
+            if (r0<0 || r1<r0 || m0<0 || m1<m0 || ((r1==r0)!=(m1==m0))) continue;
+            const long long us=r1-r0;
+            if (us-span>1) continue;
+            read[d]=number(us);
+            coverage[d]=pct(us,span);
+            if (us) mean[d]=[NSString stringWithFormat:@"%.2f",double(m1-m0)/us];
+        }
+    }
+    NSString *line=[NSString stringWithFormat:
+        @"window-dvfs gpu_elapsed_us=%@ gpu_vote_us=%@ extra_bw_us=%@ extra_bw_pct=%@ "
+         "cpu_elapsed_us=%@ cpu_edge_us=%@/%@ cpu_read_us=%@/%@ cpu_mean_mhz=%@/%@ cpu_coverage_pct=%@/%@",
+        number(gpuUs),windowVotes(a[@"gpu_vote_us"],b[@"gpu_vote_us"],gpuUs),number(extra),pct(extra,gpuUs),
+        number(span),number(age0),number(age1),read[0],read[1],mean[0],mean[1],coverage[0],coverage[1]];
+    puts(line.UTF8String);
 }
 static void reportCounts(const char *phase, DisplayCounts a, DisplayCounts b) {
     if (!a.us || b.us<=a.us || b.panel<a.panel || b.dp<a.dp || b.under<a.under) {
@@ -1006,12 +1086,13 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     distribution("window-loop",ticks,period);
     if (valid && !ticks.empty()) {
         reportCounts("window-loop",displayCounts(first),displayCounts(finalCounts));
-        reportWindowGPU(first,finalCounts);
+        const long long gpuUs=reportWindowGPU(first,finalCounts);
         if (steps) reportWindowClocks(startClock,stopClock);
         NSString *line = fenceSummary(firstFence,lastFence,true);
         if (line) puts(line.UTF8String);
         NSString *pool = poolSummary(firstPool,lastPool,true);
         if (pool) printf("window-pool %s\n",pool.UTF8String);
+        reportWindowDVFS(first,finalCounts,gpuUs);
     }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
