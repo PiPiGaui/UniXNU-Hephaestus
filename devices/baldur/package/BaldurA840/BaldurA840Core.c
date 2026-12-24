@@ -2026,7 +2026,10 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 static vm_offset_t gpu_pool_va;
 static uint64_t gpu_pool_pa, gpu_pool_bytes;
 static bool gpu_pool_carved;
-#define GPU_POOL_EXTENTS  4096u
+#define GPU_MAX_BOS       4096u
+/* The permanent bring-up block is a prefix. Each live or preparing BO
+ * can split the remaining free space at most once. */
+#define GPU_POOL_EXTENTS  (GPU_MAX_BOS + 1u)
 static uint64_t gpu_ext_off[GPU_POOL_EXTENTS], gpu_ext_len[GPU_POOL_EXTENTS];
 static unsigned gpu_next;
 
@@ -2064,18 +2067,23 @@ gpu_pool_unmap(vm_offset_t va, uint64_t off, uint64_t len)
 	}
 }
 
-static void
+static bool
 gpu_pool_zero(uint64_t off, uint64_t len)
 {
 	for (uint64_t at = 0; at < len; at += GPU_POOL_WINDOW) {
 		uint64_t n = MIN(GPU_POOL_WINDOW, len - at);
 		vm_offset_t va = gpu_pool_map(off + at, n);
-		if (va) {
-			bzero((void *)va, (size_t)n);
-			gpu_pool_unmap(va, off + at, n);
+		if (!va) {
+			if (at) {
+				gpu_pool_sync(off, at, true);
+			}
+			return false;
 		}
+		bzero((void *)va, (size_t)n);
+		gpu_pool_unmap(va, off + at, n);
 	}
 	gpu_pool_sync(off, len, true);
+	return true;
 }
 
 static void
@@ -2387,13 +2395,12 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "baldur_a840");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
-#define GPU_MAX_BOS       4096u
 #define GPU_WIDE_CLIENTS  15u
 #define GPU_R8_CLIENTS    32u
 #define GPU_MAX_CLIENTS   48u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
-	bool used;
+	bool used, preparing; /* Preparing slots are private to the allocator. */
 	int client;
 	uint32_t gen, perm, leases;
 	uint64_t off, bytes, iova;
@@ -2426,6 +2433,7 @@ gpu_bo_release(struct gpu_bo *b)
 
 static struct {
 	bool used, reset, closing, has_fence;
+	uint64_t epoch;
 	uint64_t va_start, va_size;
 	char name[24];
 	uint32_t allocs, imports, maps, submits, frees, fence;
@@ -2894,6 +2902,7 @@ baldur_a840_open(void)
 	const unsigned clients = gpu_client_limit;
 	for (unsigned i = 0; gpu_ready && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
+			gpu_clients[i].epoch++;
 			gpu_clients[i].used = true;
 			gpu_clients[i].closing = gpu_clients[i].has_fence = false;
 			gpu_clients[i].reset = true;
@@ -3016,12 +3025,54 @@ baldur_a840_close(int client)
 
 static unsigned gpu_bo_cursor;
 
+/* Counts cover published pool allocations, not imports or user-space reuse.
+ * Aggregate ticks under gpu_lock. Convert only on a diagnostic read. */
+#define GPU_BO_SPLIT (256ull << 10)
+struct gpu_clear_stat {
+	uint64_t count, bytes, ticks, relock_ticks, overlapped;
+};
+static struct gpu_clear_stat gpu_clear_stats[4];
+static uint64_t gpu_clear_failed, gpu_clear_cancelled;
+
+static int
+gpu_pool_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	if (!baldur_a840_ready()) return ENXIO;
+	struct gpu_clear_stat stats[4];
+	if (!lck_mtx_try_lock(&gpu_lock)) return EBUSY;
+	memcpy(stats, gpu_clear_stats, sizeof(stats));
+	const uint64_t failed = gpu_clear_failed, cancelled = gpu_clear_cancelled;
+	lck_mtx_unlock(&gpu_lock);
+	char text[960];
+	int n = snprintf(text, sizeof(text), "carved=%u pool_bytes=%llu failed=%llu cancelled=%llu",
+	    (unsigned)gpu_pool_carved, (unsigned long long)gpu_pool_bytes,
+	    (unsigned long long)failed, (unsigned long long)cancelled);
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	size_t used = (size_t)n;
+	for (unsigned i = 0; i < 4; i++) {
+		uint64_t zero_ns, relock_ns;
+		absolutetime_to_nanoseconds(stats[i].ticks, &zero_ns);
+		absolutetime_to_nanoseconds(stats[i].relock_ticks, &relock_ns);
+		n = snprintf(text + used, sizeof(text) - used,
+		    " n%u=%llu bytes%u=%llu zero_ns%u=%llu relock_ns%u=%llu overlap%u=%llu",
+		    i, (unsigned long long)stats[i].count, i, (unsigned long long)stats[i].bytes,
+		    i, (unsigned long long)zero_ns, i, (unsigned long long)relock_ns,
+		    i, (unsigned long long)stats[i].overlapped);
+		if (n < 0 || (size_t)n >= sizeof(text) - used) return EOVERFLOW;
+		used += (size_t)n;
+	}
+	return SYSCTL_OUT(req, text, used + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_pool, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, gpu_pool_read, "A", "GPU clear totals by size (<256K, <1M, <4M, larger)");
+
 static unsigned
 gpu_bo_free_slot(void)
 {
 	for (unsigned t = 0; t < GPU_MAX_BOS; t++) {
 		const unsigned i = (gpu_bo_cursor + t) % GPU_MAX_BOS;
-		if (!gpu_bos[i].used) {
+		if (!gpu_bos[i].used && !gpu_bos[i].preparing) {
 			gpu_bo_cursor = (i + 1) % GPU_MAX_BOS;
 			return i;
 		}
@@ -3046,7 +3097,42 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
 	if (off != ~0ull) {
 		struct gpu_bo *b = &gpu_bos[i];
-		gpu_pool_zero(off, bytes);
+		/* Keep small allocations and temporary carveout mappings serialized.
+		 * The wired pool mapping is permanent. Reserve both slot and pages
+		 * before letting other queues proceed during zero and cache flush. */
+		const unsigned bucket = bytes < GPU_BO_SPLIT ? 0 : bytes < (1ull << 20) ? 1 :
+		    bytes < (4ull << 20) ? 2 : 3;
+		const bool split = !gpu_pool_carved && bucket != 0;
+		const uint32_t submitted = gpu_seqno;
+		const uint64_t epoch = gpu_clients[client].epoch;
+		if (split) {
+			b->preparing = true;
+			lck_mtx_unlock(&gpu_lock);
+		}
+		const uint64_t start = mach_absolute_time();
+		const bool cleared = gpu_pool_zero(off, bytes);
+		const uint64_t done = mach_absolute_time();
+		uint64_t relock = 0;
+		if (split) {
+			lck_mtx_lock(&gpu_lock);
+			relock = mach_absolute_time() - done;
+			b->preparing = false;
+		}
+		/* Close and even a new open of the same client index can have
+		 * completed. Neither can see this BO until used is published. */
+		if (!cleared || !gpu_client_open_locked(client) || gpu_clients[client].epoch != epoch) {
+			if (cleared) gpu_clear_cancelled++;
+			else gpu_clear_failed++;
+			gpu_pool_free(off, bytes);
+			lck_mtx_unlock(&gpu_lock);
+			return cleared ? ENXIO : ENOMEM;
+		}
+		struct gpu_clear_stat *stat = &gpu_clear_stats[bucket];
+		stat->count++;
+		stat->bytes += bytes;
+		stat->ticks += done - start;
+		stat->relock_ticks += relock;
+		if (submitted != gpu_seqno) stat->overlapped++;
 		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen, .off = off, .bytes = bytes };
 		*handle = ((uint64_t)b->gen << 32) | (i + 1);
 		err = 0;
