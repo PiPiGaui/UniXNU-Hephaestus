@@ -4,7 +4,7 @@
 
 [适配待办清单](devices/baldur/TODO.md) · [R38 至 R45 实测和开发记录](devices/baldur/records/2026-12-24-r38-r39.md) · [适配进度与构建方法](devices/baldur/README.md) · [设备源码](devices/baldur/) · [实机验证记录](devices/baldur/porting.toml) · [独立设备分支](https://github.com/PiPiGaui/UniXNU-Hephaestus/tree/device/baldur) · [UniXNU 框架说明](README.upstream.md)
 
-Hephaestus 取名自希腊神话的锻造之神赫淮斯托斯。项目由 [PiPiGaui](https://github.com/PiPiGaui) 维护。设备配置、固件路径和驱动沿用板名 `baldur`。
+本设备适配分支由 [PiPiGaui](https://github.com/PiPiGaui) 维护。
 
 ## 当前可以做什么
 
