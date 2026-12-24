@@ -563,6 +563,9 @@ void parseEdidModes(DpState *st)
 void dpWorkerThread(void *arg, wait_result_t)
 {
 	auto *st = static_cast<DpState *>(arg);
+	// A failed live cut can request one cold start. The worker consumes
+	// this once, under the same generation, after releasing all leases.
+	unsigned pending = 0, pendingGen = 0;
 	for (;;) {
 		IOLockLock(st->lock);
 		st->running = st->canSwitch = false;
@@ -577,6 +580,8 @@ void dpWorkerThread(void *arg, wait_result_t)
 		probe.st = st;
 		probe.modeIndex = st->videoMode;
 		probe.generation = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+		if (pending && pendingGen == probe.generation) probe.directRequest = pending;
+		pending = 0;
 		IOLockUnlock(st->lock);
 		baldur_boot_log("BALDUR-DP: gen=%u connected=%u irq=%u mux=%u pin=%u reverse=%u\n",
 		                probe.generation, (unsigned)ev.connected, (unsigned)ev.hpd_irq,
@@ -630,7 +635,17 @@ void dpWorkerThread(void *arg, wait_result_t)
 		if (held) baldur_usb_aux_release();
 		if (!probe.current())
 			baldur_boot_log("BALDUR-DP: gen=%u superseded at %s, probe released\n", probe.generation, step);
-		else if (linkLost) {
+		else if (probe.nextRequest && !probe.directRequest) {
+			IOLockLock(st->lock);
+			if (probe.current() && !st->dirty && !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
+				pending = probe.nextRequest;
+				pendingGen = probe.generation;
+				st->dirty = st->retry = true;
+				baldur_boot_log("BALDUR-DP: direct retry gen=%u request=%u mode=%u\n",
+				                pendingGen, pending, probe.modeIndex);
+			}
+			IOLockUnlock(st->lock);
+		} else if (linkLost && !probe.directRequest) {
 			/* Restart only after controller, PLL and AUX cleanup. A full
 			 * plug gets at most three combinations. A D/F dock must never
 			 * borrow the USB lanes, even if its receiver advertises four. */
