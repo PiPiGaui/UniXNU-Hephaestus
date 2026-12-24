@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **绘制命令**　[R100](records/2026-12-25-r100.md) 合并重复的寄存器检查。连续裁剪的构建机测试耗时下降，未部署。
 - **外屏重试**　[R99](records/2026-12-25-r99.md) 核对等待前后的图像来源。候选镜像已签名，尚未上机。
 - **原生 GPU 命令生成**　[R98](records/2026-12-25-r98.md) 按需建立资源引用索引，构建机 240 组输出相同。平板尚未部署。
 - **外屏缓存维护**　[R97](records/2026-12-25-r97.md) 已编译按物理段维护的可选路径，保留默认方式，实际锁存收益待测。
@@ -204,9 +205,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R99 的实测索引与早期移植结果</summary>
+<summary>R38 至 R100 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R100 绘制命令](records/2026-12-25-r100.md)。记录连续绘制的命令生成耗时和 84 份桌面 CPU 采样复核结果。
 
 [R99 外屏重试](records/2026-12-25-r99.md)。原生插件、内核和信任模块已经逐项核对，实机保留 R81。
 
@@ -362,6 +365,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R100](records/2026-12-25-r100.md) reduces repeated packet checks. Output matched across three GPU targets in host replay.
 - [R99](records/2026-12-25-r99.md) checks the external source on retry. Host replay and image verification passed. Tablet tests are pending.
 - [R98](records/2026-12-25-r98.md) adds optional A840 relocation indexing on demand. Host output matched in 240 cases. Device testing is pending.
 - [R97](records/2026-12-25-r97.md) Optional external cache maintenance for pinned runs, compiled with host replay only.

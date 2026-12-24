@@ -197,6 +197,8 @@ def main():
                         help="skip A840 occupancy retries at full single-wave occupancy (includes --air-hoist)")
     parser.add_argument("--reloc-index", action="store_true",
                         help="build the A840 PM4 relocation index only on demand")
+    parser.add_argument("--pm4-packets", action="store_true",
+                        help="share A840 packet register checks across the PM4 writer")
     parser.add_argument("--ws-timeline", action="store_true",
                         help="record main-thread spans during the WindowServer CPU sample")
     parser.add_argument("--submission-timing", action="store_true",
@@ -232,6 +234,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-air-occupancy.patch", cwd=src)
     if args.reloc_index:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-reloc-index.patch", cwd=src)
+    if args.pm4_packets:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-packets.patch", cwd=src)
     if args.ws_timeline:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
     if args.submission_timing:
