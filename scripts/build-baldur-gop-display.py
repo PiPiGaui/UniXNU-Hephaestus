@@ -1321,6 +1321,8 @@ def add_dp_mirror(board_hook):
     void tbMirrorBlank() {
         if(primary && &baldur_dp_mirror_blank)baldur_dp_mirror_blank();
     }
+    uint64_t tbMirrorMapNs=0,tbMirrorFlushNs=0,tbMirrorOfferNs=0,tbMirrorPeakNs=0;
+    unsigned tbMirrorSamples=0;
     void tbMirrorGpu(const OriginalLegacySwapRequest *request) {
         // The GPU presenter accepts only full, zero-offset, landscape BGRA.
         // Re-read the still-owned source after Metal completes its rotation.
@@ -1337,11 +1339,29 @@ def add_dp_mirror(board_hook):
         if(!memory || !memory->metaCast("IOMemoryDescriptor") || (stride&3u) || stride>UINT32_MAX/height ||
            !native_legacy_surface_bounds(width,height,stride,native_legacy_surface_allocation(surface),memory->getLength()))return;
         const uint64_t bytes=stride*height;
+        const uint64_t start=mach_absolute_time();
         IOMemoryMap *source=tbMapSource(memory);
         if(!source || !source->getVirtualAddress() || source->getLength()<bytes)return;
+        const uint64_t mapped=mach_absolute_time();
         const void *pixels=reinterpret_cast<const void *>(source->getVirtualAddress());
         flush_dcache64((addr64_t)pixels,(unsigned)bytes,false);
+        const uint64_t flushed=mach_absolute_time();
         baldur_dp_mirror_offer(pixels,bytes,uint32_t(stride),width,height);
+        const uint64_t returned=mach_absolute_time();
+        // One primary workloop. Keep per-offer sampling out of the DP worker.
+        uint64_t a=0,b=0,c=0;
+        absolutetime_to_nanoseconds(mapped-start,&a);
+        absolutetime_to_nanoseconds(flushed-mapped,&b);
+        absolutetime_to_nanoseconds(returned-flushed,&c);
+        tbMirrorMapNs+=a;tbMirrorFlushNs+=b;tbMirrorOfferNs+=c;
+        if(a+b+c>tbMirrorPeakNs)tbMirrorPeakNs=a+b+c;
+        if(++tbMirrorSamples==120) {
+            IOLog("BALDUR GopDisplay: mirror sample=120 map_us=%u flush_us=%u offer_us=%u max_total_us=%u\n",
+                  unsigned(tbMirrorMapNs/120000),unsigned(tbMirrorFlushNs/120000),
+                  unsigned(tbMirrorOfferNs/120000),unsigned(tbMirrorPeakNs/1000));
+            tbMirrorSamples=0;
+            tbMirrorMapNs=tbMirrorFlushNs=tbMirrorOfferNs=tbMirrorPeakNs=0;
+        }
     }
     void tbClearSources() {
         tbMirrorBlank();

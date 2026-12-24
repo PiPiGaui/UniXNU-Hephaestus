@@ -159,6 +159,7 @@
 		sinkChanged = true;
 		if (!put(0x600, (savedPower & ~7U) | 1U)) return false;
 		IOSleep(2);
+		if (!receiver.fecValid && receiver.revision >= 0x14 && current()) readFec(true);
 		stage = "PHY/PLL clocks";
 		if (!phyLinkOn(reverse, lanes, rate) || !current() || !linkClocked()) return false;
 		stage = "mainlink";
@@ -238,7 +239,9 @@
 	 * frame submissions so a still desktop remains visible until unplug. */
 	void runMirror()
 	{
-		unsigned flips = 0, reads = 0, irq = 0;
+		unsigned flips = 0, reads = 0, irq = 0, settling = 0;
+		uint64_t latchUs = 0;
+		unsigned worstLatch = 0;
 		const uint64_t start = dpMirror::nowUs();
 		uint64_t nextCheck = start;
 		dpMirror::start(dpFrames->getVirtualAddress());
@@ -252,11 +255,27 @@
 			if (now >= nextCheck || notices != irq) {
 				uint8_t s[8] = {};
 				if (!dpcd(true, 0x200, s, sizeof(s)) || !current() ||
-				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U) || !(s[5] & 1U)) {
+				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
 					baldur_boot_log("BALDUR-DP: mirror lost lane=%02x align=%02x rx=%02x\n",
 					                s[2], s[4], s[5]);
 					break;
 				}
+				// PG27UCDM can drop PORT_0_IN_SYNC momentarily when
+				// INTF0 replaces the generator. Keep slot 0 scanning.
+				// Never retry a cable change, lost EQ or a running stream.
+				if (!(s[5] & 1U)) {
+					if (reads || dpMirror::nowUs() - start >= 300000ULL) {
+						baldur_boot_log("BALDUR-DP: mirror rx pending=%u checks=%u rx=%02x\n",
+						                settling, reads, s[5]);
+						break;
+					}
+					++settling;
+					IOSleep(10);
+					continue;
+				}
+				if (!reads)
+					baldur_boot_log("BALDUR-DP: mirror ready after_us=%u retries=%u\n",
+					                (unsigned)(dpMirror::nowUs()-start), settling);
 				irq = notices;
 				nextCheck = now + 500000ULL;
 				++reads;
@@ -265,13 +284,19 @@
 				IOSleep(2);
 				continue;
 			}
+			const uint64_t beginFlip = dpMirror::nowUs();
 			if (dpMirror::stopping() || !current() || !canScan() ||
 			    !baldur_dpu_dp_flip(dpMirror::m.slot)) break;
+			const unsigned elapsed = (unsigned)(dpMirror::nowUs() - beginFlip);
+			latchUs += elapsed;
+			if (elapsed > worstLatch) worstLatch = elapsed;
 			dpMirror::m.slot ^= 1U;
 			++flips;
 			__atomic_store_n(&dpMirror::m.phase, dpMirror::Free, __ATOMIC_RELEASE);
 		}
 		dpMirror::stop();
+		baldur_boot_log("BALDUR-DP: mirror wait_flip_us=%u max_us=%u\n",
+		                flips ? (unsigned)(latchUs / flips) : 0U, worstLatch);
 		baldur_boot_log("BALDUR-DP: mirror end gen=%u flips=%u checks=%u elapsed_ms=%u current=%u\n",
 		                generation, flips, reads, (unsigned)((dpMirror::nowUs()-start)/1000U),
 		                (unsigned)current());
@@ -365,10 +390,13 @@
 		/* R41 sustained 1080p60 on HBR2 x2 after losing lock on x4.
 		 * Try that first. Only a direct four-lane plug can take x4. */
 		const unsigned available = caps[2] & 31U;
-		const bool four = direct && available >= 4U;
+		// Train only the assigned pair in the shared test. Keep the
+		// USB2 UTMI clock and do not fall back to HBR/HBR2 x4.
+		const bool four = !st->shared && direct && available >= 4U;
 		const unsigned lanes = four && (profile || caps[1] < 0x14U) ? 4U : 2U;
 		const unsigned rate = lanes == 4U && (profile == 2U || caps[1] < 0x14U) ? 0x0aU : 0x14U;
-		if ((!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||
+		if ((st->shared && (profile || rate != 0x14U || lanes != 2U)) ||
+		    (!direct && !dock) || caps[0] < 0x12 || caps[1] < rate || available < lanes ||
 		    (profile && (!four || caps[1] < 0x14U))) {
 			baldur_boot_log("BALDUR-DP: unsupported mux=%u pin=%u rev=%02x rate=%02x lanes=%u\n",
 			                ev.mux_mode, ev.pin_assign, caps[0], caps[1], caps[2] & 31U);
