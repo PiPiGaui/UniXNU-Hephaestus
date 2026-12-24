@@ -25,6 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
+- **内屏时序**　[R86](devices/baldur/records/2026-12-25-r86.md) 修正内屏 120 Hz 对照档的像素时钟描述。构建机回放通过，默认调度和外屏保持原状。
 - **内屏扫描**　[R85](devices/baldur/records/2026-12-25-r85.md) 增加双路计数复核，性能工具分别报告扫描率和交换率。已编译并完成构建机回放，未部署。
 - **旋转输出诊断**　[R84](devices/baldur/records/2026-12-25-r84.md) 增加测试窗口位置与 Metal 启动阶段检测，已通过构建机验证。真机在原版测试预热期间失去远程响应，原因待查。
 - **移窗计时**　[R83](devices/baldur/records/2026-12-25-r83.md) 对齐了应用与内屏回调。35 个完整覆盖的长间隔各有 3 次完成回调，尚不能证明窗口位置同步更新。
@@ -135,6 +136,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
+- [R86](devices/baldur/records/2026-12-25-r86.md) fixes the internal 120 Hz test profile in host replay. Default scheduling and external EDID are unchanged.
 - [R85](devices/baldur/records/2026-12-25-r85.md) rechecks paired DSI counters and reports panel scan rates separately from swaps. Build and host replay passed. Device tests are pending.
 - [R84](devices/baldur/records/2026-12-25-r84.md) adds test window tracking and Metal startup diagnostics. Host checks passed. Tablet access stalled during the unmodified baseline test. The cause remains open.
 - [R83](devices/baldur/records/2026-12-25-r83.md) matched window timing to internal display callbacks. Each of the 35 fully traced long intervals contained three callbacks. Distinct visible positions still need verification.

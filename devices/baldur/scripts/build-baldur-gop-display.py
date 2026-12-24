@@ -1309,8 +1309,54 @@ def add_landscape_mode(text):
                '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     add_dp_mirror(board_hook)
     add_panel_timing(board_hook)
+    add_panel_edid(board_hook)
     add_external_display(board_hook)
     return text
+
+
+def add_panel_edid(hook):
+    """Keep the regular 165 scheduling profile intact. Only the explicit
+    macOS 120 Hz comparison profile has a matching dual-INTF measurement.
+    The base DTD and Type VII strategy follows UniXNU-caihong fef30ed5
+    (scripts/build_pad_display.py, BSD-2-Clause-Patent) and UniXNU-iceland
+    ed9dc17c (package/dp/NativeLegacyDisplay.cpp). Keep our IOAV polarity.
+    """
+    hook('uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;',
+         r'''const uint64_t pixels=uint64_t(width+hBlank)*(height+vBlank);
+        const bool panel120=hz==120 && ((width==3040 && height==1904) ||
+                                        (width==1904 && height==3040));
+        // Compatibility DTD only. The panel still publishes one IOAV timing.
+        uint64_t clock=pixels*(panel120 ? 60 : hz)/10000;
+        if(clock>0xffff)clock=0xffff;''')
+    hook('d[17]=0x1a;                            // digital separate sync, h- v+ (CVT reduced blanking)',
+         'd[17]=0x1a;                            // digital separate sync, H+ V- (same as IOAV)')
+    container = ('x[0]=0x70;x[1]=0x20;x[2]=19;x[3]=0;x[4]=0;   // DisplayID 2.0 section: 19 bytes of data blocks\n'
+                 '        x[5]=0x29;x[6]=0;x[7]=16;containerID(x+8);\n        ')
+    hook(container + 'unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));',
+         container + r'''if(panel120) {
+            // Preserve the container ID at x+8, also used by the digitizer.
+            uint8_t *block=x+5+x[2];
+            block[0]=0x22; block[1]=0; block[2]=20;
+            uint8_t *t=block+3;
+            const uint32_t kHzMinusOne=uint32_t((pixels*hz+500)/1000)-1;
+            for(unsigned i=0;i<3;++i)t[i]=uint8_t(kHzMinusOne>>(8*i));
+            t[3]=0x88; // Rev 0 preferred timing, no exact standard aspect ratio.
+            auto axis=[](uint8_t *out,unsigned active,unsigned blank,unsigned front,
+                         unsigned sync,bool positive) {
+                const unsigned values[]={active-1,blank-1,(front-1)|(positive?0x8000U:0U),sync-1};
+                for(unsigned i=0;i<4;++i) {
+                    out[2*i]=uint8_t(values[i]);
+                    out[2*i+1]=uint8_t(values[i]>>8);
+                }
+            };
+            axis(t+4,width,hBlank,hFront,hSync,d[17]&2U);
+            axis(t+12,height,vBlank,vFront,vSync,d[17]&4U);
+            x[2]+=23;
+        }
+        const unsigned end=5+x[2];
+        uint8_t check=0;
+        for(unsigned i=1;i<end;++i)check-=x[i];
+        x[end]=check;''')
 
 
 def add_panel_timing(hook):
