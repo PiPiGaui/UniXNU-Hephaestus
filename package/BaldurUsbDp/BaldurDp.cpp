@@ -130,6 +130,13 @@ struct DpState {
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
 	bool followHotplug, resumeOnWake;
+	// The catalog can be rebuilt while the display's work loop is busy.
+	// Track what the framebuffer saw independently of planGeneration.
+	bool published;
+	uint32_t publishedGeneration;
+	bool currentDesktop() const {
+		return published && publishedGeneration == __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+	}
 	unsigned shownMode, wantMode, backSlot, changeID;
 	// A fault is local to this attachment. Release and recreate the
 	// logical display if the active mode fails after WindowServer's ACK.
@@ -1206,6 +1213,10 @@ extern "C" unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *modes, unsigned *
 		for (unsigned id : baldurVideo::DesktopModes) add(id);
 		for (unsigned i = 0; i < st->extraCount; ++i) add(baldurVideo::Count+i);
 		if (*active >= count) count = 0;
+		if (count) {
+			st->publishedGeneration = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+			st->published = true;
+		}
 		*bytes = st->edidLen;
 		memcpy(edid, st->edid, *bytes);
 	}
@@ -1234,7 +1245,11 @@ extern "C" bool baldur_dp_is_ready(void)
 	IOLockLock(st->lock);
 	// tbExtHotplug is the sole consumer. A full detach discards the old
 	// mode IDs and pending requests before publishing a fresh snapshot.
-	const bool plugged = !st->reconnect && st->desktop && st->alt.connected && (st->online || st->changing);
+	// A short disconnect can be hidden by coalesced worker events. Even
+	// an identical new sink has to retire the old family queue once.
+	const bool plugged = (!st->published || st->currentDesktop()) && !st->reconnect &&
+	                     st->desktop && st->alt.connected && (st->online || st->changing);
+	if (!plugged) st->published = false;
 	// A timed-out caller no longer blocks the hotplug timer. Keep it
 	// detached until the worker has a complete snapshot to republish.
 	if (!st->changing) st->reconnect = false;
@@ -1256,7 +1271,8 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	bool listed = false;
 	for (unsigned i = 0; i < st->modeCount; ++i)
 		if (st->plan(index).matches(st->modes[i])) listed = true;
-	if (!listed || !desktopSupported(st,index) || !st->desktop || !st->online || st->changing || st->reconnect) {
+	if (!listed || !desktopSupported(st,index) || !st->currentDesktop() ||
+	    !st->desktop || !st->online || st->changing || st->reconnect) {
 		IOLockUnlock(st->lock);
 		return false;
 	}
@@ -1377,7 +1393,8 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 	} else if (src && (stride < 4U*width || bytes < uint64_t(height-1U)*stride + 4U*width)) return false;
 	IOLockLock(st->lock);
 	const auto &v = st->plan(st->shownMode);
-	if (!st->desktop || !st->online || st->changing || st->writing || st->queued ||
+	if (!st->currentDesktop() || st->reconnect ||
+	    !st->desktop || !st->online || st->changing || st->writing || st->queued ||
 	    !st->deskBase || st->backSlot > 1U || !v.valid(v.slotBytes()) ||
 	    v.t.width != width || v.t.height != height || v.pitch() != width * 4U) {
 		IOLockUnlock(st->lock);
@@ -1414,7 +1431,8 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 	__asm__ volatile("dsb sy" ::: "memory");
 	IOLockLock(st->lock);
 	st->writing = false;
-	const bool publish = st->desktop && st->online && !st->changing;
+	const bool publish = st->currentDesktop() && !st->reconnect &&
+	                     st->desktop && st->online && !st->changing;
 	st->queued = publish;
 	IOLockWakeup(st->lock, &st->queued, false);
 	IOLockUnlock(st->lock);

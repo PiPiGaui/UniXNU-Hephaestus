@@ -301,7 +301,14 @@ extern "C" void baldur_gop_external_notify(void *display, uint64_t state)
 static IOLock *gExtWakeLock;
 static IOInterruptEventSource *gExtWake;
 static uint64_t gExtEdge;
-static uint32_t gExtClock;
+static uint32_t gExtClock, gExtEpoch;
+
+// A missed scanline sample also has edge == 0. Only the worker's clock
+// distinguishes stream stop/start, including multiple coalesced wakes.
+extern "C" uint32_t baldur_gop_external_epoch(void)
+{
+    return __atomic_load_n(&gExtEpoch, __ATOMIC_ACQUIRE);
+}
 
 extern "C" bool baldur_gop_external_wake(void *source, bool install)
 {
@@ -332,6 +339,8 @@ extern "C" void baldur_gop_external_latched(uint32_t clock, uint64_t edge)
     if (!lock) return;
     IOLockLock(lock);
     gExtEdge = edge;
+    if ((clock != 0) != (gExtClock != 0))
+        __atomic_add_fetch(&gExtEpoch, 1U, __ATOMIC_RELEASE);
     gExtClock = clock;
     if (gExtWake) gExtWake->interruptOccurred(nullptr, nullptr, 0);
     IOLockUnlock(lock);

@@ -416,6 +416,72 @@ static void checkLinks() {
     printf("PASS RGB8 transport, no RGB6 substitution, dock and duplicate preference\n");
 }
 
+// Drive the actual stream notification and polling code without a workloop.
+struct IOInterruptEventSource { void interruptOccurred(void *,void *,int) {} };
+static IOLock gate;
+static IOLock *gExtWakeLock=&gate;
+static IOInterruptEventSource *gExtWake;
+static uint64_t gExtEdge;
+static uint32_t gExtClock, gExtEpoch;
+@epoch@
+@latched@
+struct Poll {
+    uint32_t tbExtStreamEpoch=0;
+    bool tbExtDrainPending=false, tbExtConnected=false;
+    unsigned probes=0;
+    uint64_t now=1, tbExtPoll=200000000;
+    uint64_t mach_absolute_time(){return now;}
+    void nanoseconds_to_absolutetime(uint64_t n,uint64_t *out){*out=n;}
+    void tbExtDrain(){tbExtDrainPending=false;}
+    void tbExtHotplug(){++probes;tbExtConnected=baldur_dp_is_ready();}
+    @poll@
+};
+static bool unplugDuringCopy;
+@submit@
+static void checkReplug(DpState s) {
+    using namespace baldurVideo;
+    const auto &v=s.plan(FHD);
+    const auto &t=v.t;
+    static unsigned char pixels[1920*1080*4];
+    assert(t.width==1920 && t.height==1080);
+    s.deskBase=uintptr_t(pixels);
+    auto send=[&](){return submitDesktop(nullptr,0,0,t.width,t.height,nullptr,nullptr);};
+    assert(snapshot(s,FHD)==2);
+    gDp=&s;
+    Poll p;
+    auto signal=[&](unsigned clock){baldur_gop_external_latched(clock,0);};
+    signal(t.pclk_khz);p.tbExtPollConnection();
+    assert(p.tbExtConnected && p.probes==1 && send());s.queued=false;
+    for(unsigned i=0;i<120;++i){signal(t.pclk_khz);p.tbExtPollConnection();}
+    assert(p.probes==1 && s.currentDesktop());
+    // An in-progress modeset keeps the established family and its mode IDs.
+    s.changing=true;s.online=false;signal(0);p.tbExtPollConnection();
+    assert(p.tbExtConnected && p.probes==2 && !send());
+    s.online=true;s.changing=false;signal(t.pclk_khz);p.tbExtPollConnection();
+    ++s.serviceIrqs;
+    assert(p.tbExtConnected && p.probes==3 && s.currentDesktop() && send());s.queued=false;
+    // Hide both worker edges from the client until a same-mode replacement
+    // is ready. Reject an in-flight copy, a fresh copy and the old mode ID.
+    unplugDuringCopy=true;
+    assert(!send() && !s.writing && !s.queued && !s.currentDesktop());
+    assert(!send() && !baldur_dp_set_mode(&t,false));
+    signal(0);signal(t.pclk_khz);p.tbExtPollConnection();
+    assert(!p.tbExtConnected && p.probes==4 && p.tbExtPoll==p.now+1000000);
+    p.now=p.tbExtPoll;p.tbExtPollConnection();
+    assert(p.tbExtConnected && p.probes==5 && !send());
+    assert(snapshot(s,FHD)==2);gDp=&s;
+    assert(send() && baldur_dp_set_mode(&t,false));s.queued=false;
+    // No wake event delivered. The fallback still observes the replacement.
+    ++s.generation;p.now=p.tbExtPoll;p.tbExtPollConnection();
+    assert(!p.tbExtConnected && p.probes==6 && !send());
+    s.online=false;p.now=p.tbExtPoll;p.tbExtPollConnection();
+    assert(!p.tbExtConnected && p.probes==7 && p.tbExtPoll==p.now+200000000);
+    s.online=true;p.tbExtDrainPending=true;p.tbExtPollConnection();
+    assert(p.tbExtConnected && p.probes==8 && !p.tbExtDrainPending);
+    gDp=nullptr;
+    puts("PASS stream edges, 120 latches, coalesced replug, mid-copy removal and fallback poll");
+}
+
 // IOMFB can free queued requests while completing a different swap.
 // Simulate the parent accepting a new request at exactly the old address.
 struct OriginalLegacySwapRequest {};
@@ -506,6 +572,7 @@ int main(int argc,char **argv) {
     assert(snapshot(s,FHD)==2 && rows[1].pclk_khz==594000);
     assert(snapshot(s,UHD60RB)==2 && rows[1].pclk_khz==533250);
     checkModeset(s);
+    checkReplug(s);
     s.alt.pin_assign=4; s.alt.mux_mode=3;
     assert(snapshot(s,FHD)==1 && !snapshot(s,UHD60RB));
     s.alt.connected=false;
@@ -568,6 +635,18 @@ def main():
     end = train.index("if (!cold) disablePattern();", start)
     text = HOST.replace("@window@", train[start:end])
     swap = (DP.parent / "BaldurGopDisplay/BaldurExtSwap.inc").read_text()
+    gop = (DP.parent / "BaldurGopDisplay/GopDisplayStart.cpp").read_text()
+    epoch = gop.index('extern "C" uint32_t baldur_gop_external_epoch(')
+    latched = gop.index('extern "C" void baldur_gop_external_latched(')
+    poll = swap.index("void tbExtPollConnection()")
+    submit = section("static bool submitDesktop(", 'extern "C" bool baldur_dp_external_present(')
+    barrier = '__asm__ volatile("dsb sy" ::: "memory");'
+    assert submit.count(barrier) == 1
+    text = text.replace("@submit@", submit.replace(barrier,
+        "if(unplugDuringCopy){unplugDuringCopy=false; ++st->generation;}"))
+    text = text.replace("@epoch@", gop[epoch:gop.index('extern "C" bool baldur_gop_external_wake(', epoch)])
+    text = text.replace("@latched@", gop[latched:gop.index('extern "C" uint64_t baldur_gop_external_phase(', latched)])
+    text = text.replace("@poll@", swap[poll:swap.index("void tbExtTick(", poll)])
     first = swap.index("void tbExtForgetPending()")
     text = text.replace("@cleanup@", swap[first:swap.index("void tbExtSubmit()", first)])
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
