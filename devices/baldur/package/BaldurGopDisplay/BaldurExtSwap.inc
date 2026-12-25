@@ -389,16 +389,33 @@ void tbExtRelease(const void *swap,uint32_t swapID) {
     if(rc==kIOReturnSuccess)++s.released;
     else {++s.failed;s.error=unsigned(rc);}
 }
+// The family may recycle a request at the same address with the same
+// IOSurface. Forget all work on pending requests before it releases them.
+// An in-flight completeCurrentSwap still owns its timestamp and release
+// token. The map cache and the DP worker hold independent references.
+void tbExtForgetPending() {
+    for(auto r:validated)if(r)removeValidated(r);
+    for(auto &ticket:tbExtTickets)ticket={};
+    tbExtHead=nullptr;
+    tbExtSource={};
+    tbExtStage=TbExtStage::New;
+    tbExtTarget=0;
+    tbExtSince=tbExtSlotStart=tbExtFenceStart=0;
+    tbExtFirstRetry=false;
+}
+void clear_up_swap_queue_gated() override {
+    if(tbExternal)tbExtForgetPending();
+    native_legacy_parent_clear_swap_queue(this);
+}
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     if(!activateOnlyPendingSwap(request))return false;
-    const bool copied=request==tbExtHead && tbExtStage==TbExtStage::Copied;
+    const bool report=tbExtConnected && !tbExtDraining && request==tbExtHead && tbExtStage==TbExtStage::Copied;
     removeValidated(request);
     tbExtHead=nullptr;
     // The source can be released after the synchronous copy. The DP worker
     // confirms the physical latch separately before recycling the old slot.
-    pendingSwapAbsTime=copied?mach_absolute_time():0;
-    pendingSwapTime=copied?mach_continuous_time():0;
-    const bool report=copied && tbExtConnected && !tbExtDraining;
+    pendingSwapAbsTime=report?mach_absolute_time():0;
+    pendingSwapTime=report?mach_continuous_time():0;
     if(report && vsyncWanted())++tbExtSignals.wanted;
     tbExtReleaseFor=report?request:nullptr;
     native_legacy_parent_complete_current_swap(this);
@@ -491,12 +508,11 @@ void tbExtDrain() {
     // Mode changes can reenter while the family is retiring the old head.
     // Do not let those old surfaces through when the next display comes up.
     tbExtDrainPending=pendingSwapRequest()!=nullptr;
-    for(auto r:validated)if(r)removeValidated(r);
-    tbExtHead=nullptr;tbExtNext=tbExtAnchor=0;tbExtRate=0;
+    tbExtForgetPending();
+    tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
     tbExtPerf={};
     tbExtSignals={};
-    tbExtReleaseFor=nullptr;
     tbExtClearPages();
     tbClearSources();
     tbExtDraining=false;

@@ -243,6 +243,7 @@ extern "C" IOReturn native_legacy_parent_set_power_state(void *,unsigned long,IO
 extern "C" IOReturn native_legacy_parent_new_user_client(void *,task_t,void *,UInt32,IOUserClient **);
 extern "C" bool native_legacy_parent_refresh_attributes(void *,uint64_t *,bool);
 extern "C" void native_legacy_parent_complete_current_swap(void *);
+extern "C" void native_legacy_parent_clear_swap_queue(void *);
 extern "C" void native_legacy_parent_display_dimensions(void *,uint32_t *,uint32_t *);
 extern "C" int native_legacy_parent_apply_state_request(void *,OriginalLegacyStateRequest *,bool);
 extern "C" void native_legacy_parent_create_default_surface(void *);
@@ -1642,6 +1643,11 @@ def main():
         raise SystemExit('Fixture shape does not match 26C5035r IOMobileFramebufferLegacy ABI')
     if abi['slots'][382][0] != abi['bindings']['_native_legacy_hotplug_notify']:
         raise SystemExit('External hotplug slot does not match the pinned family binding')
+    # The macOS timing query at 470 does not cancel pending requests.
+    cleanup = '__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'
+    if (abi['methods'].get('clear_up_swap_queue_gated') != 471
+            or abi['slots'][471][0] != abi['bindings'][cleanup]):
+        raise SystemExit('Swap cleanup slot does not match the pinned family binding')
     report = {
         'fixture_sha256': sha(fixture_path),
         'instance_size': abi['instance_size'],
