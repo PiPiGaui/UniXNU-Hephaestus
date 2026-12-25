@@ -15,6 +15,8 @@
 // down-grade instead of trapping.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
@@ -585,16 +587,22 @@ extern "C" void baldur_gop_blank_now(void)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+extern "C" void sheng_display_standby_notify(bool off);
+
 extern "C" void native_legacy_power_transition(bool on)
 {
-    static int lastState = -1;
-    const int next = on ? 1 : 0;
-    if (lastState == next) {
-        return;
+    static int pmStandby = -1;
+    if (pmStandby < 0) {
+        int v = 1;
+        (void)PE_parse_boot_argn("baldur-pm-standby", &v, sizeof(v));
+        pmStandby = v != 0 ? 1 : 0;
     }
-    lastState = next;
-    printf("BALDUR GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
-    (void)baldur_backlight_power(on);
+    printf("BALDUR GopDisplay: pm transition -> %s (standby=%d)\n", on ? "ON" : "OFF", pmStandby);
+    if (pmStandby) {
+        sheng_display_standby_notify(!on);
+    } else {
+        (void)baldur_backlight_power(on);
+    }
 }
 
 extern "C" void native_legacy_registration_observed(IOService *display)
@@ -837,18 +845,26 @@ struct GopTiming {
     GopDuration vigTime;
 } gTiming;
 uint64_t gRotationStart;
-bool gPacingRequested, gPacingActive, gPacingOverride;
+unsigned gPacingRequested; /* 0=poll (default), 1=blocking IRQ, 2=non-blocking IRQ/timer */
+bool gPacingActive, gPacingOverride;
 unsigned gPacingBackoff;
 uint32_t gPacingSeq;
 uint64_t gPacingWaitTicks, gScanoutBudgetTicks;
+const void *gAsyncReq;
+uint64_t gAsyncStart;
+uint32_t gAsyncSeq;
+bool gAsyncIrqWaiting;
+IOSimpleLock *gScanoutWakeLock;
+IOInterruptEventSource *gScanoutWake;
+uint32_t gScanoutWakeArmed;
 
 volatile uint32_t *scanoutCtl(void)
 {
     if (gScanoutMapTried) return gScanoutCtl;
     gScanoutMapTried = true;
     unsigned mode = 0;
-    if (!gPacingOverride && PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 1)
-        gPacingRequested = true;
+    if (!gPacingOverride && PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && (mode == 1u || mode == 2u))
+        gPacingRequested = mode;
     // Keep polling by default. A later IRQ request needs both deadlines
     // even when the boot menu did not select tb-vbl.
     nanoseconds_to_absolutetime(9000000ull, &gPacingWaitTicks);
@@ -875,6 +891,25 @@ uint32_t scanoutWord(volatile uint32_t *base, uint32_t offset)
 void scanoutVblank()
 {
     __atomic_fetch_add(&gPacingSeq, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&gPacingSeq));
+}
+
+// ISR context for tb-vbl=2: one-shot non-blocking wake of the primary workloop.
+void scanoutVblankAsync()
+{
+    __atomic_fetch_add(&gPacingSeq, 1u, __ATOMIC_RELEASE);
+    if (!__atomic_exchange_n(&gScanoutWakeArmed, 0u, __ATOMIC_ACQ_REL)) return;
+    IOSimpleLock *lock = __atomic_load_n(&gScanoutWakeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+    IOInterruptEventSource *wake = __atomic_load_n(&gScanoutWake, __ATOMIC_ACQUIRE);
+    if (wake) wake->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
+}
+
+extern "C" void baldur_pacing_wake_standby(void)
+{
+    scanoutVblankAsync();
     thread_wakeup(reinterpret_cast<event_t>(&gPacingSeq));
 }
 
@@ -907,6 +942,46 @@ void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start, uint32_t epoch)
 }
 } // namespace
 
+extern "C" bool baldur_scanout_async_requested(void)
+{
+    unsigned mode = 0;
+    return PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 2u;
+}
+
+extern "C" void baldur_scanout_set_wake(void *source)
+{
+    auto *wake = static_cast<IOInterruptEventSource *>(source);
+    if (wake && !__atomic_load_n(&gScanoutWakeLock, __ATOMIC_ACQUIRE)) {
+        IOSimpleLock *fresh = IOSimpleLockAlloc();
+        if (!fresh) return;
+        IOSimpleLock *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&gScanoutWakeLock, &expected, fresh, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOSimpleLockFree(fresh);
+        }
+    }
+    if (!wake) {
+        __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+        baldur_dpu_pacing_vote(nullptr);
+    }
+    IOSimpleLock *lock = __atomic_load_n(&gScanoutWakeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+    __atomic_store_n(&gScanoutWake, wake, __ATOMIC_RELEASE);
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
+}
+
+extern "C" void native_legacy_cancel_scanout_wait(void)
+{
+    __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+    if (gAsyncIrqWaiting) {
+        gAsyncIrqWaiting = false;
+        baldur_dpu_pacing_vote(nullptr);
+    }
+    gAsyncReq = nullptr;
+    gAsyncStart = 0;
+}
+
 // Called from the display work loop between swaps. R34 can measure both
 // wait strategies against the same panel, clocks and WindowServer instance.
 extern "C" void baldur_pacing_set_irq(bool enabled)
@@ -914,13 +989,17 @@ extern "C" void baldur_pacing_set_irq(bool enabled)
     // A request can precede the first scanoutCtl(). Do not start voting
     // until prepareScanout has observed a successful landscape rotation.
     gPacingOverride = true;
-    if (gPacingRequested != enabled) {
+    const unsigned want = enabled ? 1u : 0u;
+    if (gPacingRequested != want) {
         ++gTiming.switches;
-        gPacingRequested = enabled;
+        gPacingRequested = want;
         gPacingBackoff = 0;
-        if (!enabled) gPacingActive = false;
+        if (!want) {
+            gPacingActive = false;
+            native_legacy_cancel_scanout_wait();
+        }
     }
-    printf("BALDUR GopDisplay: tb-vbl requested=%u\n", unsigned(enabled));
+    printf("BALDUR GopDisplay: tb-vbl requested=%u\n", gPacingRequested);
 }
 // The two frame-counter reads can straddle one DSI boundary. When the
 // previous sample was aligned and this one differs by exactly one count,
@@ -1019,7 +1098,7 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
     if (!ctl) return true;   /* no window: keep the previous behaviour rather than fail a swap */
 
     // Only a completed full-resolution landscape GPU rotation enables this path.
-    if (gPacingRequested && gTiming.rotation.count) gPacingActive = true;
+    if (gPacingRequested == 1u && gTiming.rotation.count) gPacingActive = true;
     const bool canVote = gPacingActive && !gPacingBackoff;
     const bool observe = baldur_dpu_vig_window(start, epoch);
     if (gPacingBackoff) --gPacingBackoff;
@@ -1073,6 +1152,161 @@ extern "C" bool native_legacy_prepare_scanout(void)
     gScanoutFresh = awake && gScanoutCounterValid && !gScanoutDisabled && !gScanoutMisses;
     publishScanout(gScanoutFresh ? stamp : 0, epoch);
     return ok;
+}
+
+// Non-blocking scanout wait for tb-vbl=2 (primary display work loop only).
+// Returns: 1 = ready to offer, 0 = deferred (*retryUs > 0: arm timer; 0: keep existing wait),
+// -1 = inactive (caller falls back to synchronous native_legacy_prepare_scanout()).
+extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTimeout, uint32_t *retryUs)
+{
+    if (retryUs) *retryUs = 0;
+    if (!request) return -1;
+    volatile uint32_t *ctl = scanoutCtl();
+    if (gPacingRequested != 2u) {
+        if (gAsyncReq) native_legacy_cancel_scanout_wait();
+        return -1;
+    }
+    if (gTiming.rotation.count) gPacingActive = true;
+    if (!gPacingActive) return -1;
+
+    const uint64_t now = mach_absolute_time();
+    const uint32_t epoch = baldur_dpu_panel_epoch();
+    const bool continuing = (gAsyncReq == request);
+
+    if (!continuing) {
+        if (gAsyncReq) native_legacy_cancel_scanout_wait();
+        gAsyncReq = request;
+        gAsyncStart = now;
+        gAsyncIrqWaiting = false;
+    } else if (gAsyncIrqWaiting) {
+        const uint32_t curSeq = __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE);
+        if (curSeq != gAsyncSeq) {
+            ++gTiming.edges;
+            __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+            gAsyncIrqWaiting = false;
+            baldur_dpu_pacing_vote(nullptr);
+        } else if (fromTimeout) {
+            ++gTiming.timeout;
+            gPacingBackoff = 600u;
+            __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+            gAsyncIrqWaiting = false;
+            baldur_dpu_pacing_vote(nullptr);
+        }
+    }
+
+    auto finish = [&](bool fresh, uint32_t finEpoch) -> int {
+        const uint64_t stamp = mach_absolute_time();
+        __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+        if (gAsyncIrqWaiting) {
+            gAsyncIrqWaiting = false;
+            baldur_dpu_pacing_vote(nullptr);
+        }
+        gTiming.wait.add(stamp - gAsyncStart);
+        gAsyncReq = nullptr;
+        gAsyncStart = 0;
+        const bool awake = finEpoch && finEpoch == baldur_dpu_panel_epoch();
+        if (!awake) ++gTiming.sleepSkips;
+        gScanoutFresh = awake && fresh && gScanoutCounterValid && !gScanoutDisabled && !gScanoutMisses;
+        publishScanout(gScanoutFresh ? stamp : 0, finEpoch);
+        return 1;
+    };
+
+    if (!epoch) return finish(false, 0);
+    if (epoch != gScanoutCycle) {
+        if (gScanoutCycle) ++gTiming.cycleChanges;
+        gScanoutCycle = epoch;
+        gScanoutCounterValid = gScanoutDisabled = false;
+        gScanoutMisses = gPacingBackoff = 0;
+    }
+    if (gScanoutDisabled || !ctl) return finish(false, epoch);
+
+    const bool observe = baldur_dpu_vig_window(gAsyncStart, epoch);
+    if (!continuing && gPacingBackoff) --gPacingBackoff;
+
+    uint32_t left = 0, right = 0;
+    readScanoutPair(ctl, left, right);
+    const bool hadBaseline = gScanoutCounterValid;
+    const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
+    const bool check = hadBaseline && moved;
+    const uint32_t flush = check ? scanoutWord(ctl, kCtlFlushStatus) : 0u;
+    if (observe && check) observeScanout(epoch, left, right, flush);
+    if (check && !(flush & 0x3u)) {
+        if (!continuing) ++gTiming.fast;
+        gScanoutCounter[0] = left;
+        gScanoutCounter[1] = right;
+        gScanoutMisses = 0;
+        return finish(true, epoch);
+    }
+    if (!hadBaseline) {
+        gScanoutCounter[0] = left;
+        gScanoutCounter[1] = right;
+        gScanoutCounterValid = true;
+    }
+    if (now - gAsyncStart >= gScanoutBudgetTicks) {
+        if (epoch != baldur_dpu_panel_epoch()) return finish(false, epoch);
+        ++gTiming.missedEdges;
+        gScanoutCounter[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
+        gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
+        if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
+        return finish(false, epoch);
+    }
+    if (gAsyncIrqWaiting) return 0;
+
+    if (!continuing && hadBaseline && !moved && !gPacingBackoff &&
+        __atomic_load_n(&gScanoutWake, __ATOMIC_ACQUIRE) != nullptr) {
+        gAsyncSeq = __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gScanoutWakeArmed, 1u, __ATOMIC_RELEASE);
+        if (!baldur_dpu_pacing_vote(&scanoutVblankAsync)) {
+            __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+            ++gTiming.unavailable;
+            gPacingBackoff = 120u;
+        } else {
+            ++gTiming.votes;
+            if (epoch != baldur_dpu_panel_epoch() ||
+                __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != gAsyncSeq ||
+                scanoutWord(ctl, kIntfFrameCounter[0]) != gScanoutCounter[0] ||
+                scanoutWord(ctl, kIntfFrameCounter[1]) != gScanoutCounter[1]) {
+                __atomic_store_n(&gScanoutWakeArmed, 0u, __ATOMIC_RELEASE);
+                baldur_dpu_pacing_vote(nullptr);
+                if (__atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != gAsyncSeq) ++gTiming.edges;
+                ++gTiming.raced;
+                readScanoutPair(ctl, left, right);
+                const bool moved2 = left != gScanoutCounter[0] || right != gScanoutCounter[1];
+                const uint32_t flush2 = moved2 ? scanoutWord(ctl, kCtlFlushStatus) : 0u;
+                if (moved2 && !(flush2 & 0x3u)) {
+                    gScanoutCounter[0] = left;
+                    gScanoutCounter[1] = right;
+                    gScanoutMisses = 0;
+                    return finish(true, epoch);
+                }
+            } else {
+                gAsyncIrqWaiting = true;
+                if (retryUs) *retryUs = 9000u;
+                return 0;
+            }
+        }
+    }
+    ++gTiming.polled;
+    if (retryUs) *retryUs = kScanoutWaitPollUs;
+    return 0;
+}
+
+static bool tbHwPaceEnabled(void)
+{
+    static int cached = -1;
+    int state = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (state < 0) {
+        unsigned mode = 0;
+        state = (PE_parse_boot_argn("tb-hw-pace", &mode, sizeof(mode)) && mode == 1u) ? 1 : 0;
+        __atomic_store_n(&cached, state, __ATOMIC_RELEASE);
+    }
+    return state != 0;
+}
+
+extern "C" bool baldur_gop_hw_pace_active(unsigned vsyncHz)
+{
+    return tbHwPaceEnabled() && vsyncHz == 120u &&
+           baldur_dpu_panel_epoch() != 0u && gScanoutCounterValid && !gScanoutDisabled;
 }
 
 extern "C" void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)
@@ -1648,8 +1882,45 @@ extern "C" uint64_t baldur_panel_swaps(void)
     return __atomic_load_n(&gPanelSwaps, __ATOMIC_RELAXED);
 }
 
+static bool tbVsyncProbeEnabled(void)
+{
+    static int cached = -1;
+    int state = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (state < 0) {
+        unsigned mode = 0;
+        state = (PE_parse_boot_argn("tb-vsync-probe", &mode, sizeof(mode)) && mode == 1u) ? 1 : 0;
+        __atomic_store_n(&cached, state, __ATOMIC_RELEASE);
+    }
+    return state != 0;
+}
+
+extern "C" void baldur_gop_probe_vsync_queues(const void *display, const char *tag)
+{
+    if (!display || !tag || !tbVsyncProbeEnabled()) return;
+    static constexpr unsigned kProbeOffsets[9] = {
+        0x2070u, 0x2078u, 0x2080u, 0x2088u, 0x2090u,
+        kLegacyRelbufHeadOffset, 0x20a0u, 0x20a8u, kLegacyNotifyObjectOffset,
+    };
+    constexpr unsigned kLegacySwapInfoTimeOffset = 0x0108u;
+    static_assert(kLegacySwapInfoTimeOffset + sizeof(uint64_t) <= BALDUR_GOP_INSTANCE_SIZE,
+                  "swap_info_time offset out of bounds");
+    static_assert(kLegacyNotifyObjectOffset + sizeof(uintptr_t) <= BALDUR_GOP_INSTANCE_SIZE,
+                  "notify offset out of bounds");
+    const auto *base = static_cast<const unsigned char *>(display);
+    uint32_t qmask = 0;
+    for (unsigned i = 0; i < 9u; ++i) {
+        uintptr_t ptr = 0;
+        memcpy(&ptr, base + kProbeOffsets[i], sizeof(ptr));
+        if (ptr != 0) qmask |= (1u << i);
+    }
+    uint64_t swapInfoTime = 0;
+    memcpy(&swapInfoTime, base + kLegacySwapInfoTimeOffset, sizeof(swapInfoTime));
+    printf("BALDUR GopDisplay: vsync-probe tag=%s disp=%p qmask=0x%03x swap_info_time=%llu\n",
+           tag, display, qmask, (unsigned long long)swapInfoTime);
+}
+
 extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool client, bool armed, bool irq,
-                                      const BaldurPanelTimes *times)
+                                      const BaldurPanelTimes *times, const void *display)
 {
     __atomic_fetch_add(&gPanelSwaps, 1ULL, __ATOMIC_RELAXED);
     static uint64_t window, last;
@@ -1732,10 +2003,11 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
     const char *state = !hz ? "no-timer" : !client ? "no-client" : !armed ? "not-armed" :
                         irq ? "irq+watchdog" : "timer-only";
     printf("BALDUR GopDisplay: pacing hz=%u state=%s irq=%u arm=%u hw=%u timer=%u idle=%u "
-           "late=%u start=%u refresh=%u sent=%llu intf=%u/%u valid=%u off=%u\n",
+           "late=%u start=%u refresh=%u sent=%llu intf=%u/%u valid=%u off=%u hw_pace=%u\n",
            hz, state, (unsigned)irq, v[0], v[6], v[1], v[2], v[3], v[4], v[5],
            (unsigned long long)gVsyncDelivered, gScanoutCounter[0], gScanoutCounter[1],
-           (unsigned)gScanoutCounterValid, (unsigned)gScanoutDisabled);
+           (unsigned)gScanoutCounterValid, (unsigned)gScanoutDisabled,
+           (unsigned)baldur_gop_hw_pace_active(hz));
     char status[256] = {};
     baldur_dpu_format_diag(status, sizeof(status));
     printf("BALDUR GopDisplay: %s BGRA=%u &BGA=%u RGhA=%u direct=%u gpu8=%u cpu8=%u\n",
@@ -1749,6 +2021,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
                __atomic_load_n(&gExtraLayerRequests, __ATOMIC_RELAXED));
     if (baldur_dpu_format_overlay(status, sizeof(status)))
         printf("BALDUR GopDisplay: %s\n", status);
+    baldur_gop_probe_vsync_queues(display, "panel");
     gTiming = {};
     window = now;
 }
@@ -2024,7 +2297,7 @@ extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void)
 
 extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
 {
-    (void)off;
+    (void)baldur_backlight_power(!off);
 }
 
 extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void)

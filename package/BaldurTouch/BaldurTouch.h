@@ -84,6 +84,7 @@ void baldur_touch_get_stats(uint32_t *touch_frames, uint32_t *pen_frames,
 /* Internal HID publisher interface (BaldurHidInput.cpp). */
 int  baldur_hid_init(bool panelEnabled);
 void baldur_hid_cancel_touch(void);
+void baldur_hid_cancel_pen(void);
 void baldur_hid_poll_display_pairing(void);
 int  baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t scan_time, uint64_t ts_abs);
 int  baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs);

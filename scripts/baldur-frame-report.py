@@ -55,7 +55,7 @@ def distribution(name, values, cadence=False, show_mean=False):
     ordered = sorted(values)
     n = len(ordered)
     if not n:
-        return
+        return None
     stats = " ".join(f"p{p}_ms={ordered[(p*n-1)//100]/1e6:.3f}" for p in (50, 95, 99))
     extra = ""
     if cadence:
@@ -65,6 +65,86 @@ def distribution(name, values, cadence=False, show_mean=False):
         extra += f" mean_ms={mean(ordered)/1e6:.3f}"
     print(f"{name} n={n} {stats} max_ms={ordered[-1]/1e6:.3f}"
           f" ge48={n-bisect_left(ordered, 48_000_000)}{extra}")
+    return {
+        "n": n,
+        "p50_ms": ordered[(50*n-1)//100] / 1e6,
+        "p95_ms": ordered[(95*n-1)//100] / 1e6,
+        "p99_ms": ordered[(99*n-1)//100] / 1e6,
+        "max_ms": ordered[-1] / 1e6,
+        "mean_ms": mean(ordered) / 1e6,
+        "ge48": n - bisect_left(ordered, 48_000_000),
+    }
+
+
+BUDGET_120HZ_NS = 8_333_333
+BUDGET_60HZ_NS = 16_666_667
+
+
+def parse_int_auto(text):
+    return int(str(text), 0)
+
+
+def parse_ext_waits(rest):
+    row = {}
+    section = "gpu"
+    for part in rest.split():
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k == "slot_frames":
+            section = "slot"
+        if k in ("total_us", "max_us"):
+            row[f"{section}_{k}"] = v
+        elif k == "gpu_us":
+            row["gpu_total_us"] = v
+        elif k == "gpu_max":
+            row["gpu_max_us"] = v
+        elif k == "slot_us":
+            row["slot_total_us"] = v
+        elif k == "slot_max":
+            row["slot_max_us"] = v
+        else:
+            row[k] = v
+    return row
+
+
+def emit_stage_budget(prefix, metric, scope, values_ns, peak_ns=None, extra=""):
+    ordered = sorted(values_ns)
+    n = len(ordered)
+    if not n:
+        return None
+    p50 = ordered[(50*n-1)//100] / 1e6
+    p95 = ordered[(95*n-1)//100] / 1e6
+    p99 = ordered[(99*n-1)//100] / 1e6
+    hi = (ordered[-1] if peak_ns is None else max(ordered[-1], peak_ns)) / 1e6
+    avg = mean(ordered) / 1e6
+    m120 = n - bisect_right(ordered, BUDGET_120HZ_NS)
+    m60 = n - bisect_right(ordered, BUDGET_60HZ_NS)
+    print(f"{prefix} metric={metric} scope={scope} n={n}"
+          f" p50_ms={p50:.3f} p95_ms={p95:.3f} p99_ms={p99:.3f}"
+          f" max_ms={hi:.3f} mean_ms={avg:.3f}"
+          f" miss_8.33ms={m120} miss_16.67ms={m60}{extra}")
+    return {"n": n, "p50_ms": p50, "p95_ms": p95, "p99_ms": p99,
+            "max_ms": hi, "mean_ms": avg, "miss_8_33ms": m120, "miss_16_67ms": m60}
+
+
+def robust_summary(values):
+    ordered = sorted(float(v) for v in values)
+    n = len(ordered)
+    if not n:
+        raise ValueError("empty metric series")
+    def mid(seq):
+        m = len(seq)
+        return 0.5 * (seq[(m - 1) // 2] + seq[m // 2])
+    med = mid(ordered)
+    if n == 1:
+        q1 = q3 = med
+    else:
+        half = n // 2
+        q1 = mid(ordered[:half])
+        q3 = mid(ordered[n - half:])
+    p95 = ordered[(95 * n - 1) // 100]
+    return {"n": n, "median": med, "q1": q1, "q3": q3, "iqr": q3 - q1, "p95": p95}
 
 
 def load_rotation(path):
@@ -232,8 +312,10 @@ def card_report(lines, steps, segment, slow):
     print(f"rotated-card samples={len(observations)} warmup={first} unmatched={sum(p is None for _, p in observations)}"
           f" changed={len(changes)} repeated={len(repeats)} unknown_pairs={len(unknown)}")
     distribution("ready-to-card", costs)
+    card_fps = None
     if not unknown:
         duration = observations[-1][0]-observations[0][0]
+        card_fps = 1e9*len(changes)/duration
         print(f"card-changes-per-s={1e9*len(changes)/duration:.2f}")
         distribution("card-change-interval", [b-a for a, b in zip(changes, changes[1:])])
     # Count a pair only if both samples lie inside the long interval.
@@ -251,6 +333,8 @@ def card_report(lines, steps, segment, slow):
         same += bisect_right(changes, u) == bisect_right(changes, lo)
     print(f"card-app-ge48 total={len(slow)} covered={covered} uncertain={uncertain}"
           f" unchanged={same} changed={covered-same}")
+    return {"samples": len(observations), "changed": len(changes),
+            "repeated": len(repeats), "unknown_pairs": len(unknown), "fps": card_fps}
 
 
 def window_pool(lines):
@@ -322,9 +406,9 @@ def dp_clock_report(path, begin, bounds):
         raise ValueError("DP clock comparison needs two or more confirmed flips")
     # A reset of the DP route restarts cadence, but not the global counter.
     # Learn the offset from observed confirmations. Never match by ID alone.
-    series = {k: {} for k in ("cadence", "batch", "notify", "pace", "delivery")}
+    series = {k: {} for k in ("cadence", "batch", "notify", "pace", "delivery", "waits")}
     pattern = re.compile(r"^\[\s*(\d+)\.(\d{6})\]: BALDUR-(?:DP|EXTDISP): "
-                         r"(cadence|batch|notify|pace|delivery)=(\d+) (.*)$")
+                         r"(cadence|batch|notify|pace|delivery|waits)=(\d+) (.*)$")
     for line in path.read_text(encoding="utf-8").splitlines():
         m = pattern.match(line)
         if not m:
@@ -336,9 +420,9 @@ def dp_clock_report(path, begin, bounds):
         n = int(seq)
         if not n or n % 120 or n in series[kind]:
             raise ValueError("invalid or repeated DP batch ID")
-        series[kind][n] = (stamp, fields(rest))
+        series[kind][n] = (stamp, parse_ext_waits(rest) if kind == "waits" else fields(rest))
     starts = [lo for lo, _ in bounds]
-    results, parts, offset, prev = [], [], None, None
+    results, parts, stage_rows, offset, prev = [], [], [], None, None
     for n, (stamp, _) in series["cadence"].items():
         i = bisect_right(starts, stamp)-1
         if (i < 0 or stamp > bounds[i][1] or (i and stamp <= bounds[i-1][1])):
@@ -367,6 +451,21 @@ def dp_clock_report(path, begin, bounds):
             # not just enough elapsed flips to fit a batch.
             if results and i >= 120:
                 parts.append(values)
+                _, pace = series["pace"][n]
+                waits = series["waits"].get(n, (None, None))[1]
+                paired, _, early, _, _, after_us, _, after_max = values
+                after_denom = max(1, paired - early)
+                stage_rows.append({
+                    "head_ns": int(batch["head"]) * 1000,
+                    "head_max_ns": int(pace["head_max"]) * 1000,
+                    "over": int(pace["over"]),
+                    "after_ns": round(after_us * 1000 / after_denom) if paired > early else 0,
+                    "after_max_ns": after_max * 1000,
+                    "queue_ns": int(pace["queue_avg"]) * 1000,
+                    "queue_max_ns": int(pace["queue_max"]) * 1000,
+                    "gpu_ns": round(int(waits["gpu_total_us"]) * 1000 / 120) if waits else None,
+                    "gpu_max_ns": int(waits["gpu_max_us"]) * 1000 if waits else None,
+                })
         results.append((n, copy-stamp, notify-copy, lo-copy, hi-copy))
     if len(results) < 2:
         raise ValueError("need at least two matched DP batches from the same boot and stream")
@@ -378,6 +477,23 @@ def dp_clock_report(path, begin, bounds):
     for n, earlier, release, lo, hi in results:
         print(f"dp-marker batch={n} after_cadence_us={earlier//1000}"
               f" to_notify_us={release//1000} to_next_confirm_ms={lo/1e6:.3f}..{hi/1e6:.3f}")
+    dp_stages = {}
+    if stage_rows:
+        over_total = sum(r["over"] for r in stage_rows)
+        dp_stages["head_ms"] = emit_stage_budget(
+            "dp-stage-budget", "head_ms", "batch", [r["head_ns"] for r in stage_rows],
+            max(r["head_max_ns"] for r in stage_rows), f" frame_over_budget={over_total}")
+        dp_stages["after_ms"] = emit_stage_budget(
+            "dp-stage-budget", "after_ms", "batch", [r["after_ns"] for r in stage_rows],
+            max(r["after_max_ns"] for r in stage_rows))
+        dp_stages["queue_wait_ms"] = emit_stage_budget(
+            "dp-stage-budget", "queue_wait_ms", "batch", [r["queue_ns"] for r in stage_rows],
+            max(r["queue_max_ns"] for r in stage_rows))
+        if all(r["gpu_ns"] is not None for r in stage_rows):
+            dp_stages["gpu_ms"] = emit_stage_budget(
+                "dp-stage-budget", "gpu_ms", "batch", [r["gpu_ns"] for r in stage_rows],
+                max(r["gpu_max_ns"] for r in stage_rows))
+    return dp_stages
 
 
 def latch_load_report(lines, edges, begin, end, bounds, failed):
@@ -480,10 +596,11 @@ def latch_report(lines, begin, end, steps=None, clock_log=None):
           f" widest_read_ms={widest/1e6:.3f} widest_edge_ms={max(widths, default=0)/1e6:.3f}")
     if load:
         latch_load_report(lines, edges, begin, end, bounds, failed)
+    dp_stages = {}
     if clock_log:
-        dp_clock_report(clock_log, begin, bounds)
+        dp_stages = dp_clock_report(clock_log, begin, bounds)
     if len(bounds) < 2:
-        return
+        return {"n": len(bounds), "failed": failed, "jumps": jumps, "dp_stages": dp_stages}
     lower, upper = [], []
     for (lo, hi), (next_lo, next_hi) in zip(bounds, bounds[1:]):
         lower.append(max(0, next_lo-hi))
@@ -543,6 +660,12 @@ def latch_report(lines, begin, end, steps=None, clock_log=None):
     print(f"latch-gaps n={n} {stats} max_ms={interval(-1)}"
           f" low1={rate(upper)}..{rate(lower)}"
           f" ge48={n-bisect_left(lower,48_000_000)}..{n-bisect_left(upper,48_000_000)}")
+    return {
+        "n": len(bounds), "failed": failed, "jumps": jumps,
+        "gap_p50_lo_ms": lower[(50*n-1)//100] / 1e6, "gap_p50_hi_ms": upper[(50*n-1)//100] / 1e6,
+        "gap_p95_lo_ms": lower[(95*n-1)//100] / 1e6, "gap_p95_hi_ms": upper[(95*n-1)//100] / 1e6,
+        "dp_stages": dp_stages,
+    }
 
 
 def event_cpu_report(name, rows):
@@ -558,6 +681,179 @@ def event_cpu_report(name, rows):
     # Includes time off CPU, e.g. descheduling. This does not identify a fence wait.
     distribution(name + "-elapsed-minus-thread",
                  [a["peak"] - a["peak_cpu_ns"] for a in valid], show_mean=True)
+
+
+def parse_frame_stages(lines):
+    specs = (
+        ("head_ms", (("head_ns", 1), ("head_us", 1000), ("head_ms", 1_000_000))),
+        ("after_ms", (("after_ns", 1), ("after_us", 1000), ("after_ms", 1_000_000))),
+        ("queue_wait_ms", (("queue_wait_ns", 1), ("queue_wait_us", 1000),
+                           ("queue_us", 1000), ("queue_wait_ms", 1_000_000))),
+        ("gpu_ms", (("gpu_ns", 1), ("gpu_us", 1000), ("gpu_ms", 1_000_000))),
+    )
+    out = {name: [] for name, _ in specs}
+    surfaces = []
+    pat = re.compile(r"^(?:\[\s*\d+\.\d{6}\]:\s*BALDUR-(?:EXTDISP|GOP):\s*)?"
+                     r"(?:frame-stage|ext-frame)\s+(.*)$")
+    for line in lines:
+        m = pat.match(line)
+        if not m:
+            continue
+        row = fields(m.group(1))
+        for name, keys in specs:
+            for key, scale in keys:
+                if key in row:
+                    val = round(float(row[key]) * scale)
+                    if val < 0:
+                        raise ValueError(f"negative {name} sample")
+                    out[name].append(val)
+                    break
+        for sk in ("surface", "iosurface"):
+            if sk in row:
+                surfaces.append(parse_int_auto(row[sk]))
+                break
+    results = {}
+    for name, _ in specs:
+        if out[name]:
+            results[name] = emit_stage_budget("stage-budget", name, "frame", out[name])
+    return results, surfaces
+
+
+def phase0_report(lines, clock_log=None, nominal_hz=None):
+    sources = list(lines)
+    if clock_log:
+        sources.extend(clock_log.read_text(encoding="utf-8").splitlines())
+    pat = re.compile(r"^(?:\[\s*\d+\.\d{6}\]:\s*BALDUR-(?:GOP|DP|EXTDISP):\s*)?"
+                     r"phase0(?:-(?:probe|vsync|swap))?\s+(.*)$")
+    vsyncs, swaps, offsets, qmasks, surfaces = [], [], [], [], []
+    for line in sources:
+        m = pat.match(line)
+        if not m:
+            continue
+        row = fields(m.group(1))
+        v_ns = s_ns = None
+        for k, scale in (("vsync_ns", 1), ("vsync_time", 1), ("vsync_us", 1000)):
+            if k in row:
+                v_ns = parse_int_auto(row[k]) * scale
+                break
+        for k, scale in (("swap_info_time", 1), ("swap_info_ns", 1), ("swap_info_us", 1000)):
+            if k in row:
+                s_ns = parse_int_auto(row[k]) * scale
+                break
+        if v_ns is not None:
+            if v_ns <= 0 or (vsyncs and v_ns < vsyncs[-1]):
+                raise ValueError("non-monotonic Phase-0 vsync timestamp")
+            if not vsyncs or v_ns > vsyncs[-1]:
+                vsyncs.append(v_ns)
+        if s_ns is not None:
+            if s_ns <= 0 or (swaps and s_ns <= swaps[-1]):
+                raise ValueError("non-monotonic Phase-0 swap_info_time")
+            swaps.append(s_ns)
+            if v_ns is not None:
+                if s_ns < v_ns:
+                    raise ValueError("Phase-0 swap_info_time precedes paired vsync")
+                offsets.append(s_ns - v_ns)
+        if "qmask" in row:
+            qm = parse_int_auto(row["qmask"])
+            if not 0 <= qm <= 0xffffffff:
+                raise ValueError("invalid Phase-0 qmask")
+            qmasks.append(qm)
+        for sk in ("surface", "iosurface"):
+            if sk in row:
+                surfaces.append(parse_int_auto(row[sk]))
+                break
+    out = {"surfaces": surfaces}
+    if len(vsyncs) >= 2:
+        dts = sorted(b - a for a, b in zip(vsyncs, vsyncs[1:]))
+        n = len(dts)
+        period = round(1e9 / nominal_hz) if nominal_hz and nominal_hz > 0 else dts[(50*n-1)//100]
+        jit = sorted(abs(dt - period) for dt in dts)
+        missed = sum(dt >= 1.5 * period for dt in dts)
+        runt = sum(dt <= 0.5 * period for dt in dts)
+        print(f"phase0-vsync n={n} period_ms={period/1e6:.3f}"
+              f" p50_ms={dts[(50*n-1)//100]/1e6:.3f} p95_ms={dts[(95*n-1)//100]/1e6:.3f}"
+              f" p99_ms={dts[(99*n-1)//100]/1e6:.3f} max_ms={dts[-1]/1e6:.3f}"
+              f" jitter_p50_ms={jit[(50*n-1)//100]/1e6:.3f}"
+              f" jitter_p95_ms={jit[(95*n-1)//100]/1e6:.3f}"
+              f" jitter_p99_ms={jit[(99*n-1)//100]/1e6:.3f} jitter_max_ms={jit[-1]/1e6:.3f}"
+              f" missed_ge1.5p={missed} runt_le0.5p={runt}")
+        out["vsync_jitter_p95_ms"] = jit[(95*n-1)//100] / 1e6
+        out["vsync_missed"] = missed
+    if len(swaps) >= 2:
+        dts = sorted(b - a for a, b in zip(swaps, swaps[1:]))
+        n = len(dts)
+        period = round(1e9 / nominal_hz) if nominal_hz and nominal_hz > 0 else dts[(50*n-1)//100]
+        jit = sorted(abs(dt - period) for dt in dts)
+        extra = ""
+        if offsets:
+            ofs = sorted(offsets)
+            m = len(ofs)
+            extra = (f" vsync_offset_p50_ms={ofs[(50*m-1)//100]/1e6:.3f}"
+                     f" vsync_offset_p95_ms={ofs[(95*m-1)//100]/1e6:.3f}"
+                     f" vsync_offset_p99_ms={ofs[(99*m-1)//100]/1e6:.3f}")
+        print(f"phase0-swap-info n={n}"
+              f" p50_ms={dts[(50*n-1)//100]/1e6:.3f} p95_ms={dts[(95*n-1)//100]/1e6:.3f}"
+              f" p99_ms={dts[(99*n-1)//100]/1e6:.3f} max_ms={dts[-1]/1e6:.3f}"
+              f" jitter_p50_ms={jit[(50*n-1)//100]/1e6:.3f}"
+              f" jitter_p95_ms={jit[(95*n-1)//100]/1e6:.3f}"
+              f" jitter_p99_ms={jit[(99*n-1)//100]/1e6:.3f} jitter_max_ms={jit[-1]/1e6:.3f}{extra}")
+        out["swap_jitter_p95_ms"] = jit[(95*n-1)//100] / 1e6
+    if qmasks:
+        depths = [bin(q).count("1") for q in qmasks]
+        nq = len(depths)
+        d0, d1 = depths.count(0), depths.count(1)
+        d2 = sum(d >= 2 for d in depths)
+        print(f"phase0-qmask n={nq} depth0={d0} depth1={d1} depth2plus={d2}"
+              f" max_depth={max(depths)} nonempty_pct={100*(nq-d0)/nq:.2f}")
+        out["qmask_max_depth"] = max(depths)
+        out["qmask_depth2plus"] = d2
+    return out
+
+
+def content_vs_latch_report(lines, display, builtin, card_info, surface_seq):
+    elapsed_us = int(display["elapsed_us"])
+    if elapsed_us <= 0:
+        raise ValueError("invalid display elapsed_us")
+    sec = elapsed_us * 1e-6
+    total_presents = int(display["panel_swaps"] if builtin else display["dp_latches"])
+    latch_hz = total_presents / sec
+    latch_src = "panel_swaps" if builtin else "dp_latches"
+    scan_rows = [fields(s) for s in lines if s.startswith("panel-scan phase=window-loop ")]
+    if builtin and scan_rows and scan_rows[0].get("valid") == "1":
+        latch_hz = 0.5 * (float(scan_rows[0]["left_hz"]) + float(scan_rows[0]["right_hz"]))
+        latch_src = "panel_scan"
+    content_fps = None
+    content_src = "none"
+    distinct = repeat = None
+    if card_info and card_info["fps"] is not None:
+        content_fps = card_info["fps"]
+        content_src = "rotated_card"
+        distinct = card_info["changed"]
+        repeat = card_info["repeated"]
+    else:
+        key = next((k for k in ("distinct_flips", "iosurface_flips") if k in display), None)
+        if key is not None:
+            distinct = int(display[key])
+            if not 0 <= distinct <= total_presents:
+                raise ValueError("invalid distinct flip count")
+            repeat = total_presents - distinct
+            content_fps = distinct / sec
+            content_src = key
+        elif len(surface_seq) >= 2:
+            changes = sum(a != b for a, b in zip(surface_seq, surface_seq[1:]))
+            distinct = 1 + changes
+            repeat = len(surface_seq) - distinct
+            content_fps = distinct / sec
+            content_src = "surface_trace"
+    fps_txt = f"{content_fps:.2f}" if content_fps is not None else "unverified"
+    dist_txt = str(distinct) if distinct is not None else "--"
+    rep_txt = str(repeat) if repeat is not None else "--"
+    print(f"frame-rates builtin={int(builtin)} scanout_latch_hz={latch_hz:.2f}"
+          f" latch_source={latch_src} content_fps={fps_txt} content_source={content_src}"
+          f" distinct_frames={dist_txt} repeat_frames={rep_txt}")
+    return {"scanout_latch_hz": latch_hz, "latch_source": latch_src,
+            "content_fps": content_fps, "content_source": content_src,
+            "distinct_frames": distinct, "repeat_frames": repeat}
 
 
 def report(path, rotation, markers=None, profile=None, clock_log=None):
@@ -626,15 +922,21 @@ def report(path, rotation, markers=None, profile=None, clock_log=None):
                 raise ValueError("check trace for gaps, mirrored output, audits or fallback")
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
+    latch_info = None
     if has_trace:
-        latch_report(lines, begin, end, x[:-1], clock_log)
+        latch_info = latch_report(lines, begin, end, x[:-1], clock_log)
     elif clock_log:
         raise ValueError("--dp-clock requires a --latch-timing capture")
     window_load(lines, display)
     window_dvfs(lines, display)
     window_pool(lines)
-    distribution("app", gaps, True)
+    app_dist = distribution("app", gaps, True)
     distribution("past-due", [max(0, b["start"]-a["due"]) for a, b in zip(x, x[1:])])
+    win_meta = one(lines, "window id=")
+    builtin = win_meta["builtin"] == "1"
+    hz = float(win_meta["hz"]) if "hz" in win_meta else 0.0
+    app_budget = emit_stage_budget("app-budget", "step_ms", "frame", gaps,
+                                   extra=f" hz={hz:.2f}" if hz > 0 else "")
     if typed:
         distribution("window-moved-peak", [a["peak"] for a in x[:-1]
                                             if (a["type"], a["subtype"]) == (13, 4)])
@@ -659,11 +961,12 @@ def report(path, rotation, markers=None, profile=None, clock_log=None):
             # AppKit-defined WindowMoved is type 13, subtype 4 in NSEvent.h.
             moved = [a for _, _, a in slow if (a["type"], a["subtype"]) == (13, 4)]
             print(f"app-ge48 window_moved_peak={len(moved)} other_or_none={len(slow)-len(moved)}")
+    card_info = None
     if rotation:
         if "sampled" in segment[0]:
             if int(display["dp_latches"]):
                 raise ValueError("card tracking requires only the internal panel")
-            card_report(lines, x, segment, slow)
+            card_info = card_report(lines, x, segment, slow)
         pairs = list(zip(segment, segment[1:]))
         # 'done' is the return of COMPLETE_SWAP. The trace field named
         # 'returned' refers to Metal commit and is deliberately unused.
@@ -674,6 +977,25 @@ def report(path, rotation, markers=None, profile=None, clock_log=None):
         counts = [bisect_right(times, u) - bisect_right(times, t) for t, u, _ in slow]
         print(f"handoffs-per-app-ge48 zero={counts.count(0)} one={counts.count(1)}"
               f" multiple={sum(n >= 2 for n in counts)}")
+    frame_stages, stage_surfaces = parse_frame_stages(lines)
+    phase0_info = phase0_report(lines, clock_log, hz if win_meta.get("source") == "active-mode" else None)
+    surfaces = phase0_info["surfaces"] or stage_surfaces
+    rates = content_vs_latch_report(lines, display, builtin, card_info, surfaces)
+    merged_stages = dict((latch_info or {}).get("dp_stages") or {})
+    merged_stages.update(frame_stages)
+    return {
+        "file": path.name,
+        "builtin": int(builtin),
+        "hz": hz,
+        "dp_under": int(display.get("dp_under", 0)),
+        "over48ms": len(slow),
+        "rates": rates,
+        "app": app_dist,
+        "app_budget": app_budget,
+        "latch": latch_info,
+        "stages": merged_stages,
+        "phase0": {k: v for k, v in phase0_info.items() if k != "surfaces"},
+    }
 
 
 def read_ws_profile(path):
@@ -980,6 +1302,73 @@ def iomfb_report(path, match=False, ws_pid=None):
     return markers
 
 
+def compare_abba(paths, order, max_reg_pct, clock_log=None, rotation=None):
+    if len(paths) < 4 or len(paths) % 4:
+        raise ValueError("--compare-abba requires a multiple of 4 window logs (4 or 8)")
+    if order == "auto":
+        order = "ABBA+BAAB" if len(paths) == 8 else "ABBA"
+    blocks = {"ABBA": "ABBA", "BAAB": "BAAB", "ABBA+BAAB": "ABBABAAB"}[order]
+    labels = (blocks * ((len(paths) + len(blocks) - 1) // len(blocks)))[:len(paths)]
+    trace = load_rotation(rotation) if rotation else None
+    runs = [report(p, trace, clock_log=clock_log) for p in paths]
+    if len({r["builtin"] for r in runs}) != 1 or max(r["hz"] for r in runs) - min(r["hz"] for r in runs) > 0.5:
+        raise ValueError("mismatched display target or refresh rate across ABBA runs")
+    by_arm = {"A": [r for lbl, r in zip(labels, runs) if lbl == "A"],
+              "B": [r for lbl, r in zip(labels, runs) if lbl == "B"]}
+    have_content = all(r["rates"]["content_fps"] is not None for r in runs)
+    hz = runs[0]["hz"]
+    miss_key = "miss_8_33ms" if hz >= 100 else "miss_16_67ms"
+    specs = [
+        ("scanout_latch_hz", True, lambda r: r["rates"]["scanout_latch_hz"]),
+        ("app_p50_ms", False, lambda r: r["app"]["p50_ms"]),
+        ("app_p95_ms", False, lambda r: r["app"]["p95_ms"]),
+        (miss_key, False, lambda r: float(r["app_budget"][miss_key])),
+    ]
+    if have_content:
+        specs.insert(0, ("content_fps", True, lambda r: r["rates"]["content_fps"]))
+    for sk in ("head_ms", "after_ms", "queue_wait_ms", "gpu_ms"):
+        if all(sk in r["stages"] and r["stages"][sk] for r in runs):
+            specs.append((f"{sk}_p95", False, lambda r, k=sk: r["stages"][k]["p95_ms"]))
+    metrics, reasons = {}, []
+    for r in runs:
+        if r["dp_under"] > 0:
+            reasons.append(f"dp_under:{r['file']}")
+        if r["latch"] and (r["latch"]["failed"] > 0 or r["latch"]["jumps"] > 0):
+            reasons.append(f"latch_integrity:{r['file']}")
+    if sum(r["over48ms"] for r in by_arm["B"]) > sum(r["over48ms"] for r in by_arm["A"]):
+        reasons.append("over48ms_regression")
+    primary = "content_fps" if have_content else "scanout_latch_hz"
+    for name, higher_better, fn in specs:
+        sa = robust_summary([fn(r) for r in by_arm["A"]])
+        sb = robust_summary([fn(r) for r in by_arm["B"]])
+        d_med = sb["median"] - sa["median"]
+        d_iqr = sb["iqr"] - sa["iqr"]
+        d_p95 = sb["p95"] - sa["p95"]
+        pct = (100.0 * d_med / sa["median"]) if sa["median"] > 1e-9 else 0.0
+        metrics[name] = {"A": sa, "B": sb, "delta_median": d_med,
+                         "delta_iqr": d_iqr, "delta_p95": d_p95, "delta_pct": pct}
+        print(f"abba-metric name={name} A_med={sa['median']:.3f} A_iqr={sa['iqr']:.3f} A_p95={sa['p95']:.3f}"
+              f" B_med={sb['median']:.3f} B_iqr={sb['iqr']:.3f} B_p95={sb['p95']:.3f}"
+              f" delta_med={d_med:+.3f} delta_pct={pct:+.2f} delta_p95={d_p95:+.3f}")
+        if name == primary and higher_better and -pct > max_reg_pct:
+            reasons.append(f"{name}_regressed_{pct:.2f}pct")
+        elif not higher_better and (name.endswith("_ms") or name.endswith("_p95")):
+            if d_med > 0.25 and pct > max_reg_pct:
+                reasons.append(f"{name}_regressed_+{pct:.2f}pct")
+    order_flip = False
+    if len(paths) == 8 and labels == "ABBABAAB":
+        pfn = dict((n, f) for n, _, f in specs)[primary]
+        b0 = robust_summary([pfn(runs[1]), pfn(runs[2])])["median"] - robust_summary([pfn(runs[0]), pfn(runs[3])])["median"]
+        b1 = robust_summary([pfn(runs[4]), pfn(runs[7])])["median"] - robust_summary([pfn(runs[5]), pfn(runs[6])])["median"]
+        order_flip = (b0 > 0.5 and b1 < -0.5) or (b0 < -0.5 and b1 > 0.5)
+    passed = not reasons
+    reason_txt = ",".join(reasons) if reasons else "none"
+    print(f"abba-gate status={'PASS' if passed else 'FAIL'} order={labels}"
+          f" primary={primary} order_flip={int(order_flip)} max_reg_pct={max_reg_pct:.2f} reasons={reason_txt}")
+    return {"order": labels, "primary": primary, "order_flip": order_flip,
+            "passed": passed, "reasons": reasons, "metrics": metrics, "runs": runs}, passed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("windows", nargs="*", type=Path)
@@ -991,7 +1380,26 @@ def main():
     parser.add_argument("--dp-clock", type=Path,
                         help="timestamped DP cadence, batch, pace, delivery and notify lines from one boot and stream")
     parser.add_argument("--ws-profile", type=Path, help="WindowServer CPU timeline or standalone R101 work sample")
+    parser.add_argument("--compare-abba", nargs="+", type=Path,
+                        help="paired ABBA / BAAB / ABBA+BAAB regression comparison (4 or 8 logs)")
+    parser.add_argument("--abba-order", choices=("auto", "ABBA", "BAAB", "ABBA+BAAB"), default="auto")
+    parser.add_argument("--max-regression-pct", type=float, default=3.0)
+    parser.add_argument("--json-out", type=Path, help="write structured JSON report")
     args = parser.parse_args()
+    if args.compare_abba:
+        if args.windows or args.iomfb or args.match_iomfb or args.ws_profile:
+            parser.error("--compare-abba cannot be combined with positional windows, --iomfb or --ws-profile")
+        if args.max_regression_pct < 0:
+            parser.error("--max-regression-pct must be non-negative")
+        try:
+            summary, passed = compare_abba(args.compare_abba, args.abba_order,
+                                           args.max_regression_pct, args.dp_clock, args.rotation)
+            if args.json_out:
+                args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            print(f"frame report: {exc}", file=sys.stderr)
+            return 1
+        return 0 if passed else 2
     if args.dp_clock and (args.iomfb or args.rotation or args.match_iomfb or args.ws_profile):
         parser.error("--dp-clock accepts only external window logs")
     if args.ws_profile and not args.match_iomfb:
@@ -1015,13 +1423,16 @@ def main():
             iomfb_report(path)
         trace = load_rotation(args.rotation) if args.rotation else None
         profile = read_ws_profile(args.ws_profile) if args.ws_profile else None
+        summaries = []
         for path in args.windows:
             markers = None
             if args.match_iomfb:
                 markers = iomfb_report(args.match_iomfb, match=True, ws_pid=profile[0] if profile else None)
-            report(path, trace, markers, profile, args.dp_clock)
+            summaries.append(report(path, trace, markers, profile, args.dp_clock))
             if profile:
                 ws_work_report(args.ws_profile, profile)
+        if args.json_out:
+            args.json_out.write_text(json.dumps({"runs": summaries}, indent=2) + "\n", encoding="utf-8")
     except (KeyError, ValueError, TypeError, OSError) as exc:
         print(f"frame report: {exc}", file=sys.stderr)
         return 1

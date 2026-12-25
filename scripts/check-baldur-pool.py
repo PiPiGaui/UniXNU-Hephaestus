@@ -30,7 +30,16 @@ static void baldur_a840_io_free_data(void *p, uint32_t n) {
     free(p);
 }
 #define baldur_a840_release_ref(r,s) ((void)0)
-#define smmu_unmap(ctx,iova,n) abort()
+static int smmu_unmap_expect;
+static int smmu_unmap_fail;
+static unsigned smmu_unmap_calls;
+static bool smmu_unmap(void *ctx, uint64_t iova, uint64_t n) {
+    (void)ctx; (void)iova; (void)n;
+    if (!smmu_unmap_expect) abort();
+    ++smmu_unmap_calls;
+    return !smmu_unmap_fail;
+}
+static uint64_t gpu_stat_tlb_quarantined;
 static struct { struct { int input_bits; } tcfg; } gpu_smmu = {{36}};
 static int gpu_ready = 1;
 static uint32_t gpu_seqno;
@@ -209,6 +218,43 @@ static void fragments(void) {
     gpu_pool_free(0,PAGE);
     empty();
 }
+static void quarantine(void) {
+    /* Simulate an SMMU TLBSYNC timeout on unmap: pages must NOT return to pool or VM. */
+    uint64_t h_pool = 0, h_imp = 0;
+    assert(!baldur_a840_bo_alloc(0, PAGE, 12, &h_pool));
+    assert(!import_page(&h_imp));
+    const uint64_t before_q = gpu_stat_tlb_quarantined;
+    const unsigned before_disp = disposed;
+    smmu_unmap_expect = 1;
+    smmu_unmap_fail = 1;
+    smmu_unmap_calls = 0;
+    pthread_mutex_lock(&gpu_lock);
+    struct gpu_bo *bp = gpu_bo_get(0, h_pool);
+    struct gpu_bo *bi = gpu_bo_get(1, h_imp);
+    assert(bp && bi);
+    uint64_t off_pool = bp->off;
+    uint64_t *imp_pages = bi->pages;
+    bp->iova = 0x10000000ULL;
+    bi->iova = 0x20000000ULL;
+    gpu_bo_release(bp);
+    gpu_bo_release(bi);
+    assert(!gpu_bo_get(0, h_pool) && !gpu_bo_get(1, h_imp));
+    pthread_mutex_unlock(&gpu_lock);
+    smmu_unmap_expect = 0;
+    smmu_unmap_fail = 0;
+    assert(smmu_unmap_calls == 2);
+    assert(gpu_stat_tlb_quarantined == before_q + 2);
+    assert(disposed == before_disp);
+    char qinfo[960];
+    assert(!gpu_pool_read(NULL,NULL,0,qinfo));
+    assert(strstr(qinfo,"tlb_quarantined=2"));
+    /* Reclaim intentionally quarantined synthetic allocations so empty() & ASan stay clean. */
+    gpu_pool_free(off_pool, PAGE);
+    free(imp_pages);
+    ++disposed;
+    gpu_stat_tlb_quarantined = before_q;
+    empty();
+}
 enum { THREADS=8, RUNS=2048 };
 static void *stress(void *id) {
     int c=(int)(intptr_t)id;
@@ -248,10 +294,11 @@ int main(void) {
     assert(gpu_pool_read(NULL,NULL,0,info)==EBUSY);
     pthread_mutex_unlock(&gpu_lock);
     assert(!gpu_pool_read(NULL,NULL,0,info));
-    assert(strstr(info,"failed=3 cancelled=4 n0=5 "));
+    assert(strstr(info,"failed=3 cancelled=4 tlb_quarantined=0 n0=5 "));
     assert(strstr(info,"n1=1 bytes1=262144 zero_ns1=1 relock_ns1=1 overlap1=1 "));
     assert(strstr(info,"n2=1 bytes2=1048576 zero_ns2=1 relock_ns2=1 overlap2=0"));
     assert(strstr(info,"n3=3 bytes3=25178112 zero_ns3=3 relock_ns3=0 overlap3=0"));
+    quarantine();
     pthread_t th[THREADS];
     for (int i=0;i<THREADS;i++)
         assert(!pthread_create(&th[i],NULL,stress,(void *)(intptr_t)i));
@@ -259,9 +306,9 @@ int main(void) {
     empty();
     uint64_t total=0;
     for (unsigned i=0;i<4;i++) total+=gpu_clear_stats[i].count;
-    assert(total==THREADS*RUNS+10);
+    assert(total==THREADS*RUNS+11);
     free(pool);
-    puts("OK: 3 mapping faults, 4097 extents, 5 handoffs, slot saturation, 16384 concurrent allocations");
+    puts("OK: 3 mapping faults, 4097 extents, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
 }
 """
 

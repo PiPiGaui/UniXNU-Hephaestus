@@ -10,6 +10,12 @@
 
 **R52 已在 PG27UCDM 的系统设置中选到原生 3840 × 2160、60 Hz 扩展桌面，用户确认显示正常，动画约 53.0 次换址/秒。4K120 仍为纯蓝。带屏启动出现过 I/O 读超时，暂时请先启动第 2 项、进入桌面后接屏。R51 已在 PG27UCDM 上确认 1080p 扩展桌面。120 Hz 连续动画两轮约 109.2 和 110.1 次换址/秒，60 Hz 约 51.5 次。R50 能跨屏拖动系统设置并切换 60 / 120 Hz。R48 已在 PG27UCDM 上确认 4K120 棋盘。R47 已确认 1440p60 桌面和 1080p120 输入。用户确认 1440p 更清晰、颜色与键鼠正常，显示器在 120 Hz 实测时显示 120。** 最近核对于 2026-12-24，TB323FU，SM8850P，macOS 27.3。常用项使用原生横屏 3040 × 1904 和多点触控。R57 起常用项与日志项都支持外屏接入。以下每项分别记录完成的范围和还需要通过的测试。
 
+## R151 · 2026-12-25 静默重启加固、显示同步、4K120、联合调频与全外设修复
+
+- [R151](records/2026-12-25-r151.md) 已完成全量内核、AVB2 签名 `boot.img`（`35445c2a`，内层内核 UUID `F2A9E933-9916-32D3-974A-C86EAD284679`，`UNXNFAT1` 余量 `707,202` B）及 `BaldurAudio.driver` / `Hephaestus Thermal.app` / `baldur-metal-check` 编译签名，**尚未部署或实机验证**（平板仍运行 R145 内核与 R149 兼容桌面）。
+- 覆盖范围：PON/SMEM 复位原因发布（`IOResources.BaldurBootResetReason`）与 SPMI/VRM 保护、移除默认 `cam=1` 并门控未验证 CCI 写入；A840 UC 生命周期屏障、`smmu_unmap` TLB 隔离、HFI 休眠重武装、DCVS 熔断、GPUSS 平滑与 DDR 联合带宽 sysctl（默认关）；显示时钟门控、休眠唤醒与背光对齐、DPU 13 硬件 VSync/双屏 4K120 试验开关及 `RGhA` 半幅拷贝；USB/DP PHY 互斥屏障、冷启动错峰、AUX 重试、只读 DSC/FEC/LTTPR 诊断、PD 旁路边界与 SoCCP 恢复；分簇联合调频（默认关）与 XNU Edge 修正；音频、Wi-Fi 25 s GARP 保活、蓝牙、触控/手写笔与 USB 自适应轮询，全部新增策略均提供可回退开关。
+- 主机通过全部 7 套验证：`check-baldur-dp.py --sanitize`（14/14）、`check-baldur-pool.py`（ASan+UBSan 与 TSan）、`check-baldur-r151.py --sanitize`（4/4）、`check-baldur-pon.py --sanitize`、`check-baldur-frame-report.py`（8/8）及 M4 Max `baldur-metal-check` `verify`+`bench`。待平板 SSH 恢复后先免重启验证 R150，再在确认物理拔除长边外屏（`BaldurDPHPD=No`、`DPModeCount=0`）后经在线 `boot_b` 通道更新并实测 R151。
+
 ## R150 · 2026-12-25 NativeMetal 缓存维护、视觉修复、同步与独立探针
 
 - [R150](records/2026-12-25-r150.md) 已实现、编译为 arm64e 4096 字节页签名包并通过主机验证，**尚未部署或实机验证**（平板仍运行 R145 内核与 R149 兼容桌面）。新增 `--owned-cache`（自有 WC BO 仅 `dsb sy`，导入 BO 全量保留 `dc cvac/civac`）、`--visual-fixes`（A840 CS `branchstack <= 64` 与非 WindowServer 直接 IOSurface 写入退休后 `dc civac`）和 `--sync-fastpath`（持锁 `BO_FREE` 解锁外移与后台回收、无导入根快路径、提交队列内联接管与双屏槽位）。

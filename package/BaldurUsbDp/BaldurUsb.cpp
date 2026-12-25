@@ -65,6 +65,8 @@ bool wuji_adsp_channel_is_up(const WujiAdspChannel *channel) __attribute__((weak
 volatile uint32_t native_usb_stats[54];
 }
 
+static volatile uint32_t gUsbPhyTransition = 0U;
+
 /* AppleUSBXHCI in 26C5035r checks HCSPARAMS1.MaxIntrs >= 3 in start().
  * DWC3 exposes those event rings but Kaanapali wires only interrupter 0
  * to SPI 133. As on Iceland, expose 1 (I/O) and 2 (isochronous) as edge
@@ -80,7 +82,11 @@ class BaldurUsbNub : public IOService {
 	uint32_t enabled_ = 0, registered_ = 0, attempted_ = 0, seen_ = 0;
 	uint32_t lastRegister_ = 0, polls_ = 0;
 	const volatile uint32_t *runtime_ = nullptr;
+	const volatile uint32_t *op_ = nullptr;
+	uint32_t capVer_ = 0;
 	uint32_t rtsOff_ = 0, delivered_[2] = {};
+	uint32_t pollOverrideMs_ = 0, lastPollMs_ = 4U;
+	volatile uint64_t lastActiveNs_ = 0ULL;
 	bool host_ = false;
 	static BaldurUsbNub *volatile active_;
 	static thread_call_t pollCall_;
@@ -96,19 +102,47 @@ class BaldurUsbNub : public IOService {
 		return true;
 	}
 
+	static uint64_t nowNs()
+	{
+		uint64_t abs = 0ULL, ns = 0ULL;
+		clock_get_uptime(&abs);
+		absolutetime_to_nanoseconds(abs, &ns);
+		return ns;
+	}
+
+	uint32_t computePollDelayMs(uint64_t now) const
+	{
+		if (pollOverrideMs_) return pollOverrideMs_;
+		if (__atomic_load_n(&gUsbPhyTransition, __ATOMIC_ACQUIRE) != 0U) return 4U;
+		if (!op_ || !(op_[0] & 1U)) return 100U;
+		const uint32_t p1 = op_[0x400U / 4U];
+		const uint32_t p2 = (capVer_ >> 24) >= 2U ? op_[0x410U / 4U] : 0U;
+		if (((p1 | p2) & 1U) == 0U) return 100U;
+		const uint64_t last = __atomic_load_n(&lastActiveNs_, __ATOMIC_RELAXED);
+		const uint64_t idleMs = (now > last) ? ((now - last) / 1000000ULL) : 0ULL;
+		if (idleMs < 25ULL) return 1U;
+		if (idleMs < 200ULL) return 4U;
+		return 20U;
+	}
+
 	static void spiHandler(void *)
 	{
 		native_usb_stats[11] = native_usb_stats[11] + 1U;
 		BaldurUsbNub *n = __atomic_load_n(&active_, __ATOMIC_ACQUIRE);
-		if (n) n->deliver(0U);
+		if (n) {
+			__atomic_store_n(&n->lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
+			n->deliver(0U);
+		}
 	}
 
-	void armPoll()
+	void armPoll(uint32_t delayMs = 0U)
 	{
 		if (!pollCall_ || __atomic_load_n(&active_, __ATOMIC_ACQUIRE) != this ||
 		    !(__atomic_load_n(&enabled_, __ATOMIC_ACQUIRE) & 6U)) return;
+		const uint32_t ms = delayMs ? delayMs : computePollDelayMs(nowNs());
+		__atomic_store_n(&lastPollMs_, ms, __ATOMIC_RELAXED);
 		uint64_t deadline = 0;
-		clock_interval_to_deadline(4U, NSEC_PER_MSEC, &deadline);
+		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(pollCall_, deadline);
 	}
 
@@ -116,18 +150,32 @@ class BaldurUsbNub : public IOService {
 	{
 		auto *n = __atomic_load_n(&active_, __ATOMIC_ACQUIRE);
 		if (!n || !n->host_ || !n->runtime_) return;
+		if (__atomic_load_n(&gUsbPhyTransition, __ATOMIC_ACQUIRE) != 0U) {
+			n->armPoll(n->pollOverrideMs_ ? n->pollOverrideMs_ : 4U);
+			return;
+		}
 		// route() drains this call before resetting the core or changing roles.
 		// Sample IMAN with interrupts enabled. Match clearInterruptPending():
 		// IP (bit 0) is pending even if IE (bit 1) is temporarily masked.
 		// Only AppleUSBXHCI acknowledges it and drains the event ring.
+		const uint64_t now = nowNs();
+		const bool running = !n->op_ || ((n->op_[0] & 1U) != 0U);
+		const uint32_t p1 = (n->op_ && running) ? n->op_[0x400U / 4U] : 0U;
+		const uint32_t p2 = (n->op_ && running && (n->capVer_ >> 24) >= 2U) ? n->op_[0x410U / 4U] : 0U;
+		const bool portConn = !n->op_ || (running && (((p1 | p2) & 1U) != 0U));
+		const bool eint = n->op_ && running && ((n->op_[1] & (1U << 3)) != 0U);
+
 		const uint32_t enabled = __atomic_load_n(&n->enabled_, __ATOMIC_ACQUIRE);
 		uint32_t pending = 0;
-		for (unsigned i = 1; i <= 2; ++i) {
-			if (!(enabled & (1U << i))) continue;
-			const uint32_t iman = n->runtime_[(0x20U + i * 0x20U) / 4U];
-			if (iman != UINT32_MAX && (iman & 1U)) pending |= 1U << i;
+		if (n->pollOverrideMs_ || portConn || eint) {
+			for (unsigned i = 1; i <= 2; ++i) {
+				if (!(enabled & (1U << i))) continue;
+				const uint32_t iman = n->runtime_[(0x20U + i * 0x20U) / 4U];
+				if (iman != UINT32_MAX && (iman & 1U)) pending |= 1U << i;
+			}
 		}
 		if (pending) {
+			__atomic_store_n(&n->lastActiveNs_, now, __ATOMIC_RELAXED);
 			const boolean_t saved = ml_set_interrupts_enabled(FALSE);
 			for (unsigned i = 1; i <= 2; ++i) {
 				if ((pending & (1U << i)) && __atomic_load_n(&active_, __ATOMIC_ACQUIRE) == n &&
@@ -137,7 +185,7 @@ class BaldurUsbNub : public IOService {
 			ml_set_interrupts_enabled(saved);
 		}
 		__atomic_add_fetch(&n->polls_, 1U, __ATOMIC_RELAXED);
-		n->armPoll();
+		n->armPoll(n->computePollDelayMs(now));
 	}
 
 	void syncMask()
@@ -156,7 +204,25 @@ public:
 		rtsOff_ = core[0x18U / 4U] & ~31U;
 		if (rtsOff_ < 0x20U || rtsOff_ > 0x8000U - 0x80U) return false;
 		runtime_ = core + rtsOff_ / 4U;
+		const uint32_t capLen = core[0] & 0xFFU;
+		op_ = (capLen >= 0x20U && capLen <= 0x100U && !(capLen & 3U))
+		    ? (core + capLen / 4U) : (core + 0x20U / 4U);
+		capVer_ = core[1];
+		uint32_t pollArg = 0U;
+		if (PE_parse_boot_argn("usb-poll-ms", &pollArg, sizeof(pollArg)) &&
+		    pollArg >= 1U && pollArg <= 1000U) {
+			pollOverrideMs_ = pollArg;
+		} else {
+			pollOverrideMs_ = 0U;
+		}
+		__atomic_store_n(&lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
 		return true;
+	}
+
+	void kickPoll()
+	{
+		__atomic_store_n(&lastActiveNs_, nowNs(), __ATOMIC_RELAXED);
+		armPoll(pollOverrideMs_ ? pollOverrideMs_ : 1U);
 	}
 
 	static void route(BaldurUsbNub *n, bool host = false)
@@ -192,6 +258,7 @@ public:
 		setProperty("BaldurRTSOFF", rtsOff_, 32);
 		setProperty("BaldurSecondaryDelivered1", __atomic_load_n(&delivered_[0], __ATOMIC_RELAXED), 32);
 		setProperty("BaldurSecondaryDelivered2", __atomic_load_n(&delivered_[1], __ATOMIC_RELAXED), 32);
+		setProperty("BaldurPollIntervalMs", __atomic_load_n(&lastPollMs_, __ATOMIC_RELAXED), 32);
 	}
 
 	IOReturn getInterruptType(int source, int *type) override
@@ -236,7 +303,7 @@ public:
 	{
 		if (!valid(source) || !sources_[source].action) return kIOReturnNoInterrupt;
 		__atomic_fetch_or(&enabled_, 1U << source, __ATOMIC_RELEASE);
-		if (source) armPoll();
+		if (source) kickPoll();
 		else syncMask();
 		return kIOReturnSuccess;
 	}
@@ -318,8 +385,9 @@ struct RegWin {
 RegWin gGcc, gScratch, gGlobals, gCore, gHsPhy, gQmpPhy, gSmmu;
 IOBufferMemoryDescriptor *gUsbSmmuTable = nullptr;
 uint32_t gUsbSmmuBank = 0U, gUsbSmmuPages = 0U;
-IOLock *gPhyMuxLock = nullptr;
-IOLock *gRoleLock   = nullptr;
+IOLock *gPhyMuxLock   = nullptr;
+IOLock *gRoleLock     = nullptr;
+IOLock *gUsbDpPhyLock = nullptr;
 volatile uint32_t gUsbStarted = 0U;
 volatile uint8_t  gActivePortMux = 0U; /* 0=bottom, 1=side */
 volatile uint32_t gDpModeActive  = 0U;
@@ -593,6 +661,8 @@ void resetAndInitM31Eusb2Phy()
 	if (!gGcc.va) return;
 	if (!gHsPhy.va && !mapWin(gHsPhy, BALDUR_USB_HSPHY_PA, 0x1000ULL)) return;
 
+	baldur_usb_phy_lock();
+	baldur_usb_phy_transition_begin();
 	volatile uint32_t *bcr = gGcc.va + kGccQusb2PhyBcr / 4U;
 	*bcr = *bcr | 1U;
 	barrier();
@@ -628,6 +698,8 @@ void resetAndInitM31Eusb2Phy()
 	rmw(0x050U, 1U << 1, 0U);      /* UTMI_CTRL5: POR = 0 */
 	rmw(0x064U, 1U << 3, 0U);      /* HS_PHY_CTRL2: USB2_SUSPEND_N_SEL = 0 */
 	rmw(0x094U, 1U << 1, 0U);      /* CFG0: UTMI_PHY_CMN_CTRL_OVERRIDE_EN = 0 */
+	baldur_usb_phy_transition_end();
+	baldur_usb_phy_unlock();
 	IOSleep(2);
 }
 
@@ -1070,6 +1142,7 @@ bool applyCoreRole(int role)
 	if (toHost) baldur_dwc3_set_utmi_pipe(!(gSuperSpeed && !dp4Lane));
 
 	/* DWC3 core + PHY soft-reset (matches QcomDwc3::setCoreRole) */
+	baldur_usb_phy_transition_begin();
 	volatile uint32_t *gctl = gGlobals.va + 0x110U / 4U;
 	*gctl = *gctl | (1U << 11);
 	gGlobals.va[0x200U / 4U] = gGlobals.va[0x200U / 4U] | (1U << 31);
@@ -1082,6 +1155,7 @@ bool applyCoreRole(int role)
 	IOSleep(50);
 	*gctl = *gctl & ~(1U << 11);
 	barrier();
+	baldur_usb_phy_transition_end();
 
 	/* snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, clear SUSPENDENABLE & UX_EXIT_PX */
 	gGlobals.va[0x200U / 4U] &= ~((1U << 6) | (1U << 8));
@@ -1694,11 +1768,14 @@ int soccpInit(SoccpPan *s, const char **step)
 	soccpFindRx(s);
 	s->link.tx.head = &d[1];
 	s->link.rx.tail = &d[2];
-	/* When the peer tail is 8, 16 or 24, head=0 leaves no room for
-	 * even VERSION after the 24-byte GLINK reserve. Resume at the peer
-	 * cursor for an already drained ring or this blocked handoff. */
+	/* Align AP's TX head to peer's live TX tail whenever peer is a valid FIFO
+	 * index (no 24-byte truncation). Zeroing d[1] when peer > 24 after a hot
+	 * reset would expose stale [peer..bytes) garbage to SoCCP. */
+	int strictResume = 1;
+	(void)PE_parse_boot_argn("baldur-soccp-strict-resume", &strictResume, sizeof(strictResume));
 	const uint32_t peer = d[0];
-	const bool resume = soccpIndex(peer, bytes) && (peer == s->initial[1] || peer <= 24U);
+	const bool resume = soccpIndex(peer, bytes) &&
+	    (strictResume ? true : (peer == s->initial[1] || peer <= 24U));
 	d[1] = resume ? peer : 0U;
 	d[2] = soccpIndex(s->initial[2], s->link.rx.length) ? s->initial[2] : 0U;
 	barrier();
@@ -1771,9 +1848,16 @@ void soccpReport(SoccpPan *s, int poll)
 	                (unsigned)s->enabled, s->batteryTx, s->batteryRx, g.unknown_names);
 }
 
+uint32_t soccpDelayMs()
+{
+	uint32_t stagger = 1U;
+	(void)PE_parse_boot_argn("baldur-usb-stagger", &stagger, sizeof(stagger));
+	return stagger ? 6000U : 15000U;
+}
+
 void soccpThread(void *, wait_result_t)
 {
-	IOSleep(15000U);
+	IOSleep(soccpDelayMs());
 	auto *s = static_cast<SoccpPan *>(IOMallocZeroData(sizeof(SoccpPan)));
 	const char *step = "allocation";
 	const int init = s ? soccpInit(s, &step) : -ENOMEM;
@@ -1785,7 +1869,8 @@ void soccpThread(void *, wait_result_t)
 	soccpStatus("polling", 0);
 	QcomGlink &g = s->link;
 	QcomGlinkChannel &c = *s->channel;
-	unsigned openWait = 0;
+	unsigned openWait = 0, pollErrors = 0;
+	const uint32_t initPeer = *g.tx.tail;
 	SoccpOpenRetry retry = {};
 	for (unsigned tick = 0U;; ++tick) {
 		const bool wasUp = c.up;
@@ -1805,12 +1890,21 @@ void soccpThread(void *, wait_result_t)
 			}
 		}
 		/* A previously booted peer may already have issued its OPEN. Give
-		 * it one second to initiate before requesting this channel locally. */
+		 * it one second to initiate before requesting this channel locally.
+		 * If peer never consumed our VERSION (stale RX VERSION caused false
+		 * version_agreed), re-kick and allow version/open recovery. */
 		if (g.version_agreed && !c.remote_open && c.open_sent == 2U) {
-			if (++openWait >= 50U) c.open_sent = 0U;
+			if (++openWait >= 50U) {
+				if (*g.tx.tail == initPeer) {
+					soccpKick(s);
+				}
+				c.open_sent = 0U;
+			}
 		} else openWait = 0U;
 		const int poll = qcom_glink_poll(&g);
 		if (poll < 0) {
+			/* DEF-PD-03: never permanently terminate the sole SoCCP worker on a
+			 * transient GLINK error; notify down, recover cursors, and back off. */
 			__atomic_store_n(&gHostConnector, 0U, __ATOMIC_RELEASE);
 			if (gSoccpPan) {
 				const BaldurDpAltEvent off = {};
@@ -1818,9 +1912,21 @@ void soccpThread(void *, wait_result_t)
 			}
 			soccpReport(s, poll);
 			if (gSoccpBattery) baldur_battery_soccp_tick(0, 0);
-			thread_terminate(current_thread());
-			return;
+			++pollErrors;
+			g.broken = 0;
+			const uint32_t curPeer = *g.tx.tail;
+			if (soccpIndex(curPeer, g.tx.length)) {
+				*g.tx.head = curPeer;
+				barrier();
+			}
+			if (g.rx.data && soccpIndex(*g.rx.head, g.rx.length)) {
+				*g.rx.tail = *g.rx.head;
+				barrier();
+			}
+			IOSleep(pollErrors < 5U ? 500U : 2000U);
+			continue;
 		}
+		pollErrors = 0;
 		const bool reminded = retry.due(g, c);
 		if (reminded) {
 			soccpKick(s);
@@ -1974,9 +2080,14 @@ void usbWorkerThread(void *, wait_result_t)
 	const bool portSet = PE_parse_boot_argn("usb-port", &defPort, sizeof(defPort));
 	const bool fixedPort = gHostProbe && !gSoccpUcsi && portSet && defPort <= 1U;
 	baldur_usb_set_port_mux(defPort ? 1U : 0U);
+	bool sideFsaReady = false;
 	if (!gHostProbe) {
 		(void)baldur_fsa4480_set_mode(0U, 0U, false);
-		(void)baldur_fsa4480_set_mode(1U, 0U, false);
+		sideFsaReady = (baldur_fsa4480_set_mode(1U, 0U, false) == 0);
+	} else {
+		/* Under usb=2 (gHostProbe), enable side-port FSA4480 @0x42 for USB2 peripherals
+		 * while leaving bottom-port @0x43 untouched for DP0 Alt-Mode AUX/SBU coexistence. */
+		sideFsaReady = (baldur_fsa4480_set_mode(1U, 0U, false) == 0);
 	}
 
 	/* Verify DWC3 core ID & check whether QMP v8 USB3 PCS is actually powered & ready
@@ -1987,10 +2098,12 @@ void usbWorkerThread(void *, wait_result_t)
 	const bool qmpMapped = !gHostProbe && mapWin(gQmpPhy, BALDUR_USB_DP_QMPPHY_PA, BALDUR_USB_DP_QMPPHY_SIZE);
 	bool usb3PcsReady = false;
 	if (qmpMapped && gQmpPhy.va) {
+		baldur_usb_phy_lock();
 		volatile uint32_t *pcs = gQmpPhy.va + BALDUR_QMP8_USB3_PCS_OFF / 4U;
 		usb3PcsReady = ((pcs[0x04U / 4U] & 1U) != 0U) &&
 		               ((pcs[0x00U / 4U] & 1U) == 0U) &&
 		               ((pcs[0x14U / 4U] & 1U) == 0U);
+		baldur_usb_phy_unlock();
 	}
 	gSuperSpeed = usb3PcsReady;
 	baldur_dwc3_set_utmi_pipe(!gSuperSpeed);
@@ -2044,6 +2157,7 @@ void usbWorkerThread(void *, wait_result_t)
 			if (gSharedDp && target == kRoleHost && gHostObj) {
 				__atomic_store_n(&gSharedHostReady, 1U, __ATOMIC_RELEASE);
 				baldur_boot_log("BALDUR-DP: USB2 host ready, port0 automatic AUX enabled\n");
+				baldur_dp_usb_host_ready();
 			}
 			emptyScanTicks = 0U;
 			lastHint = 0U;
@@ -2092,6 +2206,7 @@ void usbWorkerThread(void *, wait_result_t)
 				reportTicks = (reportTicks + 1U) % 20U;
 				if (connected != sPrevConnected) {
 					sPrevConnected = connected;
+					if (connected && gHostNub) gHostNub->kickPoll();
 					baldur_boot_log("BALDUR-USB: root port=%u conn=%d p1=0x%08x p2=0x%08x irqs=%u\n",
 					                (unsigned)baldur_usb_get_port_mux(), sPrevConnected ? 1 : 0,
 					                portsc1, portsc2, native_usb_stats[11]);
@@ -2108,6 +2223,9 @@ void usbWorkerThread(void *, wait_result_t)
 					emptyScanTicks = 0U;
 					if (current != targetPort) {
 						baldur_usb_set_port_mux((uint8_t)(targetPort - 1U));
+						if ((targetPort - 1U) == 1U && (!gHostProbe || !sideFsaReady)) {
+							if (baldur_fsa4480_set_mode(1U, 0U, false) == 0) sideFsaReady = true;
+						}
 						baldur_boot_log("BALDUR-USB: UCSI route %u -> %u mux=%u p1=%08x p2=%08x\n",
 						                current, targetPort, (unsigned)baldur_usb_get_port_mux(), portsc1, portsc2);
 						reportTicks = 0U;
@@ -2118,8 +2236,15 @@ void usbWorkerThread(void *, wait_result_t)
 					emptyScanTicks = 0U;
 					const uint8_t nextPort = (baldur_usb_get_port_mux() == 0U) ? 1U : 0U;
 					baldur_usb_set_port_mux(nextPort);
-					if (!gHostProbe) (void)baldur_fsa4480_set_mode(nextPort, 0U, false);
-					else reportTicks = 0U;
+					if (!gHostProbe) {
+						(void)baldur_fsa4480_set_mode(nextPort, 0U, false);
+					} else {
+						if (nextPort == 1U && !sideFsaReady &&
+						    baldur_fsa4480_set_mode(1U, 0U, false) == 0) {
+							sideFsaReady = true;
+						}
+						reportTicks = 0U;
+					}
 				}
 			}
 		}
@@ -2183,14 +2308,42 @@ baldur_fsa4480_set_mode(uint8_t port, uint8_t mode, bool reverse)
 }
 
 extern "C" void
-baldur_dwc3_set_utmi_pipe(bool utmi_as_pipe)
+baldur_usb_phy_lock(void)
+{
+	if (gUsbDpPhyLock) IOLockLock(gUsbDpPhyLock);
+}
+
+extern "C" void
+baldur_usb_phy_unlock(void)
+{
+	if (gUsbDpPhyLock) IOLockUnlock(gUsbDpPhyLock);
+}
+
+extern "C" void
+baldur_usb_phy_transition_begin(void)
+{
+	__atomic_add_fetch(&gUsbPhyTransition, 1U, __ATOMIC_ACQ_REL);
+}
+
+extern "C" void
+baldur_usb_phy_transition_end(void)
+{
+	__atomic_sub_fetch(&gUsbPhyTransition, 1U, __ATOMIC_ACQ_REL);
+}
+
+static void
+setUtmiPipeLocked(bool utmi_as_pipe)
 {
 	if (!gScratch.va) return;
-	/* Kaanapali patch 0213: glitch-free UTMI <-> PIPE clock mux transition */
+	/* Kaanapali patch 0213: idempotent, glitch-free UTMI <-> PIPE clock mux transition */
 	volatile uint32_t *cfg = gScratch.va + kQsGenCfg / 4U;
 	constexpr uint32_t kPipeUtmiClkDis    = (1U << 8);
 	constexpr uint32_t kPipe3PhystatusSw  = (1U << 3);
 	constexpr uint32_t kPipeUtmiClkSel    = (1U << 0);
+	constexpr uint32_t kPipeMuxMask       = kPipeUtmiClkDis | kPipe3PhystatusSw | kPipeUtmiClkSel;
+	const uint32_t want = utmi_as_pipe ? (kPipeUtmiClkSel | kPipe3PhystatusSw) : 0U;
+	if ((*cfg & kPipeMuxMask) == want) return;
+	baldur_usb_phy_transition_begin();
 	*cfg |= kPipeUtmiClkDis;
 	barrier();
 	IODelay(200);
@@ -2200,33 +2353,46 @@ baldur_dwc3_set_utmi_pipe(bool utmi_as_pipe)
 	IODelay(200);
 	*cfg &= ~kPipeUtmiClkDis;
 	barrier();
+	baldur_usb_phy_transition_end();
+}
+
+extern "C" void
+baldur_dwc3_set_utmi_pipe(bool utmi_as_pipe)
+{
+	baldur_usb_phy_lock();
+	setUtmiPipeLocked(utmi_as_pipe);
+	baldur_usb_phy_unlock();
 }
 
 extern "C" int
 baldur_qmp_set_dp_mode(bool dp_active, bool four_lane, bool reverse)
 {
-	if (!gPhyMuxLock) return -ENODEV;
+	if (!gPhyMuxLock || !gUsbDpPhyLock) return -ENODEV;
 	if (gSharedDp) return -EBUSY; /* Never change the xHCI PIPE clock for AUX. */
 	IOLockLock(gPhyMuxLock);
+	baldur_usb_phy_lock();
 	__atomic_store_n(&gDpModeActive, dp_active ? 1U : 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDpFourLane, four_lane ? 1U : 0U, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDpReverse, reverse ? 1U : 0U, __ATOMIC_RELEASE);
 
 	/* Kaanapali patch 0213: switch DWC3 off PIPE clock BEFORE powering down USB PCS for 4-lane DP */
 	if (dp_active && four_lane) {
-		baldur_dwc3_set_utmi_pipe(true);
+		setUtmiPipeLocked(true);
 	}
 	if (gQmpPhy.va) {
 		/* QMP v8 COM_TYPEC_CTRL (0x010): bit 0 = reverse orientation */
+		baldur_usb_phy_transition_begin();
 		volatile uint32_t *com = gQmpPhy.va + BALDUR_QMP8_COM_OFF / 4U;
 		uint32_t mode = dp_active ? (four_lane ? 2U : 3U) : 1U; /* 1=USB, 2=DP4, 3=USB+DP2 */
 		com[BALDUR_QMP_COM_PHY_MODE_CTRL / 4U] = mode;
 		com[BALDUR_QMP_COM_TYPEC_CTRL / 4U] = reverse ? 1U : 0U;
 		barrier();
+		baldur_usb_phy_transition_end();
 	}
 	if (!dp_active && gSuperSpeed) {
-		baldur_dwc3_set_utmi_pipe(false);
+		setUtmiPipeLocked(false);
 	}
+	baldur_usb_phy_unlock();
 	IOLockUnlock(gPhyMuxLock);
 	return 0;
 }
@@ -2258,8 +2424,9 @@ extern "C" void
 baldur_usb_dp_start(void)
 {
 	if (__atomic_exchange_n(&gUsbStarted, 1U, __ATOMIC_ACQ_REL)) return;
-	gPhyMuxLock = IOLockAlloc();
-	gRoleLock   = IOLockAlloc();
+	gPhyMuxLock   = IOLockAlloc();
+	gRoleLock     = IOLockAlloc();
+	gUsbDpPhyLock = IOLockAlloc();
 
 	uint32_t cdc = 1U, port = ~0U;
 	(void)PE_parse_boot_argn("baldur-usb-cdc", &cdc, sizeof(cdc));
@@ -2276,7 +2443,7 @@ baldur_usb_dp_start(void)
 	/* One PMIC_RTR_SOCCP_APPS worker demuxes UCSI, PAN and battery.
 	 * usb=2 never enables the USB3 PCS. dp=0 retains USB-only operation.
 	 * Keep all legacy SS/device modes and CDC isolated from AUX. */
-	const bool allowed = pm && !cdc && gPhyMuxLock && gRoleLock;
+	const bool allowed = pm && !cdc && gPhyMuxLock && gRoleLock && gUsbDpPhyLock;
 	gSoccpUcsi = allowed && gHostProbe && uc && dp <= 2U;
 	if (!explicitDp && gSoccpUcsi) dp = 2U;
 	gSharedDp = gSoccpUcsi && dp != 0U;
@@ -2290,8 +2457,8 @@ baldur_usb_dp_start(void)
 		const kern_return_t kr = kernel_thread_start(soccpThread, nullptr, &worker);
 		if (kr == KERN_SUCCESS) {
 			thread_deallocate(worker);
-			baldur_boot_log("BALDUR-PM: SoCCP in 15s, battery=%d dp=%u\n",
-			                gSoccpBattery ? 1 : 0, gSoccpPan ? dp : 0U);
+			baldur_boot_log("BALDUR-PM: SoCCP in %us, battery=%d dp=%u\n",
+			                soccpDelayMs() / 1000U, gSoccpBattery ? 1 : 0, gSoccpPan ? dp : 0U);
 		} else soccpStatus("thread-start", kr);
 	} else soccpStatus("disabled", 0);
 
@@ -2305,7 +2472,7 @@ baldur_usb_dp_start(void)
 		}
 		return;
 	}
-	if (!gRoleLock || !gPhyMuxLock) {
+	if (!gRoleLock || !gPhyMuxLock || !gUsbDpPhyLock) {
 		baldur_boot_log("BALDUR-USB: cannot allocate controller locks\n");
 		return;
 	}

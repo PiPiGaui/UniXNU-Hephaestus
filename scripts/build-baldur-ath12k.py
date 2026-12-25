@@ -906,7 +906,13 @@ def apply_peach_patches(module: Path) -> list[str]:
     patch_once(
         module / "src/nw_cfg80211_control.c",
         "  assoc_request.crypto.control_port_no_encrypt = true;",
-        "  assoc_request.crypto.control_port_no_encrypt = !wpa_versions;",
+        "  assoc_request.crypto.control_port_no_encrypt = !wpa_versions;\n"
+        "  { extern int nw_wifi_ps_default;\n"
+        "    if (!nw_wifi_ps_default) {\n"
+        "      rdev->wiphy.flags &= ~WIPHY_FLAG_PS_ON_BY_DEFAULT;\n"
+        "      if (primary && primary->ieee80211_ptr) primary->ieee80211_ptr->ps = false;\n"
+        "      if (rdev->ops->set_power_mgmt) (void)rdev_set_power_mgmt(rdev, primary, false, -1);\n"
+        "    } }",
         marker="control_port_no_encrypt = !wpa_versions;",
         label="gtk-rekey-control-port",
     )
@@ -934,13 +940,15 @@ def apply_peach_patches(module: Path) -> list[str]:
     patch_once(
         module / "src/nw_wifi.c",
         "  nw_wifi_buffer_pool_configure(1024 * 1024);",
-        "  nw_wifi_buffer_pool_configure(4 * 1024 * 1024);",
-        marker="nw_wifi_buffer_pool_configure(4 * 1024 * 1024);",
-        label="tx-4m-pool",
+        "  nw_wifi_buffer_pool_configure(12 * 1024 * 1024);",
+        marker="nw_wifi_buffer_pool_configure(12 * 1024 * 1024);",
+        label="tx-12m-pool",
     )
     patch_once(
         module / "src/nw_wifi.c",
         "  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();",
+        "  { extern int nw_wifi_ps_default;\n"
+        "    if (g_hw && !nw_wifi_ps_default) g_hw->wiphy->flags &= ~WIPHY_FLAG_PS_ON_BY_DEFAULT; }\n"
         "  static unsigned last_frames; nw_wifi_control_poll(); nw_mainline_run(); lx_pump(); wmi_stuck();",
         marker="nw_wifi_control_poll(); nw_mainline_run(); lx_pump();",
         label="tx-step-order",
@@ -980,7 +988,8 @@ def apply_peach_patches(module: Path) -> list[str]:
         module / "include/nw_abi.h",
         "int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */",
         "int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */\n"
-        "int nw_wifi_direct_scan(void);                                           /* Stage 2a kernel-only scan (no supplicant) */",
+        "int nw_wifi_direct_scan(void);                                           /* Stage 2a kernel-only scan (no supplicant) */\n"
+        "void nw_wifi_set_ps_default(int enabled);                                /* 0 = disable WIPHY_FLAG_PS_ON_BY_DEFAULT */",
         marker="int nw_wifi_direct_scan(void);",
         label="abi-direct-scan",
     )
@@ -994,6 +1003,8 @@ def apply_peach_patches(module: Path) -> list[str]:
     patch_once(
         module / "src/nw_cfg80211_control.c",
         "int nw_cfg80211_set_power(int enabled) {",
+        "int nw_wifi_ps_default = 0;\n"
+        "void nw_wifi_set_ps_default(int enabled) { nw_wifi_ps_default = enabled != 0; }\n"
         "int nw_cfg80211_direct_scan(void) {\n"
         "  if (!primary || !primary->registered) return -ENODEV;\n"
         "  if (owner) return -EBUSY;\n"
@@ -1592,7 +1603,7 @@ def compile_archive(module: Path, out: Path, triple: str, jobs_count: int) -> Pa
     keep = {
         "_nw_wifi_start", "_nw_wifi_step", "_nw_wifi_stop", "_nw_wifi_stats",
         "_nw_wifi_set_events", "_nw_wifi_scan", "_nw_wifi_scan_frequencies",
-        "_nw_wifi_direct_scan",
+        "_nw_wifi_direct_scan", "_nw_wifi_set_ps_default",
         "_nw_wifi_bss_count", "_nw_wifi_bss_get", "_nw_wifi_connect", "_nw_wifi_disconnect",
         "_nw_wifi_tx", "_nw_wifi_tx_packet", "_nw_wifi_status_get", "_nw_wifi_where",
         "_nw_wifi_power", "_nw_wifi_link_state", "_nw_wifi_tx_reasons",

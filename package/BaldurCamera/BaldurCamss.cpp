@@ -151,9 +151,21 @@ void powerSensor(bool rear, bool on)
 	}
 }
 
+bool camCciClocksAllowed(void)
+{
+	uint32_t unsafeCci = 0U;
+	(void)PE_parse_boot_argn("cam-unsafe-cci", &unsafeCci, sizeof(unsafeCci));
+	return unsafeCci != 0U;
+}
+
 bool probeSensor(CamState *st, uint32_t camIdx)
 {
 	const bool rear = (camIdx == BALDUR_CAM_REAR);
+	if (!camCciClocksAllowed()) {
+		baldur_boot_log("BALDUR-CAM: %s probe skipped (CAMCC TITAN_TOP/CCI clock driver not active; set cam-unsafe-cci=1 for lab override)\n",
+		                rear ? "rear(S5KJNS)" : "front(GC08A8)");
+		return false;
+	}
 	const uint32_t regId  = rear ? kRegCci0 : kRegCci2;
 	const uint32_t master = rear ? BALDUR_CAM_REAR_CCI_MASTER : BALDUR_CAM_FRONT_CCI_MASTER;
 	const uint8_t  addr7  = rear ? BALDUR_CAM_REAR_I2C_ADDR : BALDUR_CAM_FRONT_I2C_ADDR;
@@ -235,7 +247,7 @@ extern "C" int
 baldur_cam_start_stream(uint32_t camIdx)
 {
 	CamState *st = __atomic_load_n(&gCam, __ATOMIC_ACQUIRE);
-	if (!st || camIdx >= BALDUR_CAM_COUNT || !st->probed[camIdx]) return -ENODEV;
+	if (!st || camIdx >= BALDUR_CAM_COUNT || !st->probed[camIdx] || !camCciClocksAllowed()) return -ENODEV;
 	IOLockLock(st->lock);
 	if (st->streaming[camIdx]) { IOLockUnlock(st->lock); return 0; }
 
@@ -266,9 +278,9 @@ baldur_cam_start_stream(uint32_t camIdx)
 		                 sizeof(kBaldurS5kjnsInit) / sizeof(kBaldurS5kjnsInit[0]));
 		/* Center GT9764 VCM lens (mid-range 512/1023) with patch 0252 settle pause */
 		if (st->vcmOk) {
-			(void)qcom_cam_cci_write_reg(&st->ops, kRegCci0, 0U, BALDUR_CAM_REAR_VCM_ADDR, 0x02U, 0x02U, 1U);
+			(void)qcom_cam_cci_write_reg8(&st->ops, kRegCci0, 0U, BALDUR_CAM_REAR_VCM_ADDR, 0x02U, 0x02U, 1U);
 			IOSleep(1);
-			(void)qcom_cam_cci_write_reg(&st->ops, kRegCci0, 0U, BALDUR_CAM_REAR_VCM_ADDR, 0x03U, 0x0200U, 2U);
+			(void)qcom_cam_cci_write_reg8(&st->ops, kRegCci0, 0U, BALDUR_CAM_REAR_VCM_ADDR, 0x03U, 0x0200U, 2U);
 		}
 		/* Start S5KJNS streaming (0x0100 = 0x0100) */
 		(void)qcom_cam_cci_write_reg(&st->ops, regId, master, addr7, 0x0100U, 0x0100U, 2U);

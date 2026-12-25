@@ -26,7 +26,10 @@ extern volatile uint32_t baldur_screen_state; /* bit 0 = screen OFF */
 __attribute__((format(printf, 1, 2))) void baldur_boot_log(const char *fmt, ...);
 
 /* Platform IPC bootstrap (called once from Macos27Services) */
-void baldur_platform_ipc_start(void);
+void   baldur_platform_ipc_start(void);
+/* Read-only boot reset reason logger (SPMI v8 Observer PON/SDAM2 + SMEM item 403). */
+void   baldur_log_boot_reset_reason_once(void);
+size_t baldur_get_boot_reset_reason(char *buf, size_t cap);
 
 /* ---- Refcounted WCN7860 Power Manager (Wi-Fi 7 + Bluetooth 6.0) ---- */
 enum baldur_wcn_radio {

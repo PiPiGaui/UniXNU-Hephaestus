@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Y700 Wuji (TB324ZC / SM8850) Kernel Dual AW88480 SmartPA Driver.
- * Owns MMIO mappings for GCC SE4, QUP1 SE4 (0x00A90000), TLMM I2C4 (GPIO 36/37),
- * TLMM active-low Resets (GPIO 114 Left / GPIO 69 Right), and Primary MI2S
- * (Main TLMM GPIO 122..125). All runtime state is heap-allocated.
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P) Dual AW882xx SmartPA
+ * Driver (PID 0x2308). Routes I2C4 via BALDUR_I2C_BUS_4_AUDIO (BaldurPlatformIpc),
+ * and owns TLMM active-low Resets (GPIO 114 Left 0x34 / GPIO 71 Right 0x37) and
+ * Primary MI2S pins (Main TLMM GPIO 122..125). All runtime state is heap-allocated.
  */
 #ifndef WUJI_AW88480_H
 #define WUJI_AW88480_H
@@ -40,8 +40,8 @@ struct wuji_aw88480_drv_status {
 	int      last_err;
 };
 
-/* Bring up QUP1 SE4 + dual AW88480 (0x34 Left, 0x37 Right).
- * When read_only is true, probes CHIPID (0x2418) without modifying amp registers.
+/* Bring up BALDUR_I2C_BUS_4_AUDIO + dual AW882xx (0x34 Left / RST 114, 0x37 Right / RST 71).
+ * When read_only is true, probes CHIPID (0x2308) without modifying amp registers.
  * acf_blob/acf_len are optional runtime-loaded aw882xx_acf.bin bytes (NULL -> open deterministic PCM init). */
 int  wuji_aw88480_drv_init(bool read_only, const uint8_t *acf_blob, size_t acf_len, uint16_t slot_bits);
 

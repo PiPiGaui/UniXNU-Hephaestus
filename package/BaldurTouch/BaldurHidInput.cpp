@@ -68,50 +68,6 @@ enum HidRole : uint8_t {
 
 /* --- Compact USB HID Report Descriptors --- */
 
-/* Pen Digitizer (Report ID 1, 12 bytes: flags, X, Y, Pressure 0..4095, TiltX/Y, Dist). */
-static constexpr uint8_t kPenReportDesc[] = {
-    0x05, 0x0D,                   /* Usage Page (Digitizer) */
-    0x09, 0x02,                   /* Usage (Pen) */
-    0xA1, 0x01,                   /* Collection (Application) */
-      0x85, 0x01,                 /*   Report ID (1) */
-      0x09, 0x20,                 /*   Usage (Stylus) */
-      0xA1, 0x00,                 /*   Collection (Physical) */
-        0x09, 0x42,               /*     Tip Switch */
-        0x09, 0x44,               /*     Barrel Switch */
-        0x09, 0x5A,               /*     Secondary Barrel Switch */
-        0x09, 0x32,               /*     In Range */
-        0x15, 0x00, 0x25, 0x01,
-        0x75, 0x01, 0x95, 0x04,
-        0x81, 0x02,
-        0x75, 0x04, 0x95, 0x01,   /*     4-bit pad */
-        0x81, 0x03,
-        0x05, 0x01,               /*     Usage Page (Generic Desktop) */
-        0x09, 0x30,               /*     X */
-        0x15, 0x00, 0x26, 0x5F, 0x4A,
-        0x75, 0x10, 0x95, 0x01,
-        0x81, 0x02,
-        0x09, 0x31,               /*     Y */
-        0x15, 0x00, 0x26, 0xBF, 0x76,
-        0x75, 0x10, 0x95, 0x01,
-        0x81, 0x02,
-        0x05, 0x0D,               /*     Usage Page (Digitizer) */
-        0x09, 0x30,               /*     Tip Pressure (0..4095) */
-        0x15, 0x00, 0x26, 0xFF, 0x0F,
-        0x75, 0x10, 0x95, 0x01,
-        0x81, 0x02,
-        0x09, 0x3D,               /*     X Tilt (-60..60) */
-        0x09, 0x3E,               /*     Y Tilt (-60..60) */
-        0x15, 0xC4, 0x25, 0x3C,
-        0x75, 0x08, 0x95, 0x02,
-        0x81, 0x02,
-        0x09, 0x3B,               /*     Transducer Index / Hover Distance */
-        0x15, 0x00, 0x25, 0x01,
-        0x75, 0x10, 0x95, 0x01,
-        0x81, 0x02,
-      0xC0,
-    0xC0
-};
-
 /* Consumer Buttons (Report ID 2, 2 bytes: Menu, Power, Vol+, Vol-). */
 static const uint8_t kButtonsReportDesc[] = {
     0x05, 0x0C,                   /* Usage Page (Consumer) */
@@ -251,8 +207,10 @@ static void directDisplayID(IORegistryEntry *device)
 
 // User HID services match asynchronously. Propagate pairing properties on
 // this device's interface and event service only, even after a rematch.
-static void directPairChildren(IORegistryEntry *parent, OSObject *uuid, unsigned depth)
+static void directPairChildren(IORegistryEntry *parent, OSObject *uuid, bool isPen, unsigned depth)
 {
+    OSBoolean *wantDispatch = isPen ? kOSBooleanFalse : kOSBooleanTrue;
+    const uint64_t wantUsage = isPen ? 0x02ULL : 0x04ULL;
     OSIterator *it = parent->getChildIterator(gIOServicePlane);
     if (!it) return;
     while (OSObject *child = it->getNextObject()) {
@@ -263,16 +221,16 @@ static void directPairChildren(IORegistryEntry *parent, OSObject *uuid, unsigned
         OSObject *display = entry->getProperty("displayUUID");
         OSObject *container = entry->getProperty("kUSBContainerID");
         if (!display || !container || !uuid->isEqualTo(display) || !uuid->isEqualTo(container) ||
-            entry->getProperty("DigitizerCollectionDispatch") != kOSBooleanTrue) {
+            entry->getProperty("DigitizerCollectionDispatch") != wantDispatch) {
             entry->setProperty("Built-In", kOSBooleanTrue);
             entry->setProperty("DisplayIntegrated", kOSBooleanTrue);
-            entry->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+            entry->setProperty("DigitizerCollectionDispatch", wantDispatch);
             entry->setProperty("PrimaryUsagePage", 0x0DULL, 32);
-            entry->setProperty("PrimaryUsage", 0x04ULL, 32);
+            entry->setProperty("PrimaryUsage", wantUsage, 32);
             entry->setProperty("kUSBContainerID", uuid);
             entry->setProperty("displayUUID", uuid);
         }
-        if (iface && depth) directPairChildren(entry, uuid, depth - 1);
+        if (iface && depth) directPairChildren(entry, uuid, isPen, depth - 1);
     }
     it->release();
 }
@@ -300,6 +258,7 @@ bool hid_init(void *self, OSDictionary *dict)
         svc->setProperty("MaxContactCount", (uint64_t)BALDUR_TOUCH_MAX_FINGERS, 32);
         svc->setProperty("BaldurDirectEnabled", kOSBooleanTrue);
     } else if (obj->role == kRolePen) {
+        directDisplayID(svc);
         svc->setProperty("DisplayIntegrated", kOSBooleanTrue);
         svc->setProperty("DigitizerCollectionDispatch", kOSBooleanFalse);
         svc->setProperty("PrimaryUsagePage", 0x0DULL, 32);
@@ -457,31 +416,73 @@ static IOReturn directDescriptor(IOMemoryDescriptor **outDesc)
     return *outDesc ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+/* Pen Digitizer (Report ID 1, 12 bytes: flags, X, Y, Pressure 0..4095, TiltX/Y, TransducerIdx)
+ * with 190 x 118 mm active panel physical dimensions so dual-screen desktop binds to internal panel. */
+static IOReturn penDescriptor(IOMemoryDescriptor **outDesc)
+{
+    const uint16_t w = landscapeMode() ? 30399 : 19039;
+    const uint16_t h = landscapeMode() ? 19039 : 30399;
+    const uint8_t mmX = landscapeMode() ? 190 : 118;
+    const uint8_t mmY = landscapeMode() ? 118 : 190;
+    const uint8_t desc[] = {
+        0x05, 0x0D,                   /* Usage Page (Digitizer) */
+        0x09, 0x02,                   /* Usage (Pen) */
+        0xA1, 0x01,                   /* Collection (Application) */
+          0x85, 0x01,                 /*   Report ID (1) */
+          0x09, 0x20,                 /*   Usage (Stylus) */
+          0xA1, 0x00,                 /*   Collection (Physical) */
+            0x09, 0x42,               /*     Tip Switch */
+            0x09, 0x44,               /*     Barrel Switch */
+            0x09, 0x5A,               /*     Secondary Barrel Switch */
+            0x09, 0x32,               /*     In Range */
+            0x15, 0x00, 0x25, 0x01,
+            0x75, 0x01, 0x95, 0x04,
+            0x81, 0x02,
+            0x75, 0x04, 0x95, 0x01,   /*     4-bit pad */
+            0x81, 0x03,
+            0xA4,                     /*     Push */
+            0x05, 0x01,               /*     Usage Page (Generic Desktop) */
+            0x15, 0x00, 0x35, 0x00,   /*     Logical Min (0), Physical Min (0) */
+            0x65, 0x11, 0x55, 0x0F,   /*     Unit (SI Linear cm), Exp (-1 = 0.1 cm) */
+            0x75, 0x10, 0x95, 0x01,
+            0x09, 0x30,               /*     X */
+            0x26, (uint8_t)w, (uint8_t)(w >> 8),
+            0x46, mmX, 0x00,
+            0x81, 0x02,
+            0x09, 0x31,               /*     Y */
+            0x26, (uint8_t)h, (uint8_t)(h >> 8),
+            0x46, mmY, 0x00,
+            0x81, 0x02,
+            0xB4,                     /*     Pop (restores Digitizer page & resets Unit/Phys) */
+            0x09, 0x30,               /*     Tip Pressure (0..4095) */
+            0x15, 0x00, 0x26, 0xFF, 0x0F,
+            0x75, 0x10, 0x95, 0x01,
+            0x81, 0x02,
+            0x09, 0x3D,               /*     X Tilt (-60..60) */
+            0x09, 0x3E,               /*     Y Tilt (-60..60) */
+            0x15, 0xC4, 0x25, 0x3C,
+            0x75, 0x08, 0x95, 0x02,
+            0x81, 0x02,
+            0x09, 0x38,               /*     Transducer Index (0..1) */
+            0x15, 0x00, 0x25, 0x01,
+            0x75, 0x10, 0x95, 0x01,
+            0x81, 0x02,
+          0xC0,
+        0xC0
+    };
+    static_assert(BALDUR_HID_PEN_RPT_LEN == 12u, "pen report size");
+    *outDesc = IOBufferMemoryDescriptor::withBytes(desc, sizeof(desc), kIODirectionOutIn);
+    return *outDesc ? kIOReturnSuccess : kIOReturnNoMemory;
+}
+
 IOReturn hid_newReportDescriptor(const void *self, IOMemoryDescriptor **outDesc)
 {
     if (!outDesc) return kIOReturnBadArgument;
     const BaldurHidObj *obj = reinterpret_cast<const BaldurHidObj *>(self);
     if (obj->role == kRoleDirect) return directDescriptor(outDesc);
-    const uint8_t *bytes = nullptr;
-    size_t len = 0;
-    uint8_t rotated[sizeof(kPenReportDesc)];
-    if (obj->role == kRolePen) {
-        bytes = kPenReportDesc; len = sizeof(kPenReportDesc);
-        if (landscapeMode()) {
-            /* Adjust the X and Y logical maxima for the physical pen. */
-            constexpr size_t xMax = 43, yMax = 56;
-            static_assert(kPenReportDesc[xMax] == 0x5f && kPenReportDesc[xMax + 1] == 0x4a &&
-                          kPenReportDesc[yMax] == 0xbf && kPenReportDesc[yMax + 1] == 0x76,
-                          "pen logical maxima moved");
-            memcpy(rotated, kPenReportDesc, len);
-            memcpy(rotated + xMax, kPenReportDesc + yMax, 2);
-            memcpy(rotated + yMax, kPenReportDesc + xMax, 2);
-            bytes = rotated;
-        }
-    } else {
-        bytes = kButtonsReportDesc; len = sizeof(kButtonsReportDesc);
-    }
-    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(bytes, len, kIODirectionOutIn);
+    if (obj->role == kRolePen) return penDescriptor(outDesc);
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withBytes(
+        kButtonsReportDesc, sizeof(kButtonsReportDesc), kIODirectionOutIn);
     if (!md) return kIOReturnNoMemory;
     *outDesc = md;
     return kIOReturnSuccess;
@@ -753,6 +754,10 @@ static int directTouch(const baldur_touch_frame &frame, uint64_t ts)
     return rc;
 }
 
+static bool sPrevPenPresent = false;
+static bool sPrevPenTip = false;
+static uint16_t sPrevPenX = 0, sPrevPenY = 0;
+
 void baldur_hid_cancel_touch(void)
 {
     if (gDirectDev && directPrevious.count) {
@@ -761,14 +766,28 @@ void baldur_hid_cancel_touch(void)
     }
 }
 
+void baldur_hid_cancel_pen(void)
+{
+    if (gPenDev && (sPrevPenPresent || sPrevPenTip)) {
+        const struct baldur_pen_state empty = {};
+        (void)baldur_hid_publish_pen(&empty, mach_absolute_time());
+    }
+}
+
 void baldur_hid_poll_display_pairing(void)
 {
-    if (gDirectDev) {
+    if (gDirectDev || gPenDev) {
         static unsigned polls;
         const unsigned stepMask = polls < 5000u ? 7u : 255u;
         if ((polls++ & stepMask) == 0u) {
-            IOService *svc = reinterpret_cast<IOService *>(gDirectDev);
-            if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, 1);
+            if (gDirectDev) {
+                IOService *svc = reinterpret_cast<IOService *>(gDirectDev);
+                if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, false, 1);
+            }
+            if (gPenDev) {
+                IOService *svc = reinterpret_cast<IOService *>(gPenDev);
+                if (OSObject *uuid = svc->getProperty("displayUUID")) directPairChildren(svc, uuid, true, 1);
+            }
         }
     }
 }
@@ -792,18 +811,23 @@ int baldur_hid_publish_touch(const struct baldur_touch_frame *frame, uint16_t sc
 int baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs)
 {
     if (!gPenDev || !pen) return -19;
-    struct baldur_pen_state logical;
+    struct baldur_pen_state logical = *pen;
+    const auto clampTilt = [](int v) -> int {
+        return v < -60 ? -60 : (v > 60 ? 60 : v);
+    };
+    const int tx = clampTilt(pen->tilt_x);
+    const int ty = clampTilt(pen->tilt_y);
     const uint32_t landscape = landscapeMode();
     if (landscape) {
-        logical = *pen;
         const bool flipped = landscape == 3u;
         landscapePoint(logical.x, logical.y, flipped);
-        logical.tilt_x = flipped ? pen->tilt_y : (int8_t)-pen->tilt_y;
-        logical.tilt_y = flipped ? (int8_t)-pen->tilt_x : pen->tilt_x;
-        pen = &logical;
+        logical.tilt_x = (int8_t)(flipped ? ty : -ty);
+        logical.tilt_y = (int8_t)(flipped ? -tx : tx);
+    } else {
+        logical.tilt_x = (int8_t)tx;
+        logical.tilt_y = (int8_t)ty;
     }
-    static bool sPrevPenTip = false;
-    static uint16_t sPrevPenX = 0, sPrevPenY = 0;
+    pen = &logical;
 
     if (!pen->present && sPrevPenTip) {
         /* Ensure button-up while still InRange=1 before leaving proximity. */
@@ -822,6 +846,7 @@ int baldur_hid_publish_pen(const struct baldur_pen_state *pen, uint64_t ts_abs)
         sPrevPenY = pen->y;
     }
     sPrevPenTip = (pen->tip != 0u);
+    sPrevPenPresent = (pen->present != 0u);
 
     uint8_t rpt[BALDUR_HID_PEN_RPT_LEN];
     baldur_nvt_encode_pen_hid(pen, rpt);

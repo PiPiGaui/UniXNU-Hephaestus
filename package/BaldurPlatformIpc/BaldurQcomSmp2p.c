@@ -31,10 +31,24 @@ void qcom_smp2p_init_out(QcomSmp2p *s, volatile uint32_t *out, uint16_t local_pi
     s->out = out;
     s->local_pid = local_pid;
     s->remote_pid = remote_pid;
+    const uint32_t expected_pids = local_pid | (uint32_t)remote_pid << 16;
+    const uint32_t counts = out[W_COUNTS];
+    const uint32_t total = counts & 0xffffu;
+    const uint32_t valid = counts >> 16;
+    /* Preserve an already-initialized SMEM SMP2P state across a hot AP reset so a
+     * still-running SoCCP peer does not see its magic/entries torn mid-session. */
+    if (out[0] == QCOM_SMP2P_MAGIC &&
+        (out[W_VERSION] & 0xffu) == QCOM_SMP2P_VERSION &&
+        out[W_PIDS] == expected_pids &&
+        total == QCOM_SMP2P_MAX_ENTRIES &&
+        valid <= total) {
+        s->ssr_acked = (out[W_FLAGS] & QCOM_SMP2P_FLAG_RESTART_ACK) != 0u;
+        return;
+    }
     for (unsigned i = 0; i < QCOM_SMP2P_ITEM_BYTES / 4; ++i) out[i] = 0;
     barrier();
     out[0] = QCOM_SMP2P_MAGIC;
-    out[W_PIDS] = local_pid | (uint32_t)remote_pid << 16;
+    out[W_PIDS] = expected_pids;
     out[W_COUNTS] = QCOM_SMP2P_MAX_ENTRIES;
     barrier();
     out[W_VERSION] = QCOM_SMP2P_VERSION | QCOM_SMP2P_FEATURE_SSR_ACK << 8;
@@ -44,6 +58,9 @@ void qcom_smp2p_init_out(QcomSmp2p *s, volatile uint32_t *out, uint16_t local_pi
 int qcom_smp2p_add_entry(QcomSmp2p *s, const char *name)
 {
     const uint32_t valid = s->out[W_COUNTS] >> 16;
+    for (uint32_t i = 0; i < valid && i < QCOM_SMP2P_MAX_ENTRIES; ++i) {
+        if (same_name(&s->out[W_ENTRY(i)], name)) return (int)i;
+    }
     if (valid >= QCOM_SMP2P_MAX_ENTRIES) return -1;
     uint32_t words[4] = {0};
     for (unsigned i = 0; i < 16 && name[i]; ++i) words[i / 4] |= (uint32_t)(uint8_t)name[i] << (8 * (i % 4));

@@ -8,7 +8,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/task.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
@@ -73,6 +76,7 @@ void cleanRange(uintptr_t va, size_t size)
 
 struct BaldurDpuState {
 	MapWin mdss;
+	MapWin dispCc;
 	MapWin smmu;
 	MapWin dsi[2];
 	uintptr_t cbVa = 0;
@@ -106,6 +110,8 @@ struct BaldurDpuState {
 	uint32_t  censusLen = 0U;
 } gDpu;
 
+constexpr uint32_t kPaceHoldVbls = 4U;
+
 struct BaldurVsyncIrqState {
 	IOLock   *lock = nullptr;
 	uint64_t  ticksPerSec = 19200000ULL;
@@ -125,12 +131,17 @@ struct BaldurVsyncIrqState {
 	void *volatile  intCtx = nullptr;
 	volatile uint32_t intWanted = 0U;
 	volatile uint32_t intReady = 0U;
+	uint32_t  paceHoldVbls = 0U;
+	bool      intf1Armed = false;
+	thread_call_t paceDisarmCall = nullptr;
 	struct baldur_dpu_vsync_stats stats = {};
 
 	/* External DisplayPort 0 (INTF_0 VSync BIT(25) + Underrun BIT(24)) */
 	void (*volatile extCb)(uint64_t, uint64_t, void *) = nullptr;
 	void *volatile  extCtx = nullptr;
 	volatile uint32_t extWanted = 0U;
+	uint32_t          extOwnedByDp = 0U;
+	uint32_t          extVblSeq = 0U;
 	volatile uint32_t extVblankCount = 0U;
 	volatile uint32_t extUnderrunCount = 0U;
 	// The shared handler acknowledges raw bits even when only DSI IRQs
@@ -703,6 +714,20 @@ void sanitizeMdssIrqs(uintptr_t mdssVa)
 	}
 }
 
+static uint32_t gIrqAttachState = 0U; /* 0=idle, 1=initing, 2=ready, 3=failed */
+
+bool mdssClocksAlive(void)
+{
+	const uintptr_t cc = __atomic_load_n(&gDpu.dispCc.va, __ATOMIC_ACQUIRE);
+	if (!cc) {
+		return gDpu.mdss.va != 0;
+	}
+	const uint32_t gdsc = rd(cc, 0x9000U);
+	const uint32_t ahb  = rd(cc, 0x80C4U);
+	const uint32_t mdp  = rd(cc, 0x8010U);
+	return (gdsc & (1U << 31)) != 0U && ((ahb | mdp) & (1U << 31)) == 0U;
+}
+
 void updateMdssIrqMaskLocked(void)
 {
 	if (!gDpu.mdss.va || gIrq.spiAttached == 0U) {
@@ -712,12 +737,22 @@ void updateMdssIrqMaskLocked(void)
 	if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) == 0U &&
 	    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U) {
 		if (__atomic_load_n(&gIrq.intWanted, __ATOMIC_ACQUIRE) != 0U ||
-		    __atomic_load_n(&gIrq.paceCb, __ATOMIC_ACQUIRE)) {
+		    __atomic_load_n(&gIrq.paceCb, __ATOMIC_ACQUIRE) != nullptr ||
+		    __atomic_load_n(&gIrq.paceHoldVbls, __ATOMIC_ACQUIRE) != 0U) {
 			mask |= BALDUR_DPU_IRQ_INTF1_VSYNC;
 		}
-		if (__atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) != 0U) {
+		if (__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U) {
+			mask |= BALDUR_DPU_IRQ_INTF0_VSYNC;
+		} else if (__atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) != 0U) {
 			mask |= (BALDUR_DPU_IRQ_INTF0_VSYNC | BALDUR_DPU_IRQ_INTF0_UNDERRUN);
 		}
+	}
+	if (mask == 0U && armcpu_spi_mask) {
+		(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, true);
+	}
+	if (!mdssClocksAlive()) {
+		if (mask == 0U) gIrq.intf1Armed = false;
+		return;
 	}
 	/* A temporary panel vote must not acknowledge a pending DP event. */
 	const uint32_t added = mask & ~rd(gDpu.mdss.va, BALDUR_DPU_MDP_INTR_EN);
@@ -729,9 +764,20 @@ void updateMdssIrqMaskLocked(void)
 	if (added & BALDUR_DPU_IRQ_INTF1_VSYNC)
 		__atomic_add_fetch(&gIrq.panelIrqRun, 1U, __ATOMIC_RELEASE);
 	wr(gDpu.mdss.va, BALDUR_DPU_MDP_INTR_EN, mask);
-	if (armcpu_spi_mask) {
-		(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, mask == 0U);
+	gIrq.intf1Armed = (mask & BALDUR_DPU_IRQ_INTF1_VSYNC) != 0U;
+	if (mask != 0U && armcpu_spi_mask) {
+		(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, false);
 	}
+}
+
+void paceDisarmWorker(thread_call_param_t, thread_call_param_t)
+{
+	if (!gIrq.lock || __atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) == 0U) {
+		return;
+	}
+	IOLockLock(gIrq.lock);
+	updateMdssIrqMaskLocked();
+	IOLockUnlock(gIrq.lock);
 }
 
 // The ISR alone publishes timestamps. Power and mask updates only
@@ -748,12 +794,14 @@ void baldurMdssVsyncIsr(void *)
 {
 	__atomic_fetch_add(&gIrq.isrActive, 1U, __ATOMIC_ACQ_REL);
 	const uintptr_t mdssVa = gDpu.mdss.va;
-	if (!mdssVa || __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) != 0U) {
-		if (mdssVa) {
-			wr(mdssVa, BALDUR_DPU_MDP_INTR_EN, 0U);
-		}
+	const bool asleep = __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) != 0U;
+	const bool tripped = __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) != 0U;
+	if (!mdssVa || asleep || tripped || !mdssClocksAlive()) {
 		if (armcpu_spi_mask) {
 			(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, true);
+		}
+		if (mdssVa && !asleep && tripped && mdssClocksAlive()) {
+			wr(mdssVa, BALDUR_DPU_MDP_INTR_EN, 0U);
 		}
 		__atomic_fetch_sub(&gIrq.isrActive, 1U, __ATOMIC_RELEASE);
 		return;
@@ -815,6 +863,18 @@ void baldurMdssVsyncIsr(void *)
 			void (*pace)(void) = __atomic_load_n(&gIrq.paceCb, __ATOMIC_ACQUIRE);
 			if (pace) {
 				pace();
+			} else {
+				uint32_t hold = __atomic_load_n(&gIrq.paceHoldVbls, __ATOMIC_ACQUIRE);
+				while (hold > 0U) {
+					if (__atomic_compare_exchange_n(&gIrq.paceHoldVbls, &hold, hold - 1U,
+					                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+						if (hold == 1U && gIrq.paceDisarmCall &&
+						    !__atomic_load_n(&gIrq.intWanted, __ATOMIC_ACQUIRE)) {
+							(void)thread_call_enter(gIrq.paceDisarmCall);
+						}
+						break;
+					}
+				}
 			}
 		}
 
@@ -824,8 +884,12 @@ void baldurMdssVsyncIsr(void *)
 		if ((handled & BALDUR_DPU_IRQ_INTF0_VSYNC) != 0U) {
 			__atomic_store_n(&gIrq.extLastAbs, absNow, __ATOMIC_RELEASE);
 			__atomic_fetch_add(&gIrq.extVblankCount, 1U, __ATOMIC_RELAXED);
+			if (__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U) {
+				__atomic_fetch_add(&gIrq.extVblSeq, 1U, __ATOMIC_RELEASE);
+				thread_wakeup(reinterpret_cast<event_t>(&gIrq.extVblSeq));
+			}
 			void (*ecb)(uint64_t, uint64_t, void *) = __atomic_load_n(&gIrq.extCb, __ATOMIC_ACQUIRE);
-			if (ecb) {
+			if (ecb && __atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) != 0U) {
 				ecb(absNow, contNow, __atomic_load_n(&gIrq.extCtx, __ATOMIC_ACQUIRE));
 			}
 		}
@@ -848,6 +912,7 @@ void baldurMdssVsyncIsr(void *)
 			if (armcpu_spi_mask) {
 				(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, true);
 			}
+			thread_wakeup(reinterpret_cast<event_t>(&gIrq.extVblSeq));
 		}
 	}
 
@@ -856,20 +921,34 @@ void baldurMdssVsyncIsr(void *)
 
 void ensureVsyncIrqAttached(void)
 {
-	if (__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) != 0U) {
+	for (;;) {
+		const uint32_t st = __atomic_load_n(&gIrqAttachState, __ATOMIC_ACQUIRE);
+		if (st == 2U || st == 3U) {
+			return;
+		}
+		if (st == 0U) {
+			uint32_t exp = 0U;
+			if (__atomic_compare_exchange_n(&gIrqAttachState, &exp, 1U, false,
+			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+		}
+		IODelay(50);
+	}
+	if (!armcpu_spi_attach || !mapMmio(gDpu.mdss, BALDUR_DPU_MDSS_PA, BALDUR_DPU_MDSS_SIZE)) {
+		__atomic_store_n(&gIrqAttachState, 3U, __ATOMIC_RELEASE);
 		return;
 	}
-	if (!armcpu_spi_attach) {
-		return;
-	}
-	if (!mapMmio(gDpu.mdss, BALDUR_DPU_MDSS_PA, BALDUR_DPU_MDSS_SIZE)) {
-		return;
-	}
+	(void)mapMmio(gDpu.dispCc, BALDUR_DISPCC_PA, BALDUR_DISPCC_SIZE);
 	if (!gIrq.lock) {
 		gIrq.lock = IOLockAlloc();
 		if (!gIrq.lock) {
+			__atomic_store_n(&gIrqAttachState, 3U, __ATOMIC_RELEASE);
 			return;
 		}
+	}
+	if (!gIrq.paceDisarmCall) {
+		gIrq.paceDisarmCall = thread_call_allocate(&paceDisarmWorker, nullptr);
 	}
 	// The ISR records mach_absolute_time, not raw CNTVCT ticks.
 	uint64_t freq = 0ULL;
@@ -877,7 +956,9 @@ void ensureVsyncIrqAttached(void)
 	gIrq.ticksPerSec       = freq ? freq : 19200000ULL;
 	gIrq.stats.storm_limit = BALDUR_DPU_VSYNC_STORM_LIMIT;
 
-	sanitizeMdssIrqs(gDpu.mdss.va);
+	if (mdssClocksAlive()) {
+		sanitizeMdssIrqs(gDpu.mdss.va);
+	}
 
 	uint32_t rb = 0U;
 	uint64_t router = 0ULL;
@@ -885,6 +966,7 @@ void ensureVsyncIrqAttached(void)
 	                                      nullptr, &rb, &router);
 	if (rc != kIOReturnSuccess) {
 		baldur_boot_log("baldur-dpu: MDSS SPI 83 attach FAILED rc=0x%x\r\n", (unsigned)rc);
+		__atomic_store_n(&gIrqAttachState, 3U, __ATOMIC_RELEASE);
 		return;
 	}
 	gIrq.attachRb     = rb;
@@ -895,6 +977,7 @@ void ensureVsyncIrqAttached(void)
 	IOLockLock(gIrq.lock);
 	updateMdssIrqMaskLocked();
 	IOLockUnlock(gIrq.lock);
+	__atomic_store_n(&gIrqAttachState, 2U, __ATOMIC_RELEASE);
 	baldur_boot_log("baldur-dpu: video-mode VSync IRQ attached INTID=%u rb=0x%x router=0x%llx\r\n",
 	                BALDUR_DPU_MDSS_INTID, rb, (unsigned long long)router);
 }
@@ -951,8 +1034,17 @@ baldur_dpu_set_refresh_hz(uint32_t target_hz)
 	    !mapMmio(gDpu.dsi[1], BALDUR_DSI1_PA, BALDUR_DSI_SIZE)) {
 		return false;
 	}
+	IOLock *lock = gIrq.lock;
+	if (lock) {
+		IOLockLock(lock);
+	}
+	if (!panelAwake() || !mdssClocksAlive()) {
+		if (lock) IOLockUnlock(lock);
+		return false;
+	}
 	const uint32_t newVt = baldur_dpu_compute_vfp_vtotal(gDpu.baseVtotal, gDpu.baseHz, target_hz);
 	if (newVt == gDpu.liveVtotal) {
+		if (lock) IOLockUnlock(lock);
 		return true;
 	}
 
@@ -980,6 +1072,9 @@ baldur_dpu_set_refresh_hz(uint32_t target_hz)
 
 	gDpu.liveVtotal = newVt;
 	gDpu.liveHz = (uint32_t)(((uint64_t)gDpu.baseHz * gDpu.baseVtotal + (newVt / 2U)) / newVt);
+	if (lock) {
+		IOLockUnlock(lock);
+	}
 	baldur_boot_log("baldur-dpu: seamless VFP switch vtotal=%u->%u target=%uHz live=%uHz\r\n",
 	                gDpu.baseVtotal, gDpu.liveVtotal, target_hz, gDpu.liveHz);
 	return true;
@@ -1370,38 +1465,72 @@ baldur_dpu_pacing_vote(void (*cb)(void))
 		return !cb;
 	}
 	IOLockLock(gIrq.lock);
-	const bool ok = !cb || (!__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) &&
-	                        !__atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE));
+	const bool alive = !__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) &&
+	                   !__atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE);
+	const bool ok = !cb || alive;
 	if (!ok) {
 		cb = nullptr;
 	}
-	const auto prev = __atomic_exchange_n(&gIrq.paceCb, cb, __ATOMIC_ACQ_REL);
-	if (!!prev != !!cb && !__atomic_load_n(&gIrq.intWanted, __ATOMIC_ACQUIRE)) {
-		updateMdssIrqMaskLocked();
+	__atomic_store_n(&gIrq.paceCb, cb, __ATOMIC_RELEASE);
+	if (cb) {
+		__atomic_store_n(&gIrq.paceHoldVbls, kPaceHoldVbls, __ATOMIC_RELEASE);
+		if (!gIrq.intf1Armed) {
+			updateMdssIrqMaskLocked();
+		}
+	} else if (!alive || !gIrq.paceDisarmCall) {
+		__atomic_store_n(&gIrq.paceHoldVbls, 0U, __ATOMIC_RELEASE);
+		if (gIrq.intf1Armed && !__atomic_load_n(&gIrq.intWanted, __ATOMIC_ACQUIRE)) {
+			updateMdssIrqMaskLocked();
+		}
+	} else if (gIrq.intf1Armed) {
+		/* Keep INTF1_VSYNC unmasked for 4 idle VBlanks to avoid per-frame GIC churn. */
+		__atomic_store_n(&gIrq.paceHoldVbls, kPaceHoldVbls, __ATOMIC_RELEASE);
 	}
 	IOLockUnlock(gIrq.lock);
 	return ok;
 }
 
 extern "C" void baldur_dp_display_power(void) __attribute__((weak_import));
+extern "C" void baldur_pacing_wake_standby(void) __attribute__((weak_import));
 
 extern "C" void
 sheng_display_standby_notify(bool off)
 {
 	const uint32_t slp = off ? 1U : 0U;
+	uint32_t prior = slp;
+	IOLock *lock = gIrq.lock;
+	if (lock) {
+		IOLockLock(lock);
+	}
 	// Hide the panel before standby, expose it only after the new epoch.
-	if (off) __atomic_store_n(&gIrq.sleeping, 1U, __ATOMIC_RELEASE);
-	if (off) __atomic_store_n(&gVigDeadline, 0ULL, __ATOMIC_RELEASE);
-	const uint32_t prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
-	if (prior != slp)
+	if (off) {
+		__atomic_store_n(&gIrq.sleeping, 1U, __ATOMIC_RELEASE);
+		__atomic_store_n(&gIrq.paceHoldVbls, 0U, __ATOMIC_RELEASE);
+		__atomic_store_n(&gVigDeadline, 0ULL, __ATOMIC_RELEASE);
+	}
+	prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
+	if (prior != slp) {
 		__atomic_fetch_add(&gIrq.panelEpoch, 1U, __ATOMIC_RELEASE);
-	if (!off) __atomic_store_n(&gIrq.sleeping, 0U, __ATOMIC_RELEASE);
-	if (gIrq.lock && gIrq.spiAttached) {
-		IOLockLock(gIrq.lock);
-		updateMdssIrqMaskLocked();
-		IOLockUnlock(gIrq.lock);
 	}
 	if (!off) {
+		__atomic_store_n(&gIrq.sleeping, 0U, __ATOMIC_RELEASE);
+	}
+	if (gIrq.spiAttached) {
+		updateMdssIrqMaskLocked();
+	}
+	if (lock) {
+		IOLockUnlock(lock);
+	}
+	if (off) {
+		/* Drain any in-flight MDSS ISR and wake any thread blocked in waitScanoutVblank/extVbl. */
+		for (unsigned i = 0; i < 200U && __atomic_load_n(&gIrq.isrActive, __ATOMIC_ACQUIRE) != 0U; ++i) {
+			IODelay(10);
+		}
+		thread_wakeup(reinterpret_cast<event_t>(&gIrq.extVblSeq));
+		if (baldur_pacing_wake_standby) {
+			baldur_pacing_wake_standby();
+		}
+	} else {
 		baldur_cpufreq_wake_now();
 	}
 	(void)baldur_backlight_power(!off);
@@ -1513,11 +1642,15 @@ baldur_ext_vblank_enable(bool on)
 	if (!gIrq.lock || gIrq.spiAttached == 0U) {
 		return;
 	}
+	IOLockLock(gIrq.lock);
+	if (__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U) {
+		IOLockUnlock(gIrq.lock);
+		return;
+	}
 	if (on) {
 		__atomic_store_n(&gIrq.extUnderrunCount, 0U, __ATOMIC_RELAXED);
 	}
 	__atomic_store_n(&gIrq.extWanted, on ? 1U : 0U, __ATOMIC_RELEASE);
-	IOLockLock(gIrq.lock);
 	updateMdssIrqMaskLocked();
 	IOLockUnlock(gIrq.lock);
 }

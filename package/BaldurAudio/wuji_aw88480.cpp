@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Y700 Wuji (TB324ZC / SM8850) Kernel Dual AW88480 SmartPA Driver.
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P) Kernel Dual AW882xx
+ * SmartPA Driver (PID 0x2308) routed over BALDUR_I2C_BUS_4_AUDIO.
  *
  * ZERO static C++ constructors (__DATA,__mod_init_func absent).
  * Heap-allocates all runtime state via IOMallocZeroData (tiny static __DATA).
@@ -14,9 +15,18 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/libkern.h>
 
+#include "../BaldurHardware.h"
+#include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "wuji_aw88480.h"
 #include "wuji_aw88480_proto.h"
 #include "wuji_wcn_power.h"
+
+static_assert(WUJI_AUD_TLMM_PA == BALDUR_TLMM_PA, "TB323FU TLMM base must be 0x0F100000");
+static_assert(WUJI_AW88480_CHIP_ID == BALDUR_AW882XX_CHIP_ID, "TB323FU AW882xx PID must be 0x2308");
+static_assert(WUJI_AW88480_ADDR_LEFT == BALDUR_AW882XX_ADDR_LEFT, "TB323FU Left SmartPA must be 0x34");
+static_assert(WUJI_AW88480_ADDR_RIGHT == BALDUR_AW882XX_ADDR_RIGHT, "TB323FU Right SmartPA must be 0x37");
+static_assert(WUJI_AUD_GPIO_RST_L == BALDUR_AW882XX_GPIO_RST_LEFT, "TB323FU Left RST must be GPIO 114");
+static_assert(WUJI_AUD_GPIO_RST_R == BALDUR_AW882XX_GPIO_RST_RIGHT, "TB323FU Right RST must be GPIO 71");
 
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
@@ -29,10 +39,6 @@ struct MmioWin {
 
 struct WujiAw88480DrvState {
 	IOLock                 *lock;
-	MmioWin                 gccWin;
-	MmioWin                 se4Win;
-	MmioWin                 sdaWin;
-	MmioWin                 sclWin;
 	MmioWin                 rstLWin;
 	MmioWin                 rstRWin;
 	MmioWin                 mi2sWin[4];
@@ -86,6 +92,27 @@ kernel_delay_us_cb(void *ctx, uint32_t us)
 	}
 }
 
+static int
+baldur_i2c4_ensure_cb(void *ctx, uint32_t khz)
+{
+	(void)ctx;
+	return baldur_i2c_ensure_bus(BALDUR_I2C_BUS_4_AUDIO, khz ? khz : 400U);
+}
+
+static int
+baldur_i2c4_read16_cb(void *ctx, uint8_t addr, uint8_t reg, uint16_t *val_out)
+{
+	(void)ctx;
+	return baldur_i2c_reg_read16_be(BALDUR_I2C_BUS_4_AUDIO, addr, reg, val_out);
+}
+
+static int
+baldur_i2c4_write16_cb(void *ctx, uint8_t addr, uint8_t reg, uint16_t val)
+{
+	(void)ctx;
+	return baldur_i2c_reg_write16_be(BALDUR_I2C_BUS_4_AUDIO, addr, reg, val);
+}
+
 static bool
 map_mmio(MmioWin *w, uint64_t pa, uint64_t len)
 {
@@ -122,17 +149,13 @@ unmap_all(WujiAw88480DrvState *st)
 	}
 	unmap_mmio(&st->rstRWin);
 	unmap_mmio(&st->rstLWin);
-	unmap_mmio(&st->sclWin);
-	unmap_mmio(&st->sdaWin);
-	unmap_mmio(&st->se4Win);
-	unmap_mmio(&st->gccWin);
 	st->mapped = false;
 }
 
 static uint64_t
 tlmm_pin_pa(uint32_t gpio)
 {
-	return WUJI_AUD_TLMM_PA + (uint64_t)gpio * (uint64_t)WUJI_AUD_TLMM_PIN_STRIDE;
+	return BALDUR_TLMM_PA + (uint64_t)gpio * (uint64_t)BALDUR_TLMM_PIN_STRIDE;
 }
 
 static bool
@@ -142,17 +165,13 @@ map_all(WujiAw88480DrvState *st)
 		return true;
 	}
 	static const uint32_t kMi2sGpios[4] = {
-		WUJI_AUD_GPIO_MI2S_SCK,
-		WUJI_AUD_GPIO_MI2S_D0,
-		WUJI_AUD_GPIO_MI2S_D1,
-		WUJI_AUD_GPIO_MI2S_WS,
+		BALDUR_MI2S_GPIO_SCK,
+		BALDUR_MI2S_GPIO_D0,
+		BALDUR_MI2S_GPIO_D1,
+		BALDUR_MI2S_GPIO_WS,
 	};
-	if (!map_mmio(&st->gccWin, WUJI_AUD_GCC_PA, WUJI_AUD_GCC_SIZE) ||
-	    !map_mmio(&st->se4Win, WUJI_AUD_SE4_PA, WUJI_AUD_SE4_SIZE) ||
-	    !map_mmio(&st->sdaWin, tlmm_pin_pa(WUJI_AUD_GPIO_I2C4_SDA), 0x1000ULL) ||
-	    !map_mmio(&st->sclWin, tlmm_pin_pa(WUJI_AUD_GPIO_I2C4_SCL), 0x1000ULL) ||
-	    !map_mmio(&st->rstLWin, tlmm_pin_pa(WUJI_AUD_GPIO_RST_L), 0x1000ULL) ||
-	    !map_mmio(&st->rstRWin, tlmm_pin_pa(WUJI_AUD_GPIO_RST_R), 0x1000ULL)) {
+	if (!map_mmio(&st->rstLWin, tlmm_pin_pa(BALDUR_AW882XX_GPIO_RST_LEFT), 0x1000ULL) ||
+	    !map_mmio(&st->rstRWin, tlmm_pin_pa(BALDUR_AW882XX_GPIO_RST_RIGHT), 0x1000ULL)) {
 		unmap_all(st);
 		return false;
 	}
@@ -165,18 +184,18 @@ map_all(WujiAw88480DrvState *st)
 
 	struct wuji_aw88480_hw_ops ops;
 	memset(&ops, 0, sizeof(ops));
-	ops.gcc        = { const_cast<uint8_t *>(st->gccWin.va),  mmio_rd32_cb, mmio_wr32_cb };
-	ops.se4        = { const_cast<uint8_t *>(st->se4Win.va),  mmio_rd32_cb, mmio_wr32_cb };
-	ops.tlmm_sda   = { const_cast<uint8_t *>(st->sdaWin.va),  mmio_rd32_cb, mmio_wr32_cb };
-	ops.tlmm_scl   = { const_cast<uint8_t *>(st->sclWin.va),  mmio_rd32_cb, mmio_wr32_cb };
 	ops.tlmm_rst_l = { const_cast<uint8_t *>(st->rstLWin.va), mmio_rd32_cb, mmio_wr32_cb };
 	ops.tlmm_rst_r = { const_cast<uint8_t *>(st->rstRWin.va), mmio_rd32_cb, mmio_wr32_cb };
 	for (unsigned i = 0U; i < 4U; ++i) {
 		ops.tlmm_mi2s[i] = { const_cast<uint8_t *>(st->mi2sWin[i].va), mmio_rd32_cb, mmio_wr32_cb };
 	}
-	ops.delay_us       = kernel_delay_us_cb;
-	ops.delay_ctx      = nullptr;
-	ops.gcc_owner_word = nullptr; /* Uses shared global wuji_gcc_52008_owner */
+	ops.delay_us        = kernel_delay_us_cb;
+	ops.delay_ctx       = nullptr;
+	ops.gcc_owner_word  = nullptr;
+	ops.ext_i2c_ctx     = nullptr;
+	ops.ext_i2c_ensure  = baldur_i2c4_ensure_cb;
+	ops.ext_reg_read16  = baldur_i2c4_read16_cb;
+	ops.ext_reg_write16 = baldur_i2c4_write16_cb;
 
 	wuji_aw88480_hw_init_struct(&st->hw, &ops);
 	st->mapped = true;
@@ -249,7 +268,7 @@ wuji_aw88480_drv_init(bool read_only, const uint8_t *acf_blob, size_t acf_len, u
 
 	int rc = wuji_aw88480_hw_bringup(&st->hw, read_only, acf_blob, acf_len,
 	                                 slot_bits ? slot_bits : 32U);
-	wuji_boot_log("wuji-audio: AW88480 %s rc=%d rails=0x%x ready=0x%x L(0x34)=0x%04x(st=%s) R(0x37)=0x%04x(st=%s) acf=%u/%u geni(fw=0x%x,irq=0x%x,st=0x%x,khz=%u)\r\n",
+	wuji_boot_log("wuji-audio: AW882xx %s rc=%d rails=0x%x ready=0x%x L(0x34,rst114)=0x%04x(st=%s) R(0x37,rst71)=0x%04x(st=%s) acf=%u/%u i2c4(ext=%u,xfers=%u/%u)\r\n",
 	              read_only ? "probe" : "init",
 	              rc,
 	              (unsigned)railMask,
@@ -260,10 +279,9 @@ wuji_aw88480_drv_init(bool read_only, const uint8_t *acf_blob, size_t acf_len, u
 	              state_name((uint8_t)st->hw.right.state),
 	              (unsigned)st->hw.left.acf_regs_applied,
 	              (unsigned)st->hw.right.acf_regs_applied,
-	              (unsigned)st->hw.i2c.info.fw_revision,
-	              (unsigned)st->hw.i2c.last_irq,
-	              (unsigned)st->hw.i2c.last_status,
-	              (unsigned)st->hw.i2c.bus_khz);
+	              st->hw.ext_i2c_active ? 1U : 0U,
+	              (unsigned)st->hw.i2c.xfer_count,
+	              (unsigned)st->hw.i2c.fail_count);
 	IOLockUnlock(st->lock);
 	return rc;
 }
@@ -276,7 +294,7 @@ wuji_aw88480_drv_probe(void)
 		return WUJI_AWPA_ERR_IO;
 	}
 	IOLockLock(st->lock);
-	if (!st->mapped || !st->hw.clocks_enabled || !st->hw.i2c.initialized) {
+	if (!st->mapped || (!st->hw.ext_i2c_active && !st->hw.clocks_enabled) || !st->hw.i2c.initialized) {
 		if (!st->mapped && !map_all(st)) {
 			IOLockUnlock(st->lock);
 			return WUJI_AWPA_ERR_IO;
@@ -285,12 +303,12 @@ wuji_aw88480_drv_probe(void)
 		(void)wuji_wcn_vote_audio_pa_rails(&railMask);
 		IOSleep(5);
 		int rc = wuji_aw88480_hw_bringup(&st->hw, true, nullptr, 0U, 32U);
-		wuji_boot_log("wuji-audio: AW88480 reprobe rc=%d rails=0x%x ready=0x%x L=0x%04x R=0x%04x geni(fw=0x%x,irq=0x%x,st=0x%x,khz=%u)\r\n",
+		wuji_boot_log("wuji-audio: AW882xx reprobe rc=%d rails=0x%x ready=0x%x L=0x%04x R=0x%04x i2c4(ext=%u,xfers=%u/%u)\r\n",
 		              rc, (unsigned)railMask, (unsigned)st->hw.ready_mask,
 		              (unsigned)st->hw.left.chip_id, (unsigned)st->hw.right.chip_id,
-		              (unsigned)st->hw.i2c.info.fw_revision,
-		              (unsigned)st->hw.i2c.last_irq, (unsigned)st->hw.i2c.last_status,
-		              (unsigned)st->hw.i2c.bus_khz);
+		              st->hw.ext_i2c_active ? 1U : 0U,
+		              (unsigned)st->hw.i2c.xfer_count,
+		              (unsigned)st->hw.i2c.fail_count);
 		IOLockUnlock(st->lock);
 		return rc;
 	}

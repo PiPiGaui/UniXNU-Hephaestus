@@ -259,11 +259,19 @@ struct wuji_aw88480_hw_ops {
 	struct wuji_aud_reg_io tlmm_sda;    /* GPIO 36 (0x0F124000) */
 	struct wuji_aud_reg_io tlmm_scl;    /* GPIO 37 (0x0F125000) */
 	struct wuji_aud_reg_io tlmm_rst_l;  /* GPIO 114 (0x0F172000) */
-	struct wuji_aud_reg_io tlmm_rst_r;  /* GPIO 69 (0x0F145000) */
+	struct wuji_aud_reg_io tlmm_rst_r;  /* GPIO 71 (0x0F147000, TB323FU) */
 	struct wuji_aud_reg_io tlmm_mi2s[4];/* GPIO 122, 123, 124, 125 */
 	void (*delay_us)(void *ctx, uint32_t us);
 	void *delay_ctx;
 	volatile uint32_t *gcc_owner_word;  /* NULL -> global wuji_gcc_52008_owner */
+
+	/* Optional external 16-bit BE I2C transport (BALDUR_I2C_BUS_4_AUDIO with open-drain
+	 * GPIO bitbang fallback when QUP1 SE4 has FIFO_IF_DISABLE=1 in qupfw).
+	 * When ext_reg_read16 && ext_reg_write16 are provided, direct GCC/SE4/SDA/SCL init is skipped. */
+	void *ext_i2c_ctx;
+	int (*ext_i2c_ensure)(void *ctx, uint32_t khz);
+	int (*ext_reg_read16)(void *ctx, uint8_t addr, uint8_t reg, uint16_t *val_out);
+	int (*ext_reg_write16)(void *ctx, uint8_t addr, uint8_t reg, uint16_t val);
 };
 
 struct wuji_aw88480_hw {
@@ -276,6 +284,7 @@ struct wuji_aw88480_hw {
 	uint32_t saved_rcg_cfg;
 	bool     clocks_enabled;
 	bool     i2c_pins_configured;
+	bool     ext_i2c_active;
 	bool     mi2s_pins_active;
 	bool     read_only;
 

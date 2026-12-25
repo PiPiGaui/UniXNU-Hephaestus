@@ -362,6 +362,8 @@ int baldur_nvt_get_fw_info(struct baldur_nvt_dev *dev)
     return -5;
 }
 
+static uint8_t g_nvt_pen_2x = 0u;
+
 int baldur_nvt_host_download(struct baldur_nvt_dev *dev, const uint8_t *fw, size_t fw_size)
 {
     if (!dev || !fw || fw_size < 4096u) {
@@ -439,6 +441,7 @@ int baldur_nvt_host_download(struct baldur_nvt_dev *dev, const uint8_t *fw, size
         rc = nvt_check_fw_reset_state(dev, BALDUR_NVT_RESET_STATE_INIT);
         if (rc == 0) {
             (void)nvt_check_fw_reset_state(dev, BALDUR_NVT_RESET_STATE_REK);
+            g_nvt_pen_2x = 0u;
             (void)baldur_nvt_get_fw_info(dev);
             (void)baldur_nvt_set_page(dev, BALDUR_NVT_EVENT_BUF_ADDR);
             return 0;
@@ -515,6 +518,15 @@ int baldur_nvt_read_frame(struct baldur_nvt_dev *dev, struct baldur_touch_frame 
         uint32_t py = ((uint32_t)pt[69] << 8) | (uint32_t)pt[70];
         uint32_t pp = ((uint32_t)pt[71] << 8) | (uint32_t)pt[72];
         uint32_t pd = ((uint32_t)pt[75] << 8) | (uint32_t)pt[76];
+        uint32_t xmax2 = (uint32_t)xmax * 2u;
+        uint32_t ymax2 = (uint32_t)ymax * 2u;
+        if (!g_nvt_pen_2x && (px > xmax || py > ymax) && px <= xmax2 && py <= ymax2) {
+            g_nvt_pen_2x = 1u;
+        }
+        if (g_nvt_pen_2x && px <= xmax2 && py <= ymax2) {
+            px >>= 1;
+            py >>= 1;
+        }
         if (px <= xmax && py <= ymax) {
             if (pp > BALDUR_PEN_PRESSURE_MAX) {
                 pp = BALDUR_PEN_PRESSURE_MAX;
@@ -531,8 +543,8 @@ int baldur_nvt_read_frame(struct baldur_nvt_dev *dev, struct baldur_touch_frame 
             out->pen.distance = (uint16_t)(pd ? 1u : 0u);
             out->pen_valid    = 1u;
         }
-    } else if (pen_fmt == 0xFFu) {
-        out->pen.present = 0u;
+    } else if (pen_fmt == 0x00u || pen_fmt == 0xFFu) {
+        memset(&out->pen, 0, sizeof(out->pen));
         out->pen_valid   = 1u;
     }
 

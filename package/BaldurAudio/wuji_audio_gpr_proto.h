@@ -27,7 +27,7 @@ extern "C" {
 /* --- GPR v2 Packet Framing --- */
 #define WUJI_GPR_HEADER_BYTES          24U
 #define WUJI_GPR_VERSION               0U
-#define WUJI_GPR_MAX_PACKET            512U
+#define WUJI_GPR_MAX_PACKET            1024U
 
 #define WUJI_GPR_DOMAIN_MODEM          1U
 #define WUJI_GPR_DOMAIN_ADSP           2U

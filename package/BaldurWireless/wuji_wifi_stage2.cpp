@@ -945,6 +945,11 @@ void stage2Worker(void *, wait_result_t) {
 	}
 
 	setStage("s2-ath12k", -24);
+	{
+		unsigned wifiPs = 0U;
+		(void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof(wifiPs));
+		nw_wifi_set_ps_default(wifiPs != 0U ? 1 : 0);
+	}
 	rc = nw_wifi_start(&kPlat, &board);
 	if (rc != 0) {
 		wuji_wifi_stage2_logf(3, "wuji: wifi: nw_wifi_start failed: %d", rc);
@@ -971,14 +976,24 @@ void stage2Worker(void *, wait_result_t) {
 				uint16_t lnksta = 0U;
 				uint8_t  ltssm  = 0U;
 				if (!wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
-					if (!gS2.linkLost) {
-						gS2.linkLost = true;
-						wuji_wifi_stage2_logf(3, "[wuji-wifi] PCIe0 link lost (ltssm=0x%02x lnk=0x%04x)",
-						                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+					bool recovered = false;
+					for (unsigned retry = 0U; retry < 3U; ++retry) {
+						IOSleep(50);
+						if (wuji_wifi_pcie_link_live(&lnksta, &ltssm)) {
+							recovered = true;
+							break;
+						}
 					}
-					setStage("s2-link-lost", -ENODEV);
-					__atomic_store_n(&gS2.stopReq, true, __ATOMIC_RELEASE);
-					break;
+					if (!recovered) {
+						if (!gS2.linkLost) {
+							gS2.linkLost = true;
+							wuji_wifi_stage2_logf(3, "[wuji-wifi] PCIe0 link lost (ltssm=0x%02x lnk=0x%04x)",
+							                      static_cast<unsigned>(ltssm), static_cast<unsigned>(lnksta));
+						}
+						setStage("s2-link-lost", -ENODEV);
+						__atomic_store_n(&gS2.stopReq, true, __ATOMIC_RELEASE);
+						break;
+					}
 				}
 			}
 			pPoll();

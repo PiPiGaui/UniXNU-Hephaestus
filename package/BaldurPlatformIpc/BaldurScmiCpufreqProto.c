@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * SM8850 ARM SCMI Performance Protocol (0x13, v2/v3 & v4.0 0x40000) + Dual-Cluster CPU Auto Governor.
  * Pure freestanding C (no libc/OS headers) for identical kernel + host ASan/UBSan execution. */
+#ifdef KERNEL
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/sysctl.h>
+#include <sys/errno.h>
+#endif
 #include "BaldurScmiCpufreqProto.h"
 
 uint32_t
@@ -319,6 +325,17 @@ wuji_cpufreq_tsens_flags(struct wuji_cpufreq_gov *g, uint32_t valid_mask, uint32
 	return missing ? WUJI_THERM_HOLD_COOL : 0U;
 }
 
+uint32_t
+wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domain,
+                             uint32_t valid_mask, uint32_t hottest_bit)
+{
+	if (!g || domain >= WUJI_SCMI_MAX_DOMAINS) return WUJI_THERM_HOLD_COOL;
+	if (!(hottest_bit & valid_mask)) return WUJI_THERM_HOLD_COOL;
+	const bool missing = g->dom_hotspot_bit[domain] && !(g->dom_hotspot_bit[domain] & valid_mask);
+	g->dom_hotspot_bit[domain] = hottest_bit;
+	return missing ? WUJI_THERM_HOLD_COOL : 0U;
+}
+
 void
 wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
                                   const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
@@ -360,6 +377,9 @@ wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
 	for (size_t z = 0; z < sizeof(*g); z++) ((uint8_t *)g)[z] = 0U;
 	g->mode = mode;
 	g->tier1_c = WUJI_THERM_TIER1_ENTER_DC / 10;
+	for (uint32_t d = 0U; d < WUJI_SCMI_MAX_DOMAINS; d++) {
+		g->dom_temp_dc[d] = WUJI_TSENS_INVALID_DC;
+	}
 	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
 	for (uint32_t d = 0U; d < num_domains; d++) {
 		uint32_t cnt = domains[d].opp_count;
@@ -508,9 +528,55 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (g->held_cooling) tier = hot_tier;
 	g->therm_tier = tier;
 
+	if (screen_off) {
+		g->disp_hold_until_ms = 0ULL;
+		g->ext_hold_until_ms = 0ULL;
+	} else {
+		if ((thermal_flags & WUJI_THERM_DISP_ACTIVE) != 0U) {
+			g->disp_hold_until_ms = now_ms + 200ULL;
+		}
+		if ((thermal_flags & WUJI_THERM_EXT_ACTIVE) != 0U) {
+			g->ext_hold_until_ms = now_ms + 200ULL;
+		}
+	}
+
+	const bool per_cluster_t1 = (g->joint_policy & WUJI_CPU_JOINT_PER_CLUSTER_T1) != 0U;
+	const bool disp_policy = (g->joint_policy & WUJI_CPU_JOINT_DISP_BOOST) != 0U;
+	for (uint32_t d = 0U; d < num_domains; d++) {
+		if (!per_cluster_t1 || tier >= 2U || flag_emerg || flag_lim || !measured) {
+			/* Global Tier 2/3, EMERGENCY, LIMITED, and unmeasured are hard walls. */
+			g->dom_tier[d] = tier;
+			continue;
+		}
+		uint8_t dtier = g->dom_tier[d] > 1U ? 1U : g->dom_tier[d];
+		const int32_t self_dc = g->dom_temp_dc[d];
+		if (self_dc == WUJI_TSENS_INVALID_DC) {
+			dtier = tier;
+		} else {
+			int32_t eff_dc = self_dc;
+			bool sib_drives = false;
+			if (num_domains > 1U) {
+				const int32_t sib_dc = g->dom_temp_dc[1U - d];
+				if (sib_dc != WUJI_TSENS_INVALID_DC && sib_dc - 60 > eff_dc) {
+					eff_dc = sib_dc - 60;
+					sib_drives = true;
+				}
+			}
+			if (eff_dc >= tier1_enter_dc) {
+				dtier = 1U;
+			} else if (dtier == 1U && eff_dc <= tier1_clear_dc &&
+			           !g->dom_hold_cool[d] && !(sib_drives && g->held_cooling)) {
+				dtier = 0U;
+			}
+		}
+		g->dom_tier[d] = dtier;
+	}
+
 	bool touch_active = !screen_off && (now_ms <= g->touch_hold_until_ms && g->touch_hold_until_ms != 0ULL);
 	bool gpu_active   = !screen_off && (now_ms <= g->gpu_hold_until_ms && g->gpu_hold_until_ms != 0ULL);
 	bool gpu_heavy    = measured && gpu_active && (g->gpu_rate_hz >= 85U) && (cpu_temp_dc < tier1_enter_dc) && (tier == 0U);
+	bool disp_active  = disp_policy && !screen_off && g->disp_hold_until_ms != 0ULL && now_ms <= g->disp_hold_until_ms;
+	bool ext_active   = disp_policy && !screen_off && g->ext_hold_until_ms != 0ULL && now_ms <= g->ext_hold_until_ms;
 
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + 60ULL);
 	bool any_step_down = false;
@@ -521,6 +587,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		uint32_t cur = g->cur_idx[d];
 		if (cur > top) cur = top;
 		uint32_t want = cur;
+		const uint8_t dtier = per_cluster_t1 ? ((tier >= 2U) ? tier : g->dom_tier[d]) : tier;
 
 		uint32_t busy = (cluster_busy_pm != NULL) ? (uint32_t)cluster_busy_pm[d] : 0U;
 		if (busy > 1000U) busy = 1000U;
@@ -548,6 +615,13 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				inter_floor = (d == 0U) ? ((top * 55U) / 100U) : ((top * 65U) / 100U);
 			} else if (gpu_active) {
 				inter_floor = (d == 0U) ? ((top * 40U) / 100U) : ((top * 48U) / 100U);
+			}
+			if ((disp_active || ext_active) && dtier <= 1U &&
+			    (busy >= WUJI_CPUFREQ_BUSY_MIN_PM || touch_active)) {
+				const uint32_t disp_floor = ext_active
+				    ? ((d == 0U) ? ((top * 65U) / 100U) : ((top * 60U) / 100U))
+				    : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 50U) / 100U));
+				if (disp_floor > inter_floor) inter_floor = disp_floor;
 			}
 
 			/* schedutil-style CPU utilization demand scaling with 1.25x headroom & instant 85%+ hispeed. */
@@ -584,7 +658,12 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 					/* Ramp the interactive floor between 15% and 50% busy.
 					 * A hard threshold here makes a lightly loaded sibling
 					 * bounce between two widely separated OPPs. */
-					const uint32_t low = top * (d == 0U ? 40U : 30U) / 100U;
+					uint32_t low = top * (d == 0U ? 40U : 30U) / 100U;
+					if ((disp_active || ext_active) && dtier <= 1U && busy >= WUJI_CPUFREQ_BUSY_MIN_PM) {
+						low = ext_active
+						    ? (top * (d == 0U ? 60U : 50U) / 100U)
+						    : (top * (d == 0U ? 55U : 45U) / 100U);
+					}
 					const uint32_t load = busy > WUJI_CPUFREQ_BUSY_MIN_PM ? busy - WUJI_CPUFREQ_BUSY_MIN_PM : 0U;
 					if (inter_floor > low)
 						inter_floor = low + (inter_floor - low) * load / (500U - WUJI_CPUFREQ_BUSY_MIN_PM);
@@ -616,15 +695,15 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		}
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
-		if (tier == 3U) {
+		if (dtier == 3U) {
 			/* >= 82 C or WUJI_THERM_EMERGENCY (clears <= 79 C): 35% d0 / 25% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U);
 			if (want > cap) want = cap;
-		} else if (tier == 2U) {
+		} else if (dtier == 2U) {
 			/* >= 76 C (clears <= 73 C): 55% d0 / 42% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
-		} else if (tier == 1U) {
+		} else if (dtier == 1U) {
 			/* Adjustable first tier or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
@@ -653,3 +732,33 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 	wuji_cpufreq_gov_step_ex(g, domains, num_domains, now_ms, touch_events,
 	                         gpu_submits, cpu_temp_dc, thermal_flags, NULL, desired_idx_out);
 }
+
+#ifdef KERNEL
+extern void baldur_cpufreq_wake_now(void);
+
+static uint32_t g_baldur_cpu_joint_policy;
+
+uint32_t
+baldur_cpu_joint_policy_get(void)
+{
+	return __atomic_load_n(&g_baldur_cpu_joint_policy, __ATOMIC_ACQUIRE);
+}
+
+static int
+baldur_cpu_joint_policy_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&g_baldur_cpu_joint_policy, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value < 0 || (uint32_t)value > WUJI_CPU_JOINT_MASK) return EINVAL;
+	__atomic_store_n(&g_baldur_cpu_joint_policy, (uint32_t)value, __ATOMIC_RELEASE);
+	baldur_cpufreq_wake_now();
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cpu_joint_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_cpu_joint_policy_ctrl, "I",
+    "This boot only: bit0=per-cluster tier1 (global tier2/3 wall), bit1=display-activity boost");
+#endif /* KERNEL */

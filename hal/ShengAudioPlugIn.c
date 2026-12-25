@@ -26,7 +26,7 @@
 
 enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kInVolume = 6, kMute = 7};
 enum {kShengAudioOutputMuted = 1u << 4};   // shared with AudioProbe.cpp in ShengAudioControl::state
-#define kPlugInBundleID "org.unixnu.sheng.audio"
+#define kPlugInBundleID "org.unixnu.baldur.audio"
 #define kDeviceUID "ShengAudioDevice"
 #define kModelUID "ShengAudioModel"
 static const Float64 kRate = SHENG_AUDIO_RATE;
@@ -50,12 +50,20 @@ static _Atomic(Float32) gVolume = 1.0f;   // the volume control's scalar (slider
 static _Atomic(Float32) gInVolume = SHENG_AUDIO_MIC_DEFAULT_SCALAR;   // microphone input gain scalar (0.75 = 0 dB)
 static _Atomic(UInt32) gMuted = 0;   // output mute control (0 = unmuted, 1 = muted)
 
+static Float32 gain(void);
+
 static void syncMutedState(void) {
     if (!gControl) return;
     if (atomic_load_explicit(&gMuted, memory_order_acquire))
         __atomic_or_fetch(&gControl->state, kShengAudioOutputMuted, __ATOMIC_ACQ_REL);
     else
         __atomic_and_fetch(&gControl->state, ~kShengAudioOutputMuted, __ATOMIC_ACQ_REL);
+}
+static void syncVolumeGain(void) {
+    if (!gControl) return;
+    const Float32 g = gain();
+    const uint32_t q24 = g <= 0.0f ? 0u : g >= 1.0f ? (1u << 24) : (uint32_t)(g * (Float32)(1u << 24));
+    __atomic_store_n(&gControl->volume_gain_q24, q24, __ATOMIC_RELEASE);
 }
 
 static Float64 gHostTicksPerFrame;
@@ -73,6 +81,7 @@ static int connectService(void) {
     if (gControl) {
         __atomic_store_n(&gControl->effects_mode, 0, __ATOMIC_RELEASE);
         syncMutedState();
+        syncVolumeGain();
         return 0;
     }
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SHENG_AUDIO_CLASS));
@@ -90,6 +99,7 @@ static int connectService(void) {
     gZeroPeriod = c->zero_period_frames ? c->zero_period_frames : SHENG_AUDIO_RING_FRAMES;
     __atomic_store_n(&c->effects_mode, 0, __ATOMIC_RELEASE);
     syncMutedState();
+    syncVolumeGain();
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
     return 0;
@@ -289,6 +299,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (UInt32)(gVolume * 1000.0f);
             diag->volume_sets += 1;
+            syncVolumeGain();
         }
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
@@ -301,6 +312,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         const UInt32 muted = (*(const UInt32 *)data) ? 1u : 0u;
         const UInt32 prev = atomic_exchange_explicit(&gMuted, muted, memory_order_acq_rel);
         syncMutedState();
+        syncVolumeGain();
         if (prev != muted && gHost) {
             AudioObjectPropertyAddress changed = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
             gHost->PropertiesChanged(gHost, kMute, 1, &changed);
@@ -803,7 +815,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
         const Float32 targetGain = gain();
-        __atomic_store_n(&gControl->volume_gain_q24,(uint32_t)(targetGain*(1u<<24)),__ATOMIC_RELEASE);
+        const uint32_t q24 = targetGain <= 0.0f ? 0u : targetGain >= 1.0f ? (1u << 24) : (uint32_t)(targetGain * (Float32)(1u << 24));
+        __atomic_store_n(&gControl->volume_gain_q24, q24, __ATOMIC_RELEASE);
         static _Thread_local Float32 previousGain = -1.0f;
         if(previousGain < 0) previousGain=targetGain;
         const Float32 startGain=previousGain;

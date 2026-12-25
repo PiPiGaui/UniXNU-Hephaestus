@@ -7,6 +7,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORegistryEntry.h>
@@ -163,6 +164,18 @@ baldur_gpu_ret(int err)
 	}
 }
 
+static bool
+baldur_a840_uc_legacy(void)
+{
+	static int legacy = -1;
+	if (legacy < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("baldur-a840-uc-legacy", &v, sizeof(v));
+		legacy = v != 0 ? 1 : 0;
+	}
+	return legacy != 0;
+}
+
 class AGXDeviceUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(AGXDeviceUserClient);
 
@@ -170,6 +183,14 @@ public:
 	int client_ = -1;
 	task_t task_ = TASK_NULL;
 	IOMemoryDescriptor **views_ = nullptr;
+	IOLock *lock_ = nullptr;
+	bool closing_ = false;
+	uint32_t inflight_ = 0;
+
+	bool enterOp(int *clientOut);
+	void leaveOp(void);
+	void releaseViewUnlocked(IOMemoryDescriptor *view);
+	void dropAllViews(void);
 
 	void free(void) override;
 	IOReturn clientClose(void) override;
@@ -177,22 +198,102 @@ public:
 	    IOMemoryDescriptor **memory) override;
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
 	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
-	IOReturn method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len);
+	IOReturn method(int client, uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len);
 };
 
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient);
 
+bool
+AGXDeviceUserClient::enterOp(int *clientOut)
+{
+	if (!lock_) {
+		return false;
+	}
+	IOLockLock(lock_);
+	if (closing_ || client_ < 0) {
+		IOLockUnlock(lock_);
+		return false;
+	}
+	++inflight_;
+	if (clientOut) {
+		*clientOut = client_;
+	}
+	IOLockUnlock(lock_);
+	return true;
+}
+
+void
+AGXDeviceUserClient::leaveOp(void)
+{
+	if (!lock_) {
+		return;
+	}
+	IOLockLock(lock_);
+	if (inflight_ > 0) {
+		--inflight_;
+	}
+	if (closing_ && inflight_ == 0) {
+		IOLockWakeup(lock_, &inflight_, false);
+	}
+	IOLockUnlock(lock_);
+}
+
+void
+AGXDeviceUserClient::releaseViewUnlocked(IOMemoryDescriptor *view)
+{
+	if (!view) {
+		return;
+	}
+	if (!baldur_a840_uc_legacy()) {
+		for (;;) {
+			IOMemoryMap *map = removeMappingForDescriptor(view);
+			if (!map) {
+				break;
+			}
+			map->release();
+		}
+	}
+	view->release();
+}
+
+void
+AGXDeviceUserClient::dropAllViews(void)
+{
+	for (;;) {
+		IOMemoryDescriptor *view = nullptr;
+		if (lock_) {
+			IOLockLock(lock_);
+		}
+		if (views_ != nullptr) {
+			for (unsigned i = 0; i < BALDUR_GPU_TOKENS; i++) {
+				if (views_[i] != nullptr) {
+					view = views_[i];
+					views_[i] = nullptr;
+					break;
+				}
+			}
+		}
+		if (lock_) {
+			IOLockUnlock(lock_);
+		}
+		if (!view) {
+			return;
+		}
+		releaseViewUnlocked(view);
+	}
+}
+
 void
 AGXDeviceUserClient::free(void)
 {
+	dropAllViews();
 	if (views_ != nullptr) {
-		for (unsigned i = 0; i < BALDUR_GPU_TOKENS; i++) {
-			if (views_[i] != nullptr) {
-				views_[i]->release();
-			}
-		}
 		IOFree(views_, BALDUR_GPU_TOKENS * sizeof(views_[0]));
 		views_ = nullptr;
+	}
+	if (lock_ != nullptr) {
+		IOLockFree(lock_);
+		lock_ = nullptr;
 	}
 	IOUserClient::free();
 }
@@ -200,9 +301,24 @@ AGXDeviceUserClient::free(void)
 IOReturn
 AGXDeviceUserClient::clientClose(void)
 {
-	if (client_ >= 0) {
-		baldur_a840_close(client_);
+	int c = -1;
+	if (lock_ != nullptr) {
+		IOLockLock(lock_);
+		closing_ = true;
+		while (inflight_ > 0) {
+			IOLockSleep(lock_, &inflight_, THREAD_UNINT);
+		}
+		c = client_;
 		client_ = -1;
+		IOLockUnlock(lock_);
+	} else {
+		c = client_;
+		client_ = -1;
+	}
+	/* Tear down all user CPU mappings BEFORE releasing pool/imported BOs. */
+	dropAllViews();
+	if (c >= 0) {
+		baldur_a840_close(c);
 	}
 	terminate();
 	return kIOReturnSuccess;
@@ -218,23 +334,55 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 	if (!memory || !options) {
 		return kIOReturnBadArgument;
 	}
+	int c = -1;
+	if (!enterOp(&c)) {
+		return kIOReturnNotReady;
+	}
 	uint64_t pa = 0, bytes = 0;
-	if (client_ < 0 || type < 1 || type > BALDUR_GPU_TOKENS ||
-	    baldur_a840_token_phys(client_, type, &pa, &bytes)) {
+	if (type < 1 || type > BALDUR_GPU_TOKENS ||
+	    baldur_a840_token_phys(c, type, &pa, &bytes)) {
+		leaveOp();
 		return kIOReturnBadArgument;
 	}
-	IOMemoryDescriptor *md = views_[type - 1];
+	IOLockLock(lock_);
+	IOMemoryDescriptor *md = views_ ? views_[type - 1] : nullptr;
+	if (md != nullptr) {
+		md->retain();
+	}
+	IOLockUnlock(lock_);
 	if (md == nullptr) {
-		md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)bytes,
-		    kIODirectionInOut);
-		if (md == nullptr) {
+		IOMemoryDescriptor *created = IOMemoryDescriptor::withPhysicalAddress(
+		    (IOPhysicalAddress)pa, (IOByteCount)bytes, kIODirectionInOut);
+		if (created == nullptr) {
+			leaveOp();
 			return kIOReturnNoMemory;
 		}
-		views_[type - 1] = md;
+		IOLockLock(lock_);
+		if (closing_ || views_ == nullptr) {
+			IOLockUnlock(lock_);
+			created->release();
+			leaveOp();
+			return kIOReturnNotReady;
+		}
+		if (views_[type - 1] == nullptr) {
+			views_[type - 1] = created;
+			md = created;
+			md->retain();
+		} else {
+			md = views_[type - 1];
+			md->retain();
+			IOLockUnlock(lock_);
+			created->release();
+			*memory = md;
+			*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+			leaveOp();
+			return kIOReturnSuccess;
+		}
+		IOLockUnlock(lock_);
 	}
-	md->retain();
 	*memory = md;
 	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	leaveOp();
 	return kIOReturnSuccess;
 }
 
@@ -263,7 +411,7 @@ static const uint16_t baldur_gpu_sizes[NativeAdrenoMethodSubmitManifest + 1][2] 
 };
 
 IOReturn
-AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len)
+AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len)
 {
 	if (m > NativeAdrenoMethodSubmitManifest || baldur_gpu_sizes[m][0] == 0xffff) {
 		return kIOReturnUnsupported;
@@ -292,7 +440,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		if (a.contiguous > 1) {
 			return kIOReturnBadArgument;
 		}
-		int err = baldur_a840_bo_alloc(client_, a.bytes, a.align_log2, &r.handle);
+		int err = baldur_a840_bo_alloc(client, a.bytes, a.align_log2, &r.handle);
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
 	}
@@ -304,12 +452,12 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		}
 		NativeAdrenoAbiBoMapReply r = { a.iova };
 		memcpy(out, &r, sizeof(r));
-		return baldur_gpu_ret(baldur_a840_bo_map(client_, a.handle, a.iova, a.permissions));
+		return baldur_gpu_ret(baldur_a840_bo_map(client, a.handle, a.iova, a.permissions));
 	}
 	case NativeAdrenoMethodBoFree: {
 		NativeAdrenoAbiBoFree a;
 		memcpy(&a, in, sizeof(a));
-		return baldur_gpu_ret(baldur_a840_bo_free(client_, a.handle));
+		return baldur_gpu_ret(baldur_a840_bo_free(client, a.handle));
 	}
 	case NativeAdrenoMethodSubmitManifest:
 	case NativeAdrenoMethodSubmit: {
@@ -352,7 +500,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		}
 		/* externalMethod accepts inline inputs only. Consume just the IBs, not trailing imports. */
 		NativeAdrenoAbiSubmitReply r = { 0 };
-		const int err = baldur_a840_submit_traced(client_, in + head, a.buffer_count, &r.fence,
+		const int err = baldur_a840_submit_traced(client, in + head, a.buffer_count, &r.fence,
 		    accesses, count, complete);
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
@@ -381,7 +529,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 			return kIOReturnBadArgument;
 		}
 		uint32_t len = set ? a.bytes : 0;
-		int err = baldur_a840_bo_meta(client_, a.handle, set, a.text, &len);
+		int err = baldur_a840_bo_meta(client, a.handle, set, a.text, &len);
 		if (set && err == EINVAL && a.bytes > 0) {
 			static uint32_t meta_logs = 0;
 			if (++meta_logs <= 128u) {
@@ -404,23 +552,27 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		NativeAdrenoAbiBoCpuMapReply r = { 0, 0, 0 };
 		uint32_t leases = 0;
 		memcpy(&a, in, sizeof(a));
-		int err = baldur_a840_bo_lease(client_, a.handle, 1, &r.token, &r.bytes, &leases);
+		int err = baldur_a840_bo_lease(client, a.handle, 1, &r.token, &r.bytes, &leases);
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
 	}
 	case NativeAdrenoMethodBoCpuUnmap: {
 		NativeAdrenoAbiBoCpuUnmap a;
 		uint32_t token = 0, leases = 0;
-		uint64_t bytes = 0;
 		memcpy(&a, in, sizeof(a));
-		if (a.reserved || baldur_a840_bo_lease(client_, a.handle, 0, &token, &bytes, &leases) ||
-		    token != a.token || !leases) {
+		if (a.reserved) {
 			return kIOReturnBadArgument;
 		}
-		int err = baldur_a840_bo_lease(client_, a.handle, -1, &token, &bytes, &leases);
-		if (!err && !leases && views_[token - 1] != nullptr) {
-			views_[token - 1]->release();
-			views_[token - 1] = nullptr;
+		int err = baldur_a840_bo_unmap_lease(client, a.handle, a.token, &token, &leases);
+		if (!err && !leases && token >= 1 && token <= BALDUR_GPU_TOKENS) {
+			IOMemoryDescriptor *view = nullptr;
+			IOLockLock(lock_);
+			if (views_ != nullptr) {
+				view = views_[token - 1];
+				views_[token - 1] = nullptr;
+			}
+			IOLockUnlock(lock_);
+			releaseViewUnlocked(view);
 		}
 		return baldur_gpu_ret(err);
 	}
@@ -472,13 +624,13 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
 		int err = !pages ? ENOMEM :
 		    !baldur_import_pages(md, offset, panelTail, pages, n) ? EINVAL :
-		    baldur_a840_bo_import(client_, pages, n, md, readonly, scanout, &r.handle);
+		    baldur_a840_bo_import(client, pages, n, md, readonly, scanout, &r.handle);
 		if (err) {
 			if (pages) IOFreeData(pages, n * sizeof(uint64_t));
 			baldur_a840_release_ref(md, scanout);
 		}
 		if (scanout) {
-			uc_log("[BALDUR-A840-UC] client %d scanout import pages=%u err=%d panelTail=%u\n", client_, n, err, (unsigned)panelTail);
+			uc_log("[BALDUR-A840-UC] client %d scanout import pages=%u err=%d panelTail=%u\n", client, n, err, (unsigned)panelTail);
 		}
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
@@ -489,7 +641,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		d.gmem_bytes = 18u << 20;
 		d.gmem_base = 64ull << 20;
 		d.uche_trap_base = 0x1fffffffff000ull;
-		baldur_a840_window(client_, &d.va_start, &d.va_size);
+		baldur_a840_window(client, &d.va_start, &d.va_size);
 		d.highest_bank_bit = 16;
 		d.ubwc_swizzle = 6;
 		d.macrotile_mode = 1;
@@ -509,9 +661,13 @@ IOReturn
 AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
 {
-	if (client_ < 0 || !args || args->scalarInputCount || args->scalarOutputCount ||
+	if (!args || args->scalarInputCount || args->scalarOutputCount ||
 	    args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
 		return kIOReturnBadArgument;
+	}
+	int c = -1;
+	if (!enterOp(&c)) {
+		return kIOReturnNotReady;
 	}
 	const uint8_t *in = (const uint8_t *)args->structureInput;
 	uint32_t in_len = args->structureInputSize, m = selector, magic = 0;
@@ -524,15 +680,17 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		in_len -= 8;
 		if (m == BALDUR_GPU_PROBE) {
 			args->structureOutputSize = 0;
+			leaveOp();
 			return kIOReturnSuccess;
 		}
 	}
 	uint8_t out[sizeof(NativeAdrenoAbiMetadata)];
 	uint32_t out_len = args->structureOutputSize;
 	if (out_len > sizeof(out)) {
+		leaveOp();
 		return kIOReturnBadArgument;
 	}
-	IOReturn ret = method(m, in, in_len, out, out_len);
+	IOReturn ret = method(c, m, in, in_len, out, out_len);
 	if (ret == kIOReturnSuccess && out_len) {
 		memcpy(args->structureOutput, out, out_len);
 	}
@@ -544,17 +702,18 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		static uint32_t polls, waits;
 		if (w.timeout_ns <= 2000000ull) {
 			if ((++polls % 1000) == 1) {
-				uc_log("[BALDUR-A840-UC] client %d short fence polls timed out %u times\n", client_, polls);
+				uc_log("[BALDUR-A840-UC] client %d short fence polls timed out %u times\n", c, polls);
 			}
 		} else if (++waits <= 20 || (waits % 100) == 0) {
 			uc_log("[BALDUR-A840-UC] client %d fence %llu timeout %llu ms (%u long waits)\n",
-			    client_, (unsigned long long)w.fence,
+			    c, (unsigned long long)w.fence,
 			    (unsigned long long)(w.timeout_ns / 1000000ull), waits);
 		}
 	} else if (ret != kIOReturnSuccess) {
-		uc_log("[BALDUR-A840-UC] client %d method %u in %u out %u -> 0x%x\n", client_, m, in_len, out_len,
+		uc_log("[BALDUR-A840-UC] client %d method %u in %u out %u -> 0x%x\n", c, m, in_len, out_len,
 		    (unsigned)ret);
 	}
+	leaveOp();
 	return ret;
 }
 
@@ -631,7 +790,11 @@ baldur_a840_new_client(IOService *owner, task_t owningTask, void *securityID,
 	}
 	AGXDeviceUserClient *uc = OSTypeAlloc(AGXDeviceUserClient);
 	void *views = IOMallocZero(BALDUR_GPU_TOKENS * sizeof(IOMemoryDescriptor *));
-	if (uc == nullptr || views == nullptr || !uc->initWithTask(owningTask, securityID, type)) {
+	IOLock *lock = IOLockAlloc();
+	if (uc == nullptr || views == nullptr || lock == nullptr || !uc->initWithTask(owningTask, securityID, type)) {
+		if (lock != nullptr) {
+			IOLockFree(lock);
+		}
 		if (views != nullptr) {
 			IOFree(views, BALDUR_GPU_TOKENS * sizeof(IOMemoryDescriptor *));
 		}
@@ -644,6 +807,7 @@ baldur_a840_new_client(IOService *owner, task_t owningTask, void *securityID,
 	uc->client_ = c;
 	uc->task_ = owningTask;
 	uc->views_ = (IOMemoryDescriptor **)views;
+	uc->lock_ = lock;
 	if (!uc->attach(owner) || !uc->start(owner)) {
 		uc->detach(owner);
 		uc->clientClose();

@@ -71,6 +71,11 @@ void     baldur_dp_start(bool shared_usb2);
 /* Serialize a shared AUX transaction with the combo PHY owner. */
 bool     baldur_usb_aux_acquire(uint32_t *rail_mask);
 void     baldur_usb_aux_release(void);
+void     baldur_usb_phy_lock(void);
+void     baldur_usb_phy_unlock(void);
+void     baldur_usb_phy_transition_begin(void);
+void     baldur_usb_phy_transition_end(void);
+void     baldur_dp_usb_host_ready(void);
 bool     baldur_dp_is_ready(void);
 unsigned baldur_dp_get_edid(uint8_t *out, unsigned max_bytes);
 unsigned baldur_dp_get_modes(struct BaldurDpTiming *out, unsigned max_modes);
@@ -96,6 +101,7 @@ __attribute__((weak_import))
 bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helper_bytes, bool *canceled);
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t);
 bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *);
+bool baldur_dp_external_blit(uint32_t, uint32_t, int (*)(volatile void *, uint64_t, uint64_t, uint32_t, uint32_t, void *), void *);
 bool baldur_external_attach(void);
 /* DP worker only, after releasing the slot lock. NULL ends the stream. */
 void baldur_external_latched(const struct BaldurDpTiming *mode);

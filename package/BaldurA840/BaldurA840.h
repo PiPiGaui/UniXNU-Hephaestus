@@ -47,6 +47,7 @@ int baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64
 int baldur_a840_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
 int baldur_a840_bo_free(int client, uint64_t handle);
 int baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes, uint32_t *leases);
+int baldur_a840_bo_unmap_lease(int client, uint64_t handle, uint32_t expected_token, uint32_t *token, uint32_t *leases);
 int baldur_a840_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
 int baldur_a840_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
 /* Inline wire records, possibly unaligned. The UserClient verifies the ABI layout. */
