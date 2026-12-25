@@ -25,15 +25,15 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R126 已完成整包回读和正常重启](devices/baldur/records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
+**最近一次真机验证**　[R138 已完整回读并正常重启](devices/baldur/records/2026-12-25-r138.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。12 轮移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
 
-- **外屏复制协作**　[R140](devices/baldur/records/2026-12-25-r140.md) 已核验镜像，复制协作默认关闭。平板仍运行 R133，兼容桌面双屏移窗实测外屏约 95 至 105 次锁存/秒。
+- **外屏复制协作**　[R140](devices/baldur/records/2026-12-25-r140.md) 已核验镜像，复制协作默认关闭。R140 尚未刷入。此前在 R133 兼容桌面双屏移窗实测外屏约 95 至 105 次锁存/秒。
 - **纹理回收测试**　[R139](devices/baldur/records/2026-12-25-r139.md) 构建机按 A840 和 A740 的实际布局分别校验回收与恢复，36 组通过。未修改平板驱动。
-- **外屏复查期限**　[R138](devices/baldur/records/2026-12-25-r138.md) 提前到来的锁存和同步通知不再推迟同一帧的 GPU 复查。内核已签名并核验，未刷入。
+- **外屏复查期限**　[R138](devices/baldur/records/2026-12-25-r138.md) 提前到来的锁存和同步通知不再推迟同一帧的 GPU 复查。实测缩短复查间隔没有稳定收益，保留默认值。
 - **直接缓冲视图**　[R137](devices/baldur/records/2026-12-25-r137.md) 独立原生测试下，共享视图的编码和总耗时在 12 对中均缩短，6,048 帧像素检查通过。尚未用于系统合成。
 - **原生纹理对照**　[R136](devices/baldur/records/2026-12-25-r136.md) 两种原生插件独立测试 6,048 帧，像素一致。共享视图编码有改善，普通纹理出现回退，保留实验开关。
 - **双屏实时采样**　[R135](devices/baldur/records/2026-12-25-r135.md) 在 R133 兼容会话连续记录 145 秒。网页测试窗单独运动时外屏每秒锁存 112.08 次，双屏同时运动时为 91.18 次。
-- **长边通道恢复**　[R134](devices/baldur/records/2026-12-25-r134.md) 记录 R133 重启后长边与电池的恢复过程。新内核仅在打开通道且未读队列停滞时补发通知，回放通过，尚未上机。两次非预期重启仍在排查。
+- **长边通道恢复**　[R134](devices/baldur/records/2026-12-25-r134.md) 记录 R133 重启后长边与电池的恢复过程。新内核仅在打开通道且未读队列停滞时补发通知。已随 R138 上机，这次正常打开，未触发重试。两次非预期重启仍在排查。
 - **双屏送帧**　[R133](devices/baldur/records/2026-12-25-r133.md) 复验 4K120，内屏窗口叠放影响外屏合成。另一次重启后通信通道未就绪，正在排查。
 - **网页窗口并发**　[R132](devices/baldur/records/2026-12-25-r132.md) 同尺寸 WebKit 窗口在内屏并发移窗时，外屏每秒锁存从约 111 次降至 98 次。
 - **外屏拖动**　[R131](devices/baldur/records/2026-12-25-r131.md) 在 4K120 下实测 Safari 拖窗平均每秒锁存约 81 次，无欠载，仍有明显卡顿。
@@ -199,15 +199,15 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R126 passed full readback and restarted normally](devices/baldur/records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
+**Last device test**　[R138 passed full readback and rebooted](devices/baldur/records/2026-12-25-r138.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in twelve runs. Earlier restarts and wake failures remain under investigation.
 
-- [R140](devices/baldur/records/2026-12-25-r140.md) adds opt-in parallel copies into the reserved external slot. The image is verified but the tablet still runs R133.
+- [R140](devices/baldur/records/2026-12-25-r140.md) adds opt-in parallel copies into the reserved external slot. The image is verified. The installed kernel is R138.
 - [R139](devices/baldur/records/2026-12-25-r139.md) checks purge and restore on two simulated GPU families across three builds. No tablet change.
-- [R138](devices/baldur/records/2026-12-25-r138.md) preserves external fence retry deadlines across early wakeups. Signed and replayed, pending hardware validation.
+- [R138](devices/baldur/records/2026-12-25-r138.md) preserves external fence retry deadlines across early wakeups. The optional shorter interval showed no consistent gain on the tablet.
 - [R137](devices/baldur/records/2026-12-25-r137.md) reduces encoding time for pinned buffer views in isolated A840 tests. System compositor usage is unverified.
 - [R136](devices/baldur/records/2026-12-25-r136.md) keeps descriptor snapshots opt-in after 6,048 checked frames showed mixed performance on the tablet.
 - [R135](devices/baldur/records/2026-12-25-r135.md) adds live display and GPU snapshots. The R133 compatibility desktop averaged 112.08 external latches per second with WebKit movement alone and 91.18 with concurrent panel movement.
-- [R134](devices/baldur/records/2026-12-25-r134.md) replays an unread SoCCP OPEN and retries the notification without duplicating the packet. Kernel built, pending device validation. Two unexpected R133 restarts remain under investigation.
+- [R134](devices/baldur/records/2026-12-25-r134.md) replays an unread SoCCP OPEN and retries the notification without duplicating the packet. Deployed in R138. Normal channel opening did not exercise the retry. Two unexpected R133 restarts remain under investigation.
 - [R133](devices/baldur/records/2026-12-25-r133.md) measured dual-screen timing at 4K120. A subsequent boot stalled during SoCCP channel setup.
 - [R132](devices/baldur/records/2026-12-25-r132.md) compared same-size WebKit and plain windows. Concurrent panel motion reduced external latches from about 111 to 98 per second.
 - [R131](devices/baldur/records/2026-12-25-r131.md) measured 81 external latches per second during manual Safari dragging at 4K120. Stutter remains.
