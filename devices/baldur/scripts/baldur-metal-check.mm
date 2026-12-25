@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // On-device diagnostic. Build with clang++ -O2 -fobjc-arc -std=c++17
 // -I<tree>/drivers/Adreno740 -framework Foundation -framework CoreImage
-// -framework Metal -framework CoreGraphics -framework IOKit -framework AppKit -framework QuartzCore.
+// -framework Metal -framework CoreGraphics -framework IOKit -framework AppKit -framework QuartzCore -framework WebKit.
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <vector>
+#include <string>
 #include <cstdio>
 #include <climits>
 #include <cerrno>
@@ -26,6 +27,7 @@
 #include <pthread/qos.h>
 
 #import <AppKit/AppKit.h>
+#import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <cmath>
@@ -934,14 +936,54 @@ static void addMaterial(NSWindow *window, const char *material) {
     }
 }
 
+// Static local content isolates WebKit compositing from page activity.
+// Never inspect or move other applications' windows or reuse browser data.
+@interface LocalPage : NSObject <WKNavigationDelegate>
+@property(nonatomic) int status;
+@end
+@implementation LocalPage
+- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)nav { self.status = 1; }
+- (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)nav withError:(NSError *)error { self.status = -1; }
+- (void)webView:(WKWebView *)view didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error { self.status = -2; }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)view { self.status = -3; }
+@end
+
+static LocalPage *showLocalPage(NSWindow *window) {
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *web = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:config];
+    [window.contentView addSubview:web];
+    LocalPage *page = [LocalPage new];
+    web.navigationDelegate = page;
+    NSMutableString *html = [NSMutableString stringWithString:
+        @"<!doctype html><meta charset=utf-8><style>"
+         "body{margin:0;color:#172936;background:#f2f3f5;font:18px system-ui}"
+         "header{padding:18px 34px;background:#163b53;color:white}"
+         "main{margin:22px auto;width:88%}p{border-top:1px solid #bcc9d0;padding:10px 0}"
+         "b{display:inline-block;width:68px;color:#086e7d}</style>"
+         "<header>Y700 &nbsp; / &nbsp; WebKit</header><main><h1>Display timing</h1>"];
+    for (int i=1;i<=24;++i)
+        [html appendFormat:@"<p><b>%02d</b> Window position, compositing and scanout</p>",i];
+    [html appendString:@"</main>"];
+    if (![web loadHTMLString:html baseURL:nil]) return nil;
+    double until=ms()+10000.;
+    while (page.status==0 && ms()<until) @autoreleasepool {
+        NSEvent *e=[NSApp nextEventMatchingMask:NSEventMaskAny
+           untilDate:[NSDate dateWithTimeIntervalSinceNow:.02] inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (e) [NSApp sendEvent:e];
+    }
+    printf("window webkit=%d\n",page.status);
+    return page.status==1 ? page : nil;
+}
+
 static int desktopSession(unsigned seconds);
 
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
                       NSRect cover, NSRect region, const char *material, bool over, bool steps,
-                      bool checkSession) {
+                      bool checkSession, NSSize size, bool webkit) {
     if (checkSession && desktopSession(0)) return 75;
     // One warm-up second and five seconds for launch and cleanup.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6)*NSEC_PER_SEC),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6+(webkit ? 10 : 0))*NSEC_PER_SEC),
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ std::_Exit(5); });
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1044,15 +1086,24 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     w.animationBehavior = NSWindowAnimationBehaviorNone;
     w.ignoresMouseEvents = YES;
     w.hasShadow = shadow;
-    w.title = @"Y700   ·   WindowServer";
+    if (size.width>0) {
+        if (size.width<240 || size.height<180 || size.width>NSWidth(area) || size.height>NSHeight(area))
+            return 2;
+        NSRect sized=w.frame;
+        sized.size=size;
+        [w setFrame:sized display:NO];
+        if (!NSEqualSizes(w.frame.size,size)) return 2;
+    }
+    printf("window outer=%.0fx%.0f content=%s\n",NSWidth(w.frame),NSHeight(w.frame),webkit?"webkit":"plain");
+    w.title = webkit ? @"Y700   ·   WebKit" : @"Y700   ·   WindowServer";
     w.level = NSFloatingWindowLevel;
     w.backgroundColor = [NSColor colorWithSRGBRed:.07 green:.17 blue:.24 alpha:1.];
     NSTextField *label = [NSTextField labelWithString:external ? @"External display" : @"Built-in display"];
     label.font = [NSFont systemFontOfSize:34 weight:NSFontWeightMedium];
     label.textColor = NSColor.whiteColor;
     label.alignment = NSTextAlignmentCenter;
-    label.frame = NSMakeRect(0,height*.5-22,width,48);
-    [w.contentView addSubview:label];
+    label.frame = NSMakeRect(0,NSMidY(w.contentView.bounds)-22,NSWidth(w.contentView.bounds),48);
+    if (!webkit) [w.contentView addSubview:label];
     const double dx = (area.size.width-w.frame.size.width)*.48;
     const double dy = (area.size.height-w.frame.size.height)*.44;
     const double cx = NSMidX(area)-w.frame.size.width*.5;
@@ -1061,6 +1112,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     [w setFrameOrigin:NSMakePoint(round(cx),round(cy+dy))];
     [w orderFrontRegardless];
     [w displayIfNeeded];
+    LocalPage *page = webkit ? showLocalPage(w) : nil;
+    if (webkit && (!page || (checkSession && desktopSession(0)))) return 4;
     [CATransaction flush];
     NSDictionary *first = nil, *firstFence = nil, *firstPool = nil;
     // Retain only timestamps, and print after collecting counters. The
@@ -1106,7 +1159,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
             }
         }
         if (now<next || now>=end) continue;
-        if ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target)) { valid=false; break; }
+        if ((webkit && page.status!=1) || ((moved & 31)==0 && (!CGDisplayIsOnline(display) || w.screen!=target))) { valid=false; break; }
         const double t=(now-begin)/1000.;
         if (t>=1 && !last) {
             firstPool = readPool();
@@ -1942,13 +1995,20 @@ int main(int argc, char **argv) { @autoreleasepool {
             // --material needs --cover. Optional --over puts the stationary
             // effect in front so its source changes during movement.
             const char *material = nullptr;
-            bool over = false, steps = false, checkSession = false;
+            bool over = false, steps = false, checkSession = false, webkit = false;
+            NSSize size = NSZeroSize;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
             unsigned seconds = 12;
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
                 else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
+                else if (!webkit && !strcmp(argv[i],"--webkit")) webkit = true;
+                else if (!size.width && !strncmp(argv[i],"--size=",7)) {
+                    NSRect r;
+                    if (!parseWindowRect((std::string("0,0,")+(argv[i]+7)).c_str(),r)) return 2;
+                    size=r.size;
+                }
                 else if (!checkSession && !strcmp(argv[i],"--check-session")) checkSession = true;
                 else if (!over && !strcmp(argv[i],"--over")) over = true;
                 else if (!material && !strncmp(argv[i],"--material=",11)) {
@@ -1976,7 +2036,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
             if ((over && !material) || (material && NSIsEmptyRect(cover)) || (steps && seconds>120)) return 2;
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
-                              cover,region,material,over,steps,checkSession);
+                              cover,region,material,over,steps,checkSession,size,webkit);
         }
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1") || !strcmp(argv[2],"2")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
