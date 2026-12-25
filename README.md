@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **双屏实时采样**　[R135](records/2026-12-25-r135.md) 在 R133 兼容会话连续记录 145 秒。网页测试窗单独运动时外屏每秒锁存 112.08 次，双屏同时运动时为 91.18 次。
 - **长边通道恢复**　[R134](records/2026-12-25-r134.md) 记录 R133 重启后长边与电池的恢复过程。新内核仅在打开通道且未读队列停滞时补发通知，回放通过，尚未上机。两次非预期重启仍在排查。
 - **双屏送帧**　[R133](records/2026-12-25-r133.md) 复验 4K120，内屏窗口叠放影响外屏合成。另一次重启后通信通道未就绪，正在排查。
 - **网页窗口并发**　[R132](records/2026-12-25-r132.md) 同尺寸 WebKit 窗口在内屏并发移窗时，外屏每秒锁存从约 111 次降至 98 次。
@@ -248,9 +249,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R134 的实测索引与早期移植结果</summary>
+<summary>R38 至 R135 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R135 双屏实时采样](records/2026-12-25-r135.md)。记录兼容驱动下网页移窗和内外屏并发时的锁存差异。
 
 [R134 长边通道通知重试](records/2026-12-25-r134.md)。GLINK 复现未读队列停滞。兼容驱动已恢复 4K120，重启原因仍待查。
 
@@ -478,6 +481,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R135](records/2026-12-25-r135.md) adds live display and GPU snapshots. The R133 compatibility desktop averaged 112.08 external latches per second with WebKit movement alone and 91.18 with concurrent panel movement.
 - [R134](records/2026-12-25-r134.md) replays an unread SoCCP OPEN and retries the notification without duplicating the packet. Kernel built, pending device validation. Two unexpected R133 restarts remain under investigation.
 - [R133](records/2026-12-25-r133.md) measured dual-screen timing at 4K120. A subsequent boot stalled during SoCCP channel setup.
 - [R132](records/2026-12-25-r132.md) compared same-size WebKit and plain windows. Concurrent panel motion reduced external latches from about 111 to 98 per second.

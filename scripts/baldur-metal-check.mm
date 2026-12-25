@@ -1653,7 +1653,10 @@ static NSString *perfText(NSDictionary *prev, NSDictionary *now) {
 // timestamp means no matching snapshot. Pairs are TSENS1 (six cores) / TSENS3 (Prime).
 // A channel is local and zero-based. Check its bit in the decimal cpu_valid
 // mask. Preserve -1 (no channel) and raw tenths of a degree C, including -1000.
-static int traceThermal(unsigned seconds) {
+// With --live, also sample the existing DSI and GPU IRQ snapshots. The GPU,
+// display and IRQ reads are not atomic together. Capture time is for log
+// alignment only. Use the individual hardware timestamps for rate estimates.
+static int traceThermal(unsigned seconds, bool live) {
     if (!readPerf()) return 2;
     NSArray<NSString *> *baseKeys=@[@"display_us",@"stamp_us",@"cpu_age_us",@"cpu_dC",@"cpu_tier",
         @"cpu_req_mhz",@"cpu_get_mhz",@"cpu_limit_us",@"gpu_src",@"gpu_dC",@"gpu_tier",
@@ -1666,10 +1669,17 @@ static int traceThermal(unsigned seconds) {
     NSArray<NSString *> *queue=@[@"busy_us",@"gpu_age_us",@"samples",@"issued",@"retired",
                                 @"depth",@"backlog",@"head16",@"head48",@"panel_swaps",
                                 @"dp_latches",@"dp_under",@"bw_vote_kBps"];
+    if (live) queue=[queue arrayByAddingObjectsFromArray:
+        @[@"dsi_us",@"dsi_epoch",@"dsi_frames",@"vote_errors"]];
+    NSArray<NSString *> *irq=live ? @[@"mode",@"calls",@"fences",@"empty",@"poll",@"wait",
+        @"fallbacks",@"switches",@"switch_pending",@"switch_depth"] : nil;
     printf("wall_ms,%s",[keys componentsJoinedByString:@","].UTF8String);
     for (NSString *k in gpuss) printf(",gpuss_%s",k.UTF8String);
     for (NSString *k in queue) printf(",%s",k.UTF8String);
+    for (NSString *k in irq) printf(",irq_%s",k.UTF8String);
+    if (live) printf(",capture_unix_us");
     putchar('\n');
+    if (ferror(stdout)) return 1;
     const double start=ms(), stop=start + seconds*1000.;
     for (double next=start; next<stop; next+=20.) @autoreleasepool {
         const double wait=next-ms();
@@ -1686,6 +1696,11 @@ static int traceThermal(unsigned seconds) {
         NSDictionary *g=readCounters("hw.baldur_gpuss");
         for (NSString *k in gpuss) printf(",%s",[(g[k] ?: @"") UTF8String]);
         for (NSString *k in queue) printf(",%s",[(d[k] ?: @"") UTF8String]);
+        if (live) {
+            NSDictionary *q=readCounters("hw.baldur_gpu_irq");
+            for (NSString *k in irq) printf(",%s",[(q[k] ?: @"") UTF8String]);
+            printf(",%llu",static_cast<unsigned long long>(clock_gettime_nsec_np(CLOCK_REALTIME)/1000));
+        }
         putchar('\n');
         const double lag=ms()-next;
         if (lag>=20.) next+=floor(lag/20.)*20.;
@@ -1970,7 +1985,12 @@ static int desktopSession(unsigned seconds) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
-    setbuf(stdout,nullptr);
+    // A trace is often piped over SSH. Flush at each complete row instead
+    // of writing a separate packet-sized fragment for every scalar.
+    const bool trace=argc>1 && !strcmp(argv[1],"thermal-trace");
+    if (trace) {
+        if (setvbuf(stdout,nullptr,_IOLBF,4096)) return 1;
+    } else setbuf(stdout,nullptr);
     if (argc>1 && !strcmp(argv[1],"session")) {
         if (argc==2) return desktopSession(0);
         if (argc!=3 || strncmp(argv[2],"--hold=",7)) return 2;
@@ -1981,11 +2001,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         return desktopSession(unsigned(seconds));
     }
     if (argc>1) {
-        if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics") || !strcmp(argv[1],"thermal-trace")) {
+        if (!strcmp(argv[1],"hud") || !strcmp(argv[1],"metrics") || trace) {
             char *end=nullptr;
             const long seconds=argc>2 ? strtol(argv[2],&end,10) : 30;
-            if (argc>3 || (end && *end) || seconds<1 || seconds>3600) return 2;
-            if (!strcmp(argv[1],"thermal-trace")) return traceThermal(unsigned(seconds));
+            const bool live=trace && argc==4 && !strcmp(argv[3],"--live");
+            if ((argc>3 && !live) || (end && *end) || seconds<1 || seconds>3600) return 2;
+            if (trace) return traceThermal(unsigned(seconds),live);
             return monitor(!strcmp(argv[1],"hud"),unsigned(seconds));
         }
         if (!strcmp(argv[1],"panel-window") || !strcmp(argv[1],"external-window")) {
