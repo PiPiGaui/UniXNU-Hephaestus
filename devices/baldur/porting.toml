@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R126 integrates the R125 kernel and the unchanged R121 plugin. All 1536 blocks across six local images passed verification. Device tests pending. See records/2026-12-25-r126.md.",
   "R125 rechecks stream transitions and separates DisplayPort frame submissions by attachment. Coalesced events, unplug during copy and fallback polling passed offline replay. Device validation pending. See records/2026-12-25-r125.md.",
   "R124 handles gated external swap queue cancellation before the parent releases pending requests. Same-address reuse simulation passed. The kernel has not been deployed. See records/2026-12-25-r124.md.",
   "R123 pairs the R122 kernel with the R121 native plugin. Offline checks covered all 1280 blocks across five signed image generations. No deployment. See records/2026-12-25-r123.md.",
