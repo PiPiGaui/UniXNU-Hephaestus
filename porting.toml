@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R139 host tests verify texture purge, invalidation and restore on A840 and A740 against RAM and VA limits. 36 cases and 13 related checks passed across three builds. No tablet change. See records/2026-12-25-r139.md.",
   "R138 keeps the current external fence deadline on early wakeups and includes the SoCCP retry. Twelve replay groups and 1024 blocks across four images passed. Signed, not deployed. See records/2026-12-25-r138.md.",
   "R137 adds optional descriptor shape reuse for direct pinned buffer views. All 6048 device frames matched. Median paired total time fell by 6.72 and 7.34 percent in the view workload. No desktop claim. See records/2026-12-25-r137.md.",
   "R136 compares an opt-in immutable descriptor snapshot in isolated A840 apps. All 6048 rendered frames matched. Paced buffer views encoded 2.71 percent faster but ordinary textures regressed by 1.61 percent. Not enabled by default. See records/2026-12-25-r136.md.",
