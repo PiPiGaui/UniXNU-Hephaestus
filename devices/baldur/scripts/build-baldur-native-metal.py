@@ -205,6 +205,8 @@ def main():
                         help="try uncompressed tiling on selected A840 private BGRA8 render targets")
     parser.add_argument("--function-clone", action="store_true",
                         help="retain UBO specialization fields on cached compiled-function copies")
+    parser.add_argument("--nocopy-usage", action="store_true",
+                        help="check VM permissions for no-copy textures of unspecified usage")
     parser.add_argument("--ws-timeline", action="store_true",
                         help="record main-thread spans during the WindowServer CPU sample")
     parser.add_argument("--ws-work", action="store_true",
@@ -250,6 +252,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-private-bgra.patch", cwd=src)
     if args.function_clone:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-function-clone.patch", cwd=src)
+    if args.nocopy_usage:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-nocopy-usage.patch", cwd=src)
     if args.ws_timeline or args.ws_work:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
     if args.ws_work:

@@ -1,0 +1,212 @@
+Baldur: allow writes to ambiguous no-copy texture usage only on writable spans.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -43737,6 +43737,30 @@
+     return tex;
+ }
+
++// Only relax the old RO default for ambiguous usage if every imported page
++// is currently writable. The KMD can pin a protected span read-only without
++// returning that downgrade to the caller. Keep explicit writes unchanged.
++static inline BOOL baldur_nocopy_wants_ro(MTLTextureDescriptor *desc, const void *bytes, NSUInteger length,
++                                           NSUInteger offset, NSUInteger pitch) {
++    const MTLTextureUsage usage = desc.usage;
++    if (nm_v2_is_strict_ro_texture_usage(usage)) return YES;
++    if (usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) return NO;
++    // Keep the old policy for the one-way alignment shadow, block formats
++    // and formats whose advertised default usage excludes shader writes.
++    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
++    if (fmt == NM_FMT_NONE || nm_v2_block_width(fmt) != 1u || nm_v2_block_height(fmt) != 1u ||
++        fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT || fmt == NM_FMT_STENCIL8 ||
++        fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422 ||
++        fmt == NM_FMT_YCBCR_420V || fmt == NM_FMT_YCBCR_420F || fmt == NM_FMT_YCBCR_P010) return YES;
++    if (!pitch) pitch = nm_v2_required_linear_bytes_per_row(fmt, (uint32_t)desc.width);
++    if (((((uintptr_t)bytes + offset) | pitch) & 63u) != 0u) return YES;
++    const uint64_t mask = nm_v2_import_page_size() - 1u;
++    const uint64_t addr = (uint64_t)(uintptr_t)bytes;
++    const uint64_t head = addr & mask;
++    if (length > UINT32_MAX - head - mask) return YES;
++    return !nm_v2_vm_range_is_mapped_rw(addr & ~mask, (head + length + mask) & ~mask);
++}
++
+ - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes
+                                      length:(NSUInteger)length
+                                  descriptor:(MTLTextureDescriptor *)desc
+@@ -43749,8 +43773,8 @@
+                         (unsigned long)(desc ? desc.height : 0));
+         return nil;
+     }
+-    const BOOL wantRo =
+-        ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0);
++    const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
++    const BOOL wantRo = baldur_nocopy_wants_ro(desc, bytes, length, 0, bpr);
+     const MTLResourceOptions opts =
+         MTLResourceStorageModeShared | (wantRo ? (MTLResourceOptions)(1UL << 24) : 0);
+     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:bytes
+@@ -43758,7 +43782,6 @@
+                                                options:opts
+                                            deallocator:deallocator];
+     if (!buf) return nil;
+-    const NSUInteger bpr = [self requiredLinearTextureBytesPerRowForDescriptor:desc];
+     return [buf newTextureWithDescriptor:desc offset:0 bytesPerRow:bpr];
+ }
+
+@@ -43777,8 +43800,7 @@
+                         (unsigned long)offset, (unsigned long)bytesPerRow);
+         return nil;
+     }
+-    const BOOL wantRo =
+-        ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0);
++    const BOOL wantRo = baldur_nocopy_wants_ro(desc, bytes, length, offset, bytesPerRow);
+     const MTLResourceOptions opts =
+         MTLResourceStorageModeShared | (wantRo ? (MTLResourceOptions)(1UL << 24) : 0);
+     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:bytes
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5931,6 +5931,83 @@
+     printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
+ }
+
++// Exercise both private client-storage selectors with an actual write to shared bytes.
++// An enclosing writable buffer must not silently turn Unknown into a read-only view.
++static void test_baldur_nocopy_texture_usage(id<MTLDevice> dev) {
++    const uint32_t saved = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_840);
++    SEL linear = sel_registerName("newTextureWithBytesNoCopy:length:descriptor:deallocator:");
++    SEL tiled = sel_registerName("newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:");
++    const NSUInteger bytes = 2 * vm_page_size;
++    vm_address_t addr = 0;
++    assert(vm_allocate(mach_task_self(), &addr, bytes, VM_FLAGS_ANYWHERE) == KERN_SUCCESS);
++    void *pages = (void *)addr;
++    const MTLTextureUsage usages[] = {MTLTextureUsageUnknown, MTLTextureUsageRenderTarget,
++        MTLTextureUsageShaderWrite, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
++        MTLTextureUsageShaderAtomic, (MTLTextureUsage)(1UL << 20),
++        MTLTextureUsageShaderRead, MTLTextureUsagePixelFormatView,
++        MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView};
++    for (int shared = 0; shared < 2; ++shared) @autoreleasepool {
++        id<MTLBuffer> __attribute__((objc_precise_lifetime)) parent = shared
++            ? [dev newBufferWithBytesNoCopy:pages length:bytes options:MTLResourceStorageModeShared deallocator:nil]
++            : nil;
++        assert(!shared || parent);
++        for (MTLPixelFormat fmt : {MTLPixelFormatR32Uint, MTLPixelFormatBGRA8Unorm}) {
++            for (SEL selector : {linear, tiled}) for (MTLTextureUsage usage : usages) @autoreleasepool {
++                memset(pages, 0x5a, bytes);
++                MTLTextureDescriptor *desc = [MTLTextureDescriptor
++                    texture2DDescriptorWithPixelFormat:fmt width:64 height:8 mipmapped:NO];
++                desc.storageMode = MTLStorageModeShared;
++                desc.usage = usage;
++                const bool atOffset = sel_isEqual(selector, tiled);
++                const NSUInteger offset = atOffset ? 256 : 0;
++                id<MTLTexture> tex = (id<MTLTexture>)CFBridgingRelease(atOffset
++                    ? ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, NSUInteger, NSUInteger))
++                        objc_msgSend)(dev, tiled, pages, bytes, desc, offset, 256)
++                    : ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, void (^)(void *, NSUInteger)))
++                        objc_msgSend)(dev, linear, pages, bytes, desc, nil));
++                assert(tex != nil);
++                BOOL ro = NO;
++                assert(nm_v2_host_test_texture_backing_info(tex, nullptr, &ro, nullptr));
++                const bool readOnly = usage == MTLTextureUsageShaderRead || usage == MTLTextureUsagePixelFormatView ||
++                                      usage == (MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
++                assert(ro == readOnly);
++                if (readOnly) continue;
++                const uint32_t pixel = 0x13579bdfu;
++                [tex replaceRegion:MTLRegionMake2D(3, 0, 1, 1) mipmapLevel:0 withBytes:&pixel bytesPerRow:4];
++                for (NSUInteger i = 0; i < bytes / 4; ++i) {
++                    assert(((uint32_t *)pages)[i] == (i == offset / 4 + 3 ? pixel : 0x5a5a5a5au));
++                }
++            }
++        }
++    }
++    for (int i = 0; i < 2; ++i) @autoreleasepool {
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:8 mipmapped:NO];
++        desc.usage = MTLTextureUsageUnknown;
++        id<MTLTexture> tex = (id<MTLTexture>)CFBridgingRelease(
++            ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, NSUInteger, NSUInteger))
++                objc_msgSend)(dev, tiled, pages, bytes, desc, i ? 0 : 4, i ? 260 : 256));
++        BOOL ro = NO;
++        assert(nm_v2_host_test_texture_backing_info(tex, nullptr, &ro, nullptr) && ro);
++    }
++    // Ordinary read protection, mixed permissions and immutable mappings.
++    for (int step = 0; step < 3; ++step) @autoreleasepool {
++        const vm_size_t span = step == 0 ? vm_page_size : bytes;
++        assert(vm_protect(mach_task_self(), addr + bytes - span, span, step == 2, VM_PROT_READ) == KERN_SUCCESS);
++        MTLTextureDescriptor *desc = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:64 height:8 mipmapped:NO];
++        desc.usage = MTLTextureUsageUnknown;
++        id<MTLTexture> tex = (id<MTLTexture>)CFBridgingRelease(
++            ((CFTypeRef (*)(id, SEL, void *, NSUInteger, MTLTextureDescriptor *, NSUInteger, NSUInteger))
++                objc_msgSend)(dev, tiled, pages, bytes, desc, 0, 256));
++        BOOL ro = NO;
++        assert(nm_v2_host_test_texture_backing_info(tex, nullptr, &ro, nullptr) && ro);
++    }
++    assert(vm_deallocate(mach_task_self(), addr, bytes) == KERN_SUCCESS);
++    (void)nm_v2_host_test_set_chip_id(dev, saved);
++    printf("PASS: no-copy texture usage, offsets and enclosing buffer aliases\n");
++}
++
+ int main() {
+     // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
+     setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+@@ -5944,6 +6021,7 @@
+         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
+         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
+         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
++        NMV2_RUN_TEST(test_baldur_nocopy_texture_usage, dev);
+         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
+         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
