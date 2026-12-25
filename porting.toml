@@ -327,7 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
-  "R140 adds optional joined copy helpers after full cache maintenance. Both sanitizer runs passed 13 groups. Image verified, kernel not installed. Dual-screen WebKit motion on the R133 fallback session measured 94.99 to 104.67 external latches per second. See records/2026-12-25-r140.md.",
+  "R140 adds optional joined copy helpers after full cache maintenance. Both sanitizer runs passed 13 groups. Verified boot_b readback and native desktop. Sixteen dual-screen WebKit runs recorded 8120 latches at 4K120 without underruns. The copy helper showed inconsistent gains across test orders. Restored both defaults. See records/2026-12-25-r140.md.",
   "R139 host tests verify texture purge, invalidation and restore on A840 and A740 against RAM and VA limits. 36 cases and 13 related checks passed across three builds. No tablet change. See records/2026-12-25-r139.md.",
   "R138 keeps the current external fence deadline on early wakeups and includes the SoCCP retry. Twelve replay groups and 1024 blocks across four images passed. Verified boot_b and both native display clients. 4K120 extended mode with no underruns in 28 motion runs. Cross-display activity depends on desktop coverage and window position. Early rechecks averaged 87.17 vs 86.35 latches per second. See records/2026-12-25-r138.md.",
   "R137 adds optional descriptor shape reuse for direct pinned buffer views. All 6048 device frames matched. Median paired total time fell by 6.72 and 7.34 percent in the view workload. No desktop claim. See records/2026-12-25-r137.md.",
