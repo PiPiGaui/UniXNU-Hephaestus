@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R123 pairs the R122 kernel with the R121 native plugin. Offline checks covered all 1280 blocks across five signed image generations. No deployment. See records/2026-12-25-r123.md.",
   "R122 aligns CPU readback windows with actual callback timestamps and compares both clusters against the previous accepted request. Simulated decisions matched over 200000 callbacks. Device results pending. See records/2026-12-25-r122.md.",
   "R121 Optional direct access index for large batches on R120. Host A840 encoder improved on an imported buffer with 192 views and remained similar on owned textures. Eight PM4 frames matched. No device performance claim. See records/2026-12-25-r121.md.",
   "R120 Optional block-region blits on R119 avoid copying a complete mip chain for a single linear compressed texture level. Built, host command and M4 data checks passed. Y700 validation pending. See records/2026-12-25-r120.md.",

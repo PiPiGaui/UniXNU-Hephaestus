@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **联合候选**　[R123](devices/baldur/records/2026-12-25-r123.md) R122 内核和 R121 原生插件已合包。五版共 1,280 块比对通过，尚未部署。
 - **双簇频率**　[R122](devices/baldur/records/2026-12-25-r122.md) 修正提前唤醒时的计时，按簇对照固件读回和上次请求。模拟调频决策保持一致，未部署。
 - **共享纹理视图**　[R121](devices/baldur/records/2026-12-25-r121.md) 构建机模拟 A840 的共享视图编码用时缩短，8 帧 GPU 命令一致。独立纹理约持平，Y700 尚未实测。
 - **分级复制**　[R120](devices/baldur/records/2026-12-25-r120.md) 修正压缩纹理复制第 0 级时同时覆盖后续级别的问题。命令和读回分开验证，尚未部署。
@@ -183,6 +184,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R123](devices/baldur/records/2026-12-25-r123.md) combines the R122 kernel and R121 plugin. All 1,280 blocks across five images passed offline checks. No device update.
 - [R122](devices/baldur/records/2026-12-25-r122.md) aligns cluster readbacks with elapsed time and the previous accepted request. Governor decisions matched in 200,000 simulated callbacks.
 - [R121](devices/baldur/records/2026-12-25-r121.md) reduces host encoding time in the shared-view test. Eight PM4 frames matched. Device results are pending.
 - [R120](devices/baldur/records/2026-12-25-r120.md) bounds linear compressed blits to the requested mip and slice. Host command and M4 data checks passed. Y700 testing is pending.
