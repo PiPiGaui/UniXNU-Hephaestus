@@ -79,6 +79,11 @@ bool     baldur_dp_set_mode(const struct BaldurDpTiming *mode, bool enable_tpg);
 /* The external workloop submits BGRA pixels. Only the DP worker
  * owns the physical slots, AUX transactions and hardware transitions. */
 bool baldur_dp_set_external_flush(unsigned mode);
+bool baldur_dp_set_external_pacing(unsigned mode);
+#if defined(NATIVE_LEGACY_MACOS)
+__attribute__((weak_import))
+#endif
+bool baldur_dp_external_pacing(void);
 #if defined(NATIVE_LEGACY_MACOS)
 __attribute__((weak_import))
 #endif

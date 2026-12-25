@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **双屏送帧**　[R133](records/2026-12-25-r133.md) 复验 4K120，内屏窗口叠放影响外屏合成。另一次重启后通信通道未就绪，正在排查。
 - **网页窗口并发**　[R132](records/2026-12-25-r132.md) 同尺寸 WebKit 窗口在内屏并发移窗时，外屏每秒锁存从约 111 次降至 98 次。
 - **外屏拖动**　[R131](records/2026-12-25-r131.md) 在 4K120 下实测 Safari 拖窗平均每秒锁存约 81 次，无欠载，仍有明显卡顿。
 - **真机验证**　[R130](records/2026-12-25-r130.md) 独立进程的共享视图单帧中位耗时从 7.19 降至 4.51 毫秒。内屏两路扫描约 120 Hz，八轮快速移窗时整屏换址每秒约 102 至 115 次。
@@ -246,9 +247,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R132 的实测索引与早期移植结果</summary>
+<summary>R38 至 R133 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R133 双屏送帧](records/2026-12-25-r133.md)。换帧观察、网页窗口对照和启动回退。
 
 [R132 网页窗口并发](records/2026-12-25-r132.md)。固定外框、双屏并发及缓存维护对照。
 
@@ -472,6 +475,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R133](records/2026-12-25-r133.md) measured dual-screen timing at 4K120. A subsequent boot stalled during SoCCP channel setup.
 - [R132](records/2026-12-25-r132.md) compared same-size WebKit and plain windows. Concurrent panel motion reduced external latches from about 111 to 98 per second.
 - [R131](records/2026-12-25-r131.md) measured 81 external latches per second during manual Safari dragging at 4K120. Stutter remains.
 - [R130](records/2026-12-25-r130.md) records R126 on the tablet. Shared-view median time fell from 7.19 to 4.51 ms. Internal screen swaps ranged from 102 to 115 per second.

@@ -497,6 +497,8 @@ struct Queue : QueueBase {
     uint64_t tbExtSince=0, tbExtSlotStart=0, tbExtFenceStart=0;
     unsigned tbExtTarget=0, parentCalls=0, tbExtFrames=0;
     bool tbExtFirstRetry=false;
+    @pace@
+    uint64_t tbExtLastCopy=0;
     uint64_t pendingSwapTime=0, pendingSwapAbsTime=0;
     const void *tbExtReleaseFor=nullptr;
     struct { unsigned wanted; } tbExtSignals{};
@@ -510,6 +512,7 @@ struct Queue : QueueBase {
         if(!tbExternal)return;
         assert(!tbExtHead && tbExtStage==TbExtStage::New && !tbExtTarget && !tbExtFirstRetry);
         assert(!tbExtSource.memory && !tbExtSince && !tbExtSlotStart && !tbExtFenceStart);
+        assert(!tbExtPace.left && !tbExtLastCopy);
         for(unsigned i=0;i<8;++i)assert(!validated[i] && !tbExtTickets[i].surface);
         validated[0]=entries;
     }
@@ -525,10 +528,21 @@ struct Queue : QueueBase {
     void fill(TbExtStage stage) {
         for(unsigned i=0;i<8;++i){validated[i]=entries+i;tbExtTickets[i].surface=i+1;}
         tbExtHead=entries; tbExtStage=stage; tbExtFirstRetry=true;
+        tbExtPace.arm(true,1,120,true);tbExtLastCopy=42;
         tbExtSource.memory=tbExtSince=tbExtSlotStart=tbExtFenceStart=tbExtTarget=42;
     }
 };
 static void checkQueue() {
+    Queue::TbExtPace pace{};
+    for (int n : {-1,0,1,2,3}) for (unsigned hz : {60U,97U,100U,120U,144U})
+        for (bool writer : {false,true}) for (bool enable : {false,true}) {
+            pace.arm(writer,n,hz,enable);
+            const unsigned count=writer && enable && n==1 && hz>=100U ? 6U : 0U;
+            for (unsigned i=0;i<8;++i) assert(pace.sooner(200+i*100)==(i<count));
+        }
+    pace.arm(true,1,120,true);
+    assert(pace.sooner(1199) && !pace.sooner(1200) && !pace.left);
+    puts("PASS single-writer retry budget, deadline and default mode");
     for(unsigned phase=0;phase<6;++phase)for(bool ext:{false,true}) {
         Queue q;
         q.tbExternal=ext;
@@ -547,7 +561,24 @@ static void checkQueue() {
     puts("PASS pending queue cancellation, reentrant reuse and completion timestamps");
 }
 
+@cadence@
+static void checkCadence() {
+    FlipCadence c{};
+    c.record(0xfffffffeU,0xffffffffU);
+    c.record(0xffffffffU,0);
+    c.record(1,2);
+    c.record(2,4);
+    c.record(6,9);
+    c.record(9,5000);
+    assert(c.n==6 && c.single==1 && c.multiple==3 && c.preArm==2 && c.lateCheck==2);
+    assert(c.maxStep==5 && c.discontinuity==1);
+    c.nextBatch(); c.record(5000,5001);
+    assert(c.n==1 && c.single==1 && !c.multiple && !c.discontinuity);
+    printf("PASS scan count wrap, pre-arm gaps and confirmation intervals\n");
+}
+
 int main(int argc,char **argv) {
+    checkCadence();
     checkQueue();
     checkCut(); checkAux(); checkStop(); checkLinks();
     using namespace baldurVideo;
@@ -646,10 +677,12 @@ def main():
         "if(unplugDuringCopy){unplugDuringCopy=false; ++st->generation;}"))
     text = text.replace("@epoch@", gop[epoch:gop.index('extern "C" bool baldur_gop_external_wake(', epoch)])
     text = text.replace("@latched@", gop[latched:gop.index('extern "C" uint64_t baldur_gop_external_phase(', latched)])
+    text = text.replace("@pace@", swap[swap.index("struct TbExtPace {"):swap.index("uint64_t tbExtLastCopy;")])
     text = text.replace("@poll@", swap[poll:swap.index("void tbExtTick(", poll)])
     first = swap.index("void tbExtForgetPending()")
     text = text.replace("@cleanup@", swap[first:swap.index("void tbExtSubmit()", first)])
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
+    text = text.replace("@cadence@", scan[scan.index("struct FlipCadence {"):scan.index("struct Trial {")])
     pos = scan.index("const bool slow = state.plan.t.refresh_hz")
     aux = train.index("bool dpcd(bool read,")
     for name, snippet in {

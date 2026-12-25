@@ -1248,6 +1248,7 @@ static int requestDisplay(CFStringRef key, unsigned mode) {
         IOObjectRelease(service);
         fprintf(stderr, "%s service=%s action=%u IOReturn=0x%08x\n",
                 CFEqual(key,CFSTR("BaldurDpPattern")) ? dpOps[mode] :
+                    CFEqual(key,CFSTR("BaldurExtPacing")) ? "ext-pacing" :
                     CFEqual(key,CFSTR("BaldurExtFlush")) ? "ext-flush" : "plane", name, mode, unsigned(rc));
         return rc != kIOReturnSuccess;
     }
@@ -2038,6 +2039,8 @@ int main(int argc, char **argv) { @autoreleasepool {
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
                               cover,region,material,over,steps,checkSession,size,webkit);
         }
+        if (!strcmp(argv[1],"ext-pacing") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
+            return requestDisplay(CFSTR("BaldurExtPacing"),unsigned(argv[2][0]-'0'));
         if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1") || !strcmp(argv[2],"2")))
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
         for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)

@@ -1305,6 +1305,20 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 	return done;
 }
 
+// Runtime A/B only. This policy changes no sink or panel registers.
+static unsigned externalPacing;
+extern "C" bool baldur_dp_set_external_pacing(unsigned mode)
+{
+	if (mode > 1U) return false;
+	__atomic_store_n(&externalPacing, mode, __ATOMIC_RELEASE);
+	return true;
+}
+
+extern "C" bool baldur_dp_external_pacing(void)
+{
+	return __atomic_load_n(&externalPacing, __ATOMIC_ACQUIRE) != 0;
+}
+
 extern "C" bool baldur_dp_set_external_flush(unsigned mode)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
