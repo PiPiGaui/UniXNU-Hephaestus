@@ -25,12 +25,13 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R81 原生插件与 R75 内核](records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
+**最近一次真机验证**　[R126 已完成整包回读和正常重启](records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **真机验证**　[R130](records/2026-12-25-r130.md) 独立进程的共享视图单帧中位耗时从 7.19 降至 4.51 毫秒。内屏两路扫描约 120 Hz，八轮快速移窗时整屏换址每秒约 102 至 115 次。
 - **主机测试校准**　[R129](records/2026-12-25-r129.md) R121 的新版对照从创建时就选择 A840。两种负载的 16 帧指令均一致。
 - **分层测试**　[R128](records/2026-12-25-r128.md) 结束采样后单独核对每层未完成的命令，等待时间不计入帧率。独立工具已签名，待真机复测。
 - **内屏中断**　[R127](records/2026-12-25-r127.md) 新周期不沿用旧时间戳，避免把休眠或未监听的间隔计作一帧。仅完成编译和模拟回放。
-- **联合候选**　[R126](records/2026-12-25-r126.md) R125 内核和 R121 插件已完成签名与六版对照。相对 R123 仅更换内核，尚未部署。
+- **联合候选**　[R126](records/2026-12-25-r126.md) R125 内核和 R121 插件已完成签名与六版对照。部署结果见 R130。
 - **外屏重接**　[R125](records/2026-12-25-r125.md) 区分同一连接换档与重新接屏，阻止旧帧转入新连接。内核已编译，尚未部署。
 - **外屏清队**　[R124](records/2026-12-25-r124.md) 系统取消待处理帧时同步清理本地状态。128 组同址复用回放通过，待真机验证。
 - **联合候选**　[R123](records/2026-12-25-r123.md) R122 内核和 R121 原生插件已合包。五版共 1,280 块比对通过，尚未部署。
@@ -243,9 +244,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R129 的实测索引与早期移植结果</summary>
+<summary>R38 至 R130 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R130 真机部署](records/2026-12-25-r130.md)。R126 独立回读通过，原生桌面与独立插件分开验收。
 
 [R129 模拟校准](records/2026-12-25-r129.md)。从创建设备开始对齐 A840 配置，区分主机回放与平板数据。
 
@@ -461,12 +464,13 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　The [R81 native plugin and R75 kernel](records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](records/2026-12-25-r84.md). The cause is under investigation.
+**Last device test**　[R126 passed full readback and restarted normally](records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R130](records/2026-12-25-r130.md) records R126 on the tablet. Shared-view median time fell from 7.19 to 4.51 ms. Internal screen swaps ranged from 102 to 115 per second.
 - [R129](records/2026-12-25-r129.md) aligns the mock transport and frontend on A840. Sixteen frames matched across the R120 and R121 builds.
 - [R128](records/2026-12-25-r128.md) checks late Metal completions separately from the timed display run. Host tests passed, tablet comparison pending.
 - [R127](records/2026-12-25-r127.md) isolates VBlank intervals across sleep and interrupt gaps. Host replay retained a genuine 50 ms interval. Hardware tests are pending.
-- [R126](records/2026-12-25-r126.md) integrates the R125 kernel with the R121 plugin. Six local images passed payload verification. Device tests are pending.
+- [R126](records/2026-12-25-r126.md) integrates the R125 kernel with the R121 plugin. Six local images passed payload verification. See R130 for device results.
 - [R125](records/2026-12-25-r125.md) tracks DisplayPort attachments across coalesced events and rejects old frames. Only host replay has been completed.
 - [R124](records/2026-12-25-r124.md) resets pending external swap state when the system cancels the queue. Same-address reuse passed host replay. Device verification is pending.
 - [R123](records/2026-12-25-r123.md) combines the R122 kernel and R121 plugin. All 1,280 blocks across five images passed offline checks. No device update.
