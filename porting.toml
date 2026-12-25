@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R134 adds bounded-rate notifications for an unread SoCCP OPEN. Replay and kernel build passed. No deployment. The second unexpected restart on R133 returned both display processes to the compatibility driver with 4K120 available. See records/2026-12-25-r134.md.",
   "R133 booted on the tablet with 4K120. The optional early fence retry did not consistently improve throughput. Internal occlusion changed external cadence. An unexpected new boot left SoCCP at wait-open. See records/2026-12-25-r133.md.",
   "R132 measured 110.92 versus 97.80 external latches per second for matched local WebKit windows without and with a moving panel window. Parallel cache maintenance gave no consistent throughput gain. See records/2026-12-25-r132.md.",
   "R131 measured 80.99 external latches per second over 50 samples during manual Safari dragging at 4K120. No underruns. Independent motion requests now report oversubscription. See records/2026-12-25-r131.md.",

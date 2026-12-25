@@ -1325,7 +1325,7 @@ struct SoccpPan {
 	unsigned readPos, writePos, outstanding, waitTicks, enableTries, notices;
 	bool enabled;
 	uint32_t desc, descSize, tx, rx, initial[4];
-	uint32_t slave, kicks, smpKicks, lastOwner, lastOp, batteryTx, batteryRx;
+	uint32_t slave, kicks, openKicks, smpKicks, lastOwner, lastOp, batteryTx, batteryRx;
 	QcomUcsi ucsi;
 	uint8_t ucsiPacket[QCOM_UCSI_MAX_MESSAGE];
 	uint32_t ucsiPending, ucsiWait, ucsiTx, ucsiRx, ucsiMisses;
@@ -1618,6 +1618,34 @@ bool soccpIndex(uint32_t pos, uint32_t bytes)
 	return !(pos & 7U) && pos < bytes;
 }
 
+/* A warm handoff can already contain VERSION and VERSION_ACK. In
+ * that case waiting for version_agreed no longer protects the following
+ * OPEN. Ring only for an unchanged, unread FIFO during channel bring-up.
+ * Never enqueue a duplicate message or write either remote cursor. */
+struct SoccpOpenRetry {
+	uint32_t head, tail, quiet, attempts;
+	bool due(const QcomGlink &g, const QcomGlinkChannel &c) {
+		if (g.broken || !g.version_agreed || c.up || c.open_sent != 1U) {
+			*this = {};
+			return false;
+		}
+		const uint32_t h = *g.tx.head, t = *g.tx.tail;
+		if (!soccpIndex(h, g.tx.length) || !soccpIndex(t, g.tx.length) ||
+		    h == t || h != head || t != tail) {
+			head = h;
+			tail = t;
+			quiet = attempts = 0;
+			return false;
+		}
+		// 20 ms per poll. Back off to one reminder per 30 seconds,
+		// matching the existing version retry on an unresponsive peer.
+		if (++quiet < (attempts < 3U ? 50U : 1500U)) return false;
+		quiet = 0;
+		if (attempts < 3U) ++attempts;
+		return true;
+	}
+};
+
 void soccpFindRx(SoccpPan *s)
 {
 	uint32_t offset = 0, bytes = 0;
@@ -1716,6 +1744,7 @@ void soccpReport(SoccpPan *s, int poll)
 		r->setProperty("BaldurSoCCPSlave", s->slave, 32);
 		r->setProperty("BaldurSoCCPSmpKicks", s->smpKicks, 32);
 		r->setProperty("BaldurSoCCPKicks", s->kicks, 32);
+		r->setProperty("BaldurSoCCPOpenKicks", s->openKicks, 32);
 		r->setProperty("BaldurSoCCPTx", g.tx_messages, 32);
 		r->setProperty("BaldurSoCCPRx", g.rx_messages, 32);
 		r->setProperty("BaldurSoCCPVersion", g.version_agreed, 32);
@@ -1757,6 +1786,7 @@ void soccpThread(void *, wait_result_t)
 	QcomGlink &g = s->link;
 	QcomGlinkChannel &c = *s->channel;
 	unsigned openWait = 0;
+	SoccpOpenRetry retry = {};
 	for (unsigned tick = 0U;; ++tick) {
 		const bool wasUp = c.up;
 		if (tick % 10U == 0U) {
@@ -1791,6 +1821,11 @@ void soccpThread(void *, wait_result_t)
 			thread_terminate(current_thread());
 			return;
 		}
+		const bool reminded = retry.due(g, c);
+		if (reminded) {
+			soccpKick(s);
+			++s->openKicks;
+		}
 		if (gSoccpPan) soccpCommand(s);
 		if (gSoccpUcsi) soccpUcsiTick(s);
 		if (gSoccpBattery) {
@@ -1804,7 +1839,7 @@ void soccpThread(void *, wait_result_t)
 			baldur_battery_soccp_tick(c.up, sinks);
 			gSoccpSender = nullptr;
 		}
-		if (wasUp != (bool)c.up || tick == 100U || tick % 1250U == 0U) soccpReport(s, poll);
+		if (reminded || wasUp != (bool)c.up || tick == 100U || tick % 1250U == 0U) soccpReport(s, poll);
 		IOSleep(20U);
 	}
 }
