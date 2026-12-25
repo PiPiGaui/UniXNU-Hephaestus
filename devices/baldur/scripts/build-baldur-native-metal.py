@@ -268,6 +268,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-work.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
+    # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
+    run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
         "run_pm4_a8xx_tests; run_pm4_a8xx_tests(Path.cwd())", cwd=src)
     bundle = out / "NativeAdrenoMetal.bundle"
