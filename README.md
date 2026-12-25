@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](devices/baldur/records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **原生纹理对照**　[R136](devices/baldur/records/2026-12-25-r136.md) 两种原生插件独立测试 6,048 帧，像素一致。共享视图编码有改善，普通纹理出现回退，保留实验开关。
 - **双屏实时采样**　[R135](devices/baldur/records/2026-12-25-r135.md) 在 R133 兼容会话连续记录 145 秒。网页测试窗单独运动时外屏每秒锁存 112.08 次，双屏同时运动时为 91.18 次。
 - **长边通道恢复**　[R134](devices/baldur/records/2026-12-25-r134.md) 记录 R133 重启后长边与电池的恢复过程。新内核仅在打开通道且未读队列停滞时补发通知，回放通过，尚未上机。两次非预期重启仍在排查。
 - **双屏送帧**　[R133](devices/baldur/records/2026-12-25-r133.md) 复验 4K120，内屏窗口叠放影响外屏合成。另一次重启后通信通道未就绪，正在排查。
@@ -196,6 +197,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](devices/baldur/records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R136](devices/baldur/records/2026-12-25-r136.md) keeps descriptor snapshots opt-in after 6,048 checked frames showed mixed performance on the tablet.
 - [R135](devices/baldur/records/2026-12-25-r135.md) adds live display and GPU snapshots. The R133 compatibility desktop averaged 112.08 external latches per second with WebKit movement alone and 91.18 with concurrent panel movement.
 - [R134](devices/baldur/records/2026-12-25-r134.md) replays an unread SoCCP OPEN and retries the notification without duplicating the packet. Kernel built, pending device validation. Two unexpected R133 restarts remain under investigation.
 - [R133](devices/baldur/records/2026-12-25-r133.md) measured dual-screen timing at 4K120. A subsequent boot stalled during SoCCP channel setup.

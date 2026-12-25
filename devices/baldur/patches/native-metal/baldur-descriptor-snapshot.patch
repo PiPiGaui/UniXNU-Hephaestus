@@ -1,0 +1,384 @@
+Baldur A840 immutable descriptor snapshots after baldur-texture.patch.
+Compare descriptor inputs explicitly and avoid overwriting published words.
+Based on UniXNU/NativeMetal, objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11496,6 +11496,16 @@
+ @property(copy, nullable) NSString *label;
+ @end
+
++// No bit fields, implicit padding or truncated row pitches. The shape of an
++// ordinary texture comes from its private descriptor. Aliases and external
++// surfaces also check the complete shape on each use.
++struct BaldurTextureInputs {
++    uint64_t va, planeVa, token, rows, planeRows, flagVa, pixelVa, owner;
++    uint32_t generation, width, height, stride, levels, layerBytes;
++    uint32_t formatLayout, samples, flagPitch, flagArrayPitch, swizzle, lod;
++};
++static_assert(sizeof(BaldurTextureInputs) == 112, "field comparison requires no padding");
++
+ @interface NMV2Texture : NMV2Object <MTLTexture> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -11584,12 +11594,10 @@
+     BOOL _backingPurged;
+     BOOL _pinnedParentBuffer;
+     BOOL _pinnedParentTexture;
+-    uint64_t _cachedA740DescGpuVa;
+-    uint64_t _cachedA740DescKey;
+-    uint64_t _baldurDescPrefix;
+-    uintptr_t _baldurDescOwner;
+-    // 0 = empty, 1 = being published, 2 = ready. Readers acquire on 2; the one publisher releases
+-    // after the descriptor words and VA are written, so no thread copies a half-written descriptor.
++    BaldurTextureInputs _baldurInputs;
++    uint64_t _baldurShape[8];
++    // A published descriptor is immutable for the lifetime of this texture.
++    // 0 empty, 1 publishing, 2 available, 3 retired (pack locally thereafter).
+     std::atomic<uint8_t> _cachedA740DescState;
+     uint32_t _tier2TexSlot;
+     pid_t _responsiblePid;
+@@ -11615,66 +11623,39 @@
+     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
+ }
+
+-// OPD2511 M4.2: full descriptor-input fingerprint. The old cache key only checked _res.gpu_va,
+-// so a VA reuse or any stride/format/mip/layer/swizzle mutation could keep sampling with a stale
+-// descriptor. Mix every input consumed by _packA740Descriptor (and the small-half fixup).
+-static inline uint64_t baldur_desc_prefix(const NMV2Texture *t, uint64_t va, uint64_t planeVa) {
+-    uint64_t h = 1469598103934665603ULL;
+-    const auto mix = [&h](uint64_t v) {
+-        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+-    };
+-    mix(va);
+-    mix(planeVa);
+-    mix(t->_desc ? (uint64_t)t->_desc.width : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.height : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.depth : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.arrayLength : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.mipmapLevelCount : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.textureType : 0ULL);
+-    mix(t->_desc ? (uint64_t)t->_desc.sampleCount : 0ULL);
+-    return h;
+-}
+-
+-static inline uint64_t baldur_desc_suffix(const NMV2Texture *t, uint64_t h) {
+-    const auto mix = [&h](uint64_t v) {
+-        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+-    };
+-    mix(t->_hwDescWidth);
+-    mix(t->_hwDescHeight);
+-    mix(t->_hwDescStride);
+-    mix(t->_hwDescMips);
+-    mix(t->_bytesPerRow);
+-    mix(t->_plane1BytesPerRow);
+-    mix(t->_layerSizeBytes);
+-    mix(t->_nmPixelFormat);
+-    mix(t->_layout);
+-    mix(t->_hwSampleCount);
+-    mix(t->_ubwcFlagVa);
+-    mix(t->_ubwcFlagPitch);
+-    mix(t->_ubwcFlagArrayPitch);
+-    mix(t->_ubwcPixelVa);
+-    const uint32_t swiz = (uint32_t)t->_swizzle[0] | ((uint32_t)t->_swizzle[1] << 8) |
+-                          ((uint32_t)t->_swizzle[2] << 16) | ((uint32_t)t->_swizzle[3] << 24);
+-    mix(swiz);
+-    uint32_t lodBits = 0u;
+-    memcpy(&lodBits, &t->_minLodClamp, sizeof(lodBits));
+-    mix(lodBits);
+-    return h;
+-}
+-
+-// The render encoder has acquired state 2. For an ordinary texture the
+-// seven shape properties are read from our private descriptor copy. Only
+-// reuse that part of the fingerprint for the same object and address.
+-// Rehash hardware overrides, row/layer layout, format, swizzle and LOD.
+-// A view, an external surface or a second plane always takes the full path.
+-static inline uint64_t baldur_render_desc_key(const NMV2Texture *t) {
+-    const uint64_t va = t->_res.gpu_va;
+-    const uint64_t planeVa = t->_plane1Res.gpu_va;
+-    if (t->_baldurDescOwner && t->_baldurDescOwner == (uintptr_t)(__bridge const void *)t->_desc &&
+-        t->_cachedA740DescGpuVa == va && !planeVa) {
+-        return baldur_desc_suffix(t, t->_baldurDescPrefix);
+-    }
+-    return baldur_desc_suffix(t, baldur_desc_prefix(t, va, planeVa));
++static inline BaldurTextureInputs baldur_texture_inputs(const NMV2Texture *t) {
++    uint32_t swizzle=0, lod=0;
++    memcpy(&swizzle,t->_swizzle,sizeof(swizzle));
++    memcpy(&lod,&t->_minLodClamp,sizeof(lod));
++    return {t->_res.gpu_va, t->_plane1Res.gpu_va, t->_res.token_id,
++        t->_bytesPerRow, t->_plane1BytesPerRow, t->_ubwcFlagVa, t->_ubwcPixelVa,
++        (uintptr_t)(__bridge const void *)t->_desc, t->_res.token_generation,
++        t->_hwDescWidth, t->_hwDescHeight, t->_hwDescStride, t->_hwDescMips,
++        t->_layerSizeBytes, t->_nmPixelFormat | (uint32_t(t->_layout) << 16),
++        t->_hwSampleCount, t->_ubwcFlagPitch, t->_ubwcFlagArrayPitch, swizzle, lod};
++}
++
++static inline void baldur_texture_shape(const NMV2Texture *t, uint64_t (&shape)[8]) {
++    shape[0]=t->_desc.width;
++    shape[1]=t->_desc.height;
++    shape[2]=t->_desc.depth;
++    shape[3]=t->_desc.arrayLength;
++    shape[4]=t->_desc.mipmapLevelCount;
++    shape[5]=t->_desc.textureType;
++    shape[6]=t->_desc.sampleCount;
++    shape[7]=t->_desc.pixelFormat;
++}
++
++static inline bool baldur_texture_hit(const NMV2Texture *t) {
++    // The caller acquired state 2. A key change takes the local pack path
++    // without overwriting any words that another encoder may be copying.
++    const auto live=baldur_texture_inputs(t);
++    if (!live.va || !live.owner || memcmp(&live,&t->_baldurInputs,sizeof(live))) return false;
++    if (!t->_parentTexture && !t->_parentBuffer && !t->_iosurface && !t->_iosurfaceShadowRoot &&
++        !t->_heap && !t->_xr10FP16 && !live.planeVa && t->_nmPixelFormat) return true;
++    uint64_t shape[8];
++    baldur_texture_shape(t,shape);
++    return memcmp(shape,t->_baldurShape,sizeof(shape))==0;
+ }
+
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+@@ -16236,9 +16217,7 @@
+         _ownedPoolEpoch = 0ULL;
+         _ownedPoolAllocBytes = 0ULL;
+         oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+-        _cachedA740DescGpuVa = 0ULL;
+-        _cachedA740DescKey = 0ULL;
+-        _cachedA740DescState.store(0u, std::memory_order_release);
++        _cachedA740DescState.store(3u, std::memory_order_release);
+         _backingPurged = YES;
+         _purgeableState = MTLPurgeableStateEmpty;
+         const uint64_t nextGen = _purgeGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+@@ -16283,9 +16262,7 @@
+                 _ownedPoolAllocBytes = 0ULL;
+             }
+             oldSlot = __atomic_exchange_n(&_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+-            _cachedA740DescGpuVa = 0ULL;
+-            _cachedA740DescKey = 0ULL;
+-            _cachedA740DescState.store(0u, std::memory_order_release);
++            _cachedA740DescState.store(3u, std::memory_order_release);
+             _backingPurged = YES;
+             _purgeableState = MTLPurgeableStateEmpty;
+             newGen = _purgeGen.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+@@ -16401,9 +16378,7 @@
+                                 _res = info;
+                                 _backingPurged = NO;
+                                 _purgeableState = MTLPurgeableStateNonVolatile;
+-                                _cachedA740DescGpuVa = 0ULL;
+-                                _cachedA740DescKey = 0ULL;
+-                                _cachedA740DescState.store(0u, std::memory_order_release);
++                                _cachedA740DescState.store(3u, std::memory_order_release);
+                                 _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
+                                 restored = YES;
+                             } else {
+@@ -18050,14 +18025,8 @@
+ }
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+-    const uint64_t va = _res.gpu_va, planeVa = _plane1Res.gpu_va;
+-    const uintptr_t owner = (!_parentTexture && !_parentBuffer && !_iosurface && !_iosurfaceShadowRoot &&
+-                             !_heap && !_xr10FP16 && !planeVa && _nmPixelFormat != 0)
+-        ? (uintptr_t)(__bridge const void *)_desc : 0;
+-    const uint64_t prefix = baldur_desc_prefix(self, va, planeVa);
+-    const uint64_t descKey = baldur_desc_suffix(self, prefix);
+     const uint8_t cacheState = _cachedA740DescState.load(std::memory_order_acquire);
+-    if (cacheState == 2u && _cachedA740DescKey == descKey) {
++    if (cacheState == 2u && baldur_texture_hit(self)) {
+         nm_a740_copy_descriptor(outDwords, _cachedA740Descriptor);
+         return YES;
+     }
+@@ -18101,18 +18070,19 @@
+         return NO;
+     }
+     nm_v2_note_small_half_view(&p, localDesc);  // OPD2511 M2.12: no-op unless small half-float
+-    // Publish the cache if it is empty or holds a stale key (e.g. VA reuse / stride change).
+-    // A concurrent publisher (state 1) wins; we still return our freshly packed localDesc.
+-    uint8_t expected = cacheState;
+-    if (cacheState != 1u &&
++    // Only the first successful encoder publishes. A purge or a layout
++    // transition can retire even an in-progress publication. Never restore
++    // state 2 over a retirement, and never spin on another encoder.
++    uint8_t expected = 0;
++    if (cacheState == 0u &&
+         _cachedA740DescState.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel,
+                                                      std::memory_order_relaxed)) {
+         nm_a740_copy_descriptor(_cachedA740Descriptor, localDesc);
+-        _cachedA740DescGpuVa = va;
+-        _baldurDescPrefix = prefix;
+-        _baldurDescOwner = owner;
+-        _cachedA740DescKey = descKey;
+-        _cachedA740DescState.store(2u, std::memory_order_release);
++        _baldurInputs=baldur_texture_inputs(self);
++        baldur_texture_shape(self,_baldurShape);
++        expected=1u;
++        _cachedA740DescState.compare_exchange_strong(expected, 2u, std::memory_order_release,
++                                                     std::memory_order_relaxed);
+     }
+     nm_a740_copy_descriptor(outDwords, localDesc);
+     return YES;
+@@ -30015,8 +29985,7 @@
+             baseTex->_physRange = compPhysRange;
+             baseTex->_bytesPerRow = ubwcPitch;
+             baseTex->_bytesPerImage = (NSUInteger)ubwcLayout.total_bo_bytes;
+-            baseTex->_cachedA740DescKey = 0ULL;
+-            baseTex->_cachedA740DescState.store(0u, std::memory_order_release);
++            baseTex->_cachedA740DescState.store(3u, std::memory_order_release);
+             const uint32_t oldBaseSlot = __atomic_exchange_n(&baseTex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+             if (oldBaseSlot != 0u) [st _freeTier2TexSlot:oldBaseSlot];
+             baseTex->_wsUbwcCandidate = NO;
+@@ -30050,8 +30019,7 @@
+                 tex->_physRange = baseTex->_physRange;
+                 tex->_bytesPerRow = ubwcPitch;
+                 tex->_bytesPerImage = baseTex->_bytesPerImage;
+-                tex->_cachedA740DescKey = 0ULL;
+-                tex->_cachedA740DescState.store(0u, std::memory_order_release);
++                tex->_cachedA740DescState.store(3u, std::memory_order_release);
+                 const uint32_t oldChildSlot = __atomic_exchange_n(&tex->_tier2TexSlot, 0u, __ATOMIC_ACQ_REL);
+                 if (oldChildSlot != 0u) [st _freeTier2TexSlot:oldChildSlot];
+             }
+@@ -38070,8 +38038,7 @@
+                 uint32_t *dstDesc = slotPtr(tdSlot);
+                 BOOL packedOk = NO;
+                 if (tex->_cachedA740DescState.load(std::memory_order_acquire) == 2u &&
+-                    tex->_res.gpu_va != 0ULL &&
+-                    tex->_cachedA740DescKey == baldur_render_desc_key(tex)) {
++                    baldur_texture_hit(tex)) {
+                     nm_a740_copy_descriptor(dstDesc, tex->_cachedA740Descriptor);
+                     packedOk = YES;
+                 } else {
+@@ -49478,6 +49445,42 @@
+     return [(NMV2Texture *)tex _packA740Descriptor:outDwords];
+ }
+
++// Host only. Change one input at a time with no concurrent users, then
++// retire the cache and check that later packs cannot publish over retirement.
++extern "C" bool baldur_test_snapshot(id<MTLTexture> texture) {
++    NMV2Texture *t=(NMV2Texture *)texture;
++    if (t->_cachedA740DescState.load(std::memory_order_acquire)!=2u || !baldur_texture_hit(t)) return false;
++    auto rejects=[&](auto &value) {
++        const auto saved=value;
++        value=saved ^ 1u;
++        const bool miss=!baldur_texture_hit(t);
++        value=saved;
++        return miss && baldur_texture_hit(t);
++    };
++    if (!rejects(t->_res.gpu_va) || !rejects(t->_plane1Res.gpu_va) ||
++        !rejects(t->_res.token_id) || !rejects(t->_res.token_generation) ||
++        !rejects(t->_bytesPerRow) || !rejects(t->_plane1BytesPerRow) ||
++        !rejects(t->_layerSizeBytes) || !rejects(t->_hwSampleCount) ||
++        !rejects(t->_hwDescWidth) || !rejects(t->_hwDescHeight) ||
++        !rejects(t->_hwDescStride) || !rejects(t->_hwDescMips) ||
++        !rejects(t->_layout) || !rejects(t->_nmPixelFormat) ||
++        !rejects(t->_ubwcFlagVa) || !rejects(t->_ubwcPixelVa) ||
++        !rejects(t->_ubwcFlagPitch) || !rejects(t->_ubwcFlagArrayPitch)) return false;
++    for (unsigned i=0; i<4; ++i) if (!rejects(t->_swizzle[i])) return false;
++    const float lod=t->_minLodClamp;
++    t->_minLodClamp=lod+1.f;
++    const bool missed=!baldur_texture_hit(t);
++    t->_minLodClamp=lod;
++    if (!missed) return false;
++    if (t->_parentTexture) {
++        for (unsigned i=0; i<8; ++i) if (!rejects(t->_baldurShape[i])) return false;
++    }
++    t->_cachedA740DescState.store(3u,std::memory_order_release);
++    uint32_t local[16];
++    return [t _packA740Descriptor:local] && t->_cachedA740DescState.load()==3u &&
++        !memcmp(local,t->_cachedA740Descriptor,sizeof(local));
++}
++
+ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+                                                  uint64_t *outHits,
+                                                  uint64_t *outMisses,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -443,6 +443,28 @@
+     id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+     assert(t != nil);
+     return t;
++}
++
++extern "C" bool baldur_test_snapshot(id<MTLTexture> texture);
++
++static void test_baldur_descriptor_snapshot(id<MTLDevice> dev) {
++    MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
++        MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
++    d.usage=MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView;
++    d.storageMode=MTLStorageModePrivate;
++    id<MTLTexture> root=[dev newTextureWithDescriptor:d];
++    id<MTLTexture> view=[root newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
++    assert(root && view && root!=view);
++    for (id<MTLTexture> tex in @[root,view]) {
++        uint32_t results[64][16]={};
++        auto *out=results;
++        dispatch_apply(64,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t i) {
++            @autoreleasepool { assert(nm_v2_host_test_texture_pack_a740_desc(tex,out[i])); }
++        });
++        for (unsigned i=1; i<64; ++i) assert(!memcmp(results[0],results[i],sizeof(results[0])));
++        assert(baldur_test_snapshot(tex));
++    }
++    printf("PASS: concurrent texture packing, descriptor inputs, view shape and retirement\n");
+ }
+
+ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
+@@ -6082,6 +6104,7 @@
+         id<MTLDevice> dev = nm_v2_create_host_test_device();
+         assert(dev != nil);
+         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
++        NMV2_RUN_TEST(test_baldur_descriptor_snapshot, dev);
+         NMV2_RUN_TEST(test_base_limits_table, dev);
+         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
+         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
