@@ -252,8 +252,11 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
     const uint32_t update=word(kRequestMasks),ready=word(kRequestMasks+4),bg=word(kRequestMasks+8);
     if(surfaces[1] || surfaces[2] || surfaces[3] || word(kRequestDropReasons))return false;
     if(!pending) {
-        if(word(kRequestOptions) || word(kRequestOptions+4) ||
-           word(kRequestDims)!=tbExtWidth || word(kRequestDims+4)!=tbExtHeight)return false;
+        const uint32_t reqW=word(kRequestDims), reqH=word(kRequestDims+4);
+        const bool dimMatch=(reqW==tbExtWidth && reqH==tbExtHeight);
+        if(word(kRequestOptions) || word(kRequestOptions+4))return false;
+        if(!dimMatch && (!s || !baldur_dp_external_scale ||
+           reqW<320U || reqH<200U || reqW>16384U || reqH>16384U))return false;
         ticket.surface=uintptr_t(s);
         ticket.ready=ready;
         if(!s)return native_legacy_blank_state(update,ready,bg);
@@ -264,8 +267,25 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
         if((word(0x268u) & 7U)!=0U)return false;
         memcpy(ticket.src,bytes+kRequestRect0,sizeof(ticket.src));
         memcpy(ticket.dst,bytes+kRequestRect1,sizeof(ticket.dst));
-        ticket.scaled=!native_legacy_is_full_rect(ticket.src,tbExtWidth,tbExtHeight) ||
-                      !native_legacy_is_full_rect(ticket.dst,tbExtWidth,tbExtHeight);
+        if(!dimMatch) {
+            /* R158 (DP-BUG-3): Scale logical macOS mirror/720p destination coordinates
+             * proportionally into the active physical DP link geometry while preserving
+             * aspect ratio / exact sub-rectangle placement. */
+            if(!native_legacy_rect_in_bounds(ticket.dst,reqW,reqH))return false;
+            const uint32_t sx0=uint32_t((uint64_t(ticket.dst[0])*tbExtWidth)/reqW);
+            const uint32_t sy0=uint32_t((uint64_t(ticket.dst[1])*tbExtHeight)/reqH);
+            const uint32_t sx1=uint32_t((uint64_t(ticket.dst[0]+ticket.dst[2])*tbExtWidth+reqW-1U)/reqW);
+            const uint32_t sy1=uint32_t((uint64_t(ticket.dst[1]+ticket.dst[3])*tbExtHeight+reqH-1U)/reqH);
+            const uint32_t dx1=sx1>tbExtWidth?tbExtWidth:sx1;
+            const uint32_t dy1=sy1>tbExtHeight?tbExtHeight:sy1;
+            if(dx1<=sx0 || dy1<=sy0)return false;
+            ticket.dst[0]=sx0; ticket.dst[1]=sy0;
+            ticket.dst[2]=dx1-sx0; ticket.dst[3]=dy1-sy0;
+            ticket.scaled=true;
+        } else {
+            ticket.scaled=!native_legacy_is_full_rect(ticket.src,tbExtWidth,tbExtHeight) ||
+                          !native_legacy_is_full_rect(ticket.dst,tbExtWidth,tbExtHeight);
+        }
         if(ticket.scaled && (!baldur_dp_external_scale ||
            !native_legacy_rect_in_bounds(ticket.dst,tbExtWidth,tbExtHeight)))return false;
     } else {
@@ -331,12 +351,12 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
             return true;
         }
     }
-    if(tbExtConnected && request && ++tbExtRejects<=3) {
+    if(tbExtConnected && request && (++tbExtRejects<=8U || (tbExtRejects%256U)==0U)) {
         const auto *bytes=reinterpret_cast<const unsigned char *>(request);
         uint32_t masks[3],dims[2];
         memcpy(masks,bytes+kRequestMasks,sizeof(masks));memcpy(dims,bytes+kRequestDims,sizeof(dims));
-        IOLog("BALDUR-EXTDISP: rejected %ux%u on %ux%u@%u masks=%x/%x/%x depth=%u\n",
-              dims[0],dims[1],tbExtWidth,tbExtHeight,tbExtHz,masks[0],masks[1],masks[2],validatedCount());
+        IOLog("BALDUR-EXTDISP: rejected #%u %ux%u on %ux%u@%u masks=%x/%x/%x depth=%u\n",
+              tbExtRejects,dims[0],dims[1],tbExtWidth,tbExtHeight,tbExtHz,masks[0],masks[1],masks[2],validatedCount());
         tbExtGeometry("reject",request,f);
     }
     return false;
@@ -380,6 +400,17 @@ static int tbExtHalfBlit(volatile void *dst,uint64_t dstBytes,uint64_t dstStride
     const auto *c=static_cast<const TbExtHalfCtx *>(arg);
     return native_legacy_blit_scaled(dst,dstBytes,dstStride,w,h,
         c->pixels,c->bytes,c->stride,c->src,c->dst,1,c->table,0xff000000U);
+}
+static unsigned tbExtZcCacheMode() {
+    static int cached=-1;
+    int v=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(v<0) {
+        unsigned m=1U; /* 0=serial dc civac, 1=2-thread dc cvac (default), 2=2-thread dc civac */
+        (void)PE_parse_boot_argn("baldur-zc-cache",&m,sizeof(m));
+        v=int(m<=2U?m:1U);
+        __atomic_store_n(&cached,v,__ATOMIC_RELEASE);
+    }
+    return unsigned(v);
 }
 bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(!f.memory) {
@@ -437,15 +468,43 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     const uintptr_t start=map->getVirtualAddress();
     if(start>UINTPTR_MAX-f.base || start+f.base>UINTPTR_MAX-f.bytes)return false;
     const void *pixels=reinterpret_cast<const void *>(start+f.base);
-    // A retry still owns the same immutable source and cached mapping. Avoid
-    // invalidating another full frame just because the DP slot was busy.
-    if(tbExtStage!=TbExtStage::Flushed) {
+    const bool zcEligible=!f.half && !ticket.scaled &&
+        &baldur_dp_external_present_zc && &baldur_dpu_ext_smmu_zc_ready &&
+        baldur_dpu_ext_smmu_zc_ready();
+    bool cleanedOnly=false;
+    if(zcEligible) {
+        /* R158 (B2): Check DP slot readiness BEFORE cleaning cache so we never
+         * mark Flushed on a busy slot and skip cleaning on a later retry! */
+        if(&baldur_dp_external_slot_ready && !baldur_dp_external_slot_ready()) {
+            ++tbExtPerf.busy;
+            if(!tbExtSlotStart)tbExtSlotStart=nowUs();
+            return false;
+        }
+        const uint64_t flushStart=nowUs();
+        const unsigned zcMode=tbExtZcCacheMode();
+        unsigned helper=0;
+        bool canceled=false;
+        cleanedOnly=(zcMode==1U);
+        if(zcMode>0U && &baldur_dp_external_clean_zc &&
+           baldur_dp_external_clean_zc(pixels,unsigned(f.bytes),cleanedOnly,&helper,&canceled)) {
+            ++tbExtPerf.flushJobs;
+            if(helper && helper<f.bytes)++tbExtPerf.flushShared;
+            if(canceled)++tbExtPerf.flushCanceled;
+            tbExtPerf.flushHelperKiB+=helper>>10;
+        } else if(cleanedOnly) {
+            clean_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+        } else {
+            flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        const unsigned elapsed=unsigned(nowUs()-flushStart);
+        tbExtPerf.flushUs+=elapsed;
+        if(elapsed>tbExtPerf.flushMax)tbExtPerf.flushMax=elapsed;
+    } else if(tbExtStage!=TbExtStage::Flushed) {
+        // Static-copy path: retry still owns the same immutable source.
         const uint64_t startUs=nowUs();
         unsigned helper=0;
         bool canceled=false;
-        // Reuse only the fence path's existing pin on this exact map.
-        // Sorting preserves a set of whole pages. Crops, partial spans and
-        // unpinned or aliased surfaces use the original virtual range.
         const bool exact=pinned && pinned->memory==f.memory && pinned->base==f.base &&
             pinned->bytes==f.bytes && !ticket.scaled && !f.half && !((start|f.base|f.bytes)&4095u);
         const int ranges=&baldur_dp_flush_pinned ?
@@ -476,11 +535,17 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
             ok=baldur_dp_external_blit(tbExtWidth,tbExtHeight,&NativeLegacyDisplay::tbExtHalfBlit,&ctx);
         }
     } else {
-        if(!ticket.scaled && &baldur_dp_external_present_zc) {
+        if(zcEligible) {
             ok=baldur_dp_external_present_zc(f.memory,f.base,f.bytes,f.stride,tbExtWidth,tbExtHeight);
             usedZc=ok;
         }
         if(!ok) {
+            /* If we only ran clean_dcache64 (dc cvac) for zero-copy and fell back to CPU
+             * memcpy, invalidate CPU lines before reading GPU-written pixels! */
+            if(cleanedOnly) {
+                flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+                tbExtStage=TbExtStage::Flushed;
+            }
             ok=ticket.scaled ?
                 baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
                 baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
@@ -570,6 +635,11 @@ void tbExtRetireHeldZc(bool report) {
 }
 void clear_up_swap_queue_gated() override {
     if(tbExternal) {
+        /* R158 (B4): If connected and scanning a live zero-copy IOSurface, nudge DMA2/3
+         * onto a static black slot before releasing the held swap. */
+        if(tbExtHeldZc && tbExtConnected && !tbExtDraining && &baldur_dp_external_present) {
+            (void)baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
+        }
         tbExtRetireHeldZc(false);
         tbExtForgetPending();
     }
@@ -577,13 +647,18 @@ void clear_up_swap_queue_gated() override {
     native_legacy_parent_clear_swap_queue(this);
 }
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
+    /* R158 (B4): Snapshot copied/zc ownership BEFORE retiring held ZC so any
+     * reentrant clear_up_swap_queue_gated() inside parent completion is detected. */
+    const bool copiedHead=(request==tbExtHead && tbExtStage==TbExtStage::Copied);
+    const bool wasZc=tbExtLastWasZc;
     if(tbExtHeldZc) {
         if(!tbExtCanRetireHeldZc())return false;
         tbExtRetireHeldZc(tbExtConnected && !tbExtDraining);
+        if(copiedHead && tbExtHead!=request)return false;
     }
     if(!activateOnlyPendingSwap(request))return false;
-    const bool report=tbExtConnected && !tbExtDraining && request==tbExtHead && tbExtStage==TbExtStage::Copied;
-    const bool holdZc=report && tbExtLastWasZc;
+    const bool report=tbExtConnected && !tbExtDraining && copiedHead;
+    const bool holdZc=report && wasZc;
     removeValidated(request);
     tbExtHead=nullptr;
     tbExtLastWasZc=false;
@@ -847,10 +922,18 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
                 tbExtAnchor=0;
             }
         }
-        // One bounded attempt per wake. The worker still owns both scanout
-        // slots until latch. A retry never fabricates a vsync or repeats
-        // the cache flush and copy for an already submitted request.
-        if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer)tbExtSubmit();
+        // Bounded 2-step attempt per wake: if the first step retires a held ZC
+        // swap and activates R_N, immediately advance into R_{N+1} on this same
+        // workloop turn instead of eating an extra 1 us timer hop every frame.
+        if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer) {
+            const auto *before=pendingSwapRequest();
+            tbExtSubmit();
+            const auto *after=pendingSwapRequest();
+            if(after && after!=before && isValidated(after) &&
+               tbExtConnected && !tbExtDrainPending && timer==tbExtTimer) {
+                tbExtSubmit();
+            }
+        }
         if(tbExtFrames && tbExtProbeFrame!=tbExtFrames && (tbExtFrames==1U || !(tbExtFrames%120U))) {
             tbExtProbeFrame=tbExtFrames;
             baldur_gop_probe_vsync_queues(this,"ext");

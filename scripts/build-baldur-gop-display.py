@@ -359,7 +359,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    void completeCurrentSwap() override {native_legacy_parent_complete_current_swap(this);}\n'
                   '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
                   '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
-                  '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
+                  '        if(rc==0 && request && !request->skipPowered) {\n'
+                  '            if(!request->powered)tbEnterPanelStandby();\n'
+                  '            native_legacy_power_transition(request->powered!=0);\n'
+                  '        }\n'
                   '        return rc;\n'
                   '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
@@ -1295,9 +1298,8 @@ def add_landscape_mode(text):
     board_hook('    bool cancelSwapsAfterTimeout() override {\n',
                '    bool cancelSwapsAfterTimeout() override {\n        tbPlaneDrop();\n')
     board_hook('            native_legacy_power_transition(ordinal!=0);\n',
-               '            native_legacy_power_transition(ordinal!=0);\n'
-               '            if(ordinal==0){if(auto *wl=getWorkLoop())wl->runAction([](OSObject *o,void*,void*,void*,void*)->IOReturn{'
-               'static_cast<NativeLegacyDisplay *>(o)->tbPlaneDrop();return kIOReturnSuccess;},this);}\n')
+               '            if(ordinal==0)tbEnterPanelStandby();\n'
+               '            native_legacy_power_transition(ordinal!=0);\n')
     board_hook('            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
                '            if(!(word(kRequestMasks)&1u))surface=nullptr;\n'
@@ -1447,6 +1449,10 @@ bool baldur_dp_set_mode(const BaldurDpTiming *, bool) __attribute__((weak_import
 unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *, unsigned *, uint8_t *, unsigned *) __attribute__((weak_import));
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
 bool baldur_dp_external_present_zc(void *, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+bool baldur_dp_external_slot_ready(void) __attribute__((weak_import));
+bool baldur_dp_external_clean_zc(const void *, unsigned, bool, unsigned *, bool *) __attribute__((weak_import));
+bool baldur_dpu_ext_smmu_zc_ready(void) __attribute__((weak_import));
+void clean_dcache64(uint64_t, unsigned, int);
 uint64_t baldur_dp_external_submit_seq(void) __attribute__((weak_import));
 uint64_t baldur_dp_external_latched_seq(void) __attribute__((weak_import));
 bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *) __attribute__((weak_import));
@@ -1550,7 +1556,6 @@ def add_primary_async_and_vbl(hook):
          '    static void tbVblWakeFired(OSObject *owner,IOInterruptEventSource *source,int) {\n'
          '        auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
          '        if(source!=d->tbVblWake)return;\n'
-         '        if(d->tbVblTimer)d->tbVblTimer->cancelTimeout();\n'
          '        d->tbVblFromTimeout=false;\n'
          '        d->kickOnce();\n'
          '    }\n'
@@ -1560,6 +1565,22 @@ def add_primary_async_and_vbl(hook):
          '        d->tbVblFromTimeout=true;\n'
          '        d->kickOnce();\n'
          '        d->tbVblFromTimeout=false;\n'
+         '    }\n'
+         '    void tbEnterPanelStandby() {\n'
+         '        if(tbExternal)return;\n'
+         '        if(auto *wl=getWorkLoop()) {\n'
+         '            wl->runAction([](OSObject *o,void*,void*,void*,void*)->IOReturn {\n'
+         '                auto *d=static_cast<NativeLegacyDisplay *>(o);\n'
+         '                d->tbPrimaryCancelAsync();\n'
+         '                d->tbPlaneDrop();\n'
+         '                d->tbMirrorBlank();\n'
+         '                return kIOReturnSuccess;\n'
+         '            },this);\n'
+         '        } else {\n'
+         '            tbPrimaryCancelAsync();\n'
+         '            tbPlaneDrop();\n'
+         '            tbMirrorBlank();\n'
+         '        }\n'
          '    }\n'
          '    void tbPrimaryCancelAsync() {\n'
          '        tbPrimaryKickArmed=false;\n'
@@ -1630,6 +1651,7 @@ def add_primary_async_and_vbl(hook):
          '                    if(tbVblRetryUs)tbVblTimer->setTimeoutUS(tbVblRetryUs);\n'
          '                    return;\n'
          '                }\n'
+         '                tbVblTimer->cancelTimeout();\n'
          '            }\n'
          '            if(tbVblReady<0 && !native_legacy_prepare_scanout())')
     hook('        stopVsync();tbClearSources();\n',
@@ -1638,8 +1660,6 @@ def add_primary_async_and_vbl(hook):
          'stopVsync();tbPrimaryStopAsync();tbPlaneStop();tbClearSources();if(logicalPM)')
     hook('        tbPlaneDrop();\n        tbMirrorBlank();\n',
          '        tbPrimaryCancelAsync();\n        tbPlaneDrop();\n        tbMirrorBlank();\n')
-    hook('static_cast<NativeLegacyDisplay *>(o)->tbPlaneDrop();return kIOReturnSuccess;},this);',
-         'auto *d=static_cast<NativeLegacyDisplay *>(o);d->tbPrimaryCancelAsync();d->tbPlaneDrop();return kIOReturnSuccess;},this);')
 
 
 def add_dp_mirror(board_hook):

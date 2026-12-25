@@ -22,10 +22,14 @@ using IOMemoryDescriptor = int;
 using thread_call_t = void *;
 using thread_call_param_t = void *;
 using addr64_t = uint64_t;
-static std::atomic<unsigned> cleaned;
+static std::atomic<unsigned> cleaned, cleanedOnly;
 static void flush_dcache64(addr64_t, unsigned bytes, bool phys) {
     assert(!phys);
     cleaned.fetch_add(bytes);
+}
+static void clean_dcache64(addr64_t, unsigned bytes, bool phys) {
+    assert(!phys);
+    cleanedOnly.fetch_add(bytes);
 }
 @blocks@
 struct MmioWin {};
@@ -47,7 +51,8 @@ struct Probe {
     unsigned failures=0, tries=0, loss=0;
     bool timeout=false;
     bool current() const { return !loss || tries<loss; }
-    void IOSleep(unsigned ms) { assert(ms==2); }
+    bool auxClocked() const { return true; }
+    void IOSleep(unsigned ms) { assert(ms==2 || ms==3); }
     unsigned transfer(bool i2c, bool read, unsigned reg, uint8_t *out, unsigned n) {
         assert(!i2c && read && n==16 && current());
         if (reg==0x60) return 1U<<31;
@@ -303,12 +308,12 @@ static void checkAux() {
             case 1: break;
             case 2: p.failures=1; attempts=2; break;
             case 3: p.failures=3; attempts=4; break;
-            case 4: p.failures=4; attempts=4; valid=false; break;
-            case 5: p.timeout=true; valid=false; break;
+            case 4: p.failures=12; attempts=12; valid=false; break;
+            case 5: p.timeout=true; attempts=3; valid=false; break;
             case 6: p.failures=3; p.loss=1; valid=false; break;
-            case 7: p.extended[0]=0x11; valid=false; break;
-            case 8: p.extended[1]=0xff; valid=false; break;
-            case 9: p.extended[2]=3; valid=false; break;
+            case 7: p.extended[0]=0x11; attempts=3; valid=false; break;
+            case 8: p.extended[1]=0xff; attempts=3; valid=false; break;
+            case 9: p.extended[2]=3; attempts=3; valid=false; break;
             case 10: p.extended[1]=20; break;
         }
         p.readReceiver();
@@ -530,6 +535,16 @@ static void checkCopies(DpState s) {
     s.flush.busy=false;
     drive(3,Helper::Remove);
     assert(!s.currentDesktop() && !s.flush.busy && !s.flush.mode);
+    // R158 (B2): Verify 2-thread clean-only (dc cvac) zero-copy cache path and slot_ready check.
+    s.publishedGeneration=s.generation; s.online=true; s.queued=false; s.writing=false; s.reconnect=false;
+    assert(baldur_dp_external_slot_ready());
+    s.queued=true;
+    assert(!baldur_dp_external_slot_ready());
+    s.queued=false;
+    cleanedOnly=0; helper=Helper::Concurrent;
+    unsigned zcHelp=0; bool zcCan=false;
+    assert(baldur_dp_external_clean_zc(src,bytes,true,&zcHelp,&zcCan));
+    assert(cleanedOnly==bytes && !s.flush.busy && !s.flush.cleanOnly);
     gDp=nullptr;
     puts("PASS 4K copy with 5 policies, two slots, partial tail, cancel, worker join, fallback and unplug");
 }
@@ -581,10 +596,16 @@ static void checkReplug(DpState s) {
 // Simulate the parent accepting a new request at exactly the old address.
 struct OriginalLegacySwapRequest {};
 static uint64_t mockLatchedSeq = 0;
+static unsigned mockBlankSubmits = 0;
 extern "C" uint64_t baldur_dp_external_latched_seq(void) { return mockLatchedSeq; }
+extern "C" bool baldur_dp_external_present(const void *src, uint64_t, uint32_t, uint32_t, uint32_t) {
+    if (!src) ++mockBlankSubmits;
+    return true;
+}
 struct QueueBase { virtual void clear_up_swap_queue_gated()=0; };
 struct Queue : QueueBase {
     bool tbExternal=true, tbExtConnected=true, tbExtDraining=false;
+    uint32_t tbExtWidth=3840, tbExtHeight=2160;
     using Request=OriginalLegacySwapRequest;
     Request entries[8]{};
     const Request *validated[8]{}, *tbExtHead=nullptr, *tbExtHeldZc=nullptr;
@@ -837,10 +858,30 @@ static void checkQueue() {
         assert(zc.tbExtComplete(&zc.entries[3]) && zc.tbExtHeldZc==&zc.entries[3]);
         zc.clearOnReturn=true;
         const unsigned before=zc.completeCalls;
+        const unsigned blanksBefore=mockBlankSubmits;
         zc.clear_up_swap_queue_gated();
         assert(zc.tbExtHeldZc==nullptr && zc.completeCalls==before+1 && zc.lastReleased==nullptr);
+        assert(mockBlankSubmits==blanksBefore+1);
+        // R158 (B4): Reentrant clear_up_swap_queue_gated during tbExtRetireHeldZc must abort
+        // tbExtComplete cleanly (never drop holdZc and release the live zero-copy frame).
+        zc.clearOnReturn=false;
+        zc.validated[4]=&zc.entries[4];
+        zc.tbExtHead=&zc.entries[4];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastWasZc=true;
+        zc.tbExtWaitLatchSeq=5;
+        assert(zc.tbExtComplete(&zc.entries[4]) && zc.tbExtHeldZc==&zc.entries[4]);
+        zc.validated[5]=&zc.entries[5];
+        zc.tbExtHead=&zc.entries[5];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastWasZc=true;
+        zc.tbExtWaitLatchSeq=6;
+        mockLatchedSeq=6;
+        zc.clearOnReturn=true; /* triggers clear_up_swap_queue_gated inside parent complete of entries[4] */
+        assert(!zc.tbExtComplete(&zc.entries[5]));
+        assert(zc.tbExtHeldZc==nullptr && zc.tbExtHead==nullptr);
     }
-    puts("PASS R156 zero-copy deferred relbuf, mode=2->1 transition and reentrant clear");
+    puts("PASS R156/R158 zero-copy deferred relbuf, mode=2->1 transition, blank-on-clear and B4 reentrancy");
 }
 
 // Replay the SoCCP handoff with the board's real GLINK encoder and parser.
@@ -917,9 +958,13 @@ static void checkLatchSleep() {
     assert(latchSleepUs(1000, 2287, 4000, 1097750, false, wrap) == 1000U);
     // line=1792 -> rem=495 lines -> 495*4000*1000/1097750 = 1803 us (> 1800 -> 1000 us)
     assert(latchSleepUs(1792, 2287, 4000, 1097750, false, wrap) == 1000U);
-    // line=1793 -> rem=494 lines -> 494*4000*1000/1097750 = 1800 us (<= 1800 -> 200 us)
+    // line=1793 -> rem=494 lines -> 494*4000*1000/1097750 = 1800 us (<= 1800, > 500 -> 200 us)
     assert(latchSleepUs(1793, 2287, 4000, 1097750, false, wrap) == 200U);
-    assert(latchSleepUs(2286, 2287, 4000, 1097750, false, wrap) == 200U);
+    // line=2149 -> rem=138 lines -> 138*4000*1000/1097750 = 502 us (> 500 -> 200 us)
+    assert(latchSleepUs(2149, 2287, 4000, 1097750, false, wrap) == 200U);
+    // line=2150 -> rem=137 lines -> 137*4000*1000/1097750 = 499 us (<= 500 -> 50 us)
+    assert(latchSleepUs(2150, 2287, 4000, 1097750, false, wrap) == 50U);
+    assert(latchSleepUs(2286, 2287, 4000, 1097750, false, wrap) == 50U);
     // Out-of-range / invalid geometry falls back safely to 1000 us.
     assert(latchSleepUs(2287, 2287, 4000, 1097750, false, wrap) == 1000U);
     assert(latchSleepUs(3000, 2287, 4000, 1097750, false, wrap) == 1000U);
@@ -1097,7 +1142,7 @@ def main():
         "filter": section("static bool desktopSupported(", "DpState *volatile gDp"),
         "parse": section("void parseEdidModes(", "// Called with the DP lock"),
         "continued": section("static void continueModesetLocked(", "void dpWorkerThread("),
-        "revoke": section("if (st->desktop && st->changing && st->videoMode", "probe.modeIndex = st->videoMode;"),
+        "revoke": section("if (st->desktop && st->changing && st->videoMode", "const bool changingNow = st->changing;"),
         "control": section('extern "C" bool baldur_dp_is_ready(', 'extern "C" bool baldur_dp_set_external_flush('),
         "snapshot": section('extern "C" unsigned baldur_dp_desktop_snapshot(', 'extern "C" bool baldur_dp_get_active_mode('),
         "receiver": section("DpRxCaps receiver;\n\tbool dualHbr2, quadTps4;\n\tvoid readFec", "void readFec"),

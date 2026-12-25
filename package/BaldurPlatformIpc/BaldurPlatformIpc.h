@@ -62,6 +62,13 @@ bool baldur_rpmh_mdp_boost(bool enable);
 int baldur_rpmh_vote_audio_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_usb_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_camera_rails(bool rear, bool enable);
+int baldur_rpmh_vote_video_rails(bool enable);
+/* Strictly read-only cmd-db / SPMI / TLMM / GCC inspection helpers (zero hardware writes). */
+uint32_t baldur_cmddb_lookup(const char *name, const char *alt_name);
+int baldur_spmi_probe_channel(uint32_t bus, uint32_t ppid, uint32_t *apid_out,
+                              uint32_t *owner_out, uint8_t *type_out, uint8_t *sub_out);
+int baldur_tlmm_read_cfg(uint32_t pin, uint32_t *cfg_out, uint32_t *inout_out);
+int baldur_gcc_read32(uint32_t off, uint32_t *val_out);
 
 /* SPMI v8 EE0 GPIO helper with mandatory PERPH_TYPE==0x10 safety check */
 int baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin,
@@ -108,6 +115,7 @@ int baldur_i2c_reg_read16_be(unsigned bus_id, uint8_t addr, uint8_t reg, uint16_
 int baldur_ufs_read_modem_file(const char *path, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
+int baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_len);
 
 /* First thermal tier in whole degrees C. Both values must be 55..73, or
  * (0, 0) to restore 70/70. Invalid pairs leave the live policy unchanged. */

@@ -575,6 +575,18 @@ baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec)
 	return (us > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)us;
 }
 
+bool
+baldur_dpu_line_in_unsafe_window(uint32_t line, uint32_t vt, uint32_t guard_end, uint32_t guard_start)
+{
+	if (vt == 0U || vt <= guard_end + guard_start) {
+		return false;
+	}
+	if (line >= vt) {
+		return false;
+	}
+	return (line >= vt - guard_end) || (line < guard_start);
+}
+
 uint16_t
 baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits)
 {

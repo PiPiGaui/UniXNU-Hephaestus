@@ -78,9 +78,11 @@ void cleanRange(uintptr_t va, size_t size)
 struct BaldurDpuState {
 	MapWin mdss;
 	MapWin dispCc;
+	MapWin gccDispAhb;
 	MapWin smmu;
 	MapWin dsi[2];
 	uintptr_t cbVa = 0;
+	uint32_t  lastExtFsr = 0U;
 	IOBufferMemoryDescriptor *ptBuf = nullptr;
 	uintptr_t ptVa = 0;
 	uint64_t  ptPa = 0;
@@ -108,6 +110,8 @@ struct BaldurDpuState {
 	uint64_t  zcTlbi = 0ULL;
 	uint64_t  zcFlips = 0ULL;
 	uint64_t  zcFallbacks = 0ULL;
+	uint64_t  zcGuardWaits = 0ULL;
+	uint64_t  zcDrainWaits = 0ULL;
 	uint32_t  faults = 0U;
 	uint32_t  flips = 0U;
 	uint32_t  baseVtotal = BALDUR_PANEL_VTOTAL_120HZ;
@@ -737,7 +741,14 @@ bool mdssClocksAlive(void)
 {
 	const uintptr_t cc = __atomic_load_n(&gDpu.dispCc.va, __ATOMIC_ACQUIRE);
 	if (!cc) {
-		return gDpu.mdss.va != 0;
+		return false;
+	}
+	const uintptr_t gcc = __atomic_load_n(&gDpu.gccDispAhb.va, __ATOMIC_ACQUIRE);
+	if (gcc) {
+		const uint32_t disp = rd(gcc, 0x004U);
+		if ((disp & (1U << 31)) != 0U && (disp & 3U) != 3U) {
+			return false;
+		}
 	}
 	const uint32_t gdsc = rd(cc, 0x9000U);
 	const uint32_t ahb  = rd(cc, 0x80C4U);
@@ -957,6 +968,7 @@ void ensureVsyncIrqAttached(void)
 		return;
 	}
 	(void)mapMmio(gDpu.dispCc, BALDUR_DISPCC_PA, BALDUR_DISPCC_SIZE);
+	(void)mapMmio(gDpu.gccDispAhb, BALDUR_GCC_PA + 0x27000ULL, 0x1000ULL);
 	if (!gIrq.lock) {
 		gIrq.lock = IOLockAlloc();
 		if (!gIrq.lock) {
@@ -1378,6 +1390,8 @@ static bool
 extSmmuTakeoverLocked(void)
 {
 	if (gDpu.extSmmuLive) return true;
+	(void)mapMmio(gDpu.dispCc, BALDUR_DISPCC_PA, BALDUR_DISPCC_SIZE);
+	(void)mapMmio(gDpu.gccDispAhb, BALDUR_GCC_PA + 0x27000ULL, 0x1000ULL);
 	if (gDpu.live || !gDpu.mdss.va || !gDpu.smmu.va || !panelAwake() || !mdssClocksAlive()) {
 		return false;
 	}
@@ -1708,9 +1722,17 @@ extern "C" size_t
 baldur_dpu_ext_smmu_format(char *buf, size_t cap)
 {
 	if (!buf || cap < 32U) return 0U;
-	const uint32_t fsr = (gDpu.extSmmuLive && gDpu.cbVa) ? rd(gDpu.cbVa, 0x58U) : 0U;
+	uint32_t fsr = __atomic_load_n(&gDpu.lastExtFsr, __ATOMIC_RELAXED);
+	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
+	if (l && IOLockTryLock(l)) {
+		if (gDpu.extSmmuLive && gDpu.cbVa && panelAwake() && mdssClocksAlive()) {
+			fsr = rd(gDpu.cbVa, 0x58U);
+			__atomic_store_n(&gDpu.lastExtFsr, fsr, __ATOMIC_RELAXED);
+		}
+		IOLockUnlock(l);
+	}
 	int n = snprintf(buf, cap,
-	    "mode=%d live=%u cb=%u old_cb=%u smr=%u fsr=%08x faults=%u zc_hits=%llu zc_misses=%llu zc_evict=%llu zc_same=%llu zc_tlbi=%llu zc_flips=%llu zc_fallback=%llu shown=%d pending=%d",
+	    "mode=%d live=%u cb=%u old_cb=%u smr=%u fsr=%08x faults=%u zc_hits=%llu zc_misses=%llu zc_evict=%llu zc_same=%llu zc_tlbi=%llu zc_flips=%llu zc_fallback=%llu zc_guard=%llu zc_drain=%llu shown=%d pending=%d",
 	    __atomic_load_n(&gDpu.extSmmuMode, __ATOMIC_ACQUIRE),
 	    (unsigned)__atomic_load_n(&gDpu.extSmmuLive, __ATOMIC_ACQUIRE),
 	    gDpu.newBank, gDpu.oldBank, gDpu.smrIdx, fsr, gDpu.faults,
@@ -1718,6 +1740,8 @@ baldur_dpu_ext_smmu_format(char *buf, size_t cap)
 	    (unsigned long long)gDpu.zc.evictions, (unsigned long long)gDpu.zc.same_slot_rejects,
 	    (unsigned long long)gDpu.zcTlbi,
 	    (unsigned long long)gDpu.zcFlips, (unsigned long long)gDpu.zcFallbacks,
+	    (unsigned long long)__atomic_load_n(&gDpu.zcGuardWaits, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gDpu.zcDrainWaits, __ATOMIC_RELAXED),
 	    gDpu.zc.shown_slot, gDpu.zc.pending_slot);
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
@@ -1750,8 +1774,8 @@ native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count)
 extern "C" bool
 baldur_dpu_faulted(void)
 {
-	if (!gDpu.live) {
-		return true;
+	if (!gDpu.live || !panelAwake() || !mdssClocksAlive()) {
+		return !gDpu.live;
 	}
 	const uint32_t fsr = rd(gDpu.cbVa, 0x58U);
 	if ((fsr & BALDUR_DPU_SMMU_FSR_FAULT) == 0U) {
@@ -1774,7 +1798,7 @@ baldur_dpu_faulted(void)
 extern "C" bool
 baldur_dpu_flip(uint32_t iova, uint32_t stride)
 {
-	if (!iova || !gDpu.live || baldur_dpu_faulted()) {
+	if (!iova || !gDpu.live || !panelAwake() || !mdssClocksAlive() || baldur_dpu_faulted()) {
 		return false;
 	}
 	writePipesAndFlush(iova, stride ? stride : gDpu.stride);
@@ -1785,7 +1809,7 @@ baldur_dpu_flip(uint32_t iova, uint32_t stride)
 extern "C" bool
 baldur_dpu_flush_pending(uint32_t *raw_flush)
 {
-	if (!gDpu.live || baldur_dpu_faulted()) {
+	if (!gDpu.live || !panelAwake() || !mdssClocksAlive() || baldur_dpu_faulted()) {
 		if (raw_flush) {
 			*raw_flush = 0U;
 		}
@@ -1801,7 +1825,8 @@ baldur_dpu_flush_pending(uint32_t *raw_flush)
 extern "C" uint32_t
 baldur_dpu_vig0_addr(void)
 {
-	return gDpu.mdss.va ? rd(gDpu.mdss.va, BALDUR_DPU_VIG0_REC0 + BALDUR_DPU_REC_ADDR) : 0U;
+	return (gDpu.mdss.va && panelAwake() && mdssClocksAlive())
+	    ? rd(gDpu.mdss.va, BALDUR_DPU_VIG0_REC0 + BALDUR_DPU_REC_ADDR) : 0U;
 }
 
 extern "C" uint32_t
@@ -1888,6 +1913,7 @@ baldur_dpu_pacing_vote(void (*cb)(void))
 
 extern "C" void baldur_dp_display_power(void) __attribute__((weak_import));
 extern "C" void baldur_pacing_wake_standby(void) __attribute__((weak_import));
+extern "C" void baldur_a840_display_power_notify(void) __attribute__((weak_import));
 
 extern "C" void
 sheng_display_standby_notify(bool off)
@@ -1929,9 +1955,12 @@ sheng_display_standby_notify(bool off)
 	} else {
 		baldur_cpufreq_wake_now();
 	}
-	(void)baldur_backlight_power(!off);
-	// The connector owns a separate lock. Drop the IRQ lock before notifying it.
-	if (prior != slp && baldur_dp_display_power) baldur_dp_display_power();
+	if (prior != slp) {
+		(void)baldur_backlight_power(!off);
+		if (baldur_a840_display_power_notify) baldur_a840_display_power_notify();
+		// The connector owns a separate lock. Drop the IRQ lock before notifying it.
+		if (baldur_dp_display_power) baldur_dp_display_power();
+	}
 }
 
 extern "C" bool

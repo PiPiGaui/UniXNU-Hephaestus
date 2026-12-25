@@ -989,7 +989,7 @@ extern "C" void baldur_pacing_set_irq(bool enabled)
     // A request can precede the first scanoutCtl(). Do not start voting
     // until prepareScanout has observed a successful landscape rotation.
     gPacingOverride = true;
-    const unsigned want = enabled ? 1u : 0u;
+    const unsigned want = enabled ? (baldur_scanout_async_requested() ? 2u : 1u) : 0u;
     if (gPacingRequested != want) {
         ++gTiming.switches;
         gPacingRequested = want;
@@ -1250,7 +1250,18 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
         if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
         return finish(false, epoch);
     }
-    if (gAsyncIrqWaiting) return 0;
+    if (gAsyncIrqWaiting) {
+        /* Stale wake (e.g. from a prior raced request): re-arm ISR wake and
+         * refresh remaining 9 ms watchdog so tbVblTimer never runs unarmed. */
+        __atomic_store_n(&gScanoutWakeArmed, 1u, __ATOMIC_RELEASE);
+        if (retryUs) {
+            uint64_t elNs = 0;
+            absolutetime_to_nanoseconds(now > gAsyncStart ? now - gAsyncStart : 0, &elNs);
+            const uint64_t elUs = elNs / 1000ull;
+            *retryUs = elUs < 8750ull ? uint32_t(9000ull - elUs) : 250u;
+        }
+        return 0;
+    }
 
     if (!continuing && hadBaseline && !moved && !gPacingBackoff &&
         __atomic_load_n(&gScanoutWake, __ATOMIC_ACQUIRE) != nullptr) {

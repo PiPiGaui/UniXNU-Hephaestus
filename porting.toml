@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R158 deployed online via boot_b double-readback and device-verified on TB323FU (inner UUID F5F75B8B-EDBE-3415-A6FC-D6029C517CCE, 3-prop AVB2 VBMeta 2368 B, SHA 3e4340ad, UNXNFAT1 margin 667580 B): brings up Qualcomm Iris VPU 4.0 live on SM8850P (4 ms read-only LUN0 super/vendor_a vpu40_2v.mbn load, 128 ms HFI Gen2 READY 14:vfw-4.0:rel0042 PROD on cb=76 coexisting with DPU13 cb=75), cures external 4K120 zero-copy mode=2 flicker (user-confirmed completely stable across 1492 flips, copy 76 us, 2-thread dc cvac 290 us, 0 faults/underruns), fixes asleep warm-reset (3x asleep bench 0 resets capped 578 MHz/BW3 with live 11/11 TSENS5 GPUSS; awake recovery hits 1290.34 FP32 GFLOPS / 52.01 GB/s / 745.20 4K fps) and 5/5 display sleep/wake cycles, verifies direct 4K120<->4K60 switching without rollback, macOS system mirroring, 16B DSC v1.2/FEC capture, WCD9395 mic idle restart, and zero-write Camera Phase-0 census. See records/2026-12-25-r158.md.",
   "R157 deployed online via boot_b double-readback and device-verified on TB323FU (inner UUID 397EB112-4637-3A4B-8AB2-404103804B9C, 3-prop AVB2 VBMeta 2368 B, SHA 428d907e, UNXNFAT1 margin 679664 B): brings up WCD9395 dual analog microphone capture (AMIC1+AMIC4 via SoundWire swr2 + LPASS TX Macro + AudioReach TX_CODEC_DMA_TX_3) full-duplex alongside AW88461 speakers (48000.0 Hz, +70.50 dB 1 kHz acoustic FFT jump, +56.50 dB SNR, user-confirmed OK), serializes ADSP cold-boot ahead of WCN/Wi-Fi (boot-1 ADSP 896 ms, wq=0, acf=74/74, Wi-Fi/BT ready), and hardens mode=2 zero-copy with full-page 64-bit hash, shown_slot rejection, and tbExtHeldZc lifetime guards (5044 flips, 0 faults/underruns; occasional flash still observed by user so live desktop reverted to flicker-free mode=1 for R158). Repository renamed to PiPiGaui/UniXNU-baldur with device/baldur default branch and unixnu topic. See records/2026-12-25-r157.md.",
   "R156 deployed online via boot_b double-readback and device-verified on TB323FU (inner UUID E7F167E1-4641-303B-A182-55002CF953C7, 3-prop AVB2 VBMeta 2368 B, SHA 6fc5d14e, UNXNFAT1 margin 684831 B, all 11 kernel.macho segments 16 KiB aligned): promotes 16 KiB logical pages (VM16K: ARM_PGSHIFT=12, PAGE_SHIFT=14, PAGE_RATIO=4, hw.pagesize=16384, 13 GiB / 326656 outside pages adopted) to mainline with zero changes to both GPU drivers, adds AW88461 ACF v0.0.0.1 64-byte DDE parsing (acf=74/74, user-confirmed volume pumping fixed), and defers mode=2 zero-copy relbuf until next-frame latch (latch_us -75%, 6775 flips, 0 faults/underruns; popup bleed-through cured, residual brief lower-half flash reverted to mode=1 for R157). Awake <95 C CoreMark hit new records: 1T 31809.15 and 8T 186599.80 (+11.4%). Notes transient boot-1 ADSP/WCN race and one asleep warm reset during check151 bench. See records/2026-12-25-r156.md.",
   "R155 deployed online via boot_b double-readback and device-verified on TB323FU (inner UUID 5C77A22E-7057-37A4-9CF3-67371798175E, 3-prop AVB2 VBMeta 2368 B, UNXNFAT1 margin 679894 B, one-boot R150 full150 NativeMetal V2): adds default-off runtime DPU13 SID 0x0800 SMMU takeover/revert (hw.baldur_dpu_ext_smmu=0/1/2) and Phase 2A 4K120 zero-copy scanout, live-verifies CB76<-CB2 + EBUSY interlock + 5160 zero-copy flips (copyUs ~1204 -> ~260 us, -78.4%, 120.04 Hz, 0 faults/underruns), hits a new high awake CoreMark 1T 31796.50 (8T 167480.81) at <95 C, and root-causes two live findings for R156 (mode=2 premature relbuf flicker cleared on mode=1; AW88461 acf=0/0 volume pumping from v0.0.0.1 64-byte DDE mismatch). See records/2026-12-25-r155.md.",
@@ -72,6 +73,7 @@ procedure = [
   "Record the resulting FD size and digest, BootShim output, GOP geometry and DarwinBoot handoff for the selected profile.",
 ]
 findings = [
+  "R158 adds vpu40_2v.mbn as optional 7th firmware slot in scripts/inject-baldur-firmware.py and BaldurAddonFw.cpp while loading stock vendor_a:/firmware/vpu40_2v.mbn read-only from LUN 0 super at runtime. See records/2026-12-25-r158.md.",
   "The platform package preserves the existing panel scanout. Stock Qualcomm DXE binaries can disable the clocks that sustain it.",
   "The phase-2 BaldurPayloadDxe library list binds ExtractGuidedSectionLib to the MdePkg DXE implementation alongside LzmaCustomDecompressLib. The package still uses the existing 3 MiB FD region.",
   "The local macOS 27.3 (26C5035r) image b1051d1ff14ed438 reached a visible desktop. Image identifiers in this record are boot image SHA-256 prefixes.",
@@ -190,6 +192,7 @@ procedure = [
   "Compare the resolved partition, block size and bounds to the test device. Check UFS link and read results before examining APFS mount messages and launchd.",
 ]
 findings = [
+  "R158 links libBaldurVideo.a in configs/baldur_macos_defconfig and adds strictly read-only LUN 0 super/vendor_a liblp v10 + ext4 firmware reader (BaldurUfsSuperExt4.c), live-verified reading vpu40_2v.mbn (2474696 B) in 4 ms alongside online boot_b double-readback deployment. See records/2026-12-25-r158.md.",
   "R156 updates NativeUfs.cpp for VM16K (4 KiB UFS DMA page geometry alongside 16 KiB logical pages) and live-verified root APFS boot and 96 MiB online boot_b update/double-readback under hw.pagesize=16384. See records/2026-12-25-r156.md.",
   "The local macOS image 4be16839ccac55da showed APFS mounting and launchd before the platform abort. This confirms progress past the mount stage for that image only.",
   "R18 expanded the existing APFS Data container from 128 to 430 GiB and retained the volume UUID. diskutil verifyVolume passed. On R19, /System/Volumes/Data still reported 430 GiB.",
@@ -224,6 +227,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R158 cures external 4K120 zero-copy mode=2 flicker (B1-B5: VFP=0 unsafe-line flip guard zc_guard=22, 2-thread dc cvac 286-290 us with pre-clean slot_ready check, latch-before-queued ordering, reentrant clear/blank guard, SMMU TCR TG1=4K), hardens display standby/tb-vbl=2 (gDpu.gccDispAhb + tbEnterPanelStandby), and adds DP direct 4K120<->4K60 switching (directRequest=11) + proportional system mirror scaling. Live PG27UCDM 4K120 verified 1492 mode=2 zero-copy flips (copy 76-78 us, GPU busy 33-35% -> 29.7-30.3%, setFrameOrigin p99 halved, 0 faults/underruns, cb=75 coexisting with Iris VPU cb=76; user visually confirmed mode=2 completely flicker-free), 5/5 sleep/wake cycles (failed=0), repeated direct 4K120<->4K60 switches (20.52 ms, 0 rollback, 25 modes), and macOS system mirror + restore (rc=0/0). See records/2026-12-25-r158.md.",
   "R157 hardens external 4K120 zero-copy (mode=2) with full-page 64-bit physical address hashing (baldur_dpu_zc_hash_pages), shown_slot same-slot rejection (zc_same fallback to static double buffer), and BaldurExtSwap.inc blank/Dropped/!tbExtWaitLatchSeq lifetime guards. Live PG27UCDM 4K120 4-round ABBA plus desktop browsing logged 5044 zero-copy flips (zc_hits=5041, zc_misses=3, zc_same=0, faults=0, dp_under=0; mode=2 85.17-91.01 Hz vs mode=1 99.51-106.85 Hz due to deferred swapchain slot hold), but user still observed an occasional flash, so live tablet reverted to flicker-free mode=1 for R158 cache-maintenance/dual-DMA investigation. See records/2026-12-25-r157.md.",
   "R156 adapts BaldurDpu13.cpp for VM16K (4 KiB SMMU L3 leaves vs 16 KiB logical pages) and adds deferred zero-copy relbuf in BaldurExtSwap.inc gated on baldur_dp_external_latched_seq() >= baldur_dp_external_submit_seq(). Live PG27UCDM 4K120 4-round matched ABBA verified CB76<-CB2 takeover under VM16K, cut mode=2 latch_us by -75% (~7.04 ms -> 1.50-2.10 ms) across 6775 zero-copy flips (0 faults, 0 underruns), and eliminated popup bleed-through; user observed a residual brief lower-half flash in mode=2, so live desktop was reverted to flicker-free mode=1 (confirmed flicker-free by user) while R157 fixes the remaining edge case. See records/2026-12-25-r156.md.",
   "R155 implements default-off runtime DPU13 SID 0x0800 SMMU takeover/revert (hw.baldur_dpu_ext_smmu=0/1/2, hw.baldur_dpu_ext_smmu_stats) and 4-slot LRU zero-copy IOVA cache (0x40000000..0x47FFFFFF). Device-verified on TB323FU + PG27UCDM 4K120: asleep EIO guard, awake CB76<-CB2 live switch/revert/re-arm with 0 faults and 0 blanking, 5160 zero-copy flips (zc_hits=5154, zc_misses=6, dp_under=0), matched ABBA copyUs ~1204 -> ~260 us (-78.4%) at 120.04 Hz, and active-scanout 2->0 EBUSY interlock. User-observed mode=2 subtle flicker/popup bleed-through (100% gone on mode=1) was root-caused to immediate relbuf in BaldurExtSwap.inc:532-540 and queued for deferred latch retirement in R156. See records/2026-12-25-r155.md.",
@@ -350,6 +354,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R158 cures the R156 asleep warm-reset by adding baldur_a840_display_power_notify(), asleep 578 MHz/BW3 non-clamshell cap (baldur-a840-screenoff-max=10, 100 ms hysteresis), and asleep active-GPU TSENS5 GPUSS override (baldur-gpu-asleep-tsens=1, 11/11 channels even in mode=0), plus fixing DDR decoupling (<920) and adding hw.baldur_cam_phase0 / hw.baldur_video_status / hw.baldur_video_probe sysctls. Live TB323FU verified 3x back-to-back asleep check151 bench with 0 warm resets (554.6-556.4 FP32 GFLOPS / 15.2 GB/s, live TSENS5 47.1-47.9 C valid=2047) and instant awake recovery to new all-time highs 1290.34 FP32 GFLOPS / 52.01 GB/s / 735.22-745.20 4K compositor gpu_fps. See records/2026-12-25-r158.md.",
   "R156 updates BaldurA840Core.c and BaldurA840Uc.cpp for VM16K (separating 4 KiB GPU SMMU pages from 16 KiB XNU logical pages in pool/paged-BO/pmap calls) with zero changes to both userspace GPU drivers; live TB323FU verified both R150 full150 NativeMetal V2 and m2v under hw.pagesize=16384, passing check151 verify (all bad=0), r154_va39_stress 2.00 GiB (0 mismatches/faults/leaks), and check151 bench (1258.44 FP32 GFLOPS, 47.77 GB/s, 727.96 4K compositor gpu_fps, dp_under=0). Notes one asleep warm reset during check151 bench on boot 2. See records/2026-12-25-r156.md.",
   "R155 exposes runtime RW hw.baldur_dpu_ext_smmu (0/1/2, default 0) and RO hw.baldur_dpu_ext_smmu_stats in BaldurA840Core.c to control and observe live DPU13 SID 0x0800 SMMU takeover and external 4K120 zero-copy scanout alongside R150 full150 NativeMetal V2. See records/2026-12-25-r155.md.",
   "R154 upgrades GPU SMMU to 39-bit VA (512 GiB total, 16 GiB for clients 0..3, 8 GiB for app clients 4..47; rollback baldur-gpu-va39=0), raises BALDUR_GPU_MAX_BOS to 16384, adds physicalMask=0 paged BO retry, raises GPU/DDR thermal tiers to 95/98/101 C and 95/92 C with CPU-proxy Tier-1 smoothing, and updates dual BaldurNativeMetal.bundle to R150 full150 (43d29f51). Live Y700 stress passed 2.00-3.00 GiB live IOSurface MTLTextures (GPU clear + 32 MiB blit readback, 0 mismatches, 0 faults, 0 leaks) on both compat and NativeMetal V2; <95 C check151 bench hit 1507.51 FP32 GFLOPS / 51.68 GB/s on NativeMetal V2 (1267.29 / 49.90 on m2v) and live dual-4K120 Bilibili ran at WindowServer 17.3% / WebKit.GPU 2.2% CPU with 0 errors. See records/2026-12-25-r154.md.",
@@ -505,6 +510,7 @@ procedure = [
   "Check UART initialization and HCI responses before pairing.",
 ]
 findings = [
+  "R158 tracks Bluetooth activeConns from HCI events to suppress 0xFE IBS sleep while active links are open under coldHold. See records/2026-12-25-r158.md.",
   "R157 serializes WCN7860 Wi-Fi stage1/stage2 bringup behind ADSP cold-boot via baldur_adsp_boot_state() (up to 6000 ms wait, rollback baldur-adsp-wifi-ser=0). Live TB323FU boot #1 confirmed Gen3 x2 (13 ms), stage=4 err=0, and Bluetooth Brahma FW ready alongside zero-race ADSP boot (896 ms). See records/2026-12-25-r157.md.",
   "R151/R152 device-verified Bluetooth cold-boot Session 1 with zero HCI timeouts (0c03/1001/2041/2042 status=00, State: On, C6:43:2E:31:0D:DC, v36152 c0, nearby BLE discovery confirmed) and Wi-Fi en0 IPv4 (16.9 ms) + IPv6 (20.1 ms) with 0% loss and 0 TCP retransmits. See records/2026-12-25-r152.md.",
   "R151 sizes the ath12k DMA pool to 12 MiB, fixes eGPIO 204, clears PCIe ASPM L0s/L1, adds 3x50 ms link debounce, flushRx(), default-off aggressive PS and 25 s GARP idle keepalive (rollbacks wifi-ps=1 and wifi-keepalive=0); Bluetooth adds Brahma H4 0x31/0x32 peri event parsing, default coldHold, pre-BT_EN UART pin setup, and 2 s 0x2041/0x2042 self-heal. See records/2026-12-25-r151.md.",
@@ -546,6 +552,7 @@ procedure = [
   "Test stereo playback and microphone capture separately.",
 ]
 findings = [
+  "R158 adds micGraphPrepared tracking in wuji_audio.cpp so WCD9395 dual mic capture restarts cleanly after the 2 s idle stop timeout; live TB323FU verified StartInput 1.2 s (delta_in=53760) -> StopInput 3.5 s idle -> StartInput 1.2 s (delta_in=55680, fault=0x0) plus post-5x-sleep/wake afplay OK. See records/2026-12-25-r158.md.",
   "R157 brings up full-duplex WCD9395 dual analog microphone capture (AMIC1+AMIC4, baldur-mic=0/1/2 default 2) and explicit ADSP/WCN cold-boot serialization (baldur_adsp_boot_state, stagger=300 ms, boot-1 ADSP 896 ms, wq=0, AW88461 acf=74/74). Adds vreg_bob1 (B1B_E0) voting before GPIO 161 reset release, BaldurMicHw.cpp (SoundWire swr2 0x07630000 port=3 lane=1 SI=3 mask=0x5, WCD9395 MICBIAS1/4 1.8 V, ADC1/3 +22.5 dB, 4.8 MHz ADC_LP, LPASS TX Macro 0x06AE0000 DEC0/1 +10 dB with 10-pair decimator tuning), AudioReach CODEC_DMA_SOURCE TX_CODEC_DMA_TX_3 (2ch 48 kHz -> 0xD0010000 -> ShengAudio inRing), and fixes WUJI_AR_OP_READ_DONE offset=0. Live TB323FU verified boot-1 full-duplex capture (2020+ buffers, peakL=11303, peakR=14053, exact 48000.0 Hz, dc=-0.16 LSB, 1 kHz speaker-to-mic acoustic FFT -83.10 -> -12.60 dBFS = +70.50 dB jump / +56.50 dB SNR) and user confirmed microphone OK. See records/2026-12-25-r157.md.",
   "R156 adds AW_CFG_HDR_VER_0_0_0_1 (64-byte DDE, data_type=4, 0xFF sentinel) parsing in wuji_aw88480_proto.c alongside v1.0.0.0 and adapts wuji_adsp_pas.cpp / wuji_audio.cpp for VM16K. Live TB323FU loaded acf=74/74 across all 3 boots (L/R=0x2308, vol=82%, att=127, afplay exit 0) and user confirmed speaker volume pumping is completely resolved. Boot 1 hit a transient ADSP/WCN cold-boot race (stage=-11 err=-60) while boots 2/3 came up cleanly (801/785 ms); explicit ADSP/WCN serialization queued for R157. See records/2026-12-25-r156.md.",
   "R155 live ShengAudioDiag (offset 2048) proved CoreAudio + ADSP AudioReach PCM delivery has 0 errors (writes=819, overlaps=0, gaps=0, out_holes=0, late_drops=0, vol_milli=1000), while root-causing user-reported speaker volume pumping to acf=0/0 on AW88461 (PID 0x2308): TB323FU aw882xx_acf.bin uses AW_CFG_HDR_VER_0_0_0_1 (64-byte DDEs, 74 factory Boost/MPD/PSM/BOP/NGCTRL registers), whereas wuji_aw88480_acf_extract_music() only parsed v1.0.0.0 (96-byte DDEs). Queued for R156. See records/2026-12-25-r155.md.",
@@ -586,6 +593,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R158 adds L11B_E0 voltage-write blocklist (enable-only) and shared-rail min_mv protection in BaldurPowerMgr.cpp, adds read-only cmd-db/SPMI/TLMM/GCC helpers, baldur_rpmh_vote_video_rails() (mmcx.lvl/mxc.lvl/MM1), and read-only LUN0 super/vendor_a liblp v10 + ext4 firmware loader (BaldurUfsSuperExt4.c). Live TB323FU read vpu40_2v.mbn (2474696 B) in 4 ms from LUN0 super and voted video rails cleanly. See records/2026-12-25-r158.md.",
   "R157 adds B1B_E0 (vreg_bob1, 4th audio rail, mode+enable vote when mv=0) and atomic baldur_adsp_boot_state() / baldur_adsp_set_boot_state() in BaldurPowerMgr.cpp to supply WCD9395 MICBIAS/TX and serialize WCN/Wi-Fi behind ADSP cold-boot; live-verified on TB323FU (rails=0xf, boot-1 ADSP 896 ms wq=0). See records/2026-12-25-r157.md.",
   "R156 adapts BaldurDp.cpp pmap/page queries for VM16K and adds baldur_dp_external_submit_seq() / baldur_dp_external_latched_seq() in BaldurUsbDp while keeping 95/98/101 C thermal and TSENS5 ch11 DDR (45.5-58.8 C) policies intact; notes one unexplained asleep warm reset during check151 bench on boot 2 (pbs=01/08, no panic log). See records/2026-12-25-r156.md.",
   "R155 keeps thermal/PD policies unchanged while gating BaldurDp zero-copy present plumbing behind panelAwake() and active-scanout EBUSY interlocks; awake <95 C CoreMark verified thermal tier protection at >=95 C. See records/2026-12-25-r155.md.",
@@ -644,6 +652,7 @@ procedure = [
   "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
+  "R158 fixes DP D3 wake/restore, adds 3x DPCD 0x2200 retry, enables direct 4K120<->4K60 online switching (directRequest=11, no 1 s checkerboard, no 4K60 rollback), logs full 16-byte DPCD 0x060..0x06F DSC caps, adds 50 ms standby worker drain, and adds 2-thread dc cvac + slot_ready + latch-before-queued zero-copy ordering. Live PG27UCDM verified repeated direct 4K120<->4K60 switches (20.52 ms, 25 modes, 0 rollback), 16-byte DSC v1.2 caps (05 21 00 04 2b 04 09 00 80 0f 0e 11 08 00 21 08) + FEC (ff,01), macOS system mirror + restore, and user-confirmed flicker-free mode=2 zero-copy. See records/2026-12-25-r158.md.",
   "R156 updates BaldurDp.cpp, BaldurDpTrain.inc, and BaldurUsbDp.h for VM16K pmap_valid_page/cache checks and monotonic external frame latch sequence publication (baldur_dp_external_submit_seq / baldur_dp_external_latched_seq); live-verified on PG27UCDM 4K120 across 6775 mode=2 zero-copy flips (latch_us -75%, 0 faults, 0 underruns; live tablet kept on flicker-free mode=1 pending R157 lower-half flash fix). See records/2026-12-25-r156.md.",
   "R155 adds external DP zero-copy present plumbing in BaldurDp.cpp and BaldurDpTrain.inc gated by hw.baldur_dpu_ext_smmu=2 with seamless static-slot fallback; live-verified on PG27UCDM 4K120 across 7835 mode=1 + 5160 mode=2 flips with dp_under=0 and EBUSY 2->0 interlock. See records/2026-12-25-r155.md.",
   "R153 updates BaldurDpTrain.inc runDesktop() with two-phase modeset publish/rollback protection and post-flip routine AUX health checks (keeping urgent HPD/miss checks pre-flip); device-verified on PG27UCDM 4K120 (21.28 ms handoff, 13,657+ latches, dp_under=0, late_check=0). See records/2026-12-25-r153.md.",
@@ -702,6 +711,7 @@ procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R158 fixes PMK8850 GPIO1/8 PPIDs (0x0B8/0x0BF), removes duplicate DIV_CLK1, and adds strictly zero-write Phase-0 census (sysctl hw.baldur_cam_phase0). Live TB323FU confirmed all 4 PMIC GPIOs (0x0B8/0x0BF/0x892/0x893) are EE0-owned valid GPIO peripherals (t10.12) and resolved all 9 cmd-db addresses (L10B/L18B/L16B/L11B/L7B/L6B/C5A/mmcx.lvl=0x30080/mxc.lvl=0x300a0) with zero hardware writes. See records/2026-12-25-r158.md.",
   "R151 removes cam=1 from default macOS boot arguments and gates unverified CCI writes behind cam-unsafe-cci=1 to isolate silent-reboot suspects while keeping BaldurCamera compiled. Host-compiled only; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "The RAW10 conversion selects GRBG for the rear sensor and RGGB for the front sensor. Each stream needs its own color check.",
 ]
@@ -717,6 +727,37 @@ next_action = [
 evidence = [
   { kind = "source", reference = "package/BaldurCamera/BaldurCamss.cpp", result = "Handles sensor startup and RAW10 to YUY2 conversion." },
   { kind = "source", reference = "package/BaldurCamera/BaldurVirtualUvc.cpp", result = "Defines the virtual UVC interface for macOS." },
+]
+
+[[area]]
+id = "video"
+status = "implemented"
+components = []
+paths = ["package/BaldurVideo/**", "scripts/build-baldur-video.py", "package/BaldurPlatformIpc/BaldurUfsSuperExt4.*"]
+inputs = [
+  "SM8850P (Kaanapali) Qualcomm Iris VPU 4.0 (0x0AA00000, VIDEO_CC 0x0AAF0000, GIC SPI 174 / INTID 206, Apps-SMMU SIDs 0x1940/0x1943/0x1944/0x1A20, PAS ID 9, video_mem carveout 0x9A600000..0x9AE00000, stock vendor_a:/firmware/vpu40_2v.mbn).",
+]
+configuration = [
+  "macOS 27.3 (26C5035r) builds and force-loads libBaldurVideo.a while keeping baldur-video=0 inert by default; runtime bring-up is opt-in via root-only sysctl hw.baldur_video_probe=1|3 or boot-arg baldur-video=1|3.",
+]
+procedure = [
+  "Trigger sudo sysctl -w hw.baldur_video_probe=1 (or 3 for full bring-up + shutdown cycle) on TB323FU and inspect sysctl hw.baldur_video_status and IOResources.BaldurVideoStatus.",
+]
+findings = [
+  "R158 achieves first live SM8850P Qualcomm Iris VPU 4.0 Phase-0 bring-up on TB323FU (UUID F5F75B8B, VM16K): strictly read-only BaldurUfsSuperExt4.c loaded vendor_a:/firmware/vpu40_2v.mbn (2474696 B) from LUN 0 super in 4 ms; in 128 ms total, BaldurIrisPhase0 allocated free Apps-SMMU cb=76 (coexisting conflict-free with DPU13 external SMMU cb=75), voted mmcx.lvl/mxc.lvl/MM1, configured Taycan-EKO-T PLL0..3 + 5 GDSCs + inverted MVS0_FREERUN_MEM, authenticated PAS ID 9 + 2x MP_VIDEO_VAR (scm=0/0x0), booted VPU 4.0 (efuse=0x80000800, ctrl=0x1, GIC INTID 206 irq=3 wd=0), and completed mainline HFI Gen2 SYS_INIT + IMAGE_VERSION handshake (init=1, fail=0, syserr=0, msgs=2, gfsr=0x0, note=READY, fw='14:vfw-4.0:rel0042-6703dfc79be4cfaa4375766596b3b1f2606b970f PROD :vl-hvoggu-gridsdcb'). Passed ASan/UBSan in scripts/check-baldur-r158.py. See records/2026-12-25-r158.md.",
+]
+completion = [
+  "Phase-0 firmware authentication, VPU 4.0 boot, GIC IRQ delivery, and HFI Gen2 SYS_INIT/IMAGE_VERSION handshake are device-verified; Phase-1 VideoToolbox hardware decode sessions (H.264/HEVC/VP9/AV1) are queued for R159.",
+]
+limits = [
+  "Phase-0 verifies hardware bring-up, HFI Gen2 session readiness, and SMMU coexistence; VideoToolbox decode integration is pending Phase-1.",
+]
+next_action = [
+  "Wire Iris VPU 4.0 HFI Gen2 decode sessions to VideoToolbox / VtParavirt in R159.",
+]
+evidence = [
+  { kind = "source", reference = "package/BaldurVideo/BaldurIrisPhase0.cpp", result = "SM8850P Iris VPU 4.0 Phase-0 bring-up, SMMU Stage-1, PAS ID 9, GIC SPI 174, and clean teardown." },
+  { kind = "source", reference = "package/BaldurPlatformIpc/BaldurUfsSuperExt4.c", result = "Strictly read-only allowlisted Android super (liblp v10) + ext4 vendor firmware reader." },
 ]
 
 [[area]]
@@ -736,6 +777,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R158 packages clean VM16K macOS 27.3 kernel with libBaldurVideo.a force-loaded (inner UUID F5F75B8B-EDBE-3415-A6FC-D6029C517CCE, 11 16 KiB-aligned segments, cs_native4k_prepare absent, RootAnchor/BaldurBootGpt byte-identical to R157, UNXNFAT1 margin 667580 B, 3-prop AVB2 VBMeta 2368 B, SHA 3e4340ad), passing BaldurBootUpdate.h::validImage() and double-readback online boot_b deployment. See records/2026-12-25-r158.md.",
   "R157 packages clean VM16K macOS 27.3 kernel with BaldurMicHw.o (zero __mod_init_func, zero FP/NEON), inner UUID 397EB112-4637-3A4B-8AB2-404103804B9C, 11 16 KiB-aligned segments, UNXNFAT1 margin 679664 B, 3-prop AVB2 VBMeta 2368 B (SHA 428d907e), passing BaldurBootUpdate.h::validImage() and double-readback online boot_b deployment. See records/2026-12-25-r157.md.",
   "R156 packages the VM16K macOS 27.3 kernel with --page-size=16384 (all 11 LC_SEGMENT_64 segments 16 KiB aligned, inner UUID E7F167E1-4641-303B-A182-55002CF953C7, cs_native4k_prepare absent, UNXNFAT1 margin 684831 B) into Android v4 boot.img with 4096 B boot_signature block (VBMeta offset 61710336, VBMeta size 2368 B, all 3 AVB2 properties, SHA 6fc5d14e) verified against BaldurBootUpdate.h::validImage() and double-readback online boot_b deployment. See records/2026-12-25-r156.md.",
   "R152 confirmed TB323FU ABL requires all three AVB2 properties (os_version, fingerprint, security_patch; VBMeta size 2368 B) on boot_b; omitting fingerprint/security_patch (2176 B) triggers Load Error and slot-unbootable:b. Re-signed R152 boot.img (a0499ee6, inner UUID 920E0406-EAFB-3633-B6BF-BE58B173930E, UNXNFAT1 margin 704076 B) booted cleanly after single-bit boot_b attribute recovery and full 24576-sector readback verify. See records/2026-12-25-r152.md.",
@@ -777,6 +819,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R158 adds scripts/check-baldur-r158.py (ASan/UBSan tests for BaldurUfsSuperExt4 liblp v10 + ext4 reader and Iris VPU 4.0 Clock/VPU4x/HFI-Gen2) and extends check-baldur-pon.py (L11B_E0 voltage-write blocklist + L1D_E0 min_mv), check-baldur-r151.py (asleep GPUSS override + SMMU TCR + VFP=0 line guard), and check-baldur-dp.py (16/16 incl. B2/B4/0x2200 retry); all 8 host sanitizer/gate suites passed before deployment. See records/2026-12-25-r158.md.",
   "R157 extends scripts/check-baldur-r151.py (full-page 64-bit hash + shown_slot rejection same_rej=999; new Test #6 AUDIO_GPR_TEST covering PRM/CODEC_DMA_TX3/AR_OP_READ and READ_DONE offset==0) and scripts/check-baldur-dp.py (tbExtWaitLatchSeq==0 retirement guard); all 7 host sanitizer/gate suites passed before TB323FU deployment. See records/2026-12-25-r157.md.",
   "R156 extends scripts/check-baldur-dp.py (deferred zero-copy relbuf), scripts/check-baldur-pool.py (VM16K page geometry), and scripts/check-baldur-r151.py (AW88461 v0.0.0.1 64-byte + v1.0.0.0 96-byte ACF parsing), and passes check-code-signing-granules.py (8 compiled gate cases) plus all 6 sanitizer suites (incl. TSan). See records/2026-12-25-r156.md.",
   "R155 extends scripts/check-baldur-r151.py with Test #6 (4-slot LRU external zero-copy IOVA cache and 50000-event state machine fuzzing); all 6 host sanitizer suites (incl. TSan) passed before Y700 deployment. See records/2026-12-25-r155.md.",

@@ -336,6 +336,19 @@ bool dpLatchSegEnabled()
 	return v != 0;
 }
 
+static bool dpFlipGuardEnabled()
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		unsigned mode = 1U;
+		(void)PE_parse_boot_argn("tb-dp-flip-guard", &mode, sizeof(mode));
+		v = mode != 0U ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v != 0;
+}
+
 static uint32_t latchSleepUs(uint32_t line, uint32_t vt, uint32_t ht, uint32_t pclkKhz,
                              bool fcRolled, unsigned &wrapRetries)
 {
@@ -346,7 +359,8 @@ static uint32_t latchSleepUs(uint32_t line, uint32_t vt, uint32_t ht, uint32_t p
 	wrapRetries = 0U;
 	if (!vt || !ht || !pclkKhz || line >= vt) return 1000U;
 	const uint64_t remUs = (uint64_t(vt - line) * uint64_t(ht) * 1000ULL) / uint64_t(pclkKhz);
-	return remUs > 1800ULL ? 1000U : 200U;
+	if (remUs > 1800ULL) return 1000U;
+	return remUs > 500ULL ? 200U : 50U;
 }
 
 bool latched(uintptr_t b, unsigned slot, uint32_t first, uint32_t targetOverride = 0U)
@@ -418,6 +432,16 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first, uint32_t targetOverride
 			addr = rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR);
 			if (state.split) right = rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR);
 			if (addr == target && (!state.split || right == target)) {
+				/* On VFP=0 wide-bus timings (4K120), ensure the active end of the prior
+				 * frame has fully drained out of DMA2/3 line buffers before releasing a
+				 * live zero-copy IOSurface back to WindowServer. */
+				if (slot >= 2U && state.split && dpFlipGuardEnabled()) {
+					for (unsigned d = 0U; d < 4U; ++d) {
+						if (rd(b, out + BALDUR_DPU_INTF_LINE_COUNT) >= 16U) break;
+						if (d == 0U) __atomic_fetch_add(&gDpu.zcDrainWaits, 1ULL, __ATOMIC_RELAXED);
+						IODelay(20);
+					}
+				}
 				ok = true;
 				break;
 			}
@@ -661,6 +685,18 @@ baldur_dpu_dp_flip_ext(uint32_t target_addr, uint32_t target_stride, uint32_t sl
 		dpExtIrqDisarm();
 		baldur_boot_log("BALDUR-DP: DPU gen=%u flip refused (route changed)\n", state.generation);
 		return false;
+	}
+	/* R158: On split wide-bus timings (4K120 VFP=0), never write DMA2/3 SRC0_ADDR
+	 * and CTL1_FLUSH inside the [vt-24..vt-1, 0..7] VSync latch hazard window.
+	 * Bounded to 200 us so it never crosses a frame. */
+	if (state.split && dpFlipGuardEnabled()) {
+		const uint32_t vt = state.plan.vt();
+		for (unsigned spin = 0U; spin < 10U; ++spin) {
+			const uint32_t l = rd(b, out + BALDUR_DPU_INTF_LINE_COUNT);
+			if (!baldur_dpu_line_in_unsafe_window(l, vt, 24U, 8U)) break;
+			if (spin == 0U) __atomic_fetch_add(&gDpu.zcGuardWaits, 1ULL, __ATOMIC_RELAXED);
+			IODelay(20);
+		}
 	}
 	const uint32_t first = rd(b, frame);
 	wr(b, rec + BALDUR_DPU_REC_ADDR, target_addr);

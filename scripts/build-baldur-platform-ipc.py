@@ -56,6 +56,7 @@ def main() -> None:
         "BaldurQcomQrtr.c",
         "BaldurQcomMdt.c",
         "BaldurUfsFat.c",
+        "BaldurUfsSuperExt4.c",
         "BaldurScmiCpufreqProto.c",
     ]
     cxx_sources = [
