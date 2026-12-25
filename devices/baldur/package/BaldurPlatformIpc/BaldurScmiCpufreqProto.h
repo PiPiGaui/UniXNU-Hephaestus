@@ -129,15 +129,16 @@ struct wuji_scmi_transport {
 #define WUJI_CPU_JOINT_DISP_BOOST     (1U << 1)
 #define WUJI_CPU_JOINT_MASK           0x3U
 
-/* First tier is adjustable in whole degrees C. All tiers retain 3 C hysteresis. */
+/* First tier is adjustable in whole degrees C (55..95 C). Default 95 C = no throttling below 95 C.
+ * All tiers retain 3 C hysteresis; Tier 2/3 remain hard safety walls well below PMIC critical trip. */
 #define WUJI_THERM_TIER1_MIN_C        55U
-#define WUJI_THERM_TIER1_MAX_C        73U
-#define WUJI_THERM_TIER1_ENTER_DC     700  /* default, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
-#define WUJI_THERM_TIER1_CLEAR_DC     670  /* default clear point */
-#define WUJI_THERM_TIER2_ENTER_DC     760  /* >= 76.0 C -> cap 55% d0 / 42% d1 */
-#define WUJI_THERM_TIER2_CLEAR_DC     730  /* <= 73.0 C clears tier 2 -> tier 1 */
-#define WUJI_THERM_TIER3_ENTER_DC     820  /* >= 82.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
-#define WUJI_THERM_TIER3_CLEAR_DC     790  /* <= 79.0 C clears tier 3 -> tier 2 */
+#define WUJI_THERM_TIER1_MAX_C        95U
+#define WUJI_THERM_TIER1_ENTER_DC     950  /* default, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
+#define WUJI_THERM_TIER1_CLEAR_DC     920  /* default clear point */
+#define WUJI_THERM_TIER2_ENTER_DC     980  /* >= 98.0 C -> cap 55% d0 / 42% d1 */
+#define WUJI_THERM_TIER2_CLEAR_DC     950  /* <= 95.0 C clears tier 2 -> tier 1 */
+#define WUJI_THERM_TIER3_ENTER_DC     1010 /* >= 101.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
+#define WUJI_THERM_TIER3_CLEAR_DC     980  /* <= 98.0 C clears tier 3 -> tier 2 */
 
 struct wuji_cpufreq_gov {
 	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto, 3=performance under load */

@@ -40,7 +40,7 @@ void baldur_a840_pool_reserve(void);
 int baldur_a840_bringup_sync(int target_level);
 uint32_t baldur_a840_input_bits(void);
 
-#define BALDUR_GPU_MAX_BOS 8192u
+#define BALDUR_GPU_MAX_BOS 16384u
 
 int baldur_a840_open(void);
 void baldur_a840_close(int client);

@@ -45,7 +45,7 @@ static bool smmu_unmap(void *ctx, uint64_t iova, uint64_t n) {
     return !smmu_unmap_fail;
 }
 static uint64_t gpu_stat_tlb_quarantined;
-static struct { struct { int input_bits; } tcfg; } gpu_smmu = {{36}};
+static struct { struct { int input_bits; } tcfg; } gpu_smmu = {{39}};
 static int gpu_ready = 1;
 static uint32_t gpu_seqno;
 static _Thread_local uint64_t clock_tick;
@@ -58,7 +58,7 @@ static _Thread_local uint64_t clock_tick;
 #define SYSCTL_OUT(p,t,n) (memcpy(p,t,n),0)
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef uintptr_t vm_offset_t;
-enum { PAGE = 4096, WINDOW = 4 << 20, POOL = 128 << 20 };
+enum { PAGE = 4096, WINDOW = 4 << 20, POOL = 256 << 20 };
 static unsigned char *pool;
 static _Thread_local int fail, maps, unmaps, gate;
 static _Thread_local uint64_t synced;
@@ -260,7 +260,7 @@ static void quarantine(void) {
     assert(gpu_stat_tlb_quarantined == before_q + 3);
     assert(disposed == before_disp && refs_released == before_refs);
     assert(gpu_paged_live == 0 && gpu_paged_bytes == 0);
-    char qinfo[1152];
+    char qinfo[1280];
     assert(!gpu_pool_read(NULL,NULL,0,qinfo));
     assert(strstr(qinfo,"tlb_quarantined=3"));
     /* Reclaim intentionally quarantined synthetic allocations so empty() & ASan stay clean. */
@@ -309,9 +309,10 @@ static void paged_bo(void) {
     baldur_a840_token_end(0, tok, &still);
     assert(!still && gpu_bos[tok - 1].map_pins == 0);
 
-    char pinfo[1152];
+    char pinfo[1280];
     assert(!gpu_pool_read(NULL,NULL,0,pinfo));
     assert(strstr(pinfo, "paged_allocs=1 paged_live=1 paged_bytes=16384 paged_fail=0"));
+    assert(strstr(pinfo, "bos_live=1/16384 input_bits=39"));
     drop(0, h_paged);
     assert(refs_released == refs_before + 1);
     assert(gpu_paged_live == 0 && gpu_paged_bytes == 0);
@@ -321,6 +322,31 @@ static void paged_bo(void) {
     gpu_paged_allocs = 0;
     gpu_paged_fail = 0;
     empty();
+}
+static void va_windows(void) {
+    /* Verify 39-bit (512 GiB) layout: clients 0..3 = 16 GiB, clients 4..47 = 8 GiB, non-overlapping. */
+    gpu_smmu.tcfg.input_bits = 39;
+    uint64_t prev_end = 4ull << 30;
+    for (unsigned c = 0; c < GPU_MAX_CLIENTS; ++c) {
+        uint64_t st = 0, sz = 0;
+        gpu_window_of(c, &st, &sz);
+        assert(st == prev_end);
+        assert(sz == (c < 4 ? (16ull << 30) : (8ull << 30)));
+        prev_end = st + sz;
+    }
+    assert(prev_end == (420ull << 30) && prev_end <= (1ull << 39));
+    /* Verify 36-bit (64 GiB) rollback layout: clients 0..3 = 4 GiB, clients 4..47 = 1 GiB. */
+    gpu_smmu.tcfg.input_bits = 36;
+    prev_end = 4ull << 30;
+    for (unsigned c = 0; c < GPU_MAX_CLIENTS; ++c) {
+        uint64_t st = 0, sz = 0;
+        gpu_window_of(c, &st, &sz);
+        assert(st == prev_end);
+        assert(sz == (c < 4 ? (4ull << 30) : (1ull << 30)));
+        prev_end = st + sz;
+    }
+    assert(prev_end == (64ull << 30));
+    gpu_smmu.tcfg.input_bits = 39;
 }
 enum { THREADS=8, RUNS=2048 };
 static void *stress(void *id) {
@@ -356,7 +382,7 @@ int main(void) {
     uint64_t large;
     assert(!baldur_a840_bo_alloc(0,1u<<20,12,&large));
     drop(0,large);
-    char info[1152];
+    char info[1280];
     pthread_mutex_lock(&gpu_lock);
     assert(gpu_pool_read(NULL,NULL,0,info)==EBUSY);
     pthread_mutex_unlock(&gpu_lock);
@@ -365,6 +391,7 @@ int main(void) {
     assert(strstr(info,"n1=1 bytes1=262144 zero_ns1=1 relock_ns1=1 overlap1=1 "));
     assert(strstr(info,"n2=1 bytes2=1048576 zero_ns2=1 relock_ns2=1 overlap2=0"));
     assert(strstr(info,"n3=3 bytes3=25178112 zero_ns3=3 relock_ns3=0 overlap3=0"));
+    va_windows();
     paged_bo();
     quarantine();
     pthread_t th[THREADS];
@@ -376,7 +403,7 @@ int main(void) {
     for (unsigned i=0;i<4;i++) total+=gpu_clear_stats[i].count;
     assert(total==THREADS*RUNS+11);
     free(pool);
-    puts("OK: 3 mapping faults, 8193 extents, paged BO, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
+    puts("OK: 3 mapping faults, 16385 extents, 39-bit VA windows (48 clients), paged BO, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
 }
 """
 

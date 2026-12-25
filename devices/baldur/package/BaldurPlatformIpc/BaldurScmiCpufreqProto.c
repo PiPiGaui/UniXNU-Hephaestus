@@ -696,15 +696,15 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
 		if (dtier == 3U) {
-			/* >= 82 C or WUJI_THERM_EMERGENCY (clears <= 79 C): 35% d0 / 25% d1 */
+			/* >= 101 C or WUJI_THERM_EMERGENCY (clears <= 98 C): 35% d0 / 25% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U);
 			if (want > cap) want = cap;
 		} else if (dtier == 2U) {
-			/* >= 76 C (clears <= 73 C): 55% d0 / 42% d1 */
+			/* >= 98 C (clears <= 95 C): 55% d0 / 42% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
 		} else if (dtier == 1U) {
-			/* Adjustable first tier or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
+			/* Adjustable first tier (default 95 C) or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
 		}
@@ -735,6 +735,8 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 
 #ifdef KERNEL
 extern void baldur_cpufreq_wake_now(void);
+extern int  baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c);
+extern uint32_t baldur_thermal_settings(void);
 
 static uint32_t g_baldur_cpu_joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
 
@@ -767,4 +769,24 @@ baldur_cpu_joint_policy_ctrl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cpu_joint_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, baldur_cpu_joint_policy_ctrl, "I",
     "This boot only: bit0=per-cluster tier1 (global tier2/3 wall), bit1=display-activity boost");
+
+static int
+baldur_thermal_limit_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)(baldur_thermal_settings() & 0xffU), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value == 0) {
+		baldur_thermal_configure(0U, 0U);
+		return 0;
+	}
+	if (value < (int)WUJI_THERM_TIER1_MIN_C || value > (int)WUJI_THERM_TIER1_MAX_C) return EINVAL;
+	return baldur_thermal_configure((uint32_t)value, (uint32_t)value) == 0 ? 0 : EINVAL;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_thermal_limit_ctrl, "I",
+    "This boot only: CPU/GPU Tier-1 throttle threshold in C (55..95, 0=default 95C)");
 #endif /* KERNEL */

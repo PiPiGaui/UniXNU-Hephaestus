@@ -160,8 +160,9 @@ static bool tbClipCursor(TbGeometry &g) {
     return true;
 }
 bool tbPlaneLayout(const OriginalLegacySwapRequest *r,OSObject *s,TbGeometry &g) {
-    if(!s || !s->metaCast("IOSurface") || native_legacy_surface_format(s)!=0x42475241 ||
-       native_legacy_surface_planes(s)>1 || tbPlaneWord(r,0x268+4)&4U)return false;
+    if(!s || !s->metaCast("IOSurface") ||
+       !nativeBgra(native_legacy_surface_format(s),native_legacy_surface_planes(s)) ||
+       tbPlaneWord(r,0x268+4)&4U)return false;
     // Same layer flags as the Caihong IOMFB frontend. Apply X/Y reflection
     // in logical surface coordinates, before panel rotation.
     g.flip=tbPlaneWord(r,0x268+4)&3U;
@@ -189,7 +190,7 @@ bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
     if(!p.advertised || !p.enabled || p.owner!=this || !tbLandscape || tbHalfSize || s[2] || s[3] ||
        ((u&0x80000000U) ? tbPlaneWord(r,kRequestMasks+8)!=0xff000000U : tbPlaneWord(r,kRequestMasks+8)!=0U) ||
        ((u|c)&~0x8000000fu) || (c&~u) || ((u&12u)&~c) || !(u&3u) ||
-       (s[0] && !(u&1u) && !(p.cursorCaps && u==2u)) ||
+       (s[0] && !(u&1u) && !(p.cursorCaps && tbPlaneOnlySecond(u))) ||
        tbPlaneWord(r,kRequestDims)!=BALDUR_GOP_PANEL_HEIGHT || tbPlaneWord(r,kRequestDims+4)!=BALDUR_GOP_PANEL_WIDTH ||
        tbPlaneWord(r,kRequestOptions) || tbPlaneWord(r,kRequestOptions+4) || tbPlaneWord(r,kRequestOptions+8))return false;
     TbGeometry g={};

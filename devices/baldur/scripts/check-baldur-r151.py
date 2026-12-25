@@ -45,46 +45,53 @@ int main(void) {
     uint16_t busy_mid[2] = {300, 300};
     uint16_t busy_idle[2] = {0, 0};
 
-    /* 1. Default policy=0: legacy global Tier 1 caps BOTH dom0 and dom1 when hottest >= 70C */
+    /* 1. Default policy=0: no throttling below 95C; legacy global Tier 1 caps BOTH dom0 and dom1 when hottest >= 95C */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
-    assert(g.joint_policy == 0U);
-    g.dom_temp_dc[0] = 600;
-    g.dom_temp_dc[1] = 720;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 720, WUJI_THERM_VALID, busy_hi, out);
+    assert(g.joint_policy == 0U && g.tier1_c == 95U);
+    g.dom_temp_dc[0] = 880;
+    g.dom_temp_dc[1] = 945;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 900, 0, 0, 945, WUJI_THERM_VALID, busy_hi, out);
+    assert(g.therm_tier == 0U && g.dom_tier[0] == 0U && g.dom_tier[1] == 0U);
+    assert(out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
+
+    g.dom_temp_dc[0] = 800;
+    g.dom_temp_dc[1] = 955;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 955, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U);
     assert(g.dom_tier[0] == 1U && g.dom_tier[1] == 1U);
     assert(out[0] < g.max_idx[0] && out[1] < g.max_idx[1]);
 
-    /* 2. Per-cluster Tier 1 (bit 0): dom1 hot (72C), dom0 cool (60C) -> dom0 stays Tier 0! */
+    /* 2. Per-cluster Tier 1 (bit 0): dom1 hot (95.5C), dom0 cool (80C) -> dom0 stays Tier 0! */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
     g.joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
-    g.dom_temp_dc[0] = 600;
-    g.dom_temp_dc[1] = 720;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 720, WUJI_THERM_VALID, busy_hi, out);
+    g.dom_temp_dc[0] = 800;
+    g.dom_temp_dc[1] = 955;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 955, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U);
     assert(g.dom_tier[1] == 1U);
-    assert(g.dom_tier[0] == 0U); /* sibling 72.0 - 6.0 = 66.0 < 70.0 */
+    assert(g.dom_tier[0] == 0U); /* sibling 95.5 - 6.0 = 89.5 < 95.0 */
     assert(out[0] == g.max_idx[0]);
     assert(out[1] < g.max_idx[1]);
 
-    /* 2b. Sibling coupling (-6.0 C): dom1 at 75.5C -> eff_dc[0]=69.5C (still T0); dom1 at 76.0C -> global T2 hard wall */
-    g.dom_temp_dc[0] = 600;
-    g.dom_temp_dc[1] = 755;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1100, 0, 0, 755, WUJI_THERM_VALID, busy_hi, out);
+    /* 2b. Sibling coupling (-6.0 C): dom1 at 97.5C -> eff_dc[0]=91.5C (still T0); dom1 at 98.0C -> global T2 hard wall */
+    g.dom_temp_dc[0] = 800;
+    g.dom_temp_dc[1] = 975;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1100, 0, 0, 975, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U && g.dom_tier[0] == 0U && g.dom_tier[1] == 1U);
 
-    g.dom_temp_dc[0] = 600;
-    g.dom_temp_dc[1] = 760;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1200, 0, 0, 760, WUJI_THERM_VALID, busy_hi, out);
+    g.dom_temp_dc[0] = 800;
+    g.dom_temp_dc[1] = 980;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1200, 0, 0, 980, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 2U && g.dom_tier[0] == 2U && g.dom_tier[1] == 2U);
 
-    /* 2c. Per-domain R95 dom_hold_cool prevents dom1 from relaxing below Tier 1 */
+    /* 2c. Per-domain R95 dom_hold_cool prevents dom1 from relaxing below Tier 1 (and runtime tier1_c=70 works) */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
     g.joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
+    g.tier1_c = 70U;
     g.dom_temp_dc[0] = 600;
     g.dom_temp_dc[1] = 710;
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2000, 0, 0, 710, WUJI_THERM_VALID, busy_hi, out);
-    assert(g.dom_tier[1] == 1U);
+    assert(g.dom_tier[1] == 1U && g.dom_tier[0] == 0U);
     g.dom_temp_dc[1] = 650;
     g.dom_hold_cool[1] = 1U;
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2100, 0, 0, 650, WUJI_THERM_VALID, busy_hi, out);
@@ -93,9 +100,12 @@ int main(void) {
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2200, 0, 0, 650, WUJI_THERM_VALID, busy_hi, out);
     assert(g.dom_tier[1] == 0U);
 
-    /* 2d. Emergency / Limited / unmeasured are always hard walls */
+    /* 2d. Emergency / 101C / Limited / unmeasured are always hard walls */
     g.dom_temp_dc[0] = 500;
     g.dom_temp_dc[1] = 500;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 2250, 0, 0, 1010, WUJI_THERM_VALID, busy_hi, out);
+    assert(g.therm_tier == 3U && g.dom_tier[0] == 3U && g.dom_tier[1] == 3U);
+    wuji_cpufreq_gov_init(&g, 3, doms, 2);
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2300, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_EMERGENCY, busy_hi, out);
     assert(g.therm_tier == 3U && g.dom_tier[0] == 3U && g.dom_tier[1] == 3U);
 
@@ -404,7 +414,7 @@ static const struct { uint32_t hz, level; } gpu_opps[] = {
 static uint32_t fake_tsens5[12];
 static uint64_t fake_clock_ns = 1000000000ULL;
 static int32_t fake_cpu_dc = 500;
-static uint32_t fake_therm_settings = (70u << 8);
+static uint32_t fake_therm_settings = (95u << 8);
 
 static uint64_t mach_absolute_time(void) { fake_clock_ns += 50000000ULL; return fake_clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
@@ -445,61 +455,180 @@ int main(void) {
     gpuss_smooth_enabled = 1u;
     gpu_bw_policy = GPU_BW_POLICY_DDR_DECOUPLE;
 
-    /* Tick 1 & 2: seed IIR at 65.0 C; DDR at 68.0 C -> cool */
-    set_gpuss_all(650, GPUSS_ALL);
-    set_ddr_ch11(680, true);
+    /* Tick 1 & 2: seed IIR at 90.0 C (no throttle below 95 C); DDR at 93.0 C -> cool */
+    set_gpuss_all(900, GPUSS_ALL);
+    set_ddr_ch11(930, true);
     gpu_thermal_sample(&s, top);
     gpu_thermal_sample(&s, top);
-    assert(s.tier == 0u && s.filt_valid && s.filt_dc == 650);
+    assert(s.tier == 0u && s.filt_valid && s.filt_dc == 900);
     assert(s.ddr_valid && !s.ddr_hot);
 
-    /* Single-tick spike to 71.0 C smoothed -> (3*650 + 710 + 2)/4 = 665 < 700 => NO Tier 1 chatter! */
-    set_gpuss_all(710, GPUSS_ALL);
+    /* Single-tick spike to 96.0 C smoothed -> (3*900 + 960 + 2)/4 = 915 < 950 => NO Tier 1 chatter! */
+    set_gpuss_all(960, GPUSS_ALL);
     gpu_thermal_sample(&s, top);
-    assert(s.tier == 0u && s.filt_dc == 665);
+    assert(s.tier == 0u && s.filt_dc == 915);
 
-    /* Sustained 72.0 C enters Tier 1 with 15-tick dwell */
-    set_gpuss_all(720, GPUSS_ALL);
-    for (int k = 0; k < 8 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top);
+    /* Sustained 96.5 C enters Tier 1 with 15-tick dwell */
+    set_gpuss_all(965, GPUSS_ALL);
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top);
     assert(s.tier == 1u && s.hold_ticks == 15u);
 
-    /* Immediate cooling to 64.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
-    set_gpuss_all(640, GPUSS_ALL);
+    /* Immediate cooling to 89.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
+    set_gpuss_all(890, GPUSS_ALL);
     for (int k = 0; k < 15; ++k) {
         gpu_thermal_sample(&s, top);
         assert(s.tier == 1u);
     }
     /* Incomplete (<11 ch) scan MUST NEVER relax Tier 1 */
-    set_gpuss_all(600, GPUSS_ALL & ~(1u << 3));
+    set_gpuss_all(850, GPUSS_ALL & ~(1u << 3));
     for (int k = 0; k < 5; ++k) {
         gpu_thermal_sample(&s, top);
         assert(s.tier == 1u);
     }
-    /* Full 11-ch scan <= 67.0 C relaxes only after 3 consecutive cool ticks */
-    set_gpuss_all(640, GPUSS_ALL);
+    /* Full 11-ch scan <= 92.0 C relaxes only after 3 consecutive cool ticks */
+    set_gpuss_all(890, GPUSS_ALL);
     gpu_thermal_sample(&s, top); assert(s.tier == 1u && s.cool_streak == 1u);
     gpu_thermal_sample(&s, top); assert(s.tier == 1u && s.cool_streak == 2u);
     gpu_thermal_sample(&s, top); assert(s.tier == 0u && s.cool_streak == 0u);
 
-    /* Safety invariant: raw peak >= 76.0 C escalates to Tier 2 with ZERO delay! */
-    set_gpuss_all(765, GPUSS_ALL);
+    /* Safety invariant: raw peak >= 98.0 C escalates to Tier 2 with ZERO delay! */
+    set_gpuss_all(985, GPUSS_ALL);
     gpu_thermal_sample(&s, top);
     assert(s.tier == 2u);
 
-    /* Safety invariant: raw peak >= 82.0 C escalates to Tier 3 with ZERO delay! */
-    set_gpuss_all(825, GPUSS_ALL);
+    /* Safety invariant: raw peak >= 101.0 C escalates to Tier 3 with ZERO delay! */
+    set_gpuss_all(1015, GPUSS_ALL);
     gpu_thermal_sample(&s, top);
     assert(s.tier == 3u);
 
-    /* TSENS5 ch11 DDR hysteresis: >=70.0C sets ddr_hot, 68.0C stays hot, <=67.0C clears, invalid keeps fail-closed */
+    /* CPU-proxy smoothing (mode 0, source == 2): single spike 90->96C stays Tier 0, sustained enters Tier 1 with dwell */
+    memset(&s, 0, sizeof(s));
+    gpuss_request = 0u;
+    fake_cpu_dc = 900;
+    gpu_thermal_sample(&s, top);
+    assert(s.source == 2u && s.tier == 0u && s.cpu_filt_dc == 900);
+    fake_cpu_dc = 960;
+    gpu_thermal_sample(&s, top);
+    assert(s.tier == 0u && s.cpu_filt_dc == 915);
+    fake_cpu_dc = 965;
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top);
+    assert(s.tier == 1u && s.hold_ticks == 15u);
+    fake_cpu_dc = 985;
+    gpu_thermal_sample(&s, top);
+    assert(s.tier == 2u);
+    fake_cpu_dc = 500;
+
+    /* TSENS5 ch11 DDR hysteresis: >=95.0C sets ddr_hot, 93.0C stays hot, <=92.0C clears, invalid keeps fail-closed */
+    memset(&s, 0, sizeof(s));
+    gpuss_request = 0x102u;
     set_gpuss_all(500, GPUSS_ALL);
-    set_ddr_ch11(700, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(680, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(670, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && !s.ddr_hot);
-    set_ddr_ch11(705, true); gpu_thermal_sample(&s, top); assert(s.ddr_hot);
+    set_ddr_ch11(950, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(930, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(920, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && !s.ddr_hot);
+    set_ddr_ch11(955, true); gpu_thermal_sample(&s, top); assert(s.ddr_hot);
     set_ddr_ch11(500, false); gpu_thermal_sample(&s, top); assert(!s.ddr_valid && s.ddr_hot);
 
-    puts("PASS GPUSS R67 Smoothing & TSENS5 DDR (IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay T2/T3, DDR 70/67C)");
+    puts("PASS GPUSS+CPU-Proxy Smoothing & TSENS5 DDR (95/98/101C tiers, IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay T2/T3, DDR 95/92C)");
+    return 0;
+}
+"""
+
+DPU13_TEST = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "BaldurDpuProto.h"
+#include "BaldurDpuDisplay.h"
+
+int main(void) {
+    /* 1. Cursor aperture fits cleanly between primary splash FB and DP Slot 0 */
+    assert(BALDUR_DPU_CURSOR_FIRST >= BALDUR_SPLASH_FB_PA + (uint64_t)BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT);
+    assert(BALDUR_DPU_CURSOR_FIRST + BALDUR_DPU_CURSOR_SLOTS * BALDUR_DPU_CURSOR_SLOT_BYTES <= BALDUR_DPU_OVERLAY_FIRST);
+    assert(BALDUR_DPU_SMMU_SIZE == 0x00200000ULL);
+    assert(BALDUR_DPU_SLOT_BASE == 0x40000000U);
+
+    /* 2. SMR/S2CR lookup accepts both TYPE=0 (translation) and TYPE=1 (bypass), rejects TYPE=2 (fault) */
+    uint32_t smrs[8] = {0}, s2crs[8] = {0}, sctlrs[16] = {0};
+    uint32_t smr_idx = 99U, old_s2cr = 0U;
+    smrs[2]  = (1U << 31) | BALDUR_DPU_SMMU_SID;
+    s2crs[2] = (1U << 16) | 0x00100007U; /* TYPE=1 bypass with attr bits */
+    assert(baldur_dpu_find_smr_bank(smrs, s2crs, 8U, 16U, BALDUR_DPU_SMMU_SID, &smr_idx, &old_s2cr) == BALDUR_DPU_SMMU_BYPASS_BANK);
+    assert(smr_idx == 2U && old_s2cr == s2crs[2]);
+    const uint32_t new_s2cr = baldur_dpu_smmu_s2cr_for_bank(old_s2cr, 14U);
+    assert(((new_s2cr >> 16) & 3U) == 0U && (new_s2cr & 0xFFU) == 14U && (new_s2cr & 0x00100000U) != 0U);
+    s2crs[2] = (2U << 16) | 5U; /* TYPE=2 fault -> reject */
+    assert(baldur_dpu_find_smr_bank(smrs, s2crs, 8U, 16U, BALDUR_DPU_SMMU_SID, &smr_idx, &old_s2cr) == ~0U);
+    s2crs[2] = 5U; /* TYPE=0 translation -> CB 5 */
+    assert(baldur_dpu_find_smr_bank(smrs, s2crs, 8U, 16U, BALDUR_DPU_SMMU_SID, &smr_idx, &old_s2cr) == 5U);
+    assert(baldur_dpu_pick_free_bank(smrs, s2crs, 8U, sctlrs, 16U) == 14U);
+
+    /* 3. Page table init: L1[1] -> 4x32 MiB slots @ 0x40000000, L1[2] & L1[3] -> 1 GiB identity blocks */
+    uint64_t *pt = (uint64_t *)calloc(BALDUR_DPU_PT_TOTAL_PAGES * 512U, sizeof(uint64_t));
+    assert(pt != NULL);
+    const uint64_t pt_pa = 0x100000000ULL;
+    assert(baldur_dpu_pt_init_tables(pt, pt_pa, BALDUR_SPLASH_FB_PA, (uint64_t)BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT));
+    assert(pt[0] == 0ULL);
+    assert(pt[1] == ((pt_pa + 0x1000ULL) | 3ULL));
+    assert(pt[2] == baldur_dpu_smmu_l1_block(2ULL << 30));
+    assert(pt[3] == baldur_dpu_smmu_l1_block(3ULL << 30));
+    uint64_t sample_pages[4] = { 0x120000000ULL, 0x120001000ULL, 0x120002000ULL, 0x120003000ULL };
+    assert(baldur_dpu_pt_map_slot(pt, 0U, sample_pages, 4U) == 0x40000000U);
+    assert(baldur_dpu_pt_map_slot(pt, 3U, sample_pages, 4U) == 0x46000000U);
+    assert(baldur_dpu_pt_map_slot(pt, 4U, sample_pages, 4U) == 0U);
+    free(pt);
+
+    /* 4. Zero-conflict cursor overlay split & bounds enforcement */
+    struct baldur_dpu_overlay cur = {
+        .iova = (uint32_t)BALDUR_DPU_CURSOR_FIRST,
+        .stride = 256U, .src_x = 0U, .src_y = 0U,
+        .dst_x = BALDUR_PANEL_LINK_WIDTH - 16U, .dst_y = 100U, .width = 64U, .height = 64U
+    };
+    struct baldur_dpu_overlay_rect rects[2];
+    assert(baldur_dpu_split_overlay(&cur, true, rects) == 3U);
+    /* Oversized cursor exceeding 384 KiB cursor slot must be rejected */
+    cur.stride = 4096U; cur.width = 512U; cur.height = 512U;
+    assert(baldur_dpu_split_overlay(&cur, true, rects) == 0U);
+
+    /* 5. 50,000-event randomized fuzzing of 3-buffer hardware panel flip state machine */
+    struct baldur_dpu_panel_flip f;
+    const uint32_t iovas[3] = { 0x40000000U, 0x42000000U, 0x44000000U };
+    assert(baldur_dpu_panel_flip_init(&f, iovas, BALDUR_PANEL_STRIDE));
+    uint32_t hw_addr = iovas[0], rng = 0x15415415U;
+    unsigned submits = 0, vblanks = 0;
+    for (unsigned step = 0; step < 50000U; ++step) {
+        rng = rng * 1664525U + 1013904223U;
+        const unsigned action = rng % 3U;
+        if (action == 0U && f.writing == BALDUR_DPU_PANEL_FLIP_NONE) {
+            int s = baldur_dpu_panel_flip_acquire(&f);
+            assert(s >= 0 && s < 3);
+            assert((uint8_t)s != f.scanout && (uint8_t)s != f.pending);
+        } else if (action == 1U && f.writing != BALDUR_DPU_PANEL_FLIP_NONE) {
+            uint32_t prog = 0U;
+            assert(baldur_dpu_panel_flip_submit(&f, f.writing, &prog));
+            ++submits;
+        } else {
+            if (f.pending != BALDUR_DPU_PANEL_FLIP_NONE && (rng & 8U)) {
+                hw_addr = iovas[f.pending];
+            }
+            uint32_t next_prog = 0U;
+            (void)baldur_dpu_panel_flip_vblank(&f, hw_addr, &next_prog);
+            ++vblanks;
+        }
+        /* Core safety invariant: active scanout, pending flip, and writing slot NEVER collide */
+        if (f.pending != BALDUR_DPU_PANEL_FLIP_NONE) assert(f.pending != f.scanout);
+        if (f.writing != BALDUR_DPU_PANEL_FLIP_NONE) {
+            assert(f.writing != f.scanout && f.writing != f.pending);
+        }
+        if (f.ready != BALDUR_DPU_PANEL_FLIP_NONE) {
+            assert(f.ready != f.scanout && f.ready != f.pending && f.ready != f.writing);
+        }
+    }
+    assert(submits > 5000U && vblanks > 5000U);
+    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip (S2CR bypass->CB, L1[1..3], cursor aperture, %u submits / %u vblanks)\n",
+           submits, vblanks);
     return 0;
 }
 """
@@ -559,8 +688,18 @@ def main():
             [*san, "-I", str(ROOT / "package/BaldurAudio"), "-I", str(ROOT / "package/BaldurPlatformIpc")],
         )
 
-    # 4. GPUSS R67 smoothing + TSENS5 DDR
+    # 4. GPUSS R67 smoothing + CPU-proxy smoothing + TSENS5 DDR (95/98/101 C)
     run_test("gpuss", "cc", "-std=gnu11", [], san, stdin_src=gpuss_source())
+
+    # 5. DPU13 SMMU SID 0x0800 + zero-conflict cursor + 3-buffer flip state machine
+    with tempfile.TemporaryDirectory(prefix="baldur-dpu13-") as td:
+        main_c = Path(td) / "test_dpu13.c"
+        main_c.write_text(DPU13_TEST, encoding="utf-8")
+        run_test(
+            "dpu13", "cc", "-std=gnu11",
+            [str(ROOT / "package/BaldurDpuDisplay/BaldurDpuProto.c"), str(main_c)],
+            [*san, "-I", str(ROOT / "package"), "-I", str(ROOT / "package/BaldurDpuDisplay")],
+        )
 
 
 if __name__ == "__main__":

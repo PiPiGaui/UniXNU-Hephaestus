@@ -11,20 +11,27 @@ uint32_t
 baldur_dpu_split_overlay(const struct baldur_dpu_overlay *p, bool shared,
                          struct baldur_dpu_overlay_rect out[2])
 {
-	if (!p || !out ||
-	    (p->iova != BALDUR_DPU_OVERLAY_FIRST &&
-	     p->iova != BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES) ||
+	if (!p || !out) {
+		return 0U;
+	}
+	const bool is_overlay = (p->iova == BALDUR_DPU_OVERLAY_FIRST ||
+	                         p->iova == BALDUR_DPU_OVERLAY_FIRST + BALDUR_DPU_OVERLAY_SLOT_BYTES);
+	const bool is_cursor  = (p->iova == BALDUR_DPU_CURSOR_FIRST ||
+	                         p->iova == BALDUR_DPU_CURSOR_FIRST + BALDUR_DPU_CURSOR_SLOT_BYTES);
+	if ((!is_overlay && !is_cursor) ||
 	    !p->width || !p->height || p->width > BALDUR_PANEL_WIDTH || p->height > BALDUR_PANEL_HEIGHT ||
 	    p->dst_x > BALDUR_PANEL_WIDTH - p->width || p->dst_y > BALDUR_PANEL_HEIGHT - p->height ||
 	    !p->stride || p->stride > 0xFFFFU || (p->stride & 3U) ||
 	    (uint64_t)p->src_x + p->width > p->stride / 4U || p->src_y > 0xFFFFU - p->height) {
 		return 0U;
 	}
+	const uint64_t slot_limit = is_cursor ? BALDUR_DPU_CURSOR_SLOT_BYTES : BALDUR_DPU_OVERLAY_SLOT_BYTES;
 	const uint64_t span = (uint64_t)(p->src_y + p->height - 1U) * p->stride +
 	                      (p->src_x + p->width) * 4U;
-	if (span > BALDUR_DPU_OVERLAY_SLOT_BYTES ||
+	if (span > slot_limit ||
 	    p->iova < BALDUR_SPLASH_FB_PA + BALDUR_PANEL_STRIDE * BALDUR_PANEL_HEIGHT ||
-	    p->iova + span > BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE) {
+	    p->iova + span > BALDUR_SPLASH_FB_PA + BALDUR_SPLASH_FB_SIZE ||
+	    (is_cursor && p->iova + span > BALDUR_DPU_OVERLAY_FIRST)) {
 		return 0U;
 	}
 
@@ -161,7 +168,12 @@ baldur_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
 	}
 	const uint32_t type = (found_s2cr >> 16) & 3U;
 	const uint32_t bank = found_s2cr & 0xFFU;
-	if (type != 0U || bank >= ncb) {
+	if (type == 0U) {
+		if (bank >= ncb) {
+			return ~0U;
+		}
+	} else if (type != 1U) {
+		/* Reject FAULT/reserved S2CR types; allow TYPE=1 (bypass). */
 		return ~0U;
 	}
 	if (out_smr_idx) {
@@ -170,7 +182,15 @@ baldur_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
 	if (out_s2cr) {
 		*out_s2cr = found_s2cr;
 	}
-	return bank;
+	return (type == 1U) ? BALDUR_DPU_SMMU_BYPASS_BANK : bank;
+}
+
+uint32_t
+baldur_dpu_smmu_s2cr_for_bank(uint32_t old_s2cr, uint32_t new_bank)
+{
+	/* Switch S2CR to TYPE=0 (translation) pointing at new_bank while preserving
+	 * firmware memory-attribute / privilege / shareability override fields. */
+	return (old_s2cr & ~((3U << 16) | 0xFFU)) | (new_bank & 0xFFU);
 }
 
 uint32_t
@@ -238,16 +258,111 @@ baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 	uint64_t *l1       = pt_va + (size_t)0U * 512U;
 	uint64_t *l2_slots = pt_va + (size_t)1U * 512U;
 
-	/* L1[2] (0x80000000..0xBFFFFFFF) -> 4 x 32 MiB 4K IOSurface slots.
-	 * L1[3] (0xC0000000..0xFFFFFFFF) -> 1 GiB identity block covering cont_splash (0xFC800000) & low DMA (0xD0000000). */
-	l1[slot_l1_idx]  = (pt_pa + 1ULL * 0x1000ULL) | 3ULL;
-	l1[panel_l1_idx] = baldur_dpu_smmu_l1_block((uint64_t)panel_l1_idx << 30);
+	/* L1[1] (0x40000000..0x47FFFFFF) -> 4 x 32 MiB 4K IOSurface slots.
+	 * L1[2] (0x80000000..0xBFFFFFFF) -> 1 GiB identity block.
+	 * L1[3] (0xC0000000..0xFFFFFFFF) -> 1 GiB identity block covering cont_splash (0xFC800000),
+	 *                                   DP 64 MiB keepout (0xCB800000), and low DMA (0xD0000000). */
+	l1[slot_l1_idx] = (pt_pa + 1ULL * 0x1000ULL) | 3ULL;
+	l1[2U]          = baldur_dpu_smmu_l1_block(2ULL << 30);
+	l1[3U]          = baldur_dpu_smmu_l1_block(3ULL << 30);
+	if (panel_l1_idx != 2U && panel_l1_idx != 3U) {
+		l1[panel_l1_idx] = baldur_dpu_smmu_l1_block((uint64_t)panel_l1_idx << 30);
+	}
 
 	for (uint32_t k = 0U; k < slot_l3; k++) {
 		l2_slots[slot_l2_idx + k] =
 		    (pt_pa + (uint64_t)(BALDUR_DPU_PT_L3_FIRST_PAGE + k) * 0x1000ULL) | 3ULL;
 	}
 	return true;
+}
+
+bool
+baldur_dpu_panel_flip_init(struct baldur_dpu_panel_flip *f,
+                           const uint32_t iovas[BALDUR_DPU_PANEL_FLIP_SLOTS],
+                           uint32_t stride)
+{
+	if (!f || !iovas || stride == 0U || (stride & 3U) != 0U) {
+		return false;
+	}
+	for (unsigned i = 0; i < BALDUR_DPU_PANEL_FLIP_SLOTS; ++i) {
+		if (!iovas[i] || (iovas[i] & 0xFFFU) != 0U) return false;
+		for (unsigned j = 0; j < i; ++j) {
+			if (iovas[i] == iovas[j]) return false;
+		}
+		f->iova[i] = iovas[i];
+	}
+	f->stride  = stride;
+	f->scanout = 0U;
+	f->pending = BALDUR_DPU_PANEL_FLIP_NONE;
+	f->writing = BALDUR_DPU_PANEL_FLIP_NONE;
+	f->ready   = BALDUR_DPU_PANEL_FLIP_NONE;
+	f->active  = true;
+	return true;
+}
+
+int
+baldur_dpu_panel_flip_acquire(struct baldur_dpu_panel_flip *f)
+{
+	if (!f || !f->active || f->writing != BALDUR_DPU_PANEL_FLIP_NONE) {
+		return -1;
+	}
+	/* Prefer an idle slot that is neither scanout, pending, nor ready;
+	 * if a newer frame supersedes an unlatched ready slot, recycle ready (mailbox). */
+	for (unsigned i = 0; i < BALDUR_DPU_PANEL_FLIP_SLOTS; ++i) {
+		if (i != f->scanout && i != f->pending && i != f->ready) {
+			f->writing = (uint8_t)i;
+			return (int)i;
+		}
+	}
+	if (f->ready != BALDUR_DPU_PANEL_FLIP_NONE &&
+	    f->ready != f->scanout && f->ready != f->pending) {
+		const uint8_t s = f->ready;
+		f->ready = BALDUR_DPU_PANEL_FLIP_NONE;
+		f->writing = s;
+		return (int)s;
+	}
+	return -1;
+}
+
+bool
+baldur_dpu_panel_flip_submit(struct baldur_dpu_panel_flip *f, int slot, uint32_t *program_iova)
+{
+	if (program_iova) *program_iova = 0U;
+	if (!f || !f->active || slot < 0 || slot >= (int)BALDUR_DPU_PANEL_FLIP_SLOTS ||
+	    f->writing != (uint8_t)slot) {
+		return false;
+	}
+	f->writing = BALDUR_DPU_PANEL_FLIP_NONE;
+	if (f->pending == BALDUR_DPU_PANEL_FLIP_NONE) {
+		f->pending = (uint8_t)slot;
+		if (program_iova) *program_iova = f->iova[slot];
+	} else {
+		/* A flip is already latched for the upcoming VSync; mailbox this slot as ready. */
+		f->ready = (uint8_t)slot;
+	}
+	return true;
+}
+
+bool
+baldur_dpu_panel_flip_vblank(struct baldur_dpu_panel_flip *f, uint32_t hw_current_iova,
+                             uint32_t *program_iova)
+{
+	if (program_iova) *program_iova = 0U;
+	if (!f || !f->active) {
+		return false;
+	}
+	bool retired = false;
+	if (f->pending != BALDUR_DPU_PANEL_FLIP_NONE && hw_current_iova == f->iova[f->pending]) {
+		f->scanout = f->pending;
+		f->pending = BALDUR_DPU_PANEL_FLIP_NONE;
+		retired = true;
+	}
+	if (f->pending == BALDUR_DPU_PANEL_FLIP_NONE && f->ready != BALDUR_DPU_PANEL_FLIP_NONE) {
+		f->pending = f->ready;
+		f->ready = BALDUR_DPU_PANEL_FLIP_NONE;
+		if (program_iova) *program_iova = f->iova[f->pending];
+	}
+	return retired;
 }
 
 uint32_t

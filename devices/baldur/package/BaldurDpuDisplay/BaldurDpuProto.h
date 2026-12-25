@@ -74,6 +74,11 @@ extern "C" {
 #define BALDUR_DPU_DMA_FLUSH_SHIFT      11U
 #define BALDUR_DPU_OVERLAY_FIRST        (BALDUR_SPLASH_FB_PA + 0x01700000ULL)
 #define BALDUR_DPU_OVERLAY_SLOT_BYTES   0x00A00000U
+/* Zero-conflict cursor aperture inside cont_splash, strictly above the primary
+ * panel FB [0xFC800000, 0xFDE1F800) and strictly below DP Slot 0 (0xFDF00000). */
+#define BALDUR_DPU_CURSOR_FIRST         (BALDUR_SPLASH_FB_PA + 0x01620000ULL) /* 0xFDE20000 */
+#define BALDUR_DPU_CURSOR_SLOT_BYTES    0x00060000U /* 384 KiB per slot (2 slots -> 0xFDEE0000) */
+#define BALDUR_DPU_CURSOR_SLOTS         2U
 
 #define BALDUR_DPU_FLUSH_VIG01          ((1U << 0) | (1U << 1))
 #define BALDUR_DPU_FLUSH_CTL            (1U << 17)
@@ -139,23 +144,27 @@ extern "C" {
 
 /* Apps SMMU v500 (0x15000000) — NEVER write CB_TLBIALL (0x618)! */
 #define BALDUR_DPU_SMMU_PA              BALDUR_APPS_SMMU_PA
-#define BALDUR_DPU_SMMU_SIZE            0x00100000ULL
+#define BALDUR_DPU_SMMU_SIZE            0x00200000ULL
 /* BALDUR_DPU_SMMU_SID (0x0800U) comes from BaldurHardware.h */
 #define BALDUR_DPU_SMMU_SID_ALT         0x1000U
+#define BALDUR_DPU_SMMU_BYPASS_BANK     0xFFFFFFFEU
 #define BALDUR_DPU_SMMU_FSR_FAULT       (0x000001FEU | (1U << 30) | (1U << 31))
 #define BALDUR_DPU_SMMU_CBA2R_VA64      1U
 #define BALDUR_DPU_SMMU_CBAR_S1_BYP     ((1U << 16) | (0xFU << 12) | (3U << 8))
 #define BALDUR_DPU_SMMU_SCTLR_ON        ((1U << 12) | (1U << 5) | (1U << 2) | (1U << 1) | (1U << 0))
 #define BALDUR_DPU_SMMU_TCR_64GB        ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 28U)
-#define BALDUR_DPU_SMMU_TCR2_40BIT      (2U | (7U << 15))
+#define BALDUR_DPU_SMMU_TCR2_PA(oas)    (((uint32_t)(oas) & 7U) | (7U << 15))
+#define BALDUR_DPU_SMMU_TCR2_40BIT      BALDUR_DPU_SMMU_TCR2_PA(2U)
 #define BALDUR_DPU_SMMU_MAIR0           (0x44U | (0xFFU << 8) | (0x04U << 16) | (0xF4U << 24))
 #define BALDUR_DPU_SMMU_ASID            0U
 #define BALDUR_DPU_SMMU_CB_TLBIASID     0x0610U
 #define BALDUR_DPU_SMMU_CB_TLBSYNC      0x07F0U
 #define BALDUR_DPU_SMMU_CB_TLBSTATUS    0x07F4U
 
-/* Direct scanout IOVA window: 4 x 32 MiB slots at 0x80000000..0x87FFFFFF */
-#define BALDUR_DPU_SLOT_BASE            0x80000000U
+/* Direct scanout IOVA window: 4 x 32 MiB slots in L1[1] (0x40000000..0x47FFFFFF)
+ * so BOTH L1[2] (0x80000000..0xBFFFFFFF) and L1[3] (0xC0000000..0xFFFFFFFF) stay
+ * full 1 GiB identity blocks covering all <4 GiB UEFI/splash/DP/DMA buffers. */
+#define BALDUR_DPU_SLOT_BASE            0x40000000U
 #define BALDUR_DPU_SLOT_BYTES           (32U << 20)
 #define BALDUR_DPU_SLOTS                4U
 #define BALDUR_DPU_SLOT_PAGES           (BALDUR_DPU_SLOT_BYTES / 0x1000U)
@@ -217,8 +226,31 @@ int      baldur_dpu_pick_active_ctl(const struct baldur_dpu_ctl_regs ctls[BALDUR
 uint32_t baldur_dpu_find_smr_bank(const uint32_t *smrs, const uint32_t *s2crs,
                                   uint32_t nsmr, uint32_t ncb, uint16_t sid,
                                   uint32_t *out_smr_idx, uint32_t *out_s2cr);
+uint32_t baldur_dpu_smmu_s2cr_for_bank(uint32_t old_s2cr, uint32_t new_bank);
 uint32_t baldur_dpu_pick_free_bank(const uint32_t *smrs, const uint32_t *s2crs,
                                    uint32_t nsmr, const uint32_t *cb_sctlr, uint32_t ncb);
+
+/* Triple-buffered internal panel hardware page-flip state machine (pure C).
+ * Guarantees scanout, pending (latched for next VSync), and writing slots are
+ * always mutually distinct so a producer never tears an active scanout buffer. */
+#define BALDUR_DPU_PANEL_FLIP_SLOTS     3U
+#define BALDUR_DPU_PANEL_FLIP_NONE      0xFFU
+struct baldur_dpu_panel_flip {
+	uint32_t iova[BALDUR_DPU_PANEL_FLIP_SLOTS];
+	uint32_t stride;
+	uint8_t  scanout;
+	uint8_t  pending;
+	uint8_t  writing;
+	uint8_t  ready;
+	bool     active;
+};
+bool baldur_dpu_panel_flip_init(struct baldur_dpu_panel_flip *f,
+                                const uint32_t iovas[BALDUR_DPU_PANEL_FLIP_SLOTS],
+                                uint32_t stride);
+int  baldur_dpu_panel_flip_acquire(struct baldur_dpu_panel_flip *f);
+bool baldur_dpu_panel_flip_submit(struct baldur_dpu_panel_flip *f, int slot, uint32_t *program_iova);
+bool baldur_dpu_panel_flip_vblank(struct baldur_dpu_panel_flip *f, uint32_t hw_current_iova,
+                                  uint32_t *program_iova);
 bool     baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
                                    uint32_t panel_pa, uint64_t panel_bytes);
 uint32_t baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,

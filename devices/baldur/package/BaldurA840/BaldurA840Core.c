@@ -509,7 +509,7 @@ gpu_level3(void)
 #define GMU_SLOT          2u
 #define GMU_TABLE_PAGES   64u
 #define GPU_TABLE_PAGES   2048u        /* initial contiguous tables for ArmSmmu4KBuild */
-#define GPU_INPUT_BITS    36u
+#define GPU_INPUT_BITS    39u
 /* One L1 root, one L2 per GiB and one L3 per 2 MiB. Keep a table attached
  * to its original IOVA range, so reusing an address needs no new table or
  * table-walk cache invalidation. Allocate additional storage only on demand. */
@@ -630,7 +630,7 @@ smmu_ctx_up(const char *who, struct smmu_ctx *c, struct gmu_buf *bufs, unsigned 
 	}
 	static const uint8_t ubs_bits[16] = {32, 36, 40, 42, 44, 49, 64};
 	const unsigned ubs = ((id2 >> 8) & 15) < 7 ? ubs_bits[(id2 >> 8) & 15] : 32;
-	const unsigned in = want_in <= ubs ? want_in : 32;
+	const unsigned in = want_in <= ubs ? want_in : (ubs >= 36u ? 36u : 32u);
 	c->tcfg = (ArmSmmu4KConfig){ in, oas, tpa, (size_t)leaves };
 	ArmSmmu4KStatus st = ArmSmmu4KBuild(&c->tcfg, ranges, n, (uint64_t *)tva, tpages, &c->tables);
 	printf("[BALDUR-A840]: %s tables: status %d root %#llx pages %zu leaves %zu start level %u mair %#llx "
@@ -1451,8 +1451,10 @@ gpu_level9(void)
 	printf("[BALDUR-A840]: SQE %llu bytes loaded at iova %#llx: %08x %08x %08x %08x\n",
 	    (unsigned long long)(len - 4), (unsigned long long)gpu_bufs[1].iova, w[0], w[1], w[2], w[3]);
 	kfree_data(sqe, (vm_size_t)len);
+	unsigned va39 = 1u;
+	(void)PE_parse_boot_argn("baldur-gpu-va39", &va39, sizeof(va39));
 	return smmu_ctx_up("GPU", &gpu_smmu, gpu_bufs, GPU_NBUFS, GPU_BANK, GPU_ASID, GPU_SLOT, GPU_SID,
-	    GPU_TABLE_PAGES, GPU_INPUT_BITS);
+	    GPU_TABLE_PAGES, va39 ? GPU_INPUT_BITS : 36u);
 }
 
 /* ---- level 10: the CP ------------------------------------------------------------------ */
@@ -2124,7 +2126,7 @@ static vm_offset_t gpu_pool_va;
 static uint64_t gpu_pool_pa, gpu_pool_bytes;
 static bool gpu_pool_carved;
 #ifndef BALDUR_GPU_MAX_BOS
-#define BALDUR_GPU_MAX_BOS 8192u
+#define BALDUR_GPU_MAX_BOS 16384u
 #endif
 #define GPU_MAX_BOS       BALDUR_GPU_MAX_BOS
 /* The permanent bring-up block is a prefix. Each live or preparing BO
@@ -2583,11 +2585,21 @@ static const uint64_t gpu_window32[4][2] = {
 static void
 gpu_window_of(unsigned client, uint64_t *start, uint64_t *size)
 {
-	/* The first four clients retain 4 GiB each after the 4 GiB reserved
-	 * range. The remaining 44 GiB hold 44 independent 1 GiB windows in
-	 * mode 2. Mode 1 keeps the R8 layout. This is virtual address space. */
-	_Static_assert(4 + 4 * 4 + (GPU_MAX_CLIENTS - 4) == 64, "GPU VA layout");
-	if (gpu_client_limit == GPU_MAX_CLIENTS && client >= 4) {
+	/* 39-bit (512 GiB) SMMU VA gives clients 0..3 16 GiB each (4..68 GiB)
+	 * and all 44 app clients 4..47 8 GiB each (68..420 GiB) so heavy browser
+	 * WebKit.GPU IOSurface sets never exhaust per-client VA. Rollback via
+	 * baldur-gpu-va39=0 retains the exact 36-bit (64 GiB) layout. */
+	_Static_assert(4 + 4 * 16 + (GPU_MAX_CLIENTS - 4) * 8 <= 512, "GPU 39-bit VA layout");
+	_Static_assert(4 + 4 * 4 + (GPU_MAX_CLIENTS - 4) == 64, "GPU 36-bit VA layout");
+	if (gpu_smmu.tcfg.input_bits >= 39) {
+		if (client < 4) {
+			*start = (4ull + (uint64_t)client * 16ull) << 30;
+			*size = 16ull << 30;
+		} else {
+			*start = (68ull + (uint64_t)(client - 4) * 8ull) << 30;
+			*size = 8ull << 30;
+		}
+	} else if (gpu_client_limit == GPU_MAX_CLIENTS && client >= 4) {
 		*start = (20ull + client - 4) << 30;
 		*size = 1ull << 30;
 	} else if (gpu_client_limit == GPU_R8_CLIENTS && client >= 20) {
@@ -3184,8 +3196,12 @@ gpu_pool_read SYSCTL_HANDLER_ARGS
 	const uint32_t paged_live = gpu_paged_live;
 	const uint64_t paged_bytes = gpu_paged_bytes;
 	const uint64_t paged_fail = gpu_paged_fail;
+	unsigned bos_live = 0;
+	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
+		if (gpu_bos[i].used || gpu_bos[i].preparing) bos_live++;
+	}
 	lck_mtx_unlock(&gpu_lock);
-	char text[1152];
+	char text[1280];
 	int n = snprintf(text, sizeof(text), "carved=%u pool_bytes=%llu failed=%llu cancelled=%llu tlb_quarantined=%llu",
 	    (unsigned)gpu_pool_carved, (unsigned long long)gpu_pool_bytes,
 	    (unsigned long long)failed, (unsigned long long)cancelled,
@@ -3205,10 +3221,11 @@ gpu_pool_read SYSCTL_HANDLER_ARGS
 		used += (size_t)n;
 	}
 	n = snprintf(text + used, sizeof(text) - used,
-	    " pool_free=%llu pool_max=%llu paged_allocs=%llu paged_live=%u paged_bytes=%llu paged_fail=%llu",
+	    " pool_free=%llu pool_max=%llu paged_allocs=%llu paged_live=%u paged_bytes=%llu paged_fail=%llu bos_live=%u/%u input_bits=%u",
 	    (unsigned long long)pool_free, (unsigned long long)pool_max,
 	    (unsigned long long)paged_allocs, paged_live,
-	    (unsigned long long)paged_bytes, (unsigned long long)paged_fail);
+	    (unsigned long long)paged_bytes, (unsigned long long)paged_fail,
+	    bos_live, GPU_MAX_BOS, (unsigned)(gpu_smmu.tcfg.input_bits ? gpu_smmu.tcfg.input_bits : 32u));
 	if (n < 0 || (size_t)n >= sizeof(text) - used) return EOVERFLOW;
 	used += (size_t)n;
 	return SYSCTL_OUT(req, text, used + 1);
@@ -3703,7 +3720,7 @@ gpu_bw_policy_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_bw_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpu_bw_policy_control, "I",
-    "This boot only: bit0=tuned opp-bw, bit1=tier1 ddr<70C decouple, bit2=ext-dp floor");
+    "This boot only: bit0=tuned opp-bw, bit1=tier1 ddr<95C decouple, bit2=ext-dp floor");
 
 void baldur_a840_kick_touch(void);
 void
@@ -4852,12 +4869,12 @@ struct gpuss_sample {
 
 struct gpu_thermal_state {
 	struct gpuss_sample gpuss;
-	bool map_attempted, filt_valid;
+	bool map_attempted, filt_valid, cpu_filt_valid;
 	vm_offset_t tm;
 	uint64_t elapsed_ns;
 	uint32_t tier, source, first_c, ceiling;
 	uint32_t filt_req, hold_ticks, cool_streak;
-	int32_t dc, filt_dc;
+	int32_t dc, filt_dc, cpu_filt_dc;
 	int32_t ddr_dc;
 	bool ddr_valid, ddr_hot;
 };
@@ -4907,8 +4924,8 @@ gpuss_poll(struct gpu_thermal_state *s)
 			if (ddc > -400 && ddc < 1500) {
 				s->ddr_dc = ddc;
 				s->ddr_valid = true;
-				if (ddc >= 700) s->ddr_hot = true;
-				else if (ddc <= 670) s->ddr_hot = false;
+				if (ddc >= 950) s->ddr_hot = true;
+				else if (ddc <= 920) s->ddr_hot = false;
 			}
 		}
 	} else {
@@ -4941,8 +4958,8 @@ static void
 gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 {
 	uint32_t first = baldur_thermal_settings ? (baldur_thermal_settings() >> 8) & 0xffu : 0;
-	if (first < 55 || first > 73) first = 70;
-	const int32_t trips[] = { (int32_t)first * 10, 760, 820 };
+	if (first < 55 || first > 95) first = 95;
+	const int32_t trips[] = { (int32_t)first * 10, 980, 1010 };
 	gpuss_poll(s);
 	const bool smooth = __atomic_load_n(&gpuss_smooth_enabled, __ATOMIC_ACQUIRE) != 0u;
 	if (!s->gpuss.stamp_us || s->gpuss.request != s->filt_req) {
@@ -4954,7 +4971,14 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	}
 
 	const int32_t cpu_dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
-	int32_t raw_dc = cpu_dc, eval_dc = cpu_dc;
+	if (cpu_dc == -1000) {
+		s->cpu_filt_valid = false;
+	} else {
+		s->cpu_filt_dc = s->cpu_filt_valid ? ((3 * s->cpu_filt_dc + cpu_dc + 2) >> 2) : cpu_dc;
+		s->cpu_filt_valid = true;
+	}
+	int32_t raw_dc = cpu_dc;
+	int32_t eval_dc = (smooth && s->cpu_filt_valid) ? s->cpu_filt_dc : cpu_dc;
 	uint32_t source = cpu_dc == -1000 ? 0 : 2;
 	const bool mode2 = (s->gpuss.request & 3u) == 2u;
 	const bool full_gpuss = s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0 && s->gpuss.full > 0;
@@ -4973,20 +4997,20 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	uint32_t tier = s->tier;
 	if (s->hold_ticks) s->hold_ticks--;
 	if (source) {
-		/* Safety invariant: Tier 2 (76C) & Tier 3 (82C) escalate with 0 delay on raw peak. */
+		/* Safety invariant: Tier 2 (98C) & Tier 3 (101C) escalate with 0 delay on raw peak. */
 		const int32_t hot_dc = MAX(raw_dc, eval_dc);
 		if (hot_dc >= trips[2]) tier = 3;
 		else if (hot_dc >= trips[1] && tier < 2) tier = 2;
 		else if (eval_dc >= trips[0] && tier < 1) tier = 1;
 
 		if (tier > s->tier) {
-			s->hold_ticks = (smooth && source == 1) ? 15u : 0u;
+			s->hold_ticks = smooth ? 15u : 0u;
 			s->cool_streak = 0;
 		} else {
 			/* Never relax a GPUSS tier on an incomplete (<11 ch) TSENS5 scan. */
 			const bool allow_cool = !mode2 || full_gpuss;
 			if (tier && allow_cool && hot_dc <= trips[tier - 1] - 30) {
-				if (!smooth || source != 1 || (!s->hold_ticks && ++s->cool_streak >= 3u)) {
+				if (!smooth || (!s->hold_ticks && ++s->cool_streak >= 3u)) {
 					while (tier && hot_dc <= trips[tier - 1] - 30) tier--;
 					s->cool_streak = 0;
 				}
