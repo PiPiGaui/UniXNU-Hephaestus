@@ -795,6 +795,19 @@ int bringUpLocked() {
 }
 
 void wifiBootWork(thread_call_param_t, thread_call_param_t) {
+	/* R157: Never collide with ADSP PAS cold-boot on Apps RSC DRV2 / RPMh VRM rails.
+	 * Rollback switch: baldur-adsp-wifi-ser=0 restores legacy blind timer behavior. */
+	uint32_t ser = 1U;
+	(void)PE_parse_boot_argn("baldur-adsp-wifi-ser", &ser, sizeof(ser));
+	if (ser != 0U && baldur_adsp_boot_state() == 1U) {
+		uint32_t waitedMs = 0U;
+		while (waitedMs < 6000U && baldur_adsp_boot_state() == 1U) {
+			IOSleep(50);
+			waitedMs += 50U;
+		}
+		wlog("wuji: wifi: serialized behind ADSP cold-boot (%ums, adsp_state=%u)\r\n",
+		     waitedMs, baldur_adsp_boot_state());
+	}
 	if (gWifi.bootMode == 1U) {
 		(void)wuji_wifi_stage1_probe();
 	} else if (gWifi.bootMode >= 2U) {

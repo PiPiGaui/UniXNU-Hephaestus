@@ -49,6 +49,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)
 extern "C" int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
 extern "C" int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
+extern "C" void baldur_adsp_set_boot_state(uint32_t state) __attribute__((weak_import));
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
 /* Shared CAS lock words owned jointly with BaldurPlatformIpc & BaldurAudioGlue */
@@ -558,24 +559,26 @@ mountModemFat16(struct wuji_fat16_vol *vol)
 	for (unsigned attempt = 0U; attempt <= 124U; ++attempt) {
 		rc = wuji_ufs_lun4_capacity(&blocks, &blkBytes);
 		if (rc == 0 && blocks > 0ULL && blkBytes == WUJI_UFS_BLOCK_BYTES) {
-			uint32_t wujiWifiArg = 0U, wifiArg = 0U, staggerMaxMs = 3000U;
-			const bool hasWujiWifi = (PE_parse_boot_argn("wuji-wifi", &wujiWifiArg, sizeof(wujiWifiArg)) != 0 && wujiWifiArg != 0U);
-			const bool hasWifi     = (PE_parse_boot_argn("wifi", &wifiArg, sizeof(wifiArg)) != 0 && wifiArg != 0U);
-			const bool wifiOn      = hasWujiWifi || hasWifi;
+			/* R157: Wi-Fi boot now explicitly serializes behind baldur_adsp_boot_state(),
+			 * so ADSP no longer needs the old 2500 ms blind sleep (which used to push
+			 * adsp-auth directly into Wi-Fi's t=4000 ms timer!). Wait only for GPU zap
+			 * ready + a brief 300 ms settle (overridable via adsp-stagger-ms). */
+			uint32_t staggerMaxMs = 3000U;
+			uint32_t settleMs = 300U;
 			if (PE_parse_boot_argn("adsp-stagger-ms", &staggerMaxMs, sizeof(staggerMaxMs)) != 0) {
 				if (staggerMaxMs > 15000U) staggerMaxMs = 15000U;
+				settleMs = staggerMaxMs;
 			}
-			const uint32_t minWifiMs = wifiOn ? (staggerMaxMs < 2500U ? staggerMaxMs : 2500U) : 0U;
 			uint32_t sleptMs = 0U;
 			while (sleptMs < staggerMaxMs) {
 				const bool gpuDone = (!baldur_a840_ready || baldur_a840_ready() != 0);
-				if (gpuDone && sleptMs >= minWifiMs) break;
+				if (gpuDone && sleptMs >= settleMs) break;
 				IOSleep(100);
 				sleptMs += 100U;
 			}
-			wuji_boot_log("wuji: adsp: lun4-ok waited=%us blks=%llu stagger=%ums (gpu=%d wifi=%u)\r\n",
+			wuji_boot_log("wuji: adsp: lun4-ok waited=%us blks=%llu stagger=%ums (gpu=%d)\r\n",
 			              waitedMs / 1000U, (unsigned long long)blocks, sleptMs,
-			              baldur_a840_ready ? baldur_a840_ready() : -1, wifiOn ? 1U : 0U);
+			              baldur_a840_ready ? baldur_a840_ready() : -1);
 			break;
 		}
 		if (attempt == 124U) {
@@ -1486,6 +1489,7 @@ adspThread(void *arg, wait_result_t)
 	    !mapWindow(rt->aossW, WUJI_PA_AOSS_QMP, 0x1000ULL) ||
 	    !mapWindow(rt->rscW, WUJI_PA_RSC_DRV2, 0x10000ULL)) {
 		setFail(rt, WUJI_ADSP_STATE_MAPPED, -ENOMEM);
+		if (baldur_adsp_set_boot_state) baldur_adsp_set_boot_state(2U);
 		return;
 	}
 
@@ -1499,12 +1503,16 @@ adspThread(void *arg, wait_result_t)
 	setStage(rt, WUJI_ADSP_STATE_SURVEYED);
 
 	if (rt->policy.read_only || !rt->policy.boot_pas) {
+		if (baldur_adsp_set_boot_state) baldur_adsp_set_boot_state(2U);
 		wuji_boot_log("wuji: adsp: read-only survey done (items=0x%x slave=%d qmp=0x%x rsc=0x%x)\r\n",
 		              rt->diag.smem_items, rt->diag.slave_bits, rt->diag.qmp_status, rt->diag.rsc_drv_id);
 		return;
 	}
 
-	if (!coldBootAdsp(rt) || !startGlink(rt)) {
+	const bool pasOk = coldBootAdsp(rt);
+	/* Release Wi-Fi/WCN serialization gate as soon as ADSP PAS + SMP2P finishes (or fails). */
+	if (baldur_adsp_set_boot_state) baldur_adsp_set_boot_state(2U);
+	if (!pasOk || !startGlink(rt)) {
 		wuji_boot_log("wuji: adsp: boot failed stage=%d err=%d scm=(st=%d,x0=%lld,x1=0x%llx,c=%u,wq=%u) %s\r\n",
 		              rt->diag.stage, rt->diag.last_err,
 		              (int)rt->diag.last_scm_status,
@@ -1559,8 +1567,12 @@ wuji_adsp_start(void)
 	rt->policy = wuji_adsp_resolve_policy(adspArg, hasRo, roArg, hasSns, snsArg);
 	if (!rt->policy.enabled) return;
 
+	if (rt->policy.boot_pas && !rt->policy.read_only && baldur_adsp_set_boot_state) {
+		baldur_adsp_set_boot_state(1U);
+	}
 	thread_t th = nullptr;
 	if (kernel_thread_start(adspThread, rt, &th) != KERN_SUCCESS) {
+		if (baldur_adsp_set_boot_state) baldur_adsp_set_boot_state(2U);
 		setFail(rt, WUJI_ADSP_STATE_MAPPED, -EAGAIN);
 		return;
 	}

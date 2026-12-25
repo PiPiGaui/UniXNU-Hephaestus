@@ -378,6 +378,21 @@ baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, un
 	return BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
 }
 
+uint64_t
+baldur_dpu_zc_hash_pages(const uint64_t *pages, uint32_t page_count)
+{
+	if (!pages || page_count == 0U) {
+		return 0ULL;
+	}
+	uint64_t h = 0xCBF29CE484222325ULL ^ ((uint64_t)page_count * 0x9E3779B97F4A7C15ULL);
+	for (uint32_t i = 0U; i < page_count; ++i) {
+		h ^= pages[i];
+		h *= 0x100000001B3ULL;
+		h ^= (h >> 33);
+	}
+	return h ? h : 1ULL;
+}
+
 void
 baldur_dpu_zc_init(struct baldur_dpu_zc_cache *c)
 {
@@ -385,30 +400,28 @@ baldur_dpu_zc_init(struct baldur_dpu_zc_cache *c)
 	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
 		c->slots[i].cookie     = 0ULL;
 		c->slots[i].base_off   = 0ULL;
-		c->slots[i].pa_first   = 0ULL;
-		c->slots[i].pa_mid     = 0ULL;
-		c->slots[i].pa_last    = 0ULL;
+		c->slots[i].pa_hash    = 0ULL;
 		c->slots[i].last_use   = 0ULL;
 		c->slots[i].page_count = 0U;
 		c->slots[i].iova       = 0U;
 		c->slots[i].valid      = false;
 	}
-	c->clock        = 0ULL;
-	c->shown_slot   = -1;
-	c->pending_slot = -1;
-	c->hits         = 0ULL;
-	c->misses       = 0ULL;
-	c->evictions    = 0ULL;
+	c->clock             = 0ULL;
+	c->shown_slot        = -1;
+	c->pending_slot      = -1;
+	c->hits              = 0ULL;
+	c->misses            = 0ULL;
+	c->evictions         = 0ULL;
+	c->same_slot_rejects = 0ULL;
 }
 
 int
 baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
                              uint64_t cookie, uint64_t base_off, uint32_t page_count,
-                             uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
-                             bool *out_hit)
+                             uint64_t pa_hash, bool *out_hit)
 {
 	if (out_hit) *out_hit = false;
-	if (!c || !cookie || page_count == 0U || page_count > BALDUR_DPU_SLOT_PAGES) {
+	if (!c || !cookie || !pa_hash || page_count == 0U || page_count > BALDUR_DPU_SLOT_PAGES) {
 		return -1;
 	}
 	/* Never collide with an already-queued pending flip. */
@@ -418,8 +431,14 @@ baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
 	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
 		const struct baldur_dpu_zc_entry *e = &c->slots[i];
 		if (e->valid && e->cookie == cookie && e->base_off == base_off &&
-		    e->page_count == page_count && e->pa_first == pa_first &&
-		    e->pa_mid == pa_mid && e->pa_last == pa_last && e->iova != 0U) {
+		    e->page_count == page_count && e->pa_hash == pa_hash && e->iova != 0U) {
+			/* Never flip to the exact slot currently being scanned by DMA2/3:
+			 * returning -1 forces a clean fallback to a static double-buffer slot
+			 * so hardware switches away from this surface rather than tearing in place. */
+			if ((int)i == c->shown_slot) {
+				c->same_slot_rejects++;
+				return -1;
+			}
 			if (out_hit) *out_hit = true;
 			return (int)i;
 		}
@@ -446,21 +465,19 @@ baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
 bool
 baldur_dpu_zc_commit(struct baldur_dpu_zc_cache *c, int slot,
                      uint64_t cookie, uint64_t base_off, uint32_t page_count,
-                     uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
-                     uint32_t iova)
+                     uint64_t pa_hash, uint32_t iova)
 {
-	if (!c || slot < 0 || slot >= (int)BALDUR_DPU_SLOTS || !cookie || !iova ||
+	if (!c || slot < 0 || slot >= (int)BALDUR_DPU_SLOTS || !cookie || !pa_hash || !iova ||
 	    page_count == 0U || page_count > BALDUR_DPU_SLOT_PAGES || c->pending_slot >= 0) {
+		return false;
+	}
+	if (slot == c->shown_slot) {
+		/* Hard invariant: never overwrite or flip in-place to the live scanout slot! */
 		return false;
 	}
 	struct baldur_dpu_zc_entry *e = &c->slots[slot];
 	const bool hit = e->valid && e->cookie == cookie && e->base_off == base_off &&
-	                 e->page_count == page_count && e->pa_first == pa_first &&
-	                 e->pa_mid == pa_mid && e->pa_last == pa_last && e->iova == iova;
-	if (!hit && slot == c->shown_slot) {
-		/* Hard invariant: never overwrite the slot currently being scanned out! */
-		return false;
-	}
+	                 e->page_count == page_count && e->pa_hash == pa_hash && e->iova == iova;
 	if (hit) {
 		c->hits++;
 	} else {
@@ -468,9 +485,7 @@ baldur_dpu_zc_commit(struct baldur_dpu_zc_cache *c, int slot,
 		c->misses++;
 		e->cookie     = cookie;
 		e->base_off   = base_off;
-		e->pa_first   = pa_first;
-		e->pa_mid     = pa_mid;
-		e->pa_last    = pa_last;
+		e->pa_hash    = pa_hash;
 		e->page_count = page_count;
 		e->iova       = iova;
 		e->valid      = true;

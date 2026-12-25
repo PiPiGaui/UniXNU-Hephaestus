@@ -382,7 +382,14 @@ static int tbExtHalfBlit(volatile void *dst,uint64_t dstBytes,uint64_t dstStride
         c->pixels,c->bytes,c->stride,c->src,c->dst,1,c->table,0xff000000U);
 }
 bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
-    if(!f.memory)return baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
+    if(!f.memory) {
+        const bool ok=baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
+        if(ok) {
+            tbExtLastWasZc=false;
+            tbExtWaitLatchSeq=&baldur_dp_external_submit_seq ? baldur_dp_external_submit_seq() : 0ULL;
+        }
+        return ok;
+    }
     // Capture one A840 sequence number. Waiting on newer submissions (including
     // the panel's) on each retry would starve this head under sustained load.
     if(tbExtStage==TbExtStage::New || tbExtStage==TbExtStage::Fence) {
@@ -529,7 +536,10 @@ void tbExtForgetPending() {
 }
 bool tbExtCanRetireHeldZc() const {
     if(!tbExtHeldZc)return true;
-    if(tbExtDraining || !tbExtConnected || !tbExtWaitLatchSeq || !&baldur_dp_external_latched_seq)return true;
+    if(tbExtDraining || !tbExtConnected || !&baldur_dp_external_latched_seq)return true;
+    // Never retire a live-scanned zero-copy IOSurface while connected until
+    // hardware confirms latching a strictly newer replacement frame.
+    if(!tbExtWaitLatchSeq)return false;
     return baldur_dp_external_latched_seq()>=tbExtWaitLatchSeq;
 }
 void tbExtMaybeLogSignals(bool report) {
@@ -699,7 +709,18 @@ void tbExtSubmit() {
         if(tbExtStage==TbExtStage::Dropped && ++tbExtDrops<=3)
             IOLog("BALDUR-EXTDISP: withdrawing swap after %u us\n",unsigned(nowUs()-tbExtSince));
     }
-    if(tbExtHeldZc && tbExtStage==TbExtStage::Copied && !tbExtCanRetireHeldZc())return;
+    if(tbExtHeldZc) {
+        // A dropped swap never queued a replacement frame. Submit a static black
+        // frame so DMA2/3 switches off the live zero-copy IOSurface before relbuf.
+        if(tbExtStage==TbExtStage::Dropped && !tbExtWaitLatchSeq && tbExtConnected && !tbExtDraining) {
+            if(baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight)) {
+                tbExtLastWasZc=false;
+                tbExtWaitLatchSeq=&baldur_dp_external_submit_seq ? baldur_dp_external_submit_seq() : 0ULL;
+            }
+            return;
+        }
+        if(!tbExtCanRetireHeldZc())return;
+    }
     if(!tbExtComplete(request))++tbExtPerf.activate;
 }
 void tbExtDrain() {
@@ -850,7 +871,8 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
                 // A released slot wakes us immediately. Keep the existing
                 // fallback poll, and give a new head a fresh workloop turn.
                 const bool slot=tbExtStage==TbExtStage::Flushed;
-                const bool busy=slot || tbExtStage==TbExtStage::Copied;
+                const bool busy=slot || tbExtStage==TbExtStage::Copied ||
+                                (tbExtHeldZc && tbExtStage==TbExtStage::Dropped);
                 uint64_t delay=0;
                 if(same && busy && tbExtWake)delay=tbExtInterval/2;
                 else nanoseconds_to_absolutetime(!same?1000ULL:busy?900000ULL:500000ULL,&delay);

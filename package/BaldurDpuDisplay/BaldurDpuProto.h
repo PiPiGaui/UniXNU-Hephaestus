@@ -275,13 +275,13 @@ bool baldur_dpu_dp_flip_ext(uint32_t target_addr, uint32_t target_stride, uint32
 void baldur_dpu_dp_end(void);
 
 /* Pure-C 4-slot LRU IOVA cache for external DP SMMU zero-copy scanout.
- * Guarantees shown_slot and pending_slot are NEVER evicted on cache miss. */
+ * Guarantees shown_slot and pending_slot are NEVER evicted on cache miss,
+ * and rejects same-slot hits against shown_slot so DMA2/3 never scans a
+ * re-submitted surface in place. */
 struct baldur_dpu_zc_entry {
 	uint64_t cookie;
 	uint64_t base_off;
-	uint64_t pa_first;
-	uint64_t pa_mid;
-	uint64_t pa_last;
+	uint64_t pa_hash;
 	uint64_t last_use;
 	uint32_t page_count;
 	uint32_t iova;
@@ -296,17 +296,17 @@ struct baldur_dpu_zc_cache {
 	uint64_t hits;
 	uint64_t misses;
 	uint64_t evictions;
+	uint64_t same_slot_rejects;
 };
 
+uint64_t baldur_dpu_zc_hash_pages(const uint64_t *pages, uint32_t page_count);
 void     baldur_dpu_zc_init(struct baldur_dpu_zc_cache *c);
 int      baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
                                       uint64_t cookie, uint64_t base_off, uint32_t page_count,
-                                      uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
-                                      bool *out_hit);
+                                      uint64_t pa_hash, bool *out_hit);
 bool     baldur_dpu_zc_commit(struct baldur_dpu_zc_cache *c, int slot,
                               uint64_t cookie, uint64_t base_off, uint32_t page_count,
-                              uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
-                              uint32_t iova);
+                              uint64_t pa_hash, uint32_t iova);
 int      baldur_dpu_zc_on_latched(struct baldur_dpu_zc_cache *c, int latched_slot);
 void     baldur_dpu_zc_cancel_pending(struct baldur_dpu_zc_cache *c);
 void     baldur_dpu_zc_invalidate_all(struct baldur_dpu_zc_cache *c);

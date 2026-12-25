@@ -26,6 +26,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
+#include "BaldurMicHw.h"
 #include "wuji_adsp_iface.h"
 #include "wuji_audio.h"
 #include "wuji_audio_abi.h"
@@ -51,6 +52,9 @@ constexpr uint32_t kRxSlotBytes           = WUJI_GPR_MAX_PACKET; /* 1024 B: neve
 constexpr uint32_t kShengAudioOutputMuted = 1U << 4;             /* matches hal/ShengAudioPlugIn.c */
 constexpr uint32_t kLeadFrames            = 2400U;               /* 50 ms initial lead */
 constexpr uint32_t kIdleStopMs       = 5000U; /* 5 s idle power-down for speaker protection */
+constexpr uint32_t kMicIdleStopMs    = 2000U; /* 2 s idle mic stop */
+constexpr uint32_t kMicSlots         = 8U;    /* 8 * 7680 B = 61440 B <= 64 KiB */
+constexpr uint32_t kMicPeriodBytes   = 7680U; /* >= 6144 B SM8850P min (40ms@2ch or 80ms@1ch) */
 constexpr uint32_t kToneDurationMs   = 1500U;
 constexpr uint16_t kToneGainQ15      = 8192U; /* -12 dBFS clear, safe test tone (above AW88480 NG floor) */
 constexpr int64_t  kDriftLimitFrames = 3 * (int64_t)WUJI_AUDIO_PERIOD_FRAMES;
@@ -105,6 +109,27 @@ struct WujiAudioState {
 	struct wuji_audio_smmu_plan smmuPlan;
 	bool                        smmuDone;
 	bool                        dmaMapped;
+
+	/* WCD9395 Microphone Capture (0xD0010000 64 KiB WC ring) */
+	uint32_t                    micMode;         /* 0=off, 1=AMIC1 mono, 2=AMIC1+AMIC4 dual */
+	uint32_t                    micChannels;     /* 1 or 2 from ADSP CODEC_DMA_TX_3 */
+	uint32_t                    micPeriodFrames; /* 3840 (1ch) or 1920 (2ch) -> 7680 B */
+	MmioWin                     micDmaWin;
+	uint8_t                    *micDmaVa;
+	uint64_t                    micDspAddr;
+	uint32_t                    micMemHandle;
+	bool                        micDmaMapped;
+	bool                        micGraphReady;
+	bool                        micRunning;
+	bool                        micHpfDone;
+	uint32_t                    micInFlight;
+	uint32_t                    micBufsDone;
+	uint32_t                    micPeakL;
+	uint32_t                    micPeakR;
+	uint64_t                    micStartMs;
+	uint64_t                    micStopAskedMs;
+	uint64_t                    micFramesTotal;
+	volatile uint32_t           micTestEndMs;    /* console 'audio mic' 1s self-test */
 
 	/* CoreAudio HAL shared memory (ShengAudioAbi) */
 	IOBufferMemoryDescriptor *ctlMem;
@@ -461,7 +486,8 @@ send_gpr(WujiAudioState *st, const uint8_t *pkt, uint32_t len)
 static void handle_async_answer(WujiAudioState *st, const struct wuji_ar_answer &a);
 
 static bool
-send_apm_cmd(WujiAudioState *st, const uint8_t *pkt, uint32_t len, uint32_t opcode)
+send_apm_cmd(WujiAudioState *st, const uint8_t *pkt, uint32_t len, uint32_t opcode,
+             uint32_t *out_handle = nullptr)
 {
 	if (!send_gpr(st, pkt, len)) {
 		return false;
@@ -477,7 +503,8 @@ send_apm_cmd(WujiAudioState *st, const uint8_t *pkt, uint32_t len, uint32_t opco
 			break;
 		}
 		if (a.opcode == WUJI_AR_OP_MEM_MAP_DONE && opcode == WUJI_AR_OP_MEM_MAP) {
-			st->memHandle = a.handle;
+			if (out_handle) *out_handle = a.handle;
+			else st->memHandle = a.handle;
 			return a.handle != 0U;
 		}
 		if (a.opcode == WUJI_GPR_OP_BASIC_RESULT && a.result_opcode == opcode) {
@@ -489,7 +516,7 @@ send_apm_cmd(WujiAudioState *st, const uint8_t *pkt, uint32_t len, uint32_t opco
 			st->lastDspStatus = a.status;
 			return a.status == 0U;
 		}
-		if (st->serving && a.opcode == WUJI_AR_OP_WRITE_DONE) {
+		if (st->serving && (a.opcode == WUJI_AR_OP_WRITE_DONE || a.opcode == WUJI_AR_OP_READ_DONE)) {
 			handle_async_answer(st, a);
 		}
 	}
@@ -595,6 +622,19 @@ setup_dma_buffer(WujiAudioState *st)
 	st->dmaVa = const_cast<uint8_t *>(st->dmaWin.va);
 	memset(st->dmaVa, 0, WUJI_AR_DMA_SIZE);
 	st->dmaMapped = true;
+
+	/* Optional dedicated 64 KiB WC capture DMA ring at 0xD0010000 (non-fatal if off). */
+	if (st->micMode != 0U && !st->micDmaMapped) {
+		const uint64_t micPa = st->dmaPa + WUJI_AR_DMA_SIZE; /* 0xD0010000 */
+		if (map_phys(&st->micDmaWin, micPa, WUJI_AR_DMA_SIZE, kIOMapWriteCombineCache)) {
+			st->micDmaVa   = const_cast<uint8_t *>(st->micDmaWin.va);
+			st->micDspAddr = wuji_ar_encode_dsp_addr(micPa);
+			for (uint32_t off = 0U; off < WUJI_AR_DMA_SIZE; off += 8U) {
+				*reinterpret_cast<volatile uint64_t *>(st->micDmaVa + off) = 0ULL;
+			}
+			st->micDmaMapped = true;
+		}
+	}
 	return true;
 }
 
@@ -633,6 +673,7 @@ setup_shared_hal(WujiAudioState *st)
 	c->period_frames = SHENG_AUDIO_PERIOD_FRAMES;
 	c->ring_frames   = SHENG_AUDIO_RING_FRAMES;
 	c->lead_frames   = kLeadFrames;
+	c->in_lead_frames = (st->micPeriodFrames != 0U) ? st->micPeriodFrames : 1920U;
 	/* 128-bit arithmetic prevents overflow on SM8850's 19.2 MHz timer (625/12 timebase)! */
 	c->ticks_per_frame_q32 = (tb.numer != 0U)
 		? (uint64_t)(((__uint128_t)1000000000ULL * tb.denom << 32) /
@@ -858,6 +899,204 @@ bringup_audioreach_graph(WujiAudioState *st)
 	wuji_boot_log("wuji-audio: AudioReach graph ready handle=0x%x (PRI MI2S SD1 48k/%ub->32b)\r\n",
 	              (unsigned)st->memHandle, (unsigned)st->streamBits);
 	return true;
+}
+
+static bool
+bringup_mic_graph(WujiAudioState *st)
+{
+	if (st->micMode == 0U || st->micGraphReady || !st->micDmaMapped || !st->micDmaVa || !st->inRing) {
+		return st->micGraphReady;
+	}
+	uint8_t pkt[WUJI_GPR_MAX_PACKET];
+	const struct wuji_ar_format micFmt = {
+		WUJI_AUDIO_RATE, 16U, static_cast<uint16_t>(st->micChannels)
+	};
+	const uint32_t dmaChMask = (st->micChannels == 2U) ? 0x3U : 0x1U;
+	uint32_t n = 0U;
+
+	/* 1. PRM votes required for LPASS TX/VA macros & SoundWire swr2 */
+	n = wuji_ar_prm_vote(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken, WUJI_AR_HW_MACRO, 1);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_PRM_REQUEST)) {
+		wuji_boot_log("baldur-mic: PRM HW_MACRO vote failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+	n = wuji_ar_prm_vote(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken, WUJI_AR_HW_DCODEC, 1);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_PRM_REQUEST)) {
+		wuji_boot_log("baldur-mic: PRM HW_DCODEC vote failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+	n = wuji_ar_prm_clock(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken,
+	                      WUJI_AR_CLK_ID_TX_CORE_MCLK, WUJI_AR_TX_CORE_MCLK_HZ,
+	                      WUJI_AR_CLK_ATTR_COUPLE_NO);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_PRM_REQUEST)) {
+		wuji_boot_log("baldur-mic: PRM TX_CORE_MCLK 19.2MHz failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+
+	/* 2. Map dedicated 64 KiB capture DMA ring (0xD0010000) to ADSP */
+	if (st->micMemHandle == 0U) {
+		n = wuji_ar_mem_map(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+		                    st->micDspAddr, WUJI_AR_DMA_SIZE);
+		if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_MEM_MAP, &st->micMemHandle)) {
+			wuji_boot_log("baldur-mic: MEM_MAP(0x%llx) failed st=0x%x\r\n",
+			              (unsigned long long)st->micDspAddr, (unsigned)st->lastDspStatus);
+			return false;
+		}
+	}
+
+	/* 3. Open BE (CODEC_DMA_SOURCE) then FE (PCM_CNV -> PCM_ENC -> RD_SHMEM) */
+	n = wuji_ar_open_mic_device(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
+		wuji_boot_log("baldur-mic: open_mic_device failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+	n = wuji_ar_open_capture_stream(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
+		wuji_boot_log("baldur-mic: open_capture_stream failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+
+	/* 4. Bring up WCD9395 + VA/TX macro + swr2 stream (Linux DPCM order) */
+	const int hwRc = baldur_mic_hw_prepare(st->micChannels);
+	if (hwRc != 0) {
+		wuji_boot_log("baldur-mic: WCD9395 HW prepare failed rc=%d (speakers unaffected)\r\n", hwRc);
+		return false;
+	}
+
+	/* 5. Configure BE TX_CODEC_DMA_TX_3 & prepare BE */
+	n = wuji_ar_config_mic_device(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, &micFmt, dmaChMask);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
+		wuji_boot_log("baldur-mic: config_mic_device failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+	n = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                          WUJI_AR_OP_GRAPH_PREPARE, WUJI_AR_SG_MIC);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_PREPARE)) {
+		wuji_boot_log("baldur-mic: GRAPH_PREPARE SG_MIC failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+
+	/* 6. Apply TB323FU decimator tuning, enable DEC0(/DEC1), configure FE capture stream */
+	if (baldur_mic_hw_start_dec() != 0) {
+		wuji_boot_log("baldur-mic: TX DEC start failed\r\n");
+		return false;
+	}
+	n = wuji_ar_config_capture_stream(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, &micFmt);
+	if (!n || !send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
+		wuji_boot_log("baldur-mic: config_capture_stream failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return false;
+	}
+	baldur_mic_hw_set_mute(1); /* muted while idle */
+	st->micGraphReady = true;
+	if (st->ctl) {
+		st->ctl->in_lead_frames = st->micPeriodFrames;
+		__atomic_or_fetch(&st->ctl->state, ShengAudioInputReady, __ATOMIC_ACQ_REL);
+	}
+	wuji_boot_log("baldur-mic: AudioReach TX_CODEC_DMA_TX_3 (%uch 48kHz) OPEN + MEM_MAP OK handle=0x%x addr=0x%llx\r\n",
+	              (unsigned)st->micChannels, (unsigned)st->micMemHandle,
+	              (unsigned long long)st->micDspAddr);
+	return true;
+}
+
+static bool
+submit_mic_read(WujiAudioState *st, uint32_t slot)
+{
+	if (!st->micDmaVa || !st->micMemHandle || slot >= kMicSlots) {
+		return false;
+	}
+	uint8_t pkt[WUJI_GPR_MAX_PACKET];
+	const uint64_t addr = st->micDspAddr + static_cast<uint64_t>(slot) * kMicPeriodBytes;
+	const uint32_t n = wuji_ar_read(pkt, sizeof(pkt), st->dataSrcPort, slot,
+	                                addr, st->micMemHandle, kMicPeriodBytes);
+	if (!n || !send_gpr(st, pkt, n)) {
+		return false;
+	}
+	st->micInFlight++;
+	return true;
+}
+
+static void
+start_input_path(WujiAudioState *st)
+{
+	if (st->micRunning || !st->micGraphReady || !st->ctl) {
+		return;
+	}
+	uint8_t pkt[WUJI_GPR_MAX_PACKET];
+	uint32_t n1 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_PREPARE, WUJI_AR_SG_MIC);
+	if (!n1 || !send_apm_cmd(st, pkt, n1, WUJI_AR_OP_GRAPH_PREPARE)) {
+		wuji_boot_log("baldur-mic: startInput BE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return;
+	}
+	uint32_t n2 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_PREPARE, WUJI_AR_SG_CAPTURE);
+	if (!n2 || !send_apm_cmd(st, pkt, n2, WUJI_AR_OP_GRAPH_PREPARE)) {
+		wuji_boot_log("baldur-mic: startInput FE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return;
+	}
+	uint32_t n3 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_START, WUJI_AR_SG_CAPTURE);
+	if (!n3 || !send_apm_cmd(st, pkt, n3, WUJI_AR_OP_GRAPH_START)) {
+		wuji_boot_log("baldur-mic: startInput FE START failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		return;
+	}
+	uint32_t n4 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_START, WUJI_AR_SG_MIC);
+	if (!n4 || !send_apm_cmd(st, pkt, n4, WUJI_AR_OP_GRAPH_START)) {
+		wuji_boot_log("baldur-mic: startInput BE START failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+		uint32_t ns = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+		                                    WUJI_AR_OP_GRAPH_STOP, WUJI_AR_SG_CAPTURE);
+		if (ns) (void)send_apm_cmd(st, pkt, ns, WUJI_AR_OP_GRAPH_STOP);
+		return;
+	}
+	st->micInFlight = 0U;
+	for (uint32_t s = 0U; s < kMicSlots; ++s) {
+		(void)submit_mic_read(st, s);
+	}
+	baldur_mic_hw_set_mute(0);
+	st->micStartMs = now_ms();
+	st->micHpfDone = false;
+	st->micRunning = true;
+	const uint64_t cur = frames_now(st);
+	st->ctl->in_written = cur;
+	st->ctl->in_frames  = 0ULL;
+	__atomic_or_fetch(&st->ctl->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+	wuji_boot_log("baldur-mic: capture STARTED (inFlight=%u ch=%u anchorNow=%llu)\r\n",
+	              (unsigned)st->micInFlight, (unsigned)st->micChannels, (unsigned long long)cur);
+}
+
+static void
+stop_input_path(WujiAudioState *st)
+{
+	if (!st->micRunning) {
+		return;
+	}
+	st->micRunning = false;
+	baldur_mic_hw_set_mute(1);
+	uint8_t pkt[WUJI_GPR_MAX_PACKET];
+	uint32_t n1 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_STOP, WUJI_AR_SG_MIC);
+	if (n1) (void)send_apm_cmd(st, pkt, n1, WUJI_AR_OP_GRAPH_STOP);
+	uint32_t n2 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
+	                                    WUJI_AR_OP_GRAPH_STOP, WUJI_AR_SG_CAPTURE);
+	if (n2) (void)send_apm_cmd(st, pkt, n2, WUJI_AR_OP_GRAPH_STOP);
+
+	struct wuji_ar_answer a;
+	const uint64_t drainEnd = now_ms() + 100ULL;
+	while (st->micInFlight > 0U && now_ms() < drainEnd) {
+		if (!pop_rx_answer(st, &a, 20U)) break;
+		if (a.opcode == WUJI_AR_OP_READ_DONE) {
+			if (st->micInFlight > 0U) st->micInFlight--;
+		} else if (a.opcode == WUJI_AR_OP_WRITE_DONE) {
+			handle_async_answer(st, a);
+		}
+	}
+	st->micInFlight = 0U;
+	if (st->ctl) {
+		__atomic_and_fetch(&st->ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+	}
+	wuji_boot_log("baldur-mic: capture STOPPED (bufs=%u peakL=%u peakR=%u)\r\n",
+	              (unsigned)st->micBufsDone, (unsigned)st->micPeakL, (unsigned)st->micPeakR);
 }
 
 static bool
@@ -1111,6 +1350,68 @@ stop_output_path(WujiAudioState *st)
 static void
 handle_async_answer(WujiAudioState *st, const struct wuji_ar_answer &a)
 {
+	if (a.opcode == WUJI_AR_OP_READ_DONE) {
+		if (st->micInFlight > 0U) {
+			st->micInFlight--;
+		}
+		const uint32_t slot = a.token;
+		if (st->micRunning && a.status == 0U && slot < kMicSlots &&
+		    st->micDmaVa && st->inRing && st->ctl) {
+			uint32_t sz = a.data_bytes;
+			if (sz > kMicPeriodBytes) sz = kMicPeriodBytes;
+			const uint32_t stride = st->micChannels * (uint32_t)sizeof(int16_t);
+			const uint32_t frames = stride ? (sz / stride) : 0U;
+#if defined(__aarch64__)
+			__asm__ volatile("dsb sy" ::: "memory");
+#else
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+			const volatile int16_t *src = reinterpret_cast<const volatile int16_t *>(
+				st->micDmaVa + static_cast<size_t>(slot) * kMicPeriodBytes);
+			uint64_t w = st->ctl->in_written;
+			const uint64_t nowF = frames_now(st);
+			if (w + 19200ULL < nowF || w > nowF + 19200ULL) {
+				w = (nowF > frames) ? (nowF - frames) : 0ULL;
+			}
+			uint32_t pkL = 0U, pkR = 0U;
+			if (st->micChannels == 2U) {
+				for (uint32_t i = 0U; i < frames; ++i) {
+					const int16_t sL = src[2U * i + 0U];
+					const int16_t sR = src[2U * i + 1U];
+					const int16_t mix = static_cast<int16_t>(((int32_t)sL + (int32_t)sR) >> 1);
+					st->inRing[(w + i) % SHENG_AUDIO_RING_FRAMES] = mix;
+					const uint32_t mL = static_cast<uint32_t>(sL < 0 ? -sL : sL);
+					const uint32_t mR = static_cast<uint32_t>(sR < 0 ? -sR : sR);
+					if (mL > pkL) pkL = mL;
+					if (mR > pkR) pkR = mR;
+				}
+			} else {
+				for (uint32_t i = 0U; i < frames; ++i) {
+					const int16_t s = src[i];
+					st->inRing[(w + i) % SHENG_AUDIO_RING_FRAMES] = s;
+					const uint32_t m = static_cast<uint32_t>(s < 0 ? -s : s);
+					if (m > pkL) pkL = m;
+				}
+			}
+#if defined(__aarch64__)
+			__asm__ volatile("dsb sy" ::: "memory");
+#else
+			__atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+			st->ctl->in_written = w + frames;
+			st->micFramesTotal += frames;
+			st->ctl->in_frames  = st->micFramesTotal;
+			st->micBufsDone++;
+			if (pkL > st->micPeakL) st->micPeakL = pkL;
+			if (pkR > st->micPeakR) st->micPeakR = pkR;
+			if (!st->micHpfDone && (now_ms() - st->micStartMs) >= 300ULL) {
+				st->micHpfDone = true;
+				baldur_mic_hw_hpf_settle();
+			}
+			(void)submit_mic_read(st, slot);
+		}
+		return;
+	}
 	if (a.opcode != WUJI_AR_OP_WRITE_DONE) {
 		return;
 	}
@@ -1204,6 +1505,8 @@ audio_worker_thread(void *arg, wait_result_t)
 							                  ShengAudioOutputReady,
 							                  __ATOMIC_ACQ_REL);
 						}
+						/* Non-fatal WCD9395 dual analog mic bring-up: speakers stay 100% live if mic fails */
+						(void)bringup_mic_graph(st);
 					} else {
 						IOSleep(500U);
 					}
@@ -1220,7 +1523,7 @@ audio_worker_thread(void *arg, wait_result_t)
 
 		/* Active serving loop */
 		struct wuji_ar_answer a;
-		if (pop_rx_answer(st, &a, st->running ? 20U : 100U)) {
+		if (pop_rx_answer(st, &a, (st->running || st->micRunning) ? 20U : 100U)) {
 			handle_async_answer(st, a);
 		}
 
@@ -1278,6 +1581,28 @@ audio_worker_thread(void *arg, wait_result_t)
 			} else if (now - st->stopAskedMs >= kIdleStopMs) {
 				stop_output_path(st);
 				st->stopAskedMs = 0ULL;
+			}
+		}
+
+		/* Handle CoreAudio HAL StartInput / StopInput + console 'audio mic' test */
+		const uint32_t testEnd = __atomic_load_n(&st->micTestEndMs, __ATOMIC_ACQUIRE);
+		const bool micTestWant = (testEnd != 0U && (uint32_t)now < testEnd);
+		if (testEnd != 0U && !micTestWant) {
+			__atomic_store_n(&st->micTestEndMs, 0U, __ATOMIC_RELEASE);
+		}
+		const bool halMicWant =
+			((__atomic_load_n(&st->wantBits, __ATOMIC_ACQUIRE) & ShengAudioInputRunning) != 0U);
+		if (halMicWant || micTestWant) {
+			st->micStopAskedMs = 0ULL;
+			if (!st->micRunning && st->micGraphReady) {
+				start_input_path(st);
+			}
+		} else if (st->micRunning) {
+			if (st->micStopAskedMs == 0ULL) {
+				st->micStopAskedMs = now;
+			} else if (now - st->micStopAskedMs >= kMicIdleStopMs) {
+				stop_input_path(st);
+				st->micStopAskedMs = 0ULL;
 			}
 		}
 
@@ -1424,7 +1749,15 @@ wuji_audio_service_request(uint32_t selector)
 		wake_worker(st);
 		return 0;
 	case ShengAudioStartInput:
+		if (!st->micGraphReady) {
+			return 0;
+		}
+		__atomic_or_fetch(&st->wantBits, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+		wake_worker(st);
+		return 0;
 	case ShengAudioStopInput:
+		__atomic_and_fetch(&st->wantBits, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+		wake_worker(st);
 		return 0;
 	default:
 		return -1;
@@ -1473,6 +1806,14 @@ wuji_audio_start(void)
 	st->apmSrcPort  = WUJI_GPR_PORT_APM; /* 1U: Kaanapali ADSP APM service port (patch 0076) */
 	st->prmSrcPort  = WUJI_GPR_PORT_PRM; /* 2U: Kaanapali ADSP PRM service port */
 	st->dataSrcPort = WUJI_GPR_PORT_APM; /* 1U default; override via audio-gpr-port=0x2001 */
+	st->micMode     = 2U;                /* Default: WCD9395 dual AMIC1+AMIC4 capture (baldur-mic=0 rollback) */
+
+	uint32_t micArg = 2U;
+	if (PE_parse_boot_argn("baldur-mic", &micArg, sizeof(micArg))) {
+		st->micMode = (micArg > 2U) ? 2U : micArg;
+	}
+	st->micChannels     = (st->micMode == 1U) ? 1U : 2U;
+	st->micPeriodFrames = kMicPeriodBytes / (st->micChannels * (uint32_t)sizeof(int16_t));
 
 	uint64_t paArg = 0ULL;
 	if (PE_parse_boot_argn("wuji-audio-pa", &paArg, sizeof(paArg)) &&
@@ -1556,7 +1897,7 @@ wuji_audio_format_status(char *buf, size_t cap)
 	wuji_aw88480_drv_get_status(&as);
 	int n = snprintf(buf, cap,
 	                 "[wuji-audio] mode=%u stg=%d adsp=%u spf=%u grp=%u hdl=0x%x run=%u "
-	                 "per=%u/%u smmu=%u(%u/%u) hal=%d att=%u/%u %s",
+	                 "per=%u/%u smmu=%u(%u/%u) hal=%d att=%u/%u mic=(m=%u,rdy=%u,run=%u,dev=%u,buf=%u,pk=%u/%u) %s",
 	                 (unsigned)st->bootMode, (int)st->stage,
 	                 wuji_audio_adsp_ready() ? 1U : 0U,
 	                 st->spfReady ? 1U : 0U,
@@ -1569,6 +1910,13 @@ wuji_audio_format_status(char *buf, size_t cap)
 	                 (unsigned)st->smmuPlan.entry[1].slot,
 	                 (int)wuji_audio_service_stats[0],
 	                 (unsigned)as.left_atten, (unsigned)as.right_atten,
+	                 (unsigned)st->micMode,
+	                 st->micGraphReady ? 1U : 0U,
+	                 st->micRunning ? 1U : 0U,
+	                 (unsigned)baldur_mic_hw_dev(),
+	                 (unsigned)st->micBufsDone,
+	                 (unsigned)st->micPeakL,
+	                 (unsigned)st->micPeakR,
 	                 paBuf);
 	if (n < 0) {
 		buf[0] = '\0';
@@ -1639,6 +1987,23 @@ wuji_audio_cmd_fmt(const char *arg, char *out, size_t cap)
 		int rc = wuji_aw88480_drv_stop_amps();
 		(void)snprintf(out, cap, "[wuji-audio] stopped rc=%d", rc);
 		return rc;
+	}
+
+	if (str_ieq(s, "mic")) {
+		WujiAudioState *st = __atomic_load_n(&gAud, __ATOMIC_ACQUIRE);
+		if (!st || !st->micGraphReady) {
+			(void)snprintf(out, cap, "[baldur-mic] unavailable mode=%u rdy=%u dev=%u",
+			               st ? (unsigned)st->micMode : 0U,
+			               (st && st->micGraphReady) ? 1U : 0U,
+			               (unsigned)baldur_mic_hw_dev());
+			return -19;
+		}
+		__atomic_store_n(&st->micTestEndMs, (uint32_t)(now_ms() + 1000ULL), __ATOMIC_RELEASE);
+		wake_worker(st);
+		(void)snprintf(out, cap, "[baldur-mic] 1000ms capture queued ch=%u bufs=%u peak=%u/%u",
+		               (unsigned)st->micChannels, (unsigned)st->micBufsDone,
+		               (unsigned)st->micPeakL, (unsigned)st->micPeakR);
+		return 0;
 	}
 
 	if (str_istarts(s, "test", &rest) || str_istarts(s, "tone", &rest)) {

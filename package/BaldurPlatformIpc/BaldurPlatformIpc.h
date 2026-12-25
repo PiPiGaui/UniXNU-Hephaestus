@@ -18,6 +18,11 @@ extern "C" {
 /* Shared Apps RSC DRV2 (0x18920000) atomic lock across GPU, ADSP, WCN, Camera, Display */
 extern volatile uint32_t baldur_rpmh_drv2_owner;
 
+/* ADSP cold-boot serialization state shared with WCN/Wi-Fi boot worker:
+ * 0 = off/not scheduled, 1 = cold-booting (PAS/RPMh active), 2 = settled (ready or failed). */
+uint32_t baldur_adsp_boot_state(void);
+void     baldur_adsp_set_boot_state(uint32_t state);
+
 /* Shared telemetry counters updated by Touch & Display drivers for CPUFreq governor */
 extern volatile uint32_t baldur_input_touch_events;
 extern volatile uint32_t baldur_screen_state; /* bit 0 = screen OFF */

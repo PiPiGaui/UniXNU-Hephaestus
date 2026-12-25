@@ -794,6 +794,11 @@ static void checkQueue() {
         zc.tbExtWaitLatchSeq=1;
         assert(zc.tbExtComplete(&zc.entries[0]));
         assert(zc.tbExtHeldZc==&zc.entries[0] && zc.completeCalls==0 && zc.lastReleased==nullptr);
+        // R157: Zero tbExtWaitLatchSeq while connected & held must NEVER retire prematurely!
+        zc.tbExtWaitLatchSeq=0;
+        assert(!zc.tbExtCanRetireHeldZc());
+        assert(!zc.tbExtComplete(&zc.entries[1]));
+        assert(zc.tbExtHeldZc==&zc.entries[0] && zc.completeCalls==0);
         // Frame 0 latches (seq=1); Frame 1 queued as zero-copy (seq=2) -> must wait for seq>=2!
         mockLatchedSeq=1;
         zc.validated[1]=&zc.entries[1];
