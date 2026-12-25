@@ -19,6 +19,7 @@
 
 extern "C" {
 uint64_t mach_continuous_time(void);
+uint32_t baldur_dpu_panel_epoch(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
@@ -114,6 +115,8 @@ struct BaldurVsyncIrqState {
 	uint32_t  isrActive = 0U;
 	uint32_t  sleeping = 0U;
 	uint32_t  panelEpoch = 0U;
+	uint32_t  panelIrqRun = 0U;
+	uint64_t  lastPanelTag = 0ULL;
 	uint32_t  panelRawUr[2] = {};
 
 	/* Internal Dual-DSI CSOT NT36523 video-mode VSync (INTF_1 BIT(27)) */
@@ -721,10 +724,23 @@ void updateMdssIrqMaskLocked(void)
 	if (added != 0U) {
 		wr(gDpu.mdss.va, BALDUR_DPU_MDP_INTR_CLEAR, added);
 	}
+	// A temporary vote can leave INTF1 unobserved for many frames even
+	// while the display remains awake. Do not count that gap as jitter.
+	if (added & BALDUR_DPU_IRQ_INTF1_VSYNC)
+		__atomic_add_fetch(&gIrq.panelIrqRun, 1U, __ATOMIC_RELEASE);
 	wr(gDpu.mdss.va, BALDUR_DPU_MDP_INTR_EN, mask);
 	if (armcpu_spi_mask) {
 		(void)armcpu_spi_mask(BALDUR_DPU_MDSS_INTID, mask == 0U);
 	}
+}
+
+// The ISR alone publishes timestamps. Power and mask updates only
+// advance the tag, never clear a timestamp under a lock the ISR lacks.
+uint64_t panelIrqTag()
+{
+	const uint32_t run = __atomic_load_n(&gIrq.panelIrqRun, __ATOMIC_ACQUIRE);
+	const uint32_t epoch = baldur_dpu_panel_epoch();
+	return epoch ? (uint64_t(epoch) << 32) | run : 0ULL;
 }
 
 /* Primary GICv3 SPI 83 (INTID 115) video-mode ISR: O(1), zero locks, zero allocs, zero IOLog. */
@@ -743,6 +759,7 @@ void baldurMdssVsyncIsr(void *)
 		return;
 	}
 
+	const uint64_t tag = panelIrqTag();
 	const uint32_t en = rd(mdssVa, BALDUR_DPU_MDP_INTR_EN);
 	const uint32_t st = rd(mdssVa, BALDUR_DPU_MDP_INTR_STATUS);
 	const uint32_t handled = st & en;
@@ -768,8 +785,11 @@ void baldurMdssVsyncIsr(void *)
 		gIrq.stats.spurious_streak = 0U;
 
 		if ((handled & BALDUR_DPU_IRQ_INTF1_VSYNC) != 0U) {
-			if (gIrq.stats.last_abs != 0ULL && absNow >= gIrq.stats.last_abs) {
-				const uint32_t dtUs = baldur_dpu_ticks_to_us(absNow - gIrq.stats.last_abs, gIrq.ticksPerSec);
+			const uint64_t previous = __atomic_load_n(&gIrq.stats.last_abs, __ATOMIC_RELAXED);
+			const bool valid = tag && tag == panelIrqTag();
+			if (valid && tag == __atomic_load_n(&gIrq.lastPanelTag, __ATOMIC_RELAXED) &&
+			    previous && absNow >= previous) {
+				const uint32_t dtUs = baldur_dpu_ticks_to_us(absNow - previous, gIrq.ticksPerSec);
 				gIrq.stats.dt_last_us = dtUs;
 				if (gIrq.stats.dt_samples == 0U || dtUs < gIrq.stats.dt_min_us) {
 					gIrq.stats.dt_min_us = dtUs;
@@ -778,8 +798,13 @@ void baldurMdssVsyncIsr(void *)
 					gIrq.stats.dt_max_us = dtUs;
 				}
 				gIrq.stats.dt_samples++;
+			} else {
+				gIrq.stats.dt_last_us = 0U;
 			}
-			__atomic_store_n(&gIrq.stats.last_abs, absNow, __ATOMIC_RELEASE);
+			if (valid) {
+				__atomic_store_n(&gIrq.stats.last_abs, absNow, __ATOMIC_RELEASE);
+				__atomic_store_n(&gIrq.lastPanelTag, tag, __ATOMIC_RELEASE);
+			}
 			gIrq.stats.last_cont  = contNow;
 			gIrq.stats.last_frame = rd(mdssVa, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
 			gIrq.stats.count++;
@@ -1332,7 +1357,10 @@ sheng_dpu_vblank_arm(bool enable)
 extern "C" uint64_t
 sheng_dpu_vblank_last_abs(void)
 {
-	return __atomic_load_n(&gIrq.stats.last_abs, __ATOMIC_ACQUIRE);
+	const uint64_t tag = panelIrqTag();
+	if (!tag || tag != __atomic_load_n(&gIrq.lastPanelTag, __ATOMIC_ACQUIRE)) return 0;
+	const uint64_t stamp = __atomic_load_n(&gIrq.stats.last_abs, __ATOMIC_ACQUIRE);
+	return tag == panelIrqTag() ? stamp : 0;
 }
 
 extern "C" bool
@@ -1361,11 +1389,13 @@ extern "C" void
 sheng_display_standby_notify(bool off)
 {
 	const uint32_t slp = off ? 1U : 0U;
-	__atomic_store_n(&gIrq.sleeping, slp, __ATOMIC_RELEASE);
+	// Hide the panel before standby, expose it only after the new epoch.
+	if (off) __atomic_store_n(&gIrq.sleeping, 1U, __ATOMIC_RELEASE);
 	if (off) __atomic_store_n(&gVigDeadline, 0ULL, __ATOMIC_RELEASE);
 	const uint32_t prior = __atomic_exchange_n(&baldur_screen_state, slp, __ATOMIC_ACQ_REL);
 	if (prior != slp)
 		__atomic_fetch_add(&gIrq.panelEpoch, 1U, __ATOMIC_RELEASE);
+	if (!off) __atomic_store_n(&gIrq.sleeping, 0U, __ATOMIC_RELEASE);
 	if (gIrq.lock && gIrq.spiAttached) {
 		IOLockLock(gIrq.lock);
 		updateMdssIrqMaskLocked();
@@ -1670,7 +1700,7 @@ baldur_dpu_format_panel(char *buf, size_t cap, uint64_t us, uint32_t left, uint3
 	static uint64_t lastIrq;
 	static bool baseline;
 	const uint32_t epoch = __atomic_load_n(&gIrq.panelEpoch, __ATOMIC_ACQUIRE);
-	const uint64_t irq = __atomic_load_n(&gIrq.stats.last_abs, __ATOMIC_ACQUIRE);
+	const uint64_t irq = sheng_dpu_vblank_last_abs();
 	const bool awake = panelAwake();
 	const bool continuous = baseline && awake && lastEpoch == epoch && us != 0ULL;
 	const bool sampled = continuous && irq != 0 && irq != lastIrq;
