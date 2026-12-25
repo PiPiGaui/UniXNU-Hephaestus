@@ -113,6 +113,45 @@ static int requestPlane(unsigned mode);
 
 static double ms() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-6; }
 
+// One completion per submitted buffer. Callbacks can outlive the timed run,
+// including the last base-only frame. Keep this in __block storage, even on
+// timeout. Only the submitting thread touches sent and missed.
+struct DrawCounts {
+    unsigned sent[4][2], done[4][2], missed[2], failed;
+
+    void finish(unsigned phase, unsigned slot, bool ok) {
+        unsigned *counter = ok ? &done[phase][slot] : &failed;
+        __atomic_fetch_add(counter,1u,__ATOMIC_RELAXED);
+    }
+    unsigned successes(unsigned p, unsigned slot) const {
+        return __atomic_load_n(&done[p][slot],__ATOMIC_RELAXED);
+    }
+    unsigned errors() const { return __atomic_load_n(&failed,__ATOMIC_RELAXED); }
+    unsigned pending() const {
+        unsigned n = 0;
+        for (unsigned p=0;p<4;++p)
+            for (unsigned slot=0;slot<2;++slot)
+                n += sent[p][slot] - successes(p,slot);
+        return n - errors();
+    }
+    // Freeze pacing and display snapshots BEFORE draining. A completed
+    // command buffer does not prove that its drawable reached scanout.
+    bool drain(const char *test, double budgetMs=500.) const {
+        const double start = ms(), deadline = start+budgetMs;
+        const unsigned initial = pending();
+        unsigned left = initial;
+        while (left) @autoreleasepool {
+            const double available = deadline-ms();
+            if (available <= 0) break;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode,std::min(available,2.)/1000.,true);
+            left = pending();
+        }
+        printf("%s completion_drain_ms=%.2f inflight_at_end=%u pending=%u\n",
+               test,ms()-start,initial,left);
+        return left==0;
+    }
+};
+
 // Presentation setup informed by breezeczz/UniXNU-caihong, tools/PadDisplayBench.m
 // (fef30ed58e, UniXNU contributors, BSD-2-Clause-Patent). The pattern, geometry
 // and timing below exercise the Y700's rotated, split panel. WindowServer can
@@ -173,9 +212,7 @@ static int layers(id<MTLDevice> gpu) {
     [CATransaction commit];
     [window orderFrontRegardless];
 
-    struct Counts { unsigned done[4], failed; };
-    __block Counts counts = {};
-    unsigned sent[4] = {}, missed = 0;
+    __block DrawCounts counts = {};
     int previous = -1;
     const double start = ms(), end = start+8000;
     double next = start;
@@ -209,7 +246,7 @@ static int layers(id<MTLDevice> gpu) {
         [CATransaction flush];
 
         id<CAMetalDrawable> drawable = [panel nextDrawable];
-        if (!drawable) { ++missed; continue; }
+        if (!drawable) { ++counts.missed[0]; continue; }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         auto target = pass.colorAttachments[0];
@@ -222,27 +259,26 @@ static int layers(id<MTLDevice> gpu) {
         target.clearColor = alpha ? MTLClearColorMake(0.01,0.47,v,0.5)
                                   : MTLClearColorMake(1,v,0.04,1);
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-        if (!enc) { ++missed; continue; }
+        if (!enc) { ++counts.missed[0]; continue; }
         [enc endEncoding];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
-            if (result.status == MTLCommandBufferStatusCompleted)
-                __atomic_fetch_add(&counts.done[phase],1u,__ATOMIC_RELAXED);
-            else __atomic_fetch_add(&counts.failed,1u,__ATOMIC_RELAXED);
+            counts.finish(phase,0,result.status == MTLCommandBufferStatusCompleted);
         }];
         [cb presentDrawable:drawable];
         [cb commit];
-        ++sent[phase];
+        ++counts.sent[phase][0];
     }
+    const double elapsed = ms()-start;
+    bool all = counts.drain("layers");
     [window orderOut:nil];
     [CATransaction flush];
-    bool all = true;
     for (int i=0; i<4; ++i) {
-        const unsigned done = __atomic_load_n(&counts.done[i],__ATOMIC_RELAXED);
-        printf("layers phase=%d submitted=%u gpu_done=%u\n",i,sent[i],done);
-        all &= done != 0;
+        const unsigned done = counts.successes(i,0);
+        printf("layers phase=%d submitted=%u gpu_done=%u\n",i,counts.sent[i][0],done);
+        all &= done && done == counts.sent[i][0];
     }
-    const unsigned failed = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
-    printf("layers elapsed_ms=%.1f missed=%u gpu_errors=%u\n",ms()-start,missed,failed);
+    const unsigned failed = counts.errors();
+    printf("layers elapsed_ms=%.1f missed=%u gpu_errors=%u\n",elapsed,counts.missed[0],failed);
     return all && !failed ? 0 : 3;
 }
 
@@ -703,8 +739,7 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
            int(entered),int(state.entered),int(state.failed),ms()-start,bg.width,bg.height,
            base.backingScaleFactor,fg.width,fg.height);
 
-    struct Counts { unsigned sent[4][2], done[4][2], missed[2], failed; };
-    __block Counts counts = {};
+    __block DrawCounts counts = {};
     auto draw = ^(CAMetalLayer *layer, unsigned phase, unsigned slot, MTLClearColor color) {
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) { ++counts.missed[slot]; return; }
@@ -719,9 +754,7 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
         if (!enc) { ++counts.missed[slot]; return; }
         [enc endEncoding];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> result) {
-            if (result.status == MTLCommandBufferStatusCompleted)
-                __atomic_fetch_add(&counts.done[phase][slot],1u,__ATOMIC_RELAXED);
-            else __atomic_fetch_add(&counts.failed,1u,__ATOMIC_RELAXED);
+            counts.finish(phase,slot,result.status == MTLCommandBufferStatusCompleted);
         }];
         [cb presentDrawable:drawable];
         [cb commit];
@@ -780,6 +813,8 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
         [CATransaction flush];
     }
     if (paced) snapshots[4] = displayCounts();
+    const double elapsed = ms()-start;
+    const bool drained = counts.drain("fullscreen");
     hideCard();
     if (state.entered && !state.leaving && !state.closed) [base toggleFullScreen:nil];
     const double until = std::min(ms()+700.,start+15600.);
@@ -788,10 +823,10 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
     [card close];
     if (!state.closed) [base close];
     [CATransaction flush];
-    bool complete = entered || sized;
+    bool complete = drained && (entered || sized);
     for (int p=0;p<4;++p) {
-        const unsigned a = __atomic_load_n(&counts.done[p][0],__ATOMIC_RELAXED);
-        const unsigned b = __atomic_load_n(&counts.done[p][1],__ATOMIC_RELAXED);
+        const unsigned a = counts.successes(p,0);
+        const unsigned b = counts.successes(p,1);
         printf("fullscreen phase=%s base_submitted=%u base_done=%u card_submitted=%u card_done=%u\n",
                names[p],counts.sent[p][0],a,counts.sent[p][1],b);
         complete &= a && a==counts.sent[p][0] && b==counts.sent[p][1] && (p==0 || p==3 || b);
@@ -808,9 +843,9 @@ static int fullscreen(id<MTLDevice> gpu, bool panel, bool paced=false, bool exte
             reportCounts(names[p],snapshots[p],snapshots[p+1]);
         }
     }
-    const unsigned errors = __atomic_load_n(&counts.failed,__ATOMIC_RELAXED);
+    const unsigned errors = counts.errors();
     printf("fullscreen elapsed_ms=%.1f esc=%d missed=%u/%u gpu_errors=%u\n",
-           ms()-start,int(escaped),counts.missed[0],counts.missed[1],errors);
+           elapsed,int(escaped),counts.missed[0],counts.missed[1],errors);
     return complete && !errors && !escaped ? 0 : 3;
 }
 
