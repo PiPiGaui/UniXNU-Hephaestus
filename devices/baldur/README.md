@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **外屏重接**　[R125](records/2026-12-25-r125.md) 区分同一连接换档与重新接屏，阻止旧帧转入新连接。内核已编译，尚未部署。
 - **外屏清队**　[R124](records/2026-12-25-r124.md) 系统取消待处理帧时同步清理本地状态。128 组同址复用回放通过，待真机验证。
 - **联合候选**　[R123](records/2026-12-25-r123.md) R122 内核和 R121 原生插件已合包。五版共 1,280 块比对通过，尚未部署。
 - **双簇频率**　[R122](records/2026-12-25-r122.md) 修正提前唤醒时的计时，按簇对照固件读回和上次请求。模拟调频决策保持一致，未部署。
@@ -238,9 +239,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R124 的实测索引与早期移植结果</summary>
+<summary>R38 至 R125 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R125 外屏重接](records/2026-12-25-r125.md)。模拟旧屏未及时撤销和复制中途断开，均拒绝旧帧。
 
 [R124 外屏取消](records/2026-12-25-r124.md)。同址复用模拟不再跳过新帧的同步、缓存刷新与复制。
 
@@ -448,6 +451,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R125](records/2026-12-25-r125.md) tracks DisplayPort attachments across coalesced events and rejects old frames. Only host replay has been completed.
 - [R124](records/2026-12-25-r124.md) resets pending external swap state when the system cancels the queue. Same-address reuse passed host replay. Device verification is pending.
 - [R123](records/2026-12-25-r123.md) combines the R122 kernel and R121 plugin. All 1,280 blocks across five images passed offline checks. No device update.
 - [R122](records/2026-12-25-r122.md) aligns cluster readbacks with elapsed time and the previous accepted request. Governor decisions matched in 200,000 simulated callbacks.

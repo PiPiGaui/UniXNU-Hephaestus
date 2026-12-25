@@ -5,6 +5,7 @@
 IOTimerEventSource *tbExtTimer;
 IOInterruptEventSource *tbExtWake;
 uint64_t tbExtPoll, tbExtNext, tbExtInterval, tbExtAnchor;
+uint32_t tbExtStreamEpoch;
 uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales;
 bool tbExtTicking, tbExtDraining, tbExtDrainPending, tbExtAdjusted;
 const OriginalLegacySwapRequest *tbExtHead;
@@ -507,7 +508,10 @@ void tbExtDrain() {
     }
     // Mode changes can reenter while the family is retiring the old head.
     // Do not let those old surfaces through when the next display comes up.
+    const bool retry=!tbExtDrainPending;
     tbExtDrainPending=pendingSwapRequest()!=nullptr;
+    if(retry && tbExtDrainPending && tbExtTimer && !tbExtTicking)
+        tbExtTimer->setTimeoutUS(1000);
     tbExtForgetPending();
     tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
@@ -552,16 +556,28 @@ void tbExtAlign(uint64_t now,uint64_t edge) {
     tbExtAdjusted=true;
     tbExtNext=uint64_t(int64_t(tbExtNext)+error);
 }
+// Treat start/stop as a hint to query DP now. The locked DP state
+// decides whether this is a detach or an ordinary desktop modeset.
+void tbExtPollConnection() {
+    const bool draining=tbExtDrainPending;
+    if(draining)tbExtDrain();
+    const uint32_t epoch=baldur_gop_external_epoch();
+    if(epoch==tbExtStreamEpoch && !(draining && !tbExtDrainPending) &&
+       mach_absolute_time()<tbExtPoll)return;
+    tbExtStreamEpoch=epoch;
+    const bool connected=tbExtConnected;
+    tbExtHotplug();
+    // One early recheck if both edges arrived while we were blocked.
+    // A persistent detach or blocked current slot keeps the normal poll.
+    const bool retry=(connected && !tbExtConnected) || (!draining && tbExtDrainPending);
+    uint64_t span=0;
+    nanoseconds_to_absolutetime(retry?1000000ull:tbExtConnected?100000000ull:200000000ull,&span);
+    tbExtPoll=mach_absolute_time()+span;
+}
 void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
     if(!timer || timer!=tbExtTimer || tbExtTicking || tbExtDraining)return;
     tbExtTicking=true;
-    if(tbExtDrainPending)tbExtDrain();
-    if(mach_absolute_time()>=tbExtPoll) {
-        tbExtHotplug();
-        uint64_t span=0;
-        nanoseconds_to_absolutetime(tbExtConnected?100000000ull:200000000ull,&span);
-        tbExtPoll=mach_absolute_time()+span;
-    }
+    tbExtPollConnection();
     uint64_t wake=tbExtPoll;
     if(tbExtConnected && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
         if(tbExtRate!=tbExtHz) {

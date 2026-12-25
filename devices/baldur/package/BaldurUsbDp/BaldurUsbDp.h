@@ -97,6 +97,7 @@ void baldur_external_latched(const struct BaldurDpTiming *mode);
 /* The external IOMFB can always use its timer without this wake source. */
 bool baldur_gop_external_wake(void *source, bool install);
 uint64_t baldur_gop_external_phase(uint32_t pclk_khz);
+uint32_t baldur_gop_external_epoch(void);
 
 #ifdef __cplusplus
 }
