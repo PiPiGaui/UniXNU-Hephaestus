@@ -513,7 +513,7 @@ R42 在 PG27UCDM 上显示了独立 DPU 色卡，9 次换址成功，关闭外�
 
 感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 提供通用框架，也感谢 [buhuisi](https://github.com/buhuisi/UniXNU-baldur) 的 Y700 五代设备仓库和早期移植工作。部分 SM8850 平台与外设代码源自 UniXNU-wuji，沿用原有许可和署名。早期的 [M2](docs/M2-CONTRACT.md)、[M3](docs/M3-CONTRACT.md) 和 [M4](docs/M4-CONTRACT.md) 文档记录了移植各阶段的设计。
 
-图形开发参考 [NativeMetal](https://github.com/UniXNU/NativeMetal)、[Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)、[Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)。充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。首页编排借鉴 [KMUIPRO 的 Iceland](https://github.com/KMUIPRO/UniXNU-iceland)。
+图形开发与首页编排参考 [NativeMetal](https://github.com/UniXNU/NativeMetal)、[Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)、[Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)，充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。
 
 ---
 

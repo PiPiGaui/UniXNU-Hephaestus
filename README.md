@@ -190,7 +190,7 @@ UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，�
 
 感谢 [UniXNU](https://github.com/UniXNU/UniXNU) 和 [NativeMetal](https://github.com/UniXNU/NativeMetal) 的开发者。本设备分支保留了 [buhuisi 的 baldur 移植](https://github.com/buhuisi/UniXNU-baldur) 的提交历史，部分平台代码来自 [Wuji](https://github.com/K1ym/UniXNU-wuji)。
 
-同平台适配参考 [Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)，显示与性能验证参考 [Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)，充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。首页编排借鉴 [KMUIPRO 的 Iceland](https://github.com/KMUIPRO/UniXNU-iceland)。
+同平台适配与首页编排参考 [Iceland](https://github.com/zhangxucheng018/UniXNU-iceland)，显示与性能验证参考 [Caihong](https://github.com/breezeczz/UniXNU-caihong) 和 [Sheng](https://github.com/UniXNU/UniXNU-sheng)，充电策略参考 [tb323fu-linux](https://github.com/joonhoekim/tb323fu-linux)。
 
 ---
 
