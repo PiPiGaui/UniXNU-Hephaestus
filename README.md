@@ -25,9 +25,9 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R138 已完整回读并正常重启](devices/baldur/records/2026-12-25-r138.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。28 轮移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
+**最近一次真机验证**　[R140 已完整回读并正常重启](devices/baldur/records/2026-12-25-r140.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。16 轮双屏移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
 
-- **外屏复制协作**　[R140](devices/baldur/records/2026-12-25-r140.md) 已核验镜像，复制协作默认关闭。R140 尚未刷入。此前在 R133 兼容桌面双屏移窗实测外屏约 95 至 105 次锁存/秒。
+- **外屏复制协作**　[R140](devices/baldur/records/2026-12-25-r140.md) 双屏同时移窗时，外屏从每秒 85.34 次锁存变为 86.96 次。反序测试差异很小，保留串行默认值。
 - **纹理回收测试**　[R139](devices/baldur/records/2026-12-25-r139.md) 构建机按 A840 和 A740 的实际布局分别校验回收与恢复，36 组通过。未修改平板驱动。
 - **外屏复查期限**　[R138](devices/baldur/records/2026-12-25-r138.md) 提前到来的锁存和同步通知不再推迟同一帧的 GPU 复查。实测缩短复查间隔没有稳定收益，保留默认值。
 - **直接缓冲视图**　[R137](devices/baldur/records/2026-12-25-r137.md) 独立原生测试下，共享视图的编码和总耗时在 12 对中均缩短，6,048 帧像素检查通过。尚未用于系统合成。
@@ -199,9 +199,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R138 passed full readback and rebooted](devices/baldur/records/2026-12-25-r138.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in 28 runs. Earlier restarts and wake failures remain under investigation.
+**Last device test**　[R140 passed full readback and rebooted](devices/baldur/records/2026-12-25-r140.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in 16 dual-screen runs. Earlier restarts and wake failures remain under investigation.
 
-- [R140](devices/baldur/records/2026-12-25-r140.md) adds opt-in parallel copies into the reserved external slot. The image is verified. The installed kernel is R138.
+- [R140](devices/baldur/records/2026-12-25-r140.md) measured 85.34 external latches per second with serial copies and 86.96 with parallel copies. The gain nearly disappeared in reverse order. Serial remains the default.
 - [R139](devices/baldur/records/2026-12-25-r139.md) checks purge and restore on two simulated GPU families across three builds. No tablet change.
 - [R138](devices/baldur/records/2026-12-25-r138.md) preserves external fence retry deadlines across early wakeups. The optional shorter interval showed no consistent gain on the tablet.
 - [R137](devices/baldur/records/2026-12-25-r137.md) reduces encoding time for pinned buffer views in isolated A840 tests. System compositor usage is unverified.
