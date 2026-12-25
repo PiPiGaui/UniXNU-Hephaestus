@@ -17,7 +17,17 @@ HOST = r"""
 using IOLock = int;
 using IOMemoryMap = int;
 using IOMemoryDescriptor = int;
-struct DesktopFlush {};
+#include <thread>
+#include <atomic>
+using thread_call_t = void *;
+using thread_call_param_t = void *;
+using addr64_t = uint64_t;
+static std::atomic<unsigned> cleaned;
+static void flush_dcache64(addr64_t, unsigned bytes, bool phys) {
+    assert(!phys);
+    cleaned.fetch_add(bytes);
+}
+@blocks@
 struct MmioWin {};
 static void IOLockLock(IOLock*) {}
 static void IOLockUnlock(IOLock*) {}
@@ -437,7 +447,92 @@ struct Poll {
     @poll@
 };
 static bool unplugDuringCopy;
+enum class Helper { Canceled, Early, Concurrent, Remove };
+static Helper helper;
+static unsigned jobs;
+static std::thread worker;
+static bool ml_get_interrupts_enabled() { return true; }
+static bool ml_at_interrupt_context() { return false; }
+static int get_preemption_level() { return 0; }
+static void thread_call_enter(thread_call_t call) {
+    auto &job=*static_cast<DesktopFlush *>(call);
+    assert(job.busy && !job.next && !job.assisted && !worker.joinable());
+    if (job.destination) assert(gDp->writing && !gDp->queued);
+    ++jobs;
+    if (helper==Helper::Early) flushWorker(call,nullptr);
+    if (helper==Helper::Concurrent || helper==Helper::Remove)
+        worker=std::thread(flushWorker,call,nullptr);
+}
+static bool thread_call_cancel_wait(thread_call_t call) {
+    auto &job=*static_cast<DesktopFlush *>(call);
+    if (helper==Helper::Remove) {
+        assert(job.destination && gDp->writing && !gDp->queued);
+        ++gDp->generation;
+        __atomic_store_n(&job.mode,0U,__ATOMIC_RELEASE);
+    }
+    if (worker.joinable()) worker.join();
+    assert(job.busy && job.next>=job.bytes);
+    return helper==Helper::Canceled;
+}
+@share@
 @submit@
+static void checkCopies(DpState s) {
+    using namespace baldurVideo;
+    constexpr unsigned row=3840*4, bytes=row*2160;
+    constexpr unsigned slot=modes[UHD120Desktop].slotBytes();
+    static_assert(slot>=bytes && slot%4096==0 && bytes%(2U<<20)==1720320);
+    alignas(4096) static uint8_t src[bytes+2160*64+1], dst[2*slot];
+    for (unsigned i=0;i<sizeof src;++i) src[i]=uint8_t(1+(i%251));
+    s.shownMode=UHD120Desktop;
+    s.online=s.published=true;
+    s.publishedGeneration=s.generation;
+    s.deskBase=uintptr_t(dst);
+    s.backSlot=1;
+    gDp=&s;
+    assert(!baldur_dp_set_external_flush(3) && !baldur_dp_set_external_flush(4));
+    s.flush.call=&s.flush;
+    assert(!baldur_dp_set_external_flush(5));
+    auto drive=[&](unsigned mode,Helper when,unsigned off=0,unsigned pad=0) {
+        helper=when;
+        jobs=0;
+        cleaned=0;
+        s.queued=false;
+        memset(dst,0,sizeof dst);
+        assert(baldur_dp_set_external_flush(mode));
+        const unsigned length=bytes+2160*pad;
+        unsigned helped=0;
+        bool canceled=false;
+        const bool assisted=baldur_dp_external_flush(src+off,length,&helped,&canceled);
+        assert(assisted==((mode==1 || mode==4) && !off && !s.flush.busy));
+        assert(cleaned==(assisted?length:0));
+        if (assisted) {
+            assert(canceled==(when==Helper::Canceled) && helped<=length);
+            if (when==Helper::Early) assert(helped==length);
+        }
+        const bool present=submitDesktop(src+off,length,row+pad,3840,2160,nullptr,nullptr);
+        assert(present==(when!=Helper::Remove) && s.queued==present && !s.writing);
+        assert(jobs==unsigned(assisted)+unsigned(mode>=3 && !off && !pad && !s.flush.busy));
+        assert(!worker.joinable() && !s.flush.destination && !s.flush.address);
+        assert(cleaned==(assisted?length:0));
+        for (unsigned y=0;y<2160;++y)
+            assert(!memcmp(dst+slot+row*y,src+off+(row+pad)*y,row));
+        assert(std::all_of(dst,dst+slot,[](uint8_t c){return !c;}));
+        assert(std::all_of(dst+slot+bytes,dst+2*slot,[](uint8_t c){return !c;}));
+    };
+    for (unsigned m=0;m<=4;++m)
+        for (auto h:{Helper::Canceled,Helper::Early,Helper::Concurrent}) drive(m,h);
+    assert(s.flush.copies==3 && s.flush.canceledCopies==1 && s.flush.helperKiB>=bytes/1024);
+    drive(4,Helper::Concurrent,1);
+    drive(4,Helper::Concurrent,0,64);
+    s.flush.busy=true;
+    drive(4,Helper::Canceled);
+    assert(s.flush.busy);
+    s.flush.busy=false;
+    drive(3,Helper::Remove);
+    assert(!s.currentDesktop() && !s.flush.busy && !s.flush.mode);
+    gDp=nullptr;
+    puts("PASS 4K copy with 5 policies, two slots, partial tail, cancel, worker join, fallback and unplug");
+}
 static void checkReplug(DpState s) {
     using namespace baldurVideo;
     const auto &v=s.plan(FHD);
@@ -708,6 +803,7 @@ int main(int argc,char **argv) {
     assert(snapshot(s,UHD60RB)==2 && rows[1].pclk_khz==533250);
     checkModeset(s);
     checkReplug(s);
+    checkCopies(s);
     s.alt.pin_assign=4; s.alt.mux_mode=3;
     assert(snapshot(s,FHD)==1 && !snapshot(s,UHD60RB));
     s.alt.connected=false;
@@ -776,7 +872,13 @@ def main():
     poll = swap.index("void tbExtPollConnection()")
     submit = section("static bool submitDesktop(", 'extern "C" bool baldur_dp_external_present(')
     barrier = '__asm__ volatile("dsb sy" ::: "memory");'
-    assert submit.count(barrier) == 1
+    blocks = section("struct DesktopFlush {", "struct DpState {")
+    share = section('extern "C" bool baldur_dp_set_external_flush(', "// The display owns the sorted")
+    share += section("static bool shareDesktopRange(", "// The source is WindowServer")
+    assert blocks.count(barrier) == share.count(barrier) == submit.count(barrier) == 1
+    fence = "std::atomic_thread_fence(std::memory_order_seq_cst);"
+    text = text.replace("@blocks@", blocks.replace(barrier, fence))
+    text = text.replace("@share@", share.replace(barrier, fence))
     text = text.replace("@submit@", submit.replace(barrier,
         "if(unplugDuringCopy){unplugDuringCopy=false; ++st->generation;}"))
     text = text.replace("@epoch@", gop[epoch:gop.index('extern "C" bool baldur_gop_external_wake(', epoch)])

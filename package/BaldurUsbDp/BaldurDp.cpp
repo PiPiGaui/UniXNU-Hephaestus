@@ -85,17 +85,20 @@ struct DpRxCaps {
 };
 
 // A single call object shares the lifetime of the built-in DP worker.
-// The helper touches only the source and never needs the IOMFB gate or
-// the slot lock. An unplug or a policy change cannot cancel an active job.
+// The helper never needs the IOMFB gate or the slot lock. Source maintenance
+// and copying into a reserved back slot are separate, fully joined jobs.
+// An unplug or a policy change cannot cancel an active job.
 struct DesktopFlush {
 	thread_call_t call;
 	unsigned mode;
 	bool busy;
 	addr64_t address;
+	uint8_t *destination;
 	unsigned bytes, next, assisted;
+	unsigned copyMode, copies, sharedCopies, canceledCopies, helperKiB;
 };
 
-static unsigned flushBlocks(DesktopFlush &job)
+static unsigned desktopBlocks(DesktopFlush &job)
 {
 	// Both threads can finish all remaining work if the other is delayed.
 	// Page-aligned chunks share no cache lines. Keep the final partial chunk.
@@ -105,7 +108,10 @@ static unsigned flushBlocks(DesktopFlush &job)
 		const unsigned off = __atomic_fetch_add(&job.next, block, __ATOMIC_RELAXED);
 		if (off >= job.bytes) break;
 		const unsigned n = job.bytes - off < block ? job.bytes - off : block;
-		flush_dcache64(job.address + off, n, false);
+		if (job.destination)
+			memcpy(job.destination + off, reinterpret_cast<const void *>(job.address + off), n);
+		else
+			flush_dcache64(job.address + off, n, false);
 		total += n;
 	}
 	return total;
@@ -114,7 +120,9 @@ static unsigned flushBlocks(DesktopFlush &job)
 static void flushWorker(thread_call_param_t context, thread_call_param_t)
 {
 	auto &job = *static_cast<DesktopFlush *>(context);
-	const unsigned bytes = flushBlocks(job);
+	const unsigned bytes = desktopBlocks(job);
+	// The submitter cannot drain another CPU's write-combined stores.
+	if (bytes && job.destination) __asm__ volatile("dsb sy" ::: "memory");
 	__atomic_store_n(&job.assisted, bytes, __ATOMIC_RELEASE);
 }
 
@@ -1322,7 +1330,9 @@ extern "C" bool baldur_dp_external_pacing(void)
 extern "C" bool baldur_dp_set_external_flush(unsigned mode)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || mode > 2U || (mode == 1U && !st->flush.call)) return false;
+	// 0 serial, 1 share maintenance, 2 physical ranges, 3 share copy,
+	// 4 share maintenance and then copy (never overlap the two phases).
+	if (!st || mode > 4U || ((mode == 1U || mode >= 3U) && !st->flush.call)) return false;
 	__atomic_store_n(&st->flush.mode, mode, __ATOMIC_RELEASE);
 	return true;
 }
@@ -1363,32 +1373,67 @@ extern "C" int baldur_dp_flush_pinned(const uint32_t *pages, unsigned count, uns
 }
 
 // Like Caihong's PadA750CacheRanges worker, join before exposing the result.
-// Here both threads clean AND invalidate the external CPU view after the
-// producer fence. Neither thread infers coherence from a completed fence.
-extern "C" bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helperBytes, bool *canceled)
+// A null destination means clean AND invalidate. Only a separate second
+// invocation may read the source, after maintenance of the entire surface.
+static bool shareDesktopRange(DesktopFlush &job, const void *src, uint8_t *dst, unsigned bytes,
+                              unsigned *helperBytes, bool *canceled)
 {
-	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || __atomic_load_n(&st->flush.mode, __ATOMIC_ACQUIRE) != 1U) return false;
-	auto &job = st->flush;
 	const addr64_t address = reinterpret_cast<addr64_t>(src);
 	if (!job.call || !src || !helperBytes || !canceled || (address & 4095U) ||
+	    (dst && ((uintptr_t(dst) & 4095U) || uintptr_t(dst) > UINTPTR_MAX - bytes)) ||
 	    bytes < (16U << 20) || bytes > (64U << 20) || address > UINTPTR_MAX - bytes ||
 	    !ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() ||
 	    __atomic_exchange_n(&job.busy, true, __ATOMIC_ACQUIRE)) return false;
 
 	job.address = address;
+	job.destination = dst;
 	job.bytes = bytes;
 	job.next = job.assisted = 0;
 	__asm__ volatile("dsb sy" ::: "memory");
 	thread_call_enter(job.call);
-	flushBlocks(job);
+	desktopBlocks(job);
 	// All blocks have been claimed. Cancel a still-queued helper or wait
 	// for its last claim before returning the source mapping to the caller.
 	*canceled = thread_call_cancel_wait(job.call);
 	*helperBytes = __atomic_load_n(&job.assisted, __ATOMIC_ACQUIRE);
 	job.address = 0;
+	job.destination = nullptr;
 	__atomic_store_n(&job.busy, false, __ATOMIC_RELEASE);
 	return true;
+}
+
+extern "C" bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helperBytes, bool *canceled)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	const unsigned mode = __atomic_load_n(&st->flush.mode, __ATOMIC_ACQUIRE);
+	return (mode == 1U || mode == 4U) &&
+	       shareDesktopRange(st->flush, src, nullptr, bytes, helperBytes, canceled);
+}
+
+// Only the submitting thread owns these counters, under the writing lease.
+// The normal submitDesktop barrier and generation check still precede publish.
+static void copyDesktop(DesktopFlush &job, uint8_t *dst, const void *src, unsigned bytes)
+{
+	const unsigned mode = __atomic_load_n(&job.mode, __ATOMIC_ACQUIRE);
+	if (mode != job.copyMode) {
+		job.copyMode = mode;
+		job.copies = job.sharedCopies = job.canceledCopies = job.helperKiB = 0;
+	}
+	unsigned helper = 0;
+	bool canceled = false;
+	if (mode < 3U || !shareDesktopRange(job, src, dst, bytes, &helper, &canceled)) {
+		memcpy(dst, src, bytes);
+		return;
+	}
+	if (helper && helper < bytes) ++job.sharedCopies;
+	if (canceled) ++job.canceledCopies;
+	job.helperKiB += helper >> 10;
+	if (++job.copies == 120U) {
+		baldur_boot_log("BALDUR-DP: copy mode=%u jobs=120 shared=%u canceled=%u helper_avg_kib=%u\n",
+		                mode, job.sharedCopies, job.canceledCopies, job.helperKiB / 120U);
+		job.copies = job.sharedCopies = job.canceledCopies = job.helperKiB = 0;
+	}
 }
 
 // The source is WindowServer's *external* surface, never the panel. Pin
@@ -1439,7 +1484,7 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 			if (left+w < width) memset(out+left+w, 0, (width-left-w)*4U);
 		}
 		if (top+h < height) memset(dst+(top+h)*pitch, 0, (height-top-h)*pitch);
-	} else if (stride == width*4U) memcpy(dst, src, width*height*4U);
+	} else if (stride == width*4U) copyDesktop(st->flush, dst, src, width*height*4U);
 	else for (unsigned y = 0; y < height; ++y)
 		memcpy(dst + y * width * 4U, static_cast<const uint8_t *>(src) + uint64_t(y)*stride, width * 4U);
 	__asm__ volatile("dsb sy" ::: "memory");

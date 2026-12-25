@@ -2062,7 +2062,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         if (!strcmp(argv[1],"ext-pacing") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtPacing"),unsigned(argv[2][0]-'0'));
-        if (!strcmp(argv[1],"ext-flush") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1") || !strcmp(argv[2],"2")))
+        if (!strcmp(argv[1],"ext-flush") && argc==3 && argv[2][0]>='0' && argv[2][0]<='4' && !argv[2][1])
             return requestDisplay(CFSTR("BaldurExtFlush"),unsigned(argv[2][0]-'0'));
         for (unsigned i=1;i<sizeof(dpOps)/sizeof(dpOps[0]);++i)
             if (!strcmp(argv[1],dpOps[i])) return requestDisplay(CFSTR("BaldurDpPattern"), i);

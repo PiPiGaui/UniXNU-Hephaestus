@@ -420,7 +420,7 @@ public:
 		OSObject *pace = dict->getObject("BaldurExtPacing");
 		if (OSObject *request = pace ? pace : dict->getObject("BaldurExtFlush")) {
 			OSNumber *value = OSDynamicCast(OSNumber, request);
-			if (!value || value->unsigned64BitValue() > (pace ? 1U : 2U)) return kIOReturnBadArgument;
+			if (!value || value->unsigned64BitValue() > (pace ? 1U : 4U)) return kIOReturnBadArgument;
 			auto apply = pace ? &baldur_dp_set_external_pacing : &baldur_dp_set_external_flush;
 			if (!apply) return kIOReturnUnsupported;
 			// Serialize the policy and its registry readback, without
