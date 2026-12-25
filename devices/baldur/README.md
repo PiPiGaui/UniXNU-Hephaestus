@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R140 已完整回读并正常重启](records/2026-12-25-r140.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。16 轮双屏移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
 
+- **分段数据校验**　[R146](records/2026-12-25-r146.md) 报告工具已通过旧日志和模拟数据检查，仍需采集 R145 真机数据。
 - **等待下一帧的时间**　[R145](records/2026-12-25-r145.md) 将外屏复制完成到下一帧通过校验之间的等待分为三段。已编译并核验镜像，尚未上机。
 - **外屏计时校对**　[R144](records/2026-12-25-r144.md) 用 14 个硬件确认时间点校对复制和释放日志。初始画面也占一次确认，不能按同一编号直接配对。
 - **拖窗掉帧定位**　[R143](records/2026-12-25-r143.md) 在 4K120 八轮测试中，77 个至少跨 2.5 个刷新周期的确认间隔，只有 2 个与记录到的慢移窗通知重合。
@@ -259,9 +260,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R145 的实测索引与早期移植结果</summary>
+<summary>R38 至 R146 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R146 分段数据校验](records/2026-12-25-r146.md)。用原始时钟和完整批次排除预热与缺项。
 
 [R145 外屏等待分段](records/2026-12-25-r145.md)。回放通过，镜像已核验，尚未在平板运行。
 
@@ -511,6 +514,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R140 passed full readback and rebooted](records/2026-12-25-r140.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in 16 dual-screen runs. Earlier restarts and wake failures remain under investigation.
 
+- [R146](records/2026-12-25-r146.md) checks delivery markers against active gap totals. The tool passed replay tests. Device measurements on R145 remain pending.
 - [R145](records/2026-12-25-r145.md) separates time before, during and after parent completion. The verified kernel candidate has not been installed.
 - [R144](records/2026-12-25-r144.md) aligns desktop copy and release logs with external flip confirmations. The initial scanout counts toward the hardware sequence.
 - [R143](records/2026-12-25-r143.md) found that only 2 of 77 long external confirmation gaps overlapped a recorded slow WindowMoved dispatch. Investigation continues.
