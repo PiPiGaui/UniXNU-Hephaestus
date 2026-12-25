@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](devices/baldur/records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **外屏复制协作**　[R140](devices/baldur/records/2026-12-25-r140.md) 已核验镜像，复制协作默认关闭。平板仍运行 R133，兼容桌面双屏移窗实测外屏约 95 至 105 次锁存/秒。
 - **纹理回收测试**　[R139](devices/baldur/records/2026-12-25-r139.md) 构建机按 A840 和 A740 的实际布局分别校验回收与恢复，36 组通过。未修改平板驱动。
 - **外屏复查期限**　[R138](devices/baldur/records/2026-12-25-r138.md) 提前到来的锁存和同步通知不再推迟同一帧的 GPU 复查。内核已签名并核验，未刷入。
 - **直接缓冲视图**　[R137](devices/baldur/records/2026-12-25-r137.md) 独立原生测试下，共享视图的编码和总耗时在 12 对中均缩短，6,048 帧像素检查通过。尚未用于系统合成。
@@ -200,6 +201,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](devices/baldur/records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R140](devices/baldur/records/2026-12-25-r140.md) adds opt-in parallel copies into the reserved external slot. The image is verified but the tablet still runs R133.
 - [R139](devices/baldur/records/2026-12-25-r139.md) checks purge and restore on two simulated GPU families across three builds. No tablet change.
 - [R138](devices/baldur/records/2026-12-25-r138.md) preserves external fence retry deadlines across early wakeups. Signed and replayed, pending hardware validation.
 - [R137](devices/baldur/records/2026-12-25-r137.md) reduces encoding time for pinned buffer views in isolated A840 tests. System compositor usage is unverified.
