@@ -124,7 +124,7 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_DISP_ACTIVE        (1U << 10)
 #define WUJI_THERM_EXT_ACTIVE         (1U << 11)
 
-/* Opt-in joint CPU-display-thermal policy bits (hw.baldur_cpu_joint_policy, default 0). */
+/* Joint CPU-display-thermal policy bits (hw.baldur_cpu_joint_policy, R160 default 3 = 7/3/1). */
 #define WUJI_CPU_JOINT_PER_CLUSTER_T1 (1U << 0)
 #define WUJI_CPU_JOINT_DISP_BOOST     (1U << 1)
 #define WUJI_CPU_JOINT_MASK           0x3U
@@ -205,6 +205,11 @@ int      wuji_scmi_perf_describe_fc(const struct wuji_scmi_transport *tr, uint32
                                     int32_t *scmi_status_out);
 
 int32_t  wuji_tsens_decode_status(uint32_t raw_reg);
+void     wuji_cpufreq_compute_per_cpu_busy(uint64_t dt_ticks,
+                                           const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                           uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                           uint16_t cpu_busy_pm_out[WUJI_CPUFREQ_NUM_CPUS],
+                                           uint16_t cluster_busy_pm_out[WUJI_SCMI_MAX_DOMAINS]);
 void     wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
                                            const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
                                            uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
@@ -216,6 +221,10 @@ uint32_t wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domai
 #ifdef KERNEL
 uint32_t baldur_cpu_joint_policy_get(void);
 void     baldur_cpu_joint_policy_set(uint32_t value);
+uint32_t baldur_cpufreq_get_mode(void);
+bool     baldur_cpu_util_snapshot(uint64_t *at, uint64_t *total_us,
+                                  uint16_t busy_pm[WUJI_CPUFREQ_NUM_CPUS],
+                                  uint64_t active_us[WUJI_CPUFREQ_NUM_CPUS]);
 #endif
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],

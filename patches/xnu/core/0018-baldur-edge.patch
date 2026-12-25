@@ -24,12 +24,12 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
-@@ -1380,6 +1380,44 @@ sched_clutch_bucket_init(
+@@ -1380,6 +1380,46 @@ sched_clutch_bucket_init(
  	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
  }
  
 +#if CONFIG_SCHED_EDGE && defined(BCM2837) && !SCHED_TEST_HARNESS
-+static uint32_t baldur_edge_fixpri = 0;
++uint32_t baldur_edge_fixpri = 1;
 +
 +static pset_id_t
 +baldur_edge_prime_pset_id(void)
@@ -46,20 +46,22 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 +
 +/*
 + * Baldur has no Apple performance controller to seed per-QoS preferences.
-+ * Start foreground and user-initiated work on Prime. Keep system, efficient
-+ * and lower-QoS work on the six-core boot cluster. With baldur-edge-fixpri=1,
-+ * also seed non-EFFICIENT TH_BUCKET_FIXPRI buckets on Prime (system groups are
-+ * still filtered back to boot in sched_edge_clutch_bucket_group_preferred_pset).
++ * Start foreground, user-initiated, user-space FIXPRI (baldur-edge-fixpri=1),
++ * and UI-critical (THREAD_GROUP_FLAGS_CRITICAL <= DF) work on Prime (4.61 GHz).
++ * Keep system, efficient and lower-QoS work on the six-core cluster.
 + * These are preferences: explicit bindings, perfcontrol and Edge spill win.
 + */
 +static pset_id_t
 +baldur_edge_preferred_pset(struct thread_group *tg, sched_bucket_t bucket)
 +{
 +	const pset_id_t boot = sched_boot_pset->pset_id;
++	const uint32_t tg_flags = tg ? thread_group_get_flags(tg) : 0;
 +	const bool fixpri = (bucket == TH_BUCKET_FIXPRI) &&
 +	    os_atomic_load(&baldur_edge_fixpri, relaxed) != 0;
-+	if ((!fixpri && bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) ||
-+	    tg == NULL || (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_EFFICIENT) != 0) {
++	const bool ui_crit = ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) != 0) &&
++	    (bucket <= TH_BUCKET_SHARE_DF);
++	if ((!fixpri && !ui_crit && bucket != TH_BUCKET_SHARE_FG && bucket != TH_BUCKET_SHARE_IN) ||
++	    tg == NULL || (tg_flags & THREAD_GROUP_FLAGS_EFFICIENT) != 0) {
 +		return boot;
 +	}
 +	return baldur_edge_prime_pset_id();
@@ -69,7 +71,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  /*
   * sched_clutch_bucket_group_init()
   *
-@@ -1402,7 +1440,12 @@ sched_clutch_bucket_group_init(
+@@ -1402,7 +1442,12 @@ sched_clutch_bucket_group_init(
  
  	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
  	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
@@ -82,7 +84,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	/*
  	 * All thread groups should be initialized to be interactive; this allows the newly launched
  	 * thread groups to fairly compete with already running thread groups.
-@@ -1433,13 +1476,11 @@ sched_clutch_init_with_thread_group(
+@@ -1433,13 +1478,11 @@ sched_clutch_init_with_thread_group(
  {
  	os_atomic_store(&clutch->sc_thr_count, 0, relaxed);
  
@@ -98,7 +100,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  }
  
  /*
-@@ -1474,7 +1515,28 @@ sched_clutch_destroy(
+@@ -1474,7 +1517,28 @@ sched_clutch_destroy(
  static pset_id_t
  sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
  {
@@ -128,20 +130,23 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  }
  
  static pset_id_t
-@@ -1496,6 +1558,27 @@ sched_edge_thread_preferred_pset(thread_t thread)
+@@ -1496,6 +1560,30 @@ sched_edge_thread_preferred_pset(thread_t thread)
  	if (thread->sched_flags & TH_SFLAG_DEPRESSED_MASK) {
  		sched_bucket = sched_clutch_thread_bucket_map(thread, thread->base_pri);
  	}
 +#if defined(BCM2837) && !SCHED_TEST_HARNESS
-+	/* Opt-in (baldur-edge-fixpri=1): route user-space non-EFFICIENT FIXPRI
-+	 * compositor / Metal worker threads to Prime while keeping kernel_task
-+	 * and background/VM/IO_STORAGE on the six-core cluster. */
-+	if (sched_bucket == TH_BUCKET_FIXPRI &&
-+	    os_atomic_load(&baldur_edge_fixpri, relaxed) != 0 &&
-+	    get_threadtask(thread) != kernel_task) {
++	/* R160 default (baldur-edge-fixpri=1, runtime hw.baldur_edge_fixpri):
++	 * route user-space non-EFFICIENT FIXPRI and UI-critical (<= DF) threads
++	 * to Prime (4.61 GHz) while keeping kernel_task and BG/VM/IO_STORAGE on E. */
++	if (get_threadtask(thread) != kernel_task) {
 +		uint64_t tg_id = clutch->sc_tg ? thread_group_get_id(clutch->sc_tg) : THREAD_GROUP_SYSTEM;
 +		uint32_t tg_flags = clutch->sc_tg ? thread_group_get_flags(clutch->sc_tg) : 0;
-+		if ((tg_flags & THREAD_GROUP_FLAGS_EFFICIENT) == 0 &&
++		const bool want_fixpri = (sched_bucket == TH_BUCKET_FIXPRI) &&
++		    (os_atomic_load(&baldur_edge_fixpri, relaxed) != 0);
++		const bool want_crit = ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) != 0) &&
++		    (sched_bucket <= TH_BUCKET_SHARE_DF);
++		if ((want_fixpri || want_crit) &&
++		    (tg_flags & THREAD_GROUP_FLAGS_EFFICIENT) == 0 &&
 +		    tg_id != THREAD_GROUP_BACKGROUND &&
 +		    tg_id != THREAD_GROUP_VM &&
 +		    tg_id != THREAD_GROUP_IO_STORAGE) {
@@ -156,7 +161,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	sched_clutch_bucket_group_t clutch_bucket_group = &clutch->sc_clutch_groups[sched_bucket];
  	return sched_edge_clutch_bucket_group_preferred_pset(clutch_bucket_group);
  }
-@@ -5797,10 +5880,20 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
+@@ -5797,10 +5885,20 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
   * Called with idle_pset's lock held but drops it before returning.
   */
  static bool
@@ -178,28 +183,35 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  	/*
  	 * Iterate over all psets without acquiring pset locks, and racily
-@@ -6581,6 +6674,28 @@ sched_edge_cpu_init_completed(void)
+@@ -6581,6 +6679,35 @@ sched_edge_cpu_init_completed(void)
  				 * values when deciding to enforce performance islands for certain buckets.
  				 */
  #endif /* CONFIG_SCHED_PERF_ISLANDS */
 +#if defined(BCM2837) && !SCHED_TEST_HARNESS
-+				{
-+					static bool baldur_fixpri_parsed = false;
-+					if (!baldur_fixpri_parsed) {
-+						baldur_fixpri_parsed = true;
-+						uint32_t fixpri = 0;
-+						if (PE_parse_boot_argn("baldur-edge-fixpri", &fixpri, sizeof(fixpri)) &&
-+						    fixpri == 1U) {
-+							os_atomic_store(&baldur_edge_fixpri, 1U, release);
-+						}
++				static bool baldur_edge_parsed = false;
++				static uint32_t baldur_edge_spread = 1;
++				if (!baldur_edge_parsed) {
++					baldur_edge_parsed = true;
++					uint32_t fixpri = 1;
++					if (PE_parse_boot_argn("baldur-edge-fixpri", &fixpri, sizeof(fixpri))) {
++						os_atomic_store(&baldur_edge_fixpri, fixpri ? 1U : 0U, release);
++					}
++					uint32_t spread = 1;
++					if (PE_parse_boot_argn("baldur-edge-spread", &spread, sizeof(spread))) {
++						baldur_edge_spread = spread ? 1U : 0U;
 +					}
 +				}
 +				/*
-+				 * Allow dispatch to idle Prime cores when the six-core
-+				 * cluster fills. Higher buckets must admit the same edge.
-+				 * Utility and background retain steal-only eligibility.
++				 * R160 SM8850P 2P+6E Oryon anti-1-core spread: the 6 E-cluster
++				 * cores are 3.63 GHz Oryon performance cores (78.7% of Prime).
++				 * Spill P->E with zero weight as soon as both Prime cores are
++				 * occupied so UI/WebKit threads never queue behind 2 cores.
++				 * Keep E->P weighted (64) to prevent 8T cross-cluster ping-pong.
 +				 */
-+				if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
++				if (baldur_edge_spread != 0 &&
++				    src_pset->pset_type == PSET_AMP_P && dst_pset->pset_type == PSET_AMP_E) {
++					edge_config = free_spill;
++				} else if (src_pset->pset_type == PSET_AMP_E && dst_pset->pset_type == PSET_AMP_P) {
 +					edge_config = weighted_spill;
 +					edge_config.sce_migration_allowed = (bucket <= TH_BUCKET_SHARE_DF);
 +				}
@@ -207,7 +219,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
  				if (edge_config.sce_migration_allowed) {
  					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
-@@ -6621,7 +6736,11 @@ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+@@ -6621,7 +6748,11 @@ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
  extern int sched_amp_spill_deferred_ipi;
  extern int sched_amp_pcores_preempt_immediate_ipi;
  
@@ -219,7 +231,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  sched_ipi_type_t
  sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched_ipi_event_t event)
-@@ -6667,7 +6786,8 @@ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sche
+@@ -6667,7 +6798,8 @@ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sche
  				 */
  				uint64_t avg_execution_time_us =
  				    os_atomic_load(&preferred_pset->pset_execution_time[thread->th_sched_bucket].pset_avg_thread_execution_time, relaxed);

@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host ASan+UBSan verification for all R159 freestanding modules:
+  1. Track 6 (Apple ID / FairPlay): BaldurFairPlayIdentity.h deterministic
+     identity derivation + diagnostic formatter + boot-arg patch presence.
+  2. Track 1 (Iris VPU 4.0 Phase-1): BaldurIrisMmu.c dynamic SMMU Stage-1
+     allocator/TLBIASID + BaldurIrisBufVpu4x.c buffer math + BaldurIrisHfiGen2.c
+     64B wire + BaldurIrisSession.c end-to-end mock H.264 IDR decode + CRC32.
+  3. Track 3 (Camera Phase-1): BaldurCamClock.c Kaanapali GCC+CAMCC TITAN_TOP
+     + CCI2 enable, exact reverse rollback on every timeout step, and
+     isolated-rail guard check (zero shared rails touched).
+  4. Track 4 (DP Cadence + Opt-In DSC 1.2/FEC): BaldurDpDsc.h VESA DSC 1.2a
+     8-bpc 4-slice PPS builder + DP 1.4a SDP BCH parity & packing +
+     tb-zc-relbuf-split deferred relbuf & zc_early_reuse fuse state machine.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+FAIRPLAY_TEST_SRC = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "BaldurFairPlayIdentity.h"
+
+int main(void) {
+    assert(baldur_fp_key_wanted("serial-number"));
+    assert(baldur_fp_key_wanted("mlb-serial-number"));
+    assert(baldur_fp_key_wanted("unique-device-id"));
+    assert(baldur_fp_key_wanted("product-id"));
+    assert(!baldur_fp_key_wanted("unknown-key"));
+
+    /* FairPlayIOKit caller gets product-id & unique-device-id; non-FP caller gets NONE */
+    assert(baldur_fp_answer_for("product-id", 1, baldur_fp_bundle, sizeof(baldur_fp_bundle)) == BALDUR_FP_PRODUCT_ID);
+    assert(baldur_fp_answer_for("serial-number", 1, baldur_fp_bundle, sizeof(baldur_fp_bundle)) == BALDUR_FP_SERIAL);
+    assert(baldur_fp_answer_for("mlb-serial-number", 1, baldur_fp_bundle, sizeof(baldur_fp_bundle)) == BALDUR_FP_MLB);
+    assert(baldur_fp_answer_for("unique-device-id", 0, baldur_fp_bundle, sizeof(baldur_fp_bundle)) == BALDUR_FP_DEVICE_ID);
+    assert(baldur_fp_answer_for("product-id", 1, "com.apple.Photos", 17) == BALDUR_FP_NONE);
+
+    uint8_t digestA[32], digestB[32];
+    for (unsigned i = 0; i < 32U; ++i) {
+        digestA[i] = (uint8_t)(i * 7U + 3U);
+        digestB[i] = (uint8_t)(i * 11U + 5U);
+    }
+    uint8_t serA[BALDUR_FP_SERIAL_BYTES], serA2[BALDUR_FP_SERIAL_BYTES], serB[BALDUR_FP_SERIAL_BYTES];
+    uint8_t mlbA[BALDUR_FP_MLB_BYTES], devA[BALDUR_FP_DEVICE_ID_BYTES];
+    baldur_fp_serial_from_digest(digestA, serA);
+    baldur_fp_serial_from_digest(digestA, serA2);
+    baldur_fp_serial_from_digest(digestB, serB);
+    baldur_fp_mlb_from_digest(digestA, mlbA);
+    baldur_fp_device_id_from_digest(digestA, devA);
+    assert(memcmp(serA, serA2, sizeof(serA)) == 0);
+    assert(memcmp(serA, serB, sizeof(serA)) != 0);
+    assert(strlen((const char *)serA) == BALDUR_FP_SERIAL_CHARS);
+    assert(strlen((const char *)mlbA) == BALDUR_FP_MLB_CHARS);
+    assert(memcmp(devA, digestA, BALDUR_FP_DEVICE_ID_BYTES) == 0);
+
+    struct baldur_fairplay_diag d = {};
+    d.aes_registered = 1U;
+    d.vmm_hide_hits = 4U;
+    d.fairplay_uses = 2U;
+    d.aks_lock_state = 0U;
+    d.aks_refkey_enabled = 1U;
+    char txt[BALDUR_FAIRPLAY_DIAG_TEXT];
+    size_t n = baldur_fairplay_diag_text(&d, "adid,fairplayd,akd", txt, sizeof(txt));
+    assert(n > 60U && strstr(txt, "aks_sls=0") != NULL && strstr(txt, "aks_refkey=1") != NULL &&
+           strstr(txt, "vmm_hide=adid,fairplayd,akd") != NULL);
+    puts("  [1/4] FairPlay identity & diag formatter PASS");
+    return 0;
+}
+"""
+
+IRIS_PHASE1_TEST_SRC = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "BaldurIrisMmu.h"
+#include "BaldurIrisBufVpu4x.h"
+#include "BaldurIrisHfiGen2.h"
+#include "BaldurIrisSession.h"
+#include "BaldurIrisTestBitstreams.h"
+
+/* ---- 1. Mock SMMU + 4 KiB page pool for BaldurIrisMmu ---- */
+struct mock_smmu {
+    uint8_t *pool;
+    uint64_t pool_pa;
+    size_t   used_pages;
+    uint32_t tlb_syncs;
+};
+
+static bool mmu_alloc_pt(void *ctx, uint64_t **va_out, uint64_t *pa_out, void **handle_out) {
+    struct mock_smmu *m = (struct mock_smmu *)ctx;
+    if (m->used_pages >= 64U) return false;
+    size_t off = m->used_pages++ * 4096U;
+    memset(m->pool + off, 0, 4096U);
+    *va_out = (uint64_t *)(m->pool + off);
+    *pa_out = m->pool_pa + off;
+    *handle_out = m->pool + off;
+    return true;
+}
+static void mmu_free_pt(void *ctx, void *handle) { (void)ctx; (void)handle; }
+static void mmu_clean(void *ctx, const void *va, size_t bytes) { (void)ctx; (void)va; (void)bytes; }
+static bool mmu_tlb_sync(void *ctx) { ((struct mock_smmu *)ctx)->tlb_syncs++; return true; }
+
+static void test_iris_mmu(void) {
+    struct mock_smmu m;
+    memset(&m, 0, sizeof(m));
+    m.pool = (uint8_t *)aligned_alloc(4096U, 64U * 4096U);
+    assert(m.pool != NULL);
+    m.pool_pa = 0x100000000ULL;
+    uint64_t *l1 = (uint64_t *)calloc(512U, sizeof(uint64_t));
+    uint64_t *l2 = (uint64_t *)calloc(512U, sizeof(uint64_t));
+    assert(l1 && l2);
+
+    struct baldur_iris_mmu_ops ops = { &m, mmu_alloc_pt, mmu_free_pt, mmu_clean, mmu_tlb_sync };
+    struct baldur_iris_mmu mmu;
+    assert(baldur_iris_mmu_init(&mmu, &ops, l1, l2));
+
+    uint64_t pagesA[4] = { 0x200000000ULL, 0x200001000ULL, 0x200002000ULL, 0x200003000ULL };
+    uint32_t iovaA = baldur_iris_mmu_map_pages(&mmu, pagesA, 4U);
+    assert(iovaA == BALDUR_IRIS_DYN_IOVA_BASE);
+    assert(m.tlb_syncs == 1U);
+
+    uint64_t pagesB[2] = { 0x200010000ULL, 0x200011000ULL };
+    uint32_t iovaB = baldur_iris_mmu_map_pages(&mmu, pagesB, 2U);
+    /* Must separate allocations by 4 KiB guard hole */
+    assert(iovaB == iovaA + 4U * 4096U + 4096U);
+    assert(mmu.active_maps == 2U && mmu.active_pages == 6U);
+
+    assert(baldur_iris_mmu_unmap(&mmu, iovaA));
+    assert(baldur_iris_mmu_unmap(&mmu, iovaB));
+    assert(mmu.active_maps == 0U && mmu.active_pages == 0U);
+    baldur_iris_mmu_teardown(&mmu);
+    free(l2); free(l1); free(m.pool);
+}
+
+static void test_iris_buf_and_bitstream(void) {
+    struct baldur_iris_dec_buf_plan plan;
+    assert(baldur_iris_vpu4x_plan_decode(BALDUR_IRIS_CODEC_H264, 128U, 128U, 4U, &plan));
+    assert(plan.raw.y_stride == 128U && plan.raw.uv_stride == 128U);
+    assert(plan.raw.y_bytes >= 128U * 128U && plan.raw.total_bytes >= 24576U);
+    assert(plan.persist_bytes >= 512U * 1024U && plan.bin_bytes > 0U && plan.line_bytes >= 286976U &&
+           plan.comv_bytes > 0U && plan.non_comv_bytes >= 311296U);
+
+    assert(baldur_iris_vpu4x_plan_decode(BALDUR_IRIS_CODEC_HEVC, 3840U, 2160U, 4U, &plan));
+    assert(plan.raw.y_stride == 3840U && plan.raw.total_bytes >= 3840U * 2160U * 3U / 2U);
+
+    assert(sizeof(baldur_iris_test_h264_128x128) == 307U);
+    assert(baldur_iris_test_h264_128x128[0] == 0x00U && baldur_iris_test_h264_128x128[3] == 0x01U);
+    /* Verify freestanding CRC32 against known IEEE 802.3 vector "123456789" -> 0xCBF43926 */
+    const uint8_t vec[9] = { '1','2','3','4','5','6','7','8','9' };
+    assert(baldur_iris_crc32_plane(vec, 9U, 9U, 1U) == 0xCBF43926U);
+}
+
+/* ---- 2. Mock VPU Firmware responding to BaldurIrisSession over real 456B qtbl ---- */
+struct mock_qhdr {
+    uint32_t status, start_addr;
+    uint16_t queue_type, header_type;
+    uint32_t q_size, pkt_size, pkt_drop_cnt, rx_wm, tx_wm, rx_req, tx_req;
+    uint32_t rx_irq_status, tx_irq_status, read_idx, write_idx;
+};
+struct mock_qtbl {
+    uint32_t version, size, qhdr0_offset, qhdr_size, num_q, num_active_q;
+    uint64_t device_addr;
+    char name[256];
+    struct mock_qhdr q_hdr[3];
+};
+struct mock_hfi_hdr {
+    uint32_t size, session_id, header_id, reserved[4], num_packets;
+};
+struct mock_hfi_pkt {
+    uint32_t size, type, flags, payload_info, port, packet_id, reserved[2];
+};
+
+struct mock_vpu {
+    struct baldur_iris_hfi_state *hfi;
+    uint8_t *uc_va;
+    uint32_t next_iova;
+    uint32_t raw_iova[8];
+    uint8_t *raw_va[8];
+    uint32_t raw_cnt;
+    uint32_t dpb_cnt;
+    uint32_t opb_seen;
+    uint32_t crop_8b_seen;
+    uint32_t stride_8b_seen;
+    uint32_t color_32p_seen;
+    uint32_t psc_sent;
+    uint32_t psc_resumed;
+    uint32_t in_done;
+    uint32_t out_done;
+};
+
+static void mock_push_msg(struct mock_vpu *v, uint32_t sid, uint32_t type, uint32_t flags,
+                          uint32_t pinfo, uint32_t port, const void *pl, uint32_t pl_sz) {
+    struct mock_qtbl *qt = (struct mock_qtbl *)v->uc_va;
+    struct mock_qhdr *mq = &qt->q_hdr[1];
+    uint8_t *qbase = v->uc_va + BALDUR_IRIS_QTBL_BYTES + BALDUR_IRIS_IFACEQ_QUEUE_SIZE;
+    uint8_t pktbuf[256];
+    struct mock_hfi_hdr hdr = {};
+    struct mock_hfi_pkt pkt = {};
+    pkt.size = (uint32_t)sizeof(pkt) + pl_sz;
+    pkt.type = type;
+    pkt.flags = flags;
+    pkt.payload_info = pinfo;
+    pkt.port = port;
+    pkt.packet_id = 1U;
+    hdr.size = (uint32_t)sizeof(hdr) + pkt.size;
+    hdr.session_id = sid;
+    hdr.header_id = 1U;
+    hdr.num_packets = 1U;
+    memcpy(pktbuf, &hdr, sizeof(hdr));
+    memcpy(pktbuf + sizeof(hdr), &pkt, sizeof(pkt));
+    if (pl && pl_sz) memcpy(pktbuf + sizeof(hdr) + sizeof(pkt), pl, pl_sz);
+    uint32_t words = hdr.size / 4U;
+    uint32_t qwords = mq->q_size / 4U;
+    uint32_t widx = mq->write_idx;
+    for (uint32_t i = 0; i < words; ++i) {
+        uint32_t w = 0;
+        memcpy(&w, pktbuf + i * 4U, 4U);
+        memcpy(qbase + ((widx + i) % qwords) * 4U, &w, 4U);
+    }
+    mq->write_idx = (widx + words) % qwords;
+}
+
+static void mock_fw_step(struct mock_vpu *v) {
+    struct mock_qtbl *qt = (struct mock_qtbl *)v->uc_va;
+    struct mock_qhdr *cq = &qt->q_hdr[0];
+    uint8_t *qbase = v->uc_va + BALDUR_IRIS_QTBL_BYTES;
+    uint32_t qwords = cq->q_size / 4U;
+    while (cq->read_idx != cq->write_idx) {
+        uint32_t ridx = cq->read_idx;
+        uint32_t hdr_bytes = 0;
+        memcpy(&hdr_bytes, qbase + ridx * 4U, 4U);
+        uint32_t words = hdr_bytes / 4U;
+        uint8_t raw[1024];
+        assert(hdr_bytes <= sizeof(raw));
+        for (uint32_t i = 0; i < words; ++i) {
+            memcpy(raw + i * 4U, qbase + ((ridx + i) % qwords) * 4U, 4U);
+        }
+        cq->read_idx = (ridx + words) % qwords;
+
+        struct mock_hfi_hdr hdr;
+        struct mock_hfi_pkt pkt;
+        memcpy(&hdr, raw, sizeof(hdr));
+        memcpy(&pkt, raw + sizeof(hdr), sizeof(pkt));
+        const uint8_t *pl = raw + sizeof(hdr) + sizeof(pkt);
+        if (pkt.type == BALDUR_HFI_CMD_OPEN) {
+            uint32_t sid = 0;
+            memcpy(&sid, pl, 4U);
+            mock_push_msg(v, sid, BALDUR_HFI_CMD_OPEN, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                          BALDUR_HFI_PAYLOAD_NONE, BALDUR_HFI_PORT_NONE, NULL, 0U);
+        } else if (pkt.type == BALDUR_HFI_CMD_START || pkt.type == BALDUR_HFI_CMD_STOP ||
+                   pkt.type == BALDUR_HFI_CMD_CLOSE || pkt.type == BALDUR_HFI_CMD_DRAIN ||
+                   pkt.type == BALDUR_HFI_CMD_RESUME) {
+            if (pkt.type == BALDUR_HFI_CMD_STOP || pkt.type == BALDUR_HFI_CMD_CLOSE ||
+                pkt.type == BALDUR_HFI_CMD_DRAIN) {
+                assert((pkt.flags & BALDUR_HFI_HOST_FLAGS_NON_DISCARD) != 0U);
+            }
+            if (pkt.type == BALDUR_HFI_CMD_RESUME) {
+                v->psc_resumed++;
+            }
+            mock_push_msg(v, hdr.session_id, pkt.type, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                          BALDUR_HFI_PAYLOAD_NONE, pkt.port, NULL, 0U);
+            if (pkt.type == BALDUR_HFI_CMD_DRAIN) {
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_INFO_DRAIN_LAST, BALDUR_HFI_FW_FLAGS_INFO,
+                              BALDUR_HFI_PAYLOAD_NONE, BALDUR_HFI_PORT_RAW, NULL, 0U);
+            }
+        } else if (pkt.type == BALDUR_HFI_PROP_RAW_RESOLUTION) {
+            assert(0 && "decoder must not send encoder HFI_PROP_RAW_RESOLUTION");
+        } else if (pkt.type == BALDUR_HFI_PROP_SIGNAL_COLOR) {
+            if (pkt.port == BALDUR_HFI_PORT_BITSTREAM) {
+                assert(pkt.payload_info == BALDUR_HFI_PAYLOAD_32_PACKED);
+                v->color_32p_seen++;
+            } else {
+                assert(pkt.payload_info == BALDUR_HFI_PAYLOAD_U32);
+            }
+        } else if (pkt.type == BALDUR_HFI_PROP_CROP_OFFSETS) {
+            assert(pkt.payload_info == BALDUR_HFI_PAYLOAD_64_PACKED && pkt.size == sizeof(pkt) + 8U);
+            v->crop_8b_seen++;
+        } else if (pkt.type == BALDUR_HFI_PROP_LINEAR_STRIDE) {
+            assert(pkt.payload_info == BALDUR_HFI_PAYLOAD_64_PACKED && pkt.size == sizeof(pkt) + 8U);
+            v->stride_8b_seen++;
+        } else if (pkt.type == BALDUR_HFI_PROP_OPB_ENABLE) {
+            uint32_t val = 0U;
+            memcpy(&val, pl, 4U);
+            assert(val == 1U);
+            v->opb_seen++;
+        } else if (pkt.type == BALDUR_HFI_CMD_BUFFER) {
+            struct baldur_iris_hfi_buffer hb;
+            memcpy(&hb, pl, sizeof(hb));
+            if (hb.type == BALDUR_HFI_BUF_PERSIST && (hb.flags & BALDUR_HFI_BUF_HOST_FLAG_RELEASE) == 0U) {
+                assert(hb.buffer_size >= 512U * 1024U);
+            } else if (hb.type == BALDUR_HFI_BUF_DPB && (hb.flags & BALDUR_HFI_BUF_HOST_FLAG_RELEASE) == 0U) {
+                assert(hb.buffer_size >= 64U * 1024U);
+                v->dpb_cnt++;
+            } else if (hb.type == BALDUR_HFI_BUF_BITSTREAM) {
+                /* Emit realistic VPU 4.0 initial PSC (Baseline profile=0, Level 3.0=9, 128x128) */
+                uint32_t res = (128U << 16) | 128U;
+                uint32_t prof = 0U, lvl = 9U, mino = 4U;
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_PROP_BITSTREAM_RES, 0U,
+                              BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_BITSTREAM, &res, 4U);
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_PROP_PROFILE, 0U,
+                              BALDUR_HFI_PAYLOAD_U32_ENUM, BALDUR_HFI_PORT_BITSTREAM, &prof, 4U);
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_PROP_LEVEL, 0U,
+                              BALDUR_HFI_PAYLOAD_U32_ENUM, BALDUR_HFI_PORT_BITSTREAM, &lvl, 4U);
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_PROP_BUF_FW_MIN_OUT, 0U,
+                              BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_BITSTREAM, &mino, 4U);
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_CMD_SETTINGS_CHANGE, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                              BALDUR_HFI_PAYLOAD_NONE, BALDUR_HFI_PORT_BITSTREAM, NULL, 0U);
+                v->psc_sent++;
+                /* Patch 0094 regression test: stale input error flag on release must be ignored */
+                hb.flags |= BALDUR_HFI_BUF_FW_FLAG_RELEASE_DONE | 0x00000100U;
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                              BALDUR_HFI_PAYLOAD_STRUCTURE, pkt.port, &hb, sizeof(hb));
+                v->in_done++;
+            } else if (hb.type == BALDUR_HFI_BUF_RAW && (hb.flags & BALDUR_HFI_BUF_HOST_FLAG_RELEASE) == 0U) {
+                for (uint32_t k = 0; k < v->raw_cnt; ++k) {
+                    if (v->raw_iova[k] == (uint32_t)hb.base_address && v->raw_va[k]) {
+                        memset(v->raw_va[k], 235, 128U * 32U);
+                        memset(v->raw_va[k] + 128U * 32U, 209, 128U * 32U);
+                        memset(v->raw_va[k] + 128U * 64U, 144, 128U * 32U);
+                        memset(v->raw_va[k] + 128U * 96U, 17, 128U * 32U);
+                        memset(v->raw_va[k] + 128U * 128U, 128, 128U * 64U);
+                    }
+                }
+                hb.data_size = 24576U;
+                hb.flags |= BALDUR_HFI_BUF_FW_FLAG_RELEASE_DONE | BALDUR_HFI_BUF_FW_FLAG_LAST;
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                              BALDUR_HFI_PAYLOAD_STRUCTURE, pkt.port, &hb, sizeof(hb));
+                v->out_done++;
+            } else if ((hb.flags & BALDUR_HFI_BUF_HOST_FLAG_RELEASE) != 0U) {
+                hb.flags |= BALDUR_HFI_BUF_FW_FLAG_RELEASE_DONE;
+                mock_push_msg(v, hdr.session_id, BALDUR_HFI_CMD_BUFFER, BALDUR_HFI_FW_FLAGS_SUCCESS,
+                              BALDUR_HFI_PAYLOAD_STRUCTURE, pkt.port, &hb, sizeof(hb));
+            }
+        }
+    }
+}
+
+static bool s_alloc_buf(void *ctx, uint32_t bytes, struct baldur_iris_buf_mem *out) {
+    struct mock_vpu *v = (struct mock_vpu *)ctx;
+    uint32_t aligned = (bytes + 4095U) & ~4095U;
+    out->va = (uint8_t *)calloc(1U, aligned);
+    assert(out->va != NULL);
+    out->iova = v->next_iova;
+    out->size = aligned;
+    out->handle = out->va;
+    v->next_iova += aligned + 4096U;
+    if (aligned == 24576U && v->raw_cnt < 8U) {
+        v->raw_iova[v->raw_cnt] = out->iova;
+        v->raw_va[v->raw_cnt] = out->va;
+        v->raw_cnt++;
+    }
+    return true;
+}
+static void s_free_buf(void *ctx, struct baldur_iris_buf_mem *buf) {
+    (void)ctx;
+    if (buf && buf->va) { free(buf->va); buf->va = NULL; }
+}
+static void s_sync(void *ctx, const void *va, size_t bytes) { (void)ctx; (void)va; (void)bytes; }
+static void s_raise_irq(void *ctx) { mock_fw_step((struct mock_vpu *)ctx); }
+static bool s_wait_msg(void *ctx, uint32_t timeout_ms) {
+    (void)timeout_ms;
+    struct mock_vpu *v = (struct mock_vpu *)ctx;
+    mock_fw_step(v);
+    return baldur_iris_hfi_drain_msgq(v->hfi) > 0U;
+}
+
+static void test_iris_session_decode(void) {
+    uint8_t *uc = (uint8_t *)calloc(1U, BALDUR_IRIS_UC_MAP_BYTES);
+    assert(uc != NULL);
+    struct baldur_iris_hfi_state hfi;
+    assert(baldur_iris_hfi_init_region(&hfi, uc, BALDUR_IRIS_UC_MAP_BYTES, 0x25800000U));
+
+    struct mock_vpu vpu = {};
+    vpu.hfi = &hfi;
+    vpu.uc_va = uc;
+    vpu.next_iova = 0x26000000U;
+
+    struct baldur_iris_session_ops sops = {
+        &vpu, s_alloc_buf, s_free_buf, s_sync, s_sync, s_raise_irq, s_wait_msg
+    };
+    struct baldur_iris_decode_result res = {};
+    bool ok = baldur_iris_session_decode_frame(&hfi, &sops, 1U, BALDUR_IRIS_CODEC_H264,
+                                               128U, 128U,
+                                               baldur_iris_test_h264_128x128,
+                                               (uint32_t)sizeof(baldur_iris_test_h264_128x128),
+                                               0U, 0U, &res);
+    assert(ok && res.ok);
+    assert(res.raw_data_size == 24576U && res.raw_done_events >= 1U && res.psc_events >= 1U);
+    assert(vpu.crop_8b_seen >= 2U && vpu.stride_8b_seen >= 1U && vpu.opb_seen >= 1U && vpu.dpb_cnt >= 4U);
+    assert(vpu.color_32p_seen >= 1U && vpu.psc_sent == 1U && vpu.psc_resumed >= 1U);
+    assert(vpu.in_done == 1U && vpu.out_done >= 1U);
+    free(uc);
+}
+
+int main(void) {
+    assert(sizeof(struct baldur_iris_hfi_buffer) == 64U);
+    test_iris_mmu();
+    test_iris_buf_and_bitstream();
+    test_iris_session_decode();
+    puts("  [2/4] Iris VPU 4.0 MMU + VPU4x bufs + HFI Gen2 + Session decode PASS");
+    return 0;
+}
+"""
+
+CAM_CLOCK_TEST_SRC = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "BaldurCamClock.h"
+
+struct mock_cam_hw {
+    uint32_t gcc_ahb, gcc_xo;
+    uint32_t drv_xo, drv_ahb, gdsc_cbcr, sleep_cbcr;
+    uint32_t slow_cmd, slow_cfg, core_ahb, top_ahb;
+    uint32_t titan_gdscr, titan_cfg;
+    uint32_t cci2_cmd, cci2_cfg, cci2_cbcr;
+    uint32_t fail_off;
+};
+
+static uint32_t *gcc_slot(struct mock_cam_hw *h, uint32_t off) {
+    if (off == BALDUR_GCC_CAMERA_AHB_CBCR) return &h->gcc_ahb;
+    if (off == BALDUR_GCC_CAMERA_XO_CBCR)  return &h->gcc_xo;
+    assert(0 && "unexpected GCC offset");
+    return NULL;
+}
+
+static uint32_t *camcc_slot(struct mock_cam_hw *h, uint32_t off) {
+    switch (off) {
+    case BALDUR_CAMCC_DRV_XO_CBCR:        return &h->drv_xo;
+    case BALDUR_CAMCC_DRV_AHB_CBCR:       return &h->drv_ahb;
+    case BALDUR_CAMCC_GDSC_CBCR:          return &h->gdsc_cbcr;
+    case BALDUR_CAMCC_SLEEP_CBCR:         return &h->sleep_cbcr;
+    case BALDUR_CAMCC_SLOW_AHB_CMD_RCGR:  return &h->slow_cmd;
+    case BALDUR_CAMCC_SLOW_AHB_CFG_RCGR:  return &h->slow_cfg;
+    case BALDUR_CAMCC_CORE_AHB_CBCR:      return &h->core_ahb;
+    case BALDUR_CAMCC_CAM_TOP_AHB_CBCR:   return &h->top_ahb;
+    case BALDUR_CAMCC_TITAN_TOP_GDSCR:    return &h->titan_gdscr;
+    case BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR:return &h->titan_cfg;
+    case BALDUR_CAMCC_CCI_2_CMD_RCGR:     return &h->cci2_cmd;
+    case BALDUR_CAMCC_CCI_2_CFG_RCGR:     return &h->cci2_cfg;
+    case BALDUR_CAMCC_CCI_2_CBCR:         return &h->cci2_cbcr;
+    default: assert(0 && "unexpected CAMCC offset"); return NULL;
+    }
+}
+
+static uint32_t m_gcc_rd(void *ctx, uint32_t off) { return *gcc_slot((struct mock_cam_hw *)ctx, off); }
+static void m_gcc_wr(void *ctx, uint32_t off, uint32_t val) {
+    struct mock_cam_hw *h = (struct mock_cam_hw *)ctx;
+    uint32_t *p = gcc_slot(h, off);
+    if (off == h->fail_off) { *p = val | BALDUR_CAM_CBCR_CLK_OFF; return; }
+    /* Real Kaanapali silicon invariant: CAM_TOP_AHB_CBCR stays CLK_OFF unless TITAN_TOP_GDSC is already ON. */
+    if (off == BALDUR_CAMCC_CAM_TOP_AHB_CBCR && (val & BALDUR_CAM_CBCR_ENABLE) != 0U &&
+        (h->titan_cfg & BALDUR_CAM_GDSCR_PWR_ON) == 0U) {
+        *p = val | BALDUR_CAM_CBCR_CLK_OFF | 0x08000000U;
+        return;
+    }
+    *p = (val & BALDUR_CAM_CBCR_ENABLE) ? (val & ~BALDUR_CAM_CBCR_CLK_OFF) : (val | BALDUR_CAM_CBCR_CLK_OFF);
+}
+static uint32_t m_cam_rd(void *ctx, uint32_t off) { return *camcc_slot((struct mock_cam_hw *)ctx, off); }
+static void m_cam_wr(void *ctx, uint32_t off, uint32_t val) {
+    struct mock_cam_hw *h = (struct mock_cam_hw *)ctx;
+    uint32_t *p = camcc_slot(h, off);
+    if (off == BALDUR_CAMCC_TITAN_TOP_GDSCR) {
+        *p = val;
+        if (off == h->fail_off) return;
+        if ((val & BALDUR_CAM_GDSCR_SW_COLLAPSE) == 0U) h->titan_cfg |= BALDUR_CAM_GDSCR_PWR_ON;
+        else h->titan_cfg &= ~BALDUR_CAM_GDSCR_PWR_ON;
+        return;
+    }
+    if (off == BALDUR_CAMCC_SLOW_AHB_CMD_RCGR || off == BALDUR_CAMCC_CCI_2_CMD_RCGR) {
+        *p = (off == h->fail_off) ? val : (val & ~BALDUR_CAM_RCGR_UPDATE);
+        return;
+    }
+    if (off == BALDUR_CAMCC_SLOW_AHB_CFG_RCGR || off == BALDUR_CAMCC_CCI_2_CFG_RCGR) {
+        *p = val;
+        return;
+    }
+    if (off == h->fail_off) { *p = val | BALDUR_CAM_CBCR_CLK_OFF; return; }
+    /* Real Kaanapali silicon invariant: CAM_TOP_AHB_CBCR stays CLK_OFF unless TITAN_TOP_GDSC is already ON. */
+    if (off == BALDUR_CAMCC_CAM_TOP_AHB_CBCR && (val & BALDUR_CAM_CBCR_ENABLE) != 0U &&
+        (h->titan_cfg & BALDUR_CAM_GDSCR_PWR_ON) == 0U) {
+        *p = val | BALDUR_CAM_CBCR_CLK_OFF | 0x08000000U;
+        return;
+    }
+    *p = (val & BALDUR_CAM_CBCR_ENABLE) ? (val & ~BALDUR_CAM_CBCR_CLK_OFF) : (val | BALDUR_CAM_CBCR_CLK_OFF);
+}
+
+static void init_cold_hw(struct mock_cam_hw *h) {
+    memset(h, 0, sizeof(*h));
+    h->gcc_ahb = h->gcc_xo = h->drv_xo = h->drv_ahb = h->gdsc_cbcr =
+        h->sleep_cbcr = h->core_ahb = h->top_ahb = h->cci2_cbcr = BALDUR_CAM_CBCR_CLK_OFF;
+    h->titan_gdscr = BALDUR_CAM_GDSCR_SW_COLLAPSE;
+}
+
+int main(void) {
+    struct mock_cam_hw hw;
+    struct baldur_cam_clk_ops ops = { &hw, m_gcc_rd, m_gcc_wr, m_cam_rd, m_cam_wr, NULL };
+    struct baldur_cam_clk_state st;
+
+    /* 1. Happy path enable + reverse disable restores all branches & GDSC */
+    init_cold_hw(&hw);
+    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_OK);
+    assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_CLK_OFF) == 0U);
+    assert((hw.titan_cfg & BALDUR_CAM_GDSCR_PWR_ON) != 0U);
+    assert(st.owned_mask == 0x3FFU);
+    baldur_cam_clk_cci2_disable(&ops, &st);
+    assert(st.owned_mask == 0U);
+    assert((hw.cci2_cbcr & BALDUR_CAM_CBCR_ENABLE) == 0U);
+    assert((hw.titan_gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE) != 0U);
+    assert((hw.gcc_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
+    assert((hw.gcc_xo & BALDUR_CAM_CBCR_ENABLE) == 0U);
+
+    /* 2. Fault injection at TITAN_TOP_GDSCR rolls back every prior clock cleanly */
+    init_cold_hw(&hw);
+    hw.fail_off = BALDUR_CAMCC_TITAN_TOP_GDSCR;
+    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_ERR_TITAN_GDSC);
+    assert(st.owned_mask == 0U);
+    assert((hw.top_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
+    assert((hw.gcc_xo & BALDUR_CAM_CBCR_ENABLE) == 0U);
+    assert((hw.gcc_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
+
+    /* 3. Fault injection at CCI2_CBCR rolls back TITAN_TOP_GDSC + all clocks */
+    init_cold_hw(&hw);
+    hw.fail_off = BALDUR_CAMCC_CCI_2_CBCR;
+    assert(baldur_cam_clk_cci2_enable(&ops, &st) == BALDUR_CAM_CLK_ERR_CCI2_CBCR);
+    assert(st.owned_mask == 0U);
+    assert((hw.titan_gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE) != 0U);
+    assert((hw.gcc_ahb & BALDUR_CAM_CBCR_ENABLE) == 0U);
+
+    puts("  [3/4] Camera Phase-1 Kaanapali GCC+CAMCC clock & rollback tests PASS");
+    return 0;
+}
+"""
+
+DP_DSC_TEST_SRC = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "BaldurDpDsc.h"
+
+int main(void) {
+    uint8_t pps[128];
+    assert(baldur_dp_dsc_build_pps_8bpc_8bpp(pps, 3840U, 2160U, 960U, 108U));
+    assert(pps[0] == 0x12U); /* DSC v1.2 */
+    assert(pps[3] == 0x89U); /* bpc=8, linebuf_depth=9 */
+    assert(pps[4] == 0x30U && pps[5] == 0x80U); /* block_pred=1, convert_rgb=1, bpp=8.0 (128) */
+    assert(((uint16_t)pps[6] << 8 | pps[7]) == 2160U);
+    assert(((uint16_t)pps[8] << 8 | pps[9]) == 3840U);
+    assert(((uint16_t)pps[10] << 8 | pps[11]) == 108U);
+    assert(((uint16_t)pps[12] << 8 | pps[13]) == 960U);
+    assert(((uint16_t)pps[14] << 8 | pps[15]) == 960U); /* chunk_size = 960 B */
+
+    /* Reject misaligned slice dimensions */
+    assert(!baldur_dp_dsc_build_pps_8bpc_8bpp(pps, 3840U, 2160U, 1000U, 108U));
+
+    uint32_t hdr[2], body[32];
+    baldur_dp_dsc_pack_sdp(pps, hdr, body);
+    /* HB0=0x00 -> PB0=0x00; HB1=0x10; HB2=0x7F; HB3=0x00 */
+    assert((hdr[0] & 0xFFFFU) == 0x0000U);
+    assert(((hdr[0] >> 16) & 0xFFU) == 0x10U);
+    assert((hdr[1] & 0xFFU) == 0x7FU);
+    assert((body[0] & 0xFFU) == 0x12U);
+
+    /* Ensure external DSC_2/3 NEVER overlap internal DSI DSC_0 */
+    assert(BALDUR_DPU_DSC2_COMMON != BALDUR_DPU_DSC0_COMMON);
+    assert(BALDUR_DPU_DSC3_COMMON != BALDUR_DPU_DSC0_COMMON);
+    puts("  [4/4] DP 1.4a DSC 1.2 PPS + SDP packing & isolation tests PASS");
+    return 0;
+}
+"""
+
+
+def check_static_invariants() -> None:
+    # Verify FairPlay boot-args patch is registered in series & board.toml removed aks-sls=3
+    series = (ROOT / "patches/xnu/core/series").read_text(encoding="utf-8")
+    if "0020-baldur-builtin-boot-args.patch" not in series:
+        raise SystemExit("FAIL: 0020-baldur-builtin-boot-args.patch missing from series")
+    board = (ROOT / "board.toml").read_text(encoding="utf-8")
+    mac_idx = board.find('[os_overrides."macos-27.3-26C5035r"]')
+    assert mac_idx > 0
+    if '"aks-sls=3"' in board[mac_idx:]:
+        raise SystemExit("FAIL: board.toml macOS section still contains aks-sls=3")
+
+    # Verify Camera Phase-1 isolated rails NEVER include shared rails
+    pwr_cpp = (ROOT / "package/BaldurPlatformIpc/BaldurPowerMgr.cpp").read_text(encoding="utf-8")
+    iso_idx = pwr_cpp.find("kFrontCamIsolatedRails[3]")
+    assert iso_idx > 0
+    iso_block = pwr_cpp[iso_idx:iso_idx + 400]
+    for forbidden in ("L1D_E0", "L3D_E0", "L11B_E0", "L3I_E0", "L12B_E0", "L15B_E0"):
+        if forbidden in iso_block:
+            raise SystemExit(f"FAIL: shared rail {forbidden} found in kFrontCamIsolatedRails!")
+    if '"C11A_E0"' not in (ROOT / "package/BaldurHardware.h").read_text(encoding="utf-8"):
+        raise SystemExit("FAIL: C11A_E0 missing from BaldurHardware.h")
+
+    # Verify DP cadence lift & opt-in DSC invariants
+    ext_inc = (ROOT / "package/BaldurGopDisplay/BaldurExtSwap.inc").read_text(encoding="utf-8")
+    for needle in ("tb-zc-relbuf-split", "zc-early-reuse", "TbExtStage::CleanedZc", "tbExtFlushDeferredRelbuf"):
+        if needle not in ext_inc:
+            raise SystemExit(f"FAIL: missing {needle!r} in BaldurExtSwap.inc")
+    scan_inc = (ROOT / "package/BaldurDpuDisplay/BaldurDpScanout.inc").read_text(encoding="utf-8")
+    if "IODelay(15);" not in scan_inc or "unsigned mode = 1U; /* R159 (A2)" not in scan_inc:
+        raise SystemExit("FAIL: BaldurDpScanout.inc missing A2 VSync/settlePolls fix")
+    print("check-baldur-r159: static source invariants PASS")
+
+
+def compile_and_run(cc: str, td: Path, name: str, src: str, extra_c: list[Path], inc: list[Path], no_san: bool) -> None:
+    c_file = td / f"{name}.c"
+    exe = td / name
+    c_file.write_text(src, encoding="utf-8")
+    cmd = [cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+    if not no_san:
+        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+    for d in inc:
+        cmd += ["-I", str(d)]
+    cmd += [str(c_file)] + [str(p) for p in extra_c] + ["-o", str(exe)]
+    subprocess.run(cmd, check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cc", default="clang")
+    parser.add_argument("--no-sanitizers", action="store_true")
+    args = parser.parse_args()
+
+    check_static_invariants()
+
+    with tempfile.TemporaryDirectory(prefix="baldur-r159-check-") as td_s:
+        td = Path(td_s)
+        compile_and_run(
+            args.cc, td, "test_fairplay", FAIRPLAY_TEST_SRC,
+            [], [ROOT / "package/BaldurMacos27Services"], args.no_sanitizers,
+        )
+        compile_and_run(
+            args.cc, td, "test_iris_phase1", IRIS_PHASE1_TEST_SRC,
+            [
+                ROOT / "package/BaldurVideo/BaldurIrisMmu.c",
+                ROOT / "package/BaldurVideo/BaldurIrisBufVpu4x.c",
+                ROOT / "package/BaldurVideo/BaldurIrisHfiGen2.c",
+                ROOT / "package/BaldurVideo/BaldurIrisSession.c",
+            ],
+            [ROOT / "package/BaldurVideo", ROOT / "package"], args.no_sanitizers,
+        )
+        compile_and_run(
+            args.cc, td, "test_cam_clock", CAM_CLOCK_TEST_SRC,
+            [ROOT / "package/BaldurCamera/BaldurCamClock.c"],
+            [ROOT / "package/BaldurCamera", ROOT / "package"], args.no_sanitizers,
+        )
+        compile_and_run(
+            args.cc, td, "test_dp_dsc", DP_DSC_TEST_SRC,
+            [], [ROOT / "package/BaldurUsbDp", ROOT / "package"], args.no_sanitizers,
+        )
+    print("check-baldur-r159: ALL R159 ASan+UBSan checks PASS")
+
+
+if __name__ == "__main__":
+    main()

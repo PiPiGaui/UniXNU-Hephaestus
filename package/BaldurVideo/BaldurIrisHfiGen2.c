@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Mainline-aligned HFI Gen2 Phase-0 Queue & Packet Codec (SYS_INIT + IMAGE_VERSION).
+ * Clean-room Qualcomm Iris HFI Gen2 Queue & Packet Codec (Phase-0 + Phase-1).
  */
 #include "BaldurIrisHfiGen2.h"
 #include "BaldurHardware.h"
@@ -60,6 +60,7 @@ _Static_assert(sizeof(struct hfi_qhdr) == 56U, "iris_hfi_queue_header");
 _Static_assert(sizeof(struct hfi_qtbl) == BALDUR_IRIS_QTBL_BYTES, "iris_hfi_queue_table");
 _Static_assert(sizeof(struct hfi_hdr) == 32U, "iris_hfi_header");
 _Static_assert(sizeof(struct hfi_pkt) == 32U, "iris_hfi_packet");
+_Static_assert(sizeof(struct baldur_iris_hfi_buffer) == 64U, "iris_hfi_buffer_64b");
 
 static void hfi_barrier(void)
 {
@@ -106,8 +107,8 @@ bool baldur_iris_hfi_init_region(struct baldur_iris_hfi_state *st,
 		q->status        = 1U;
 		q->start_addr    = uc_iova + queue_off(id);
 		q->queue_type    = (uint16_t)id;
-		q->header_type   = 0x0101U; /* IFACEQ_DFLT_QHDR */
-		q->q_size        = BALDUR_IRIS_IFACEQ_QUEUE_SIZE / 4U; /* in 32-bit words */
+		q->header_type   = 0x0101U;
+		q->q_size        = BALDUR_IRIS_IFACEQ_QUEUE_SIZE / 4U;
 		q->pkt_size      = 0U;
 		q->pkt_drop_cnt  = 0U;
 		q->rx_wm         = 1U;
@@ -133,6 +134,24 @@ bool baldur_iris_hfi_init_region(struct baldur_iris_hfi_state *st,
 	sfr[0] = BALDUR_IRIS_SFR_BYTES;
 	hfi_barrier();
 	return true;
+}
+
+void baldur_iris_hfi_set_session_cb(struct baldur_iris_hfi_state *st,
+                                    baldur_iris_hfi_session_cb_t cb,
+                                    void *ctx)
+{
+	if (!st) return;
+	st->session_cb = cb;
+	st->session_cb_ctx = ctx;
+}
+
+void baldur_iris_hfi_set_dbg_cb(struct baldur_iris_hfi_state *st,
+                                baldur_iris_hfi_dbg_cb_t cb,
+                                void *ctx)
+{
+	if (!st) return;
+	st->dbg_cb = cb;
+	st->dbg_cb_ctx = ctx;
 }
 
 static bool cmdq_write(struct baldur_iris_hfi_state *st, const void *pkt, uint32_t bytes)
@@ -164,9 +183,10 @@ static bool cmdq_write(struct baldur_iris_hfi_state *st, const void *pkt, uint32
 	return true;
 }
 
-static uint32_t append_pkt(uint8_t *buf, uint32_t off, uint32_t cap,
-                           uint32_t type, uint32_t flags, uint32_t payload_info,
-                           uint32_t packet_id, const void *payload, uint32_t plen)
+static uint32_t append_pkt_port(uint8_t *buf, uint32_t off, uint32_t cap,
+                                uint32_t type, uint32_t flags, uint32_t payload_info,
+                                uint32_t port, uint32_t packet_id,
+                                const void *payload, uint32_t plen)
 {
 	const uint32_t psz = (uint32_t)sizeof(struct hfi_pkt) + plen;
 	if (!off || (plen & 3U) != 0U || off + psz > cap) return 0U;
@@ -176,7 +196,7 @@ static uint32_t append_pkt(uint8_t *buf, uint32_t off, uint32_t cap,
 	p.type         = type;
 	p.flags        = flags;
 	p.payload_info = payload_info;
-	p.port         = BALDUR_HFI_PORT_NONE;
+	p.port         = port;
 	p.packet_id    = packet_id;
 	memcpy(buf + off, &p, sizeof(p));
 	if (plen && payload) memcpy(buf + off + sizeof(p), payload, plen);
@@ -195,8 +215,9 @@ bool baldur_iris_hfi_enqueue_sys_init(struct baldur_iris_hfi_state *st, uint32_t
 	const uint32_t arch = BALDUR_HFI_VIDEO_ARCH_LX;
 	const uint32_t hbb = (ubwc_hbb >= 14U && ubwc_hbb <= 17U) ? ubwc_hbb : 16U;
 
-	off = append_pkt(msg, off, sizeof(msg), BALDUR_HFI_CMD_INIT, init_flags,
-	                 BALDUR_HFI_PAYLOAD_U32, st->packet_id++, &arch, 4U);
+	off = append_pkt_port(msg, off, sizeof(msg), BALDUR_HFI_CMD_INIT, init_flags,
+	                      BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_NONE,
+	                      st->packet_id++, &arch, 4U);
 	const struct { uint32_t id; uint32_t val; } kUbwc[7] = {
 		{ BALDUR_HFI_PROP_UBWC_MAX_CH,      8U  },
 		{ BALDUR_HFI_PROP_UBWC_MAL_LEN,     32U },
@@ -208,8 +229,9 @@ bool baldur_iris_hfi_enqueue_sys_init(struct baldur_iris_hfi_state *st, uint32_t
 	};
 	for (uint32_t i = 0U; i < 7U; ++i) {
 		uint32_t v = kUbwc[i].val;
-		off = append_pkt(msg, off, sizeof(msg), kUbwc[i].id, BALDUR_HFI_HOST_FLAGS_NONE,
-		                 BALDUR_HFI_PAYLOAD_U32, st->packet_id++, &v, 4U);
+		off = append_pkt_port(msg, off, sizeof(msg), kUbwc[i].id, BALDUR_HFI_HOST_FLAGS_NONE,
+		                      BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_NONE,
+		                      st->packet_id++, &v, 4U);
 	}
 	if (!off) return false;
 
@@ -226,24 +248,183 @@ bool baldur_iris_hfi_enqueue_sys_init(struct baldur_iris_hfi_state *st, uint32_t
 bool baldur_iris_hfi_enqueue_get_version(struct baldur_iris_hfi_state *st)
 {
 	if (!st || !st->uc_va) return false;
-	uint8_t msg[128];
-	memset(msg, 0, sizeof(msg));
-	uint32_t off = (uint32_t)sizeof(struct hfi_hdr);
 	const uint32_t flags = BALDUR_HFI_HOST_FLAGS_RESP_REQ |
 	                       BALDUR_HFI_HOST_FLAGS_INTR_REQ |
 	                       BALDUR_HFI_HOST_FLAGS_GET_PROP;
-	off = append_pkt(msg, off, sizeof(msg), BALDUR_HFI_PROP_IMAGE_VERSION, flags,
-	                 BALDUR_HFI_PAYLOAD_NONE, st->packet_id++, NULL, 0U);
-	if (!off) return false;
+	return baldur_iris_hfi_enqueue_session_pkt(st, 0U, BALDUR_HFI_PROP_IMAGE_VERSION,
+	                                           flags, BALDUR_HFI_PAYLOAD_NONE,
+	                                           BALDUR_HFI_PORT_NONE, NULL, 0U);
+}
 
+bool baldur_iris_hfi_enqueue_ifpc(struct baldur_iris_hfi_state *st, uint32_t enable)
+{
+	if (!st || !st->uc_va) return false;
+	const uint32_t val = enable ? 1U : 0U;
+	return baldur_iris_hfi_enqueue_session_pkt(st, 0U, BALDUR_HFI_PROP_INTRA_FRAME_PC,
+	                                           BALDUR_HFI_HOST_FLAGS_NONE,
+	                                           BALDUR_HFI_PAYLOAD_U32,
+	                                           BALDUR_HFI_PORT_NONE, &val, 4U);
+}
+
+bool baldur_iris_hfi_enqueue_debug_config(struct baldur_iris_hfi_state *st, uint32_t level_mask)
+{
+	if (!st || !st->uc_va) return false;
+	uint8_t msg[256];
+	memset(msg, 0, sizeof(msg));
+	uint32_t off = (uint32_t)sizeof(struct hfi_hdr);
+	const uint32_t cfg = 0U; /* route firmware debug logs to DBGQ */
+	off = append_pkt_port(msg, off, sizeof(msg), BALDUR_HFI_PROP_DEBUG_CONFIG,
+	                      BALDUR_HFI_HOST_FLAGS_NONE, BALDUR_HFI_PAYLOAD_U32_ENUM,
+	                      BALDUR_HFI_PORT_NONE, st->packet_id++, &cfg, 4U);
+	off = append_pkt_port(msg, off, sizeof(msg), BALDUR_HFI_PROP_DEBUG_LOG_LEVEL,
+	                      BALDUR_HFI_HOST_FLAGS_NONE, BALDUR_HFI_PAYLOAD_U32_ENUM,
+	                      BALDUR_HFI_PORT_NONE, st->packet_id++, &level_mask, 4U);
+	if (!off) return false;
 	struct hfi_hdr hdr;
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.size        = off;
 	hdr.session_id  = 0U;
 	hdr.header_id   = st->header_id++;
+	hdr.num_packets = 2U;
+	memcpy(msg, &hdr, sizeof(hdr));
+	return cmdq_write(st, msg, off);
+}
+
+bool baldur_iris_hfi_enqueue_session_pkt(struct baldur_iris_hfi_state *st,
+                                         uint32_t hdr_session_id,
+                                         uint32_t type,
+                                         uint32_t flags,
+                                         uint32_t payload_info,
+                                         uint32_t port,
+                                         const void *payload,
+                                         uint32_t payload_bytes)
+{
+	if (!st || !st->uc_va) return false;
+	if (payload_bytes > 256U || (payload_bytes & 3U) != 0U) return false;
+	uint8_t msg[384];
+	memset(msg, 0, sizeof(msg));
+	uint32_t off = (uint32_t)sizeof(struct hfi_hdr);
+	off = append_pkt_port(msg, off, sizeof(msg), type, flags, payload_info, port,
+	                      st->packet_id++, payload, payload_bytes);
+	if (!off) return false;
+
+	struct hfi_hdr hdr;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.size        = off;
+	hdr.session_id  = hdr_session_id;
+	hdr.header_id   = st->header_id++;
 	hdr.num_packets = 1U;
 	memcpy(msg, &hdr, sizeof(hdr));
 	return cmdq_write(st, msg, off);
+}
+
+bool baldur_iris_hfi_enqueue_session_open(struct baldur_iris_hfi_state *st,
+                                          uint32_t session_id,
+                                          uint32_t codec_type)
+{
+	if (!st || session_id == 0U) return false;
+	const uint32_t flags = BALDUR_HFI_HOST_FLAGS_RESP_REQ | BALDUR_HFI_HOST_FLAGS_INTR_REQ;
+	/* HFI Gen2 OPEN uses hdr.session_id = 0 and carries the new session_id in U32 payload. */
+	if (!baldur_iris_hfi_enqueue_session_pkt(st, 0U, BALDUR_HFI_CMD_OPEN, flags,
+	                                         BALDUR_HFI_PAYLOAD_U32, BALDUR_HFI_PORT_NONE,
+	                                         &session_id, 4U)) {
+		return false;
+	}
+	return baldur_iris_hfi_enqueue_session_prop_u32(st, session_id, BALDUR_HFI_PORT_NONE,
+	                                                BALDUR_HFI_PROP_CODEC,
+	                                                BALDUR_HFI_PAYLOAD_U32_ENUM, codec_type);
+}
+
+bool baldur_iris_hfi_enqueue_session_prop_u32(struct baldur_iris_hfi_state *st,
+                                              uint32_t session_id,
+                                              uint32_t port,
+                                              uint32_t prop_id,
+                                              uint32_t payload_info,
+                                              uint32_t value)
+{
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, prop_id,
+	                                           BALDUR_HFI_HOST_FLAGS_NONE,
+	                                           payload_info, port, &value, 4U);
+}
+
+bool baldur_iris_hfi_enqueue_session_prop_u64_pair(struct baldur_iris_hfi_state *st,
+                                                   uint32_t session_id,
+                                                   uint32_t port,
+                                                   uint32_t prop_id,
+                                                   uint32_t payload_info,
+                                                   uint32_t lo,
+                                                   uint32_t hi)
+{
+	uint32_t words[2] = { lo, hi };
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, prop_id,
+	                                           BALDUR_HFI_HOST_FLAGS_NONE,
+	                                           payload_info, port, words, 8U);
+}
+
+bool baldur_iris_hfi_enqueue_subscribe_mode(struct baldur_iris_hfi_state *st,
+                                            uint32_t session_id,
+                                            uint32_t port,
+                                            uint32_t mode,
+                                            const uint32_t *props,
+                                            uint32_t count)
+{
+	if (!st || session_id == 0U || count > 24U) return false;
+	uint32_t words[25];
+	words[0] = mode;
+	for (uint32_t i = 0U; i < count; ++i) {
+		words[i + 1U] = props[i];
+	}
+	const uint32_t flags = BALDUR_HFI_HOST_FLAGS_RESP_REQ | BALDUR_HFI_HOST_FLAGS_INTR_REQ;
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, BALDUR_HFI_CMD_SUBSCRIBE_MODE,
+	                                           flags, BALDUR_HFI_PAYLOAD_U32_ARRAY, port,
+	                                           words, (count + 1U) * 4U);
+}
+
+bool baldur_iris_hfi_enqueue_session_cmd(struct baldur_iris_hfi_state *st,
+                                         uint32_t session_id,
+                                         uint32_t port,
+                                         uint32_t cmd_id)
+{
+	if (!st || session_id == 0U) return false;
+	uint32_t flags = BALDUR_HFI_HOST_FLAGS_RESP_REQ | BALDUR_HFI_HOST_FLAGS_INTR_REQ;
+	if (cmd_id == BALDUR_HFI_CMD_STOP ||
+	    cmd_id == BALDUR_HFI_CMD_DRAIN ||
+	    cmd_id == BALDUR_HFI_CMD_CLOSE) {
+		flags |= BALDUR_HFI_HOST_FLAGS_NON_DISCARD;
+	}
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, cmd_id, flags,
+	                                           BALDUR_HFI_PAYLOAD_NONE, port, NULL, 0U);
+}
+
+bool baldur_iris_hfi_enqueue_session_resume(struct baldur_iris_hfi_state *st,
+                                            uint32_t session_id,
+                                            uint32_t port,
+                                            uint32_t resume_type)
+{
+	if (!st || session_id == 0U) return false;
+	const uint32_t flags = BALDUR_HFI_HOST_FLAGS_RESP_REQ | BALDUR_HFI_HOST_FLAGS_INTR_REQ;
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, BALDUR_HFI_CMD_RESUME, flags,
+	                                           BALDUR_HFI_PAYLOAD_U32, port, &resume_type, 4U);
+}
+
+bool baldur_iris_hfi_enqueue_buffer(struct baldur_iris_hfi_state *st,
+                                    uint32_t session_id,
+                                    uint32_t port,
+                                    const struct baldur_iris_hfi_buffer *buf,
+                                    bool release)
+{
+	if (!st || session_id == 0U || !buf) return false;
+	struct baldur_iris_hfi_buffer wire = *buf;
+	wire.flags |= BALDUR_HFI_BUF_HOST_FLAG_NON_SECURE;
+	if (release) {
+		wire.flags |= BALDUR_HFI_BUF_HOST_FLAG_RELEASE;
+	}
+	const uint32_t flags = release
+	    ? (BALDUR_HFI_HOST_FLAGS_RESP_REQ | BALDUR_HFI_HOST_FLAGS_INTR_REQ)
+	    : BALDUR_HFI_HOST_FLAGS_INTR_REQ;
+	return baldur_iris_hfi_enqueue_session_pkt(st, session_id, BALDUR_HFI_CMD_BUFFER, flags,
+	                                           BALDUR_HFI_PAYLOAD_STRUCTURE, port,
+	                                           &wire, (uint32_t)sizeof(wire));
 }
 
 static int queue_read_one(struct baldur_iris_hfi_state *st, uint32_t id,
@@ -318,27 +499,29 @@ uint32_t baldur_iris_hfi_drain_msgq(struct baldur_iris_hfi_state *st)
 			struct hfi_pkt p;
 			memcpy(&p, msg + off, sizeof(p));
 			if (p.size < sizeof(p) || (p.size & 3U) != 0U || off + p.size > hdr.size) break;
+			const uint32_t plen = p.size - (uint32_t)sizeof(p);
+			const uint8_t *payload = msg + off + sizeof(p);
 			if ((p.flags & BALDUR_HFI_FW_FLAGS_SYSTEM_ERR) != 0U ||
 			    (p.type > BALDUR_HFI_SYS_ERR_BEGIN && p.type < BALDUR_HFI_SYS_ERR_END)) {
 				st->sys_error = true;
 				st->last_error = p.type;
-			} else if (p.type == BALDUR_HFI_PROP_IMAGE_VERSION && p.size > sizeof(p)) {
-				const uint32_t plen = p.size - (uint32_t)sizeof(p);
+			} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_PROP_IMAGE_VERSION && plen > 0U) {
 				const uint32_t cap = (uint32_t)sizeof(st->fw_version) - 1U;
 				const uint32_t copy = plen < cap ? plen : cap;
-				const uint8_t *src = msg + off + sizeof(p);
-				/* Firmware packs NUL-separated version segments; convert NULs to spaces. */
 				for (uint32_t k = 0U; k < copy; ++k) {
-					uint8_t c = src[k];
+					uint8_t c = payload[k];
 					st->fw_version[k] = (c >= 0x20U && c <= 0x7EU) ? (char)c : ' ';
 				}
-				/* Trim trailing spaces. */
 				uint32_t end = copy;
 				while (end > 0U && st->fw_version[end - 1U] == ' ') --end;
 				st->fw_version[end] = '\0';
-			} else if (p.type == BALDUR_HFI_CMD_INIT) {
+			} else if (hdr.session_id == 0U && p.type == BALDUR_HFI_CMD_INIT) {
 				if ((p.flags & BALDUR_HFI_FW_FLAGS_SUCCESS) != 0U) st->init_done = true;
 				else st->init_failed = true;
+			} else if (st->session_cb != NULL &&
+			           (hdr.session_id != 0U || p.type == BALDUR_HFI_CMD_OPEN)) {
+				st->session_cb(st->session_cb_ctx, hdr.session_id, p.type, p.flags,
+				               p.port, p.payload_info, payload, plen);
 			}
 			off += p.size;
 		}
@@ -346,16 +529,69 @@ uint32_t baldur_iris_hfi_drain_msgq(struct baldur_iris_hfi_state *st)
 	return count;
 }
 
+static bool dbg_looks_like_error(const char *s)
+{
+	if (!s || !s[0]) return false;
+	for (const char *p = s; *p; ++p) {
+		const char c0 = p[0];
+		if ((c0 == 'E' || c0 == 'e') &&
+		    (p[1] == 'R' || p[1] == 'r') &&
+		    (p[2] == 'R' || p[2] == 'r')) return true;
+		if ((c0 == 'F' || c0 == 'f') &&
+		    (p[1] == 'A' || p[1] == 'a') &&
+		    ((p[2] == 'I' || p[2] == 'i') || (p[2] == 'T' || p[2] == 't'))) return true;
+		if ((c0 == 'I' || c0 == 'i') &&
+		    (p[1] == 'N' || p[1] == 'n') &&
+		    (p[2] == 'V' || p[2] == 'v')) return true;
+		if ((c0 == 'A' || c0 == 'a') &&
+		    (p[1] == 'S' || p[1] == 's') &&
+		    (p[2] == 'S' || p[2] == 's') &&
+		    (p[3] == 'E' || p[3] == 'e')) return true;
+	}
+	return false;
+}
+
 uint32_t baldur_iris_hfi_drain_dbgq(struct baldur_iris_hfi_state *st)
 {
 	if (!st || !st->uc_va) return 0U;
 	uint8_t msg[BALDUR_IRIS_CORE_PKT_SIZE];
 	uint32_t count = 0U;
-	while (count < 32U) {
+	while (count < 64U) {
 		int n = queue_read_one(st, 2U, msg, sizeof(msg));
 		if (n <= 0) break;
 		++count;
 		++st->dbg_packets;
+		/* Mainline HFI Gen2 debug header is 16 bytes (size, debug_level, rsv[2]) + 1 byte prefix. */
+		uint32_t dbg_level = 0U;
+		if ((uint32_t)n >= 8U) {
+			memcpy(&dbg_level, msg + 4U, sizeof(dbg_level));
+		}
+		const uint32_t hdr_sz = 17U;
+		const uint8_t *src = ((uint32_t)n > hdr_sz) ? (msg + hdr_sz) : msg;
+		const uint32_t len = ((uint32_t)n > hdr_sz) ? ((uint32_t)n - hdr_sz) : (uint32_t)n;
+		char line[128];
+		size_t out = 0U;
+		for (uint32_t k = 0U; k < len && out + 1U < sizeof(line); ++k) {
+			uint8_t c = src[k];
+			if (c == 0U) break;
+			if (c >= 0x20U && c <= 0x7EU) {
+				line[out++] = (char)c;
+			} else if (c == '\r' || c == '\n' || c == '\t') {
+				if (out > 0U && line[out - 1U] != ' ') line[out++] = ' ';
+			}
+		}
+		while (out > 0U && line[out - 1U] == ' ') --out;
+		if (out > 0U) {
+			line[out] = '\0';
+			memcpy(st->dbg_msg, line, out + 1U);
+			if (((dbg_level & 0x09U) != 0U || dbg_looks_like_error(line)) &&
+			    st->dbg_err_msg[0] == '\0') {
+				memcpy(st->dbg_err_msg, line, out + 1U);
+			}
+			if (st->dbg_cb) {
+				st->dbg_cb(st->dbg_cb_ctx, dbg_level, line);
+			}
+		}
 	}
 	return count;
 }

@@ -92,11 +92,11 @@ bool AGXAccelerator::start(IOService *provider)
     setProperty("IOClass", "AGXAccelerator");
     setProperty("IOProviderClass", "NativeAdrenoGpu");
     setProperty("IOMatchCategory", "AGXAccelerator");
-    // Keep the two plugins installed side by side. The default remains the
-    // validated desktop even after booting the native diagnostic entry.
-    uint32_t useNative = 0;
+    // Keep the two plugins installed side by side. R160 promotes NativeMetal V2
+    // (full159 UBWC 6 + 4-thread dc civac) to default desktop; tb-nm=0 rolls back to m2v.
+    uint32_t useNative = 1;
     PE_parse_boot_argn("tb-nm", &useNative, sizeof(useNative));
-    const char *plugin = useNative == 1 ? "BaldurNativeMetal" : "NativeAdrenoMetal";
+    const char *plugin = useNative != 0 ? "BaldurNativeMetal" : "NativeAdrenoMetal";
     setProperty("MetalPluginName", plugin);
     setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     setProperty("NativeAdrenoCoherentImports", 0ULL, 32);

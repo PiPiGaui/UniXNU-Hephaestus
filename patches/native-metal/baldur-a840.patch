@@ -949,7 +949,7 @@ index 745fc7d..7d28e6c 100644
 +        let baldur_serial = dev_info.chip_id == native_metal_schema::ADRENO840_CHIP_ID
 +            && params.output_bits == 36
 +            && params.max_bo_bytes == 256 << 20
-+            && params.flags & !params_flags::SUBMIT_MANIFEST == params_flags::HOST_IMPORT
++            && params.flags & !(params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE) == params_flags::HOST_IMPORT
 +            && dev_info.flags == abi::device_flags::CLIENT_IOVA;
          let mut q_rep = NativeAdrenoAbiQueueReply::default();
 -        transport.call_tunnel(method::CREATE_QUEUE, as_bytes(&q_req), as_bytes_mut(&mut q_rep))?;

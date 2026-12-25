@@ -774,10 +774,10 @@ wuji_bt_auto_retry_plan(uint32_t consec_fails,
 		if (backoff_ms_out) *backoff_ms_out = 0U;
 		return false;
 	}
-	/* fix25: Default to proven 115200 baud (fix21/22/23-spi0 clean boot, zero freeze);
-	 * high-speed 3.2M/3.0M/4.0M remain opt-in via boot-arg wuji-bt-baud=<rate>. */
+	/* R159: Default attempt 0 to 3.2 Mbaud (Brahma 0xFFF1 + 27x BLE HID/GATT bandwidth)
+	 * with automatic fallback to 115200 baud on attempts 1..2; override via wuji-bt-baud / tb-bt-baud. */
 	uint32_t bauds[WUJI_BT_AUTO_MAX_ATTEMPTS] = {
-		WUJI_BT_SAFE_BOOT_BAUD,
+		WUJI_BT_OPER_BAUD,
 		WUJI_BT_SAFE_BOOT_BAUD,
 		WUJI_BT_SAFE_BOOT_BAUD,
 	};
@@ -962,12 +962,12 @@ wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,
 				f->cmd[0]  = 1U;
 				f->cmd_len = 1U;
 			} else if (t == 2U || t == 3U || t == 5U) {
-				f->type = t;
-				f->have = 0U;
-				f->need = (t == 3U) ? 3U : 4U;
-				f->body = 0U;
-				int rc = emit(ctx, &t, 1U);
-				if (rc != 0) return rc;
+				f->type    = t;
+				f->have    = 0U;
+				f->need    = (t == 3U) ? 3U : 4U;
+				f->body    = 0U;
+				f->cmd[0]  = t;
+				f->cmd_len = 1U;
 			} else {
 				/* Preserve unknown H4 type so qbt_core reports -EPROTO identically. */
 				int rc = emit(ctx, &t, 1U);
@@ -1007,14 +1007,19 @@ wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,
 			if (f->need > 0U) {
 				const uint8_t b = data[i++];
 				f->header[f->have++] = b;
-				int rc = emit(ctx, &b, 1U);
-				if (rc != 0) return rc;
+				if (f->cmd_len < sizeof(f->cmd)) {
+					f->cmd[f->cmd_len++] = b;
+				}
 				if (--f->need == 0U) {
 					f->body = (f->type == 3U)
 					              ? (uint32_t)f->header[2]
 					              : (((uint32_t)f->header[2] | ((uint32_t)f->header[3] << 8)) &
 					                 (f->type == 5U ? 0x3FFFU : 0xFFFFU));
+					const uint32_t hdr_len = f->cmd_len;
+					f->cmd_len = 0U;
 					if (f->body == 0U) f->type = 0U;
+					int rc = emit(ctx, f->cmd, hdr_len);
+					if (rc != 0) return rc;
 				}
 			} else {
 				size_t take = len - i;

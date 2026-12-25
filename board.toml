@@ -407,7 +407,7 @@ kernel_args = [
   "data-persist=2",
   "apfs-boot-shim=1",
   "aks=1",
-  "aks-sls=3",
+  # R159: macOS defaults to aks-sls=0 (unlocked) + aks-refkey=1 + vmm-hide via PE_builtin_boot_args.
   "aks-data-identity=2",
   "aks-keybag=1",
   "acm_fastsim=1",

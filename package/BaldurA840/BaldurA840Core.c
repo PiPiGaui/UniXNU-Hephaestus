@@ -1487,6 +1487,8 @@ gpu_level9(void)
 #define GMU_AO_GPU_CX_BUSY_STATUS 0x23b0cu
 
 static uint32_t ring_wptr;
+static uint32_t ring_clean_start;
+static bool     ring_clean_valid;
 
 static uint32_t
 gr(uint32_t dw)
@@ -1523,7 +1525,21 @@ ring_put(uint32_t v)
 static void
 ring_kick(void)
 {
-	clean_dcache64((addr64_t)gpu_bufs[0].pa, (unsigned)gpu_bufs[0].bytes, TRUE);
+	const uint32_t ring_dws = (uint32_t)(gpu_bufs[0].bytes / 4);
+	if (!ring_clean_valid || ring_clean_start >= ring_dws || ring_wptr >= ring_dws) {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa, (unsigned)gpu_bufs[0].bytes, TRUE);
+	} else if (ring_wptr > ring_clean_start) {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + (addr64_t)ring_clean_start * 4u,
+		    (unsigned)(ring_wptr - ring_clean_start) * 4u, TRUE);
+	} else if (ring_wptr < ring_clean_start) {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + (addr64_t)ring_clean_start * 4u,
+		    (unsigned)(ring_dws - ring_clean_start) * 4u, TRUE);
+		if (ring_wptr > 0u) {
+			clean_dcache64((addr64_t)gpu_bufs[0].pa, (unsigned)ring_wptr * 4u, TRUE);
+		}
+	}
+	ring_clean_start = ring_wptr;
+	ring_clean_valid = true;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	unsigned tries = 0;
 	do {
@@ -2430,13 +2446,22 @@ gpu_submit(const uint64_t *ib, const uint32_t *dwords, unsigned n, uint32_t thre
 		v = 0x80000003u; ring_put_n(0x17, &v, 1);
 		v = 0x26; ring_put_n(0x46, &v, 1);
 		v = 0x80000001u; ring_put_n(0x17, &v, 1);
-		ring_put(pkt4(RBBM_PERFCTR_SRAM_INIT_CMD, 1));
-		ring_put(1);
-		ring_put(pkt4(RBBM_SLICE_PERFCTR_SRAM_INIT_CMD, 1));
-		ring_put(1);
-		v = 0x31; ring_put_n(0x46, &v, 1);
-		const uint32_t sram[6] = { 3, RBBM_PERFCTR_SRAM_INIT_STATUS, 0, 1, 1, 0 };
-		ring_put_n(0x3c, sram, 6);
+		static int sram_ctxsw = -1;
+		static bool sram_inited = false;
+		if (sram_ctxsw < 0) {
+			sram_ctxsw = 0;
+			(void)PE_parse_boot_argn("baldur-a840-sram-ctxsw", &sram_ctxsw, sizeof(sram_ctxsw));
+		}
+		if (!sram_inited || sram_ctxsw != 0) {
+			ring_put(pkt4(RBBM_PERFCTR_SRAM_INIT_CMD, 1));
+			ring_put(1);
+			ring_put(pkt4(RBBM_SLICE_PERFCTR_SRAM_INIT_CMD, 1));
+			ring_put(1);
+			v = 0x31; ring_put_n(0x46, &v, 1);
+			const uint32_t sram[6] = { 3, RBBM_PERFCTR_SRAM_INIT_STATUS, 0, 1, 1, 0 };
+			ring_put_n(0x3c, sram, 6);
+			sram_inited = true;
+		}
 	}
 	v = 0x32; ring_put_n(0x46, &v, 1);
 	v = 0x33; ring_put_n(0x46, &v, 1);
@@ -2549,7 +2574,7 @@ LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 #define GPU_MAX_CLIENTS   48u
 #define GPU_MAX_IBS       160u
 struct gpu_bo {
-	bool used, preparing; /* Preparing slots are private to the allocator. */
+	bool used, preparing, freeing; /* Preparing/freeing slots are hidden from gpu_bo_get(). */
 	int client;
 	uint32_t gen, perm, leases, map_pins;
 	uint64_t off, bytes, pool_bytes, iova;
@@ -2566,9 +2591,27 @@ static struct gpu_bo gpu_bos[GPU_MAX_BOS];
 static uint64_t gpu_paged_allocs, gpu_paged_bytes, gpu_paged_fail;
 static uint32_t gpu_paged_live;
 
+struct gpu_bo_deferred_free {
+	uint64_t *pages;
+	void     *ref;
+	uint64_t  bytes;
+	bool      scanout;
+};
+
 static void
-gpu_bo_release(struct gpu_bo *b)
+gpu_bo_finish_deferred(const struct gpu_bo_deferred_free *df)
 {
+	if (!df) return;
+	if (df->pages) {
+		baldur_a840_io_free_data(df->pages, (uint32_t)(df->bytes >> 12) * sizeof(uint64_t));
+		baldur_a840_release_ref(df->ref, df->scanout);
+	}
+}
+
+static void
+gpu_bo_release_detach(struct gpu_bo *b, struct gpu_bo_deferred_free *df)
+{
+	if (df) *df = (struct gpu_bo_deferred_free){ 0 };
 	bool tlb_ok = true;
 	if (b->iova) {
 		tlb_ok = smmu_unmap(&gpu_smmu, b->iova, b->bytes);
@@ -2588,12 +2631,20 @@ gpu_bo_release(struct gpu_bo *b)
 		b->ref = NULL;
 		b->owned_paged = false;
 		b->map_pins = 0;
+		b->freeing = false;
 		b->used = false;
 		return;
 	}
 	if (b->pages) {
-		baldur_a840_io_free_data(b->pages, (uint32_t)(b->bytes >> 12) * sizeof(uint64_t));
-		baldur_a840_release_ref(b->ref, b->scanout);
+		if (df) {
+			df->pages = b->pages;
+			df->ref = b->ref;
+			df->bytes = b->bytes;
+			df->scanout = b->scanout;
+		} else {
+			baldur_a840_io_free_data(b->pages, (uint32_t)(b->bytes >> 12) * sizeof(uint64_t));
+			baldur_a840_release_ref(b->ref, b->scanout);
+		}
 		if (b->owned_paged) {
 			if (gpu_paged_live) gpu_paged_live--;
 			gpu_paged_bytes = gpu_paged_bytes >= b->bytes ? gpu_paged_bytes - b->bytes : 0;
@@ -2605,7 +2656,14 @@ gpu_bo_release(struct gpu_bo *b)
 	b->ref = NULL;
 	b->owned_paged = false;
 	b->map_pins = 0;
+	b->freeing = false;
 	b->used = false;
+}
+
+static void
+gpu_bo_release(struct gpu_bo *b)
+{
+	gpu_bo_release_detach(b, NULL);
 }
 
 static struct {
@@ -2781,7 +2839,8 @@ static struct gpu_bo *
 gpu_bo_get(int client, uint64_t handle)
 {
 	uint32_t idx = (uint32_t)handle - 1, gen = (uint32_t)(handle >> 32);
-	if (idx >= GPU_MAX_BOS || !gpu_bos[idx].used || gpu_bos[idx].client != client || gpu_bos[idx].gen != gen) {
+	if (idx >= GPU_MAX_BOS || !gpu_bos[idx].used || gpu_bos[idx].freeing ||
+	    gpu_bos[idx].client != client || gpu_bos[idx].gen != gen) {
 		return NULL;
 	}
 	return &gpu_bos[idx];
@@ -2800,6 +2859,15 @@ gpu_fence_done(uint32_t seq)
 #define GPU_FENCE_INTID (32u + 300u)
 extern kern_return_t armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern kern_return_t armcpu_spi_mask(uint32_t, bool);
+extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+
+/* Shared RO status page matching NativeAdrenoSharedStatus (NativeAdrenoABI.h). */
+static volatile uint32_t *gpu_status_page_va;
+static uint32_t gpu_status_spin;
+static uint32_t gpu_status_seq;
+static uint32_t gpu_fault_epoch;
+static uint32_t gpu_suspend_epoch;
+static uint32_t gpu_irq_auto_target = 2u;
 
 static int gpu_fence_chan;
 enum { GPU_POLL, GPU_OBSERVE, GPU_SLEEP };
@@ -2820,6 +2888,51 @@ static unsigned
 gpu_irq_current(void)
 {
 	return __atomic_load_n(&gpu_irq_mode, __ATOMIC_ACQUIRE);
+}
+
+static void
+gpu_status_page_publish(uint32_t submitted, uint32_t retired)
+{
+	volatile uint32_t *p = __atomic_load_n(&gpu_status_page_va, __ATOMIC_ACQUIRE);
+	if (!p) return;
+	const boolean_t istate = ml_set_interrupts_enabled(FALSE);
+	while (__atomic_exchange_n(&gpu_status_spin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+	const uint32_t s = gpu_status_seq + 1u;
+	gpu_status_seq = s + 1u;
+	p[2] = s; /* odd = updating */
+	__asm__ volatile("dmb ishst" ::: "memory");
+	p[0] = 0x41445253u; /* NativeAdrenoStatusPageMagic 'ADRS' */
+	p[1] = 1u;          /* NativeAdrenoStatusPageVer */
+	p[3] = (gpu_irq_current() == GPU_SLEEP && !IRQ_READ(gpu_irq_stop)) ? 1u : 0u;
+	p[4] = submitted;
+	p[5] = retired;
+	p[6] = retired;
+	p[7] = retired;
+	p[8] = __atomic_load_n(&gpu_fault_epoch, __ATOMIC_RELAXED);
+	p[9] = __atomic_load_n(&gpu_suspend_epoch, __ATOMIC_RELAXED);
+	p[10] = 0u;
+	__asm__ volatile("dmb ishst" ::: "memory");
+	p[2] = s + 1u; /* even = stable */
+	__atomic_store_n(&gpu_status_spin, 0u, __ATOMIC_RELEASE);
+	(void)ml_set_interrupts_enabled(istate);
+}
+
+void
+baldur_a840_set_status_page(void *va)
+{
+	__atomic_store_n(&gpu_status_page_va, (volatile uint32_t *)va, __ATOMIC_RELEASE);
+	if (va && baldur_a840_ready()) {
+		gpu_status_page_publish(baldur_a840_issued(), baldur_a840_retired());
+	}
+}
+
+void
+baldur_a840_status_counts(uint64_t *faults, uint64_t *suspends)
+{
+	if (faults) *faults = __atomic_load_n(&gpu_fault_epoch, __ATOMIC_ACQUIRE);
+	if (suspends) *suspends = __atomic_load_n(&gpu_suspend_epoch, __ATOMIC_ACQUIRE);
 }
 
 /* Mask the source before disabling the route. The ISR may call this
@@ -2857,6 +2970,7 @@ gpu_irq_line(void *context)
 		__atomic_store_n(&gpu_irq_at, at, __ATOMIC_RELEASE);
 		IRQ_INC(gpu_irq_fences);
 		__atomic_store_n(&gpu_irq_quiet, 0, __ATOMIC_RELAXED);
+		gpu_status_page_publish(issued, gpu_retired());
 		empty = 0;
 		repeats = last == issued ? repeats + 1 : 0;
 		last = issued;
@@ -2987,6 +3101,15 @@ gpu_wait_pending(uint32_t seq, uint64_t timeout_ns, uint64_t start)
 	uint64_t end = start + span;
 	if (gpu_irq_current() == GPU_SLEEP) IRQ_INC(gpu_irq_waits);
 	else IRQ_INC(gpu_poll_waits);
+	/* Short 30 us spin avoids sleep/100us-poll jitter on sub-frame micro-batches. */
+	for (unsigned s = 0; s < 6u; s++) {
+		if (mach_absolute_time() >= end) break;
+		delay(5);
+		if (gpu_fence_done(seq)) {
+			gpu_status_page_publish(baldur_a840_issued(), gpu_retired());
+			return 0;
+		}
+	}
 	for (;;) {
 		const uint64_t now = mach_absolute_time();
 		if (now >= end) {
@@ -3047,7 +3170,10 @@ gpu_wait_pending(uint32_t seq, uint64_t timeout_ns, uint64_t start)
 			__atomic_fetch_add(&gpu_wait_signal_ns, ns, __ATOMIC_RELAXED);
 			if (ns >= 200000) IRQ_INC(gpu_wait_signal_slow);
 		}
-		if (complete) return 0;
+		if (complete) {
+			gpu_status_page_publish(baldur_a840_issued(), gpu_retired());
+			return 0;
+		}
 	}
 }
 
@@ -3218,7 +3344,7 @@ static unsigned gpu_bo_cursor;
 
 /* Counts cover published pool allocations, not imports or user-space reuse.
  * Aggregate ticks under gpu_lock. Convert only on a diagnostic read. */
-#define GPU_BO_SPLIT (256ull << 10)
+#define GPU_BO_SPLIT (64ull << 10)
 struct gpu_clear_stat {
 	uint64_t count, bytes, ticks, relock_ticks, overlapped;
 };
@@ -3474,40 +3600,47 @@ baldur_a840_bo_free(int client, uint64_t handle)
 	if (client < 0 || client >= (int)GPU_MAX_CLIENTS) {
 		return EINVAL;
 	}
-	uint64_t start = 0;
 	lck_mtx_lock(&gpu_lock);
-	struct gpu_bo *b;
-	for (;;) {
-		/* A waiter owns no BO pointer across unlock. Another method may
-		 * submit, lease, free or replace this slot before we wake. */
-		b = gpu_bo_get(client, handle);
-		if (!b || !gpu_client_open_locked(client)) {
+	struct gpu_bo *b = gpu_bo_get(client, handle);
+	if (!b || !gpu_client_open_locked(client)) {
+		lck_mtx_unlock(&gpu_lock);
+		return EINVAL;
+	}
+	if (b->leases || b->map_pins) {
+		lck_mtx_unlock(&gpu_lock);
+		return EBUSY;
+	}
+	/* Mark freeing and snapshot client fence ONCE so concurrent submissions on
+	 * this client cannot starve BO reclamation with a moving target fence. */
+	b->freeing = true;
+	const uint32_t idx = (uint32_t)(b - gpu_bos);
+	const uint32_t gen = b->gen;
+	const uint64_t epoch = gpu_clients[client].epoch;
+	const bool has_f = gpu_clients[client].has_fence;
+	const uint32_t own = gpu_clients[client].fence;
+	if (has_f && !gpu_fence_done(own)) {
+		lck_mtx_unlock(&gpu_lock);
+		const int werr = baldur_a840_wait(own, 2ull * NSEC_PER_SEC);
+		lck_mtx_lock(&gpu_lock);
+		if (!gpu_client_open_locked(client) || gpu_clients[client].epoch != epoch ||
+		    !gpu_bos[idx].used || gpu_bos[idx].client != client || gpu_bos[idx].gen != gen) {
 			lck_mtx_unlock(&gpu_lock);
 			return EINVAL;
 		}
-		if (b->leases || b->map_pins) {
+		if (werr && !gpu_fence_done(own)) {
+			gpu_bos[idx].freeing = false;
 			lck_mtx_unlock(&gpu_lock);
 			return EBUSY;
 		}
-		const uint32_t own = gpu_clients[client].fence;
-		if (!gpu_clients[client].has_fence || gpu_fence_done(own)) {
-			break;
-		}
-		lck_mtx_unlock(&gpu_lock);
-		const uint64_t now = mach_absolute_time();
-		if (!start) start = now;
-		uint64_t ns;
-		absolutetime_to_nanoseconds(now - start, &ns);
-		if (ns >= 2ull * NSEC_PER_SEC || baldur_a840_wait(own, 2ull * NSEC_PER_SEC - ns)) {
-			return EBUSY;
-		}
-		lck_mtx_lock(&gpu_lock);
+		b = &gpu_bos[idx];
 	}
 	gpu_freed[gpu_freed_next++ % GPU_FREED] = (struct gpu_freed){ .handle = handle, .iova = b->iova,
 		.bytes = b->bytes, .client = client, .seq = gpu_seqno, .abs = mach_absolute_time() };
-	gpu_bo_release(b);
+	struct gpu_bo_deferred_free df = { 0 };
+	gpu_bo_release_detach(b, &df);
 	gpu_clients[client].frees++;
 	lck_mtx_unlock(&gpu_lock);
+	gpu_bo_finish_deferred(&df);
 	return 0;
 }
 
@@ -3707,6 +3840,7 @@ enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u, GPU_KICK
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
 static uint32_t gpu_follow_enabled;
+static uint32_t gpu_interactive_enabled = 1u;
 static bool gpu_touch_enabled;
 static uint64_t gpu_last_submit_abs;
 static uint32_t gpu_reuse_lines;
@@ -3750,6 +3884,24 @@ gpu_follow_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dcvs_follow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpu_follow_control, "I", "This boot only: recheck sparse GPU updates before idle resume");
+
+static int
+gpu_interactive_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	__atomic_store_n(&gpu_interactive_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_touch_enabled, value != 0, __ATOMIC_RELEASE);
+	gpu_dcvs_wake(GPU_KICK_POWER);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_interactive, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_interactive_control, "I", "This boot only: interactive GPU DCVS + UI DDR BW11 boost (0/1)");
 
 #define GPU_BW_POLICY_TUNED        (1u << 0)
 #define GPU_BW_POLICY_DDR_DECOUPLE (1u << 1)
@@ -4249,6 +4401,12 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			gpu_note_writes(client, (uint32_t)*fence, accesses, count, complete && !fallback, observe);
 		}
 		__atomic_store_n(&gpu_submitted_seqno, (uint32_t)*fence, __ATOMIC_RELEASE);
+		gpu_status_page_publish((uint32_t)*fence, gpu_retired());
+		/* Auto-promote GPU_OBSERVE -> GPU_SLEEP once 8 real fence IRQs have fired. */
+		if (gpu_irq_auto_target >= GPU_SLEEP && gpu_irq_current() == GPU_OBSERVE &&
+		    !IRQ_READ(gpu_irq_stop) && IRQ_READ(gpu_irq_fences) - IRQ_READ(gpu_irq_seen) >= 8u) {
+			(void)gpu_irq_change(GPU_SLEEP);
+		}
 		struct gpu_hist *h = &gpu_hist[(uint32_t)*fence % GPU_HIST];
 		*h = (struct gpu_hist){ .seq = (uint32_t)*fence, .client = client, .thread = thread, .n = n,
 			                .first = first, .ib0 = ib[0], .dw0 = dw[0], .ibn = ib[n - 1], .dwn = dw[n - 1] };
@@ -5132,8 +5290,9 @@ gpu_thermal_limit(const struct gpu_thermal_state *s)
 #define DCVS_ACTIVE_MS      8u
 #define DCVS_QUIET_MS       24u
 #define DCVS_UI_GAP_NS      (45ull * NSEC_PER_MSEC)
-#define DCVS_UI_HOLD_NS     (96ull * NSEC_PER_MSEC)
+#define DCVS_UI_HOLD_NS     (160ull * NSEC_PER_MSEC)
 #define DCVS_UI_HZ          902000000u
+#define DCVS_UI_COOL_HZ     1000000000u
 
 enum gpu_boost_reason {
 	GPU_BOOST_NONE, GPU_BOOST_WAKE, GPU_BOOST_TOUCH, GPU_BOOST_QUEUE, GPU_BOOST_BUSY, GPU_BOOST_BURST,
@@ -5167,8 +5326,8 @@ struct gpu_ui_window {
 };
 
 static uint32_t
-gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
-    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t peak_hz)
+gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
+    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t ui_hz, uint32_t peak_hz)
 {
 	if (submitted) {
 		/* Servicing isolated 32-45 ms updates promptly must not turn
@@ -5179,7 +5338,7 @@ gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t su
 		    !(kicks & GPU_KICK_RESUME) && !sparse;
 		if (!repeat) ui->streak = 0;
 		ui->streak = MIN(ui->streak + MIN(submitted, 3u), 3u);
-		if (repeat && ui->streak == 3u) ui->ui_until = now + DCVS_UI_HOLD_NS;
+		if (repeat && ui->streak >= 2u) ui->ui_until = now + DCVS_UI_HOLD_NS;
 		ui->last_submit = now;
 		ui->wake_until = now + DCVS_WAKE_NS;
 	}
@@ -5190,8 +5349,15 @@ gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t su
 	if (heavy || backlog || head_ns >= 5500ull * NSEC_PER_USEC)
 		ui->peak_until = now + DCVS_WAKE_NS;
 	if (now < ui->peak_until) return peak_hz;
-	if (now < ui->ui_until) return DCVS_UI_HZ;
+	if (now < ui->ui_until) return ui_hz;
 	return now < ui->wake_until ? DCVS_WAKE_HZ : 0;
+}
+
+static uint32_t
+gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t submitted,
+    uint32_t depth, uint64_t head_ns, bool heavy, uint32_t peak_hz)
+{
+	return gpu_ui_floor_ex(ui, now, kicks, submitted, depth, head_ns, heavy, DCVS_UI_HZ, peak_hz);
 }
 
 #define UCHE_CLIENT_PF_A8XX 0x0e11u
@@ -5221,10 +5387,12 @@ gpu_fault_check(void)
 	gpu_fault_fsr = fsr;
 	gpu_fault_far_lo = far_lo;
 	gpu_fault_far_hi = far_hi;
+	__atomic_fetch_add(&gpu_fault_epoch, 1u, __ATOMIC_RELEASE);
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
 	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
 	const uint32_t ring = mem[1];
 	uint32_t issued = baldur_a840_issued();
+	gpu_status_page_publish(issued, ring);
 	struct gpu_hist snap = { 0 };
 	char cname[sizeof(gpu_clients[0].name)] = "?";
 	if (lck_mtx_try_lock(&gpu_lock)) {
@@ -5532,15 +5700,66 @@ dpu_ext_smmu_stats_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_ext_smmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, dpu_ext_smmu_stats_read, "A", "Baldur DPU13 external SMMU zero-copy slot cache and fault counters");
 
+extern size_t baldur_dpu_format_layers(char *buf, size_t cap) __attribute__((weak_import));
+extern int baldur_dpu_layers_enable_get(void) __attribute__((weak_import));
+extern int baldur_dpu_layers_enable_set(int enable) __attribute__((weak_import));
+
+static int
+dpu_layers_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[512];
+	size_t n = baldur_dpu_format_layers
+	    ? baldur_dpu_format_layers(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_layers, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, dpu_layers_read, "A", "Baldur DPU13 4-layer hardware compositing status and counters");
+
+static int
+dpu_layers_en_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = baldur_dpu_layers_enable_get ? baldur_dpu_layers_enable_get() : 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (val < 0 || val > 2) return EINVAL;
+	if (!baldur_dpu_layers_enable_set) return ENOTSUP;
+	return baldur_dpu_layers_enable_set(val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_layers_en, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, dpu_layers_en_ctl, "I", "This boot only: 0 single-layer fallback, 1 enable DPU13 multi-layer compositing, 2 run live 10-frame 4-layer flip self-test");
+
 extern size_t baldur_cam_run_phase0_census(char *dst, size_t cap) __attribute__((weak_import));
+extern size_t baldur_cam_format_status(char *dst, size_t cap) __attribute__((weak_import));
+extern int baldur_cam_trigger_probe(int mode) __attribute__((weak_import));
 extern size_t baldur_video_format_status(char *dst, size_t cap) __attribute__((weak_import));
 extern int baldur_video_trigger_probe(int mode) __attribute__((weak_import));
+extern size_t baldur_fairplay_format_diag(char *dst, size_t cap) __attribute__((weak_import));
+
+SYSCTL_DECL(_kern);
+
+static int
+unixnu_fairplay_diag_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[768];
+	size_t n = baldur_fairplay_format_diag
+	    ? baldur_fairplay_format_diag(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable\n");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, unixnu_fairplay_diag_read, "A", "SoftwareAES FairPlay selector and vmm-hide telemetry");
 
 static int
 cam_phase0_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	char text[512];
+	char text[768];
 	size_t n = baldur_cam_run_phase0_census
 	    ? baldur_cam_run_phase0_census(text, sizeof(text))
 	    : (size_t)snprintf(text, sizeof(text), "unavailable");
@@ -5551,10 +5770,37 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_phase0, CTLTYPE_STRING | CTLFLAG_RD | CTLF
     NULL, 0, cam_phase0_read, "A", "Baldur Camera Phase-0 strictly zero-write SPMI/cmd-db census");
 
 static int
-video_status_read SYSCTL_HANDLER_ARGS
+cam_status_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
 	char text[512];
+	size_t n = baldur_cam_format_status
+	    ? baldur_cam_format_status(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cam_status_read, "A", "Baldur Camera Phase-1 isolated-rail GC08A8 CCI2 status");
+
+static int
+cam_probe_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (!baldur_cam_trigger_probe) return ENOTSUP;
+	return baldur_cam_trigger_probe(val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cam_probe_ctl, "I", "One-shot opt-in isolated-rail front GC08A8 CCI2 probe (1=100kHz, 2=400kHz)");
+
+static int
+video_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[768];
 	size_t n = baldur_video_format_status
 	    ? baldur_video_format_status(text, sizeof(text))
 	    : (size_t)snprintf(text, sizeof(text), "unavailable");
@@ -5583,8 +5829,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	(void)arg;
 	(void)result;
 	uint32_t top = NGPU - 1, cur = 1;
-	uint32_t performance = 0;
+	uint32_t performance = 1u; /* R160: default interactive DCVS + UI DDR BW11; rollback: tb-perf=0 */
 	(void)PE_parse_boot_argn("tb-perf", &performance, sizeof(performance));
+	__atomic_store_n(&gpu_interactive_enabled, performance ? 1u : 0u, __ATOMIC_RELEASE);
+	uint32_t follow_boot = performance ? 1u : 0u;
+	(void)PE_parse_boot_argn("baldur-dcvs-follow", &follow_boot, sizeof(follow_boot));
+	__atomic_store_n(&gpu_follow_enabled, (performance && follow_boot) ? 1u : 0u, __ATOMIC_RELEASE);
 	(void)PE_parse_boot_argn("baldur-a840-perf-max", &top, sizeof(top));
 	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
 	_Static_assert(sizeof(gpu_opp_bw) == NGPU - 1, "a bus-freq index per level");
@@ -5621,7 +5871,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		stats.vote = cur;
 		stats.bw = cur_bw;
 	} else stats.failures++;
-	const bool interactive = performance == 1u;
+	bool interactive = __atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE) != 0u;
 	uint32_t tick_ms = interactive ? DCVS_ACTIVE_MS : DCVS_TICK_MS;
 	const bool observe = gpu_writer_mode() == 1;
 	if (observe) __atomic_store_n(&gpu_post_mhz, gpu_opps[cur - 1].hz / 1000000, __ATOMIC_RELAXED);
@@ -5771,6 +6021,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		}
 		last_issued = issued_now;
 		absolutetime_to_nanoseconds(t, &since);
+		interactive = __atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE) != 0u;
 		const enum gpu_boost_reason reason = gpu_pick_boost(kicks, submitted, depth, busy_ns, ns);
 		reasons[reason]++;
 		if (kicks & GPU_KICK_RESUME) boosts++;
@@ -5784,11 +6035,13 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			const bool heavy = busy_ns * 100 >= span * 60 || run_ns >= 16ull * NSEC_PER_MSEC;
 			if (since - ns < ui.ui_until) ui_ns += ns;
 			if (cur_bw > gpu_opp_bw[cur - 1]) extra_bw_ns += ns;
-			const uint32_t hz = gpu_ui_floor(&ui, since, kicks, submitted, depth, head_ns, heavy,
-			    gpu_opps[top - 1].hz);
+			const uint32_t ui_hz = (thermal.tier == 0u) ? DCVS_UI_COOL_HZ : DCVS_UI_HZ;
+			const uint32_t hz = gpu_ui_floor_ex(&ui, since, kicks, submitted, depth, head_ns, heavy,
+			    ui_hz, gpu_opps[top - 1].hz);
 			floor = gpu_level_for(hz, top);
 			tick_ms = hz || active ? DCVS_ACTIVE_MS : DCVS_QUIET_MS;
 		} else {
+			tick_ms = DCVS_TICK_MS;
 			if (kicks & GPU_KICK_RESUME) {
 				boost_hz = MAX(2ull * gpu_opps[cur - 1].hz, (uint64_t)DCVS_BOOST_MIN_HZ);
 				boost_until = since + DCVS_BOOST_NS;
@@ -6091,6 +6344,16 @@ baldur_a840_bringup_sync(int target_level)
 	}
 
 	if (u) {
+		uint32_t irq_boot = GPU_SLEEP;
+		(void)PE_parse_boot_argn("baldur-a840-irq", &irq_boot, sizeof(irq_boot));
+		if (irq_boot > GPU_SLEEP) irq_boot = GPU_SLEEP;
+		gpu_irq_auto_target = irq_boot;
+		if (irq_boot >= GPU_OBSERVE) {
+			lck_mtx_lock(&gpu_lock);
+			const int ierr = gpu_irq_change(GPU_OBSERVE);
+			lck_mtx_unlock(&gpu_lock);
+			printf("[BALDUR-A840] IRQ: auto target=%u observe=%d\n", irq_boot, ierr);
+		}
 		uint32_t fixed = 0;
 		if (!PE_parse_boot_argn("baldur-a840-perf", &fixed, sizeof(fixed))) {
 			thread_t dcvs;

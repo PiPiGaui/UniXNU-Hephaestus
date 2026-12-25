@@ -10,6 +10,7 @@
 // Nothing below votes clocks outside DMA2/3, switches the SMMU, enables an IRQ,
 // changes the DSI path, or publishes an external framebuffer.
 #include "../BaldurUsbDp/BaldurDpVideo.h"
+#include "../BaldurUsbDp/BaldurDpDsc.h"
 namespace {
 namespace dpTrial {
 // Monotonic across hotplug. Count only successfully checked hardware latches,
@@ -111,12 +112,12 @@ struct FlipCadence {
 struct Trial {
     FlipCadence cadence;
     FeedWindow feed;
-	Word words[112];
+	Word words[192];
 	baldurVideo::Mode plan;
 	unsigned count, mode;
-	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns, raw, vblSeqStart;
+	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, savedDscFlush, slot, latches, underruns, raw, vblSeqStart;
 	uint32_t currentAddr, currentStride;
-	bool split, clockHeld, programmed, running, failed;
+	bool split, dsc, clockHeld, programmed, running, failed;
 };
 static Trial state = {};
 
@@ -149,14 +150,21 @@ bool routeIdle(uint32_t generation, bool split)
 
 bool panelReady()
 {
-	// Mode 1 never attaches the overlay writer. Require exactly the R41
-	// split layout and revalidate the live SMMU bypass and both VIG routes.
-	return __atomic_load_n(&gOverlayMode, __ATOMIC_ACQUIRE) == 1U &&
-	       !gDpu.live && gDpu.ctlIdx == 0 && !gOv.lock && !gOv.mask && !gOv.touched &&
-	       gOv.status && !strcmp(gOv.status, "split") &&
-	       !__atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) &&
-	       !__atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) &&
-	       !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) && !overlayCheck();
+	// Mode 1 (single or R160 SMMU Zone-2 multi-layer) and mode >= 4 never touch
+	// DMA2/3, LM4/5, or DP's 0xFDF00000 physical slots.
+	const uint32_t ovMode = __atomic_load_n(&gOverlayMode, __ATOMIC_ACQUIRE);
+	if ((ovMode != 1U && ovMode < 4U) ||
+	    gDpu.live || gDpu.ctlIdx != 0 || gOv.lock || gOv.mask || gOv.touched ||
+	    !gOv.status || strcmp(gOv.status, "split") != 0 ||
+	    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (gLayers.lock) {
+		return panelReadyWithLayers();
+	}
+	return !overlayCheck();
 }
 
 // The journal contains configuration only. The timing-engine enable, clock
@@ -165,15 +173,17 @@ bool prepare(uintptr_t b)
 {
 	const auto &v = state.plan;
 	const bool split = state.split;
+	const bool dsc = state.dsc;
 	const unsigned pipes = split ? 2U : 1U;
 	const unsigned width = v.t.width / pipes, height = v.t.height, srcWidth = v.planeWidth / pipes;
 	const unsigned size = (height << 16) | width, plane = (height << 16) | srcWidth;
-	// DP wide bus has two pixels per INTF clock. Linux folds both front
-	// porches into the back porches before halving horizontal counts.
-	// The link MSA still uses the original full-resolution timing.
-	const unsigned ht = v.ht() / pipes, vt = v.vt(), hsw = v.t.h_sync_width / pipes;
-	const unsigned x = split ? ht - width : v.x(), y = split ? vt - height : v.y();
-	const unsigned dh = ((x + width - 1U) << 16) | x;
+	// DP wide bus has two pixels per INTF clock. When DSC 1.2 (3:1, 8 bpp) is active
+	// on 4K120, INTF0 carries compressed 4-slice wide data (1/3 active width in pixels).
+	const unsigned hactiveIntf = dsc ? ((v.t.width / 3U) / pipes) : width;
+	const unsigned ht = dsc ? ((v.ht() / 3U) / pipes) : (v.ht() / pipes);
+	const unsigned vt = v.vt(), hsw = v.t.h_sync_width / pipes;
+	const unsigned x = split ? ht - hactiveIntf : v.x(), y = split ? vt - height : v.y();
+	const unsigned dh = ((x + hactiveIntf - 1U) << 16) | x;
 	const unsigned vs = y * ht + x, ve = (y + height) * ht - 1U - (split ? 0U : v.t.h_front_porch);
 	const uint32_t mux = rd(b, out + BALDUR_DPU_INTF_MUX);
 	const uint32_t cfg = rd(b, out + BALDUR_DPU_INTF_CONFIG);
@@ -188,7 +198,9 @@ bool prepare(uintptr_t b)
 		{out + 0x2CU, vs}, {out + 0x34U, vs + height * ht - 1U},
 		{out + 0x44U, 0}, {out + 0x48U, 0xFFU}, {out + 0x4CU, 0}, {out + 0x50U, v.polarity()},
 		{out + 0xA8U, 3}, {out + BALDUR_DPU_INTF_CONFIG, (cfg & ~(1U << 31)) | (3U << 29)},
-		{out + 0x90U, 0x213FU}, {out + 0x60U, split ? 0x11U : 0x10U}, {out + 0x64U, dh}, {out + 0x68U, 0},
+		{out + 0x90U, 0x213FU},
+		{out + 0x60U, dsc ? BALDUR_DPU_INTF_CFG2_DSC_WIDE : (split ? 0x11U : 0x10U)},
+		{out + 0x64U, dh}, {out + 0x68U, 0},
 		{out + BALDUR_DPU_INTF_MUX, (mux & ~15U) | 4U},
 		{ctl + BALDUR_DPU_CTL_TOP, 0xF0000000U}, {ctl + BALDUR_DPU_CTL_INTF_ACTIVE, 1},
 		{ctl + BALDUR_DPU_CTL_FETCH_ACTIVE, split ? 12U : 4U},
@@ -233,6 +245,39 @@ bool prepare(uintptr_t b)
 		save(merge + 4U, mergeMode);
 		save(ctl + mergeActive, mergeMask);
 	}
+	if (dsc) {
+		/* Opt-in 8-bpc 4-slice DSC 1.2 on DSC_2 + DSC_3 + PP_4/5 ONLY (never touches DSI DSC_0/1!). */
+		uint8_t pps[128];
+		const uint16_t sliceW = uint16_t(v.t.width / 4U);
+		const uint16_t sliceH = 108U;
+		if (!baldur_dp_dsc_build_pps_8bpc_8bpp(pps, uint16_t(v.t.width), uint16_t(v.t.height), sliceW, sliceH)) {
+			return false;
+		}
+		if (rd(b, BALDUR_DPU_DSC2_COMMON) == ~0U || rd(b, BALDUR_DPU_DSC3_COMMON) == ~0U) return false;
+		const uint32_t dscBases[2] = { BALDUR_DPU_DSC2_COMMON, BALDUR_DPU_DSC3_COMMON };
+		const uint32_t encBases[2] = { BALDUR_DPU_DSC2_ENC, BALDUR_DPU_DSC3_ENC };
+		const uint32_t mainConf = (2U << 20) | (1U << 16) | (1U << 12) | (8U << 8) | (9U << 4) | 0x05U;
+		const uint32_t picSz    = (uint32_t(v.t.height) << 16) | uint32_t(v.t.width);
+		const uint32_t sliceSz  = (uint32_t(sliceH) << 16) | uint32_t(sliceW);
+		const uint32_t miscSz   = (uint32_t(sliceW) << 16) | 9U;
+		const uint32_t hrdDel   = (526U << 16) | 512U;
+		const uint32_t flatQp   = (12U << 8) | 3U;
+		for (unsigned idx = 0U; idx < 2U; ++idx) {
+			save(dscBases[idx] + BALDUR_DPU_DSC_COMMON_MODE, 0x00000007U);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_MAIN_CONF, mainConf);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_PICTURE_SIZE, picSz);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_SLICE_SIZE, sliceSz);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_MISC_SIZE, miscSz);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_HRD_DELAYS, hrdDel);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_RC_SCALE, 32U);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_FLATNESS_QP, flatQp);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_RC_MODEL_SZ, 8192U);
+			save(encBases[idx] + BALDUR_DPU_DSC_ENC_RC_CONFIG, 0x000B0B06U);
+		}
+		save(BALDUR_DPU_PP4_BASE + BALDUR_DPU_PP_DCE_DATA_OUT_SWAP, BALDUR_DPU_PP_DSC_ENABLE_VAL);
+		save(BALDUR_DPU_PP5_BASE + BALDUR_DPU_PP_DCE_DATA_OUT_SWAP, BALDUR_DPU_PP_DSC_ENABLE_VAL);
+		save(ctl + BALDUR_DPU_CTL_DSC_ACTIVE, BALDUR_DPU_DSC_PAIR_MASK);
+	}
 	for (const auto &s : route) save(s.off, s.value);
 	return true;
 }
@@ -240,8 +285,10 @@ bool prepare(uintptr_t b)
 void commitRoute(uintptr_t b)
 {
 	if (state.split) wr(b, ctl + mergeFlush, mergeMask);
+	if (state.dsc) wr(b, ctl + BALDUR_DPU_CTL_DSC_FLUSH, BALDUR_DPU_DSC_PAIR_MASK);
 	wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, 1U);
-	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.split ? splitRouteFlush : routeFlush);
+	const uint32_t baseFlush = state.split ? splitRouteFlush : routeFlush;
+	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.dsc ? (baseFlush | BALDUR_DPU_FLUSH_DSC) : baseFlush);
 }
 
 bool active(uintptr_t b)
@@ -279,8 +326,9 @@ bool dpExtVblEnabled()
 	static int cached = -1;
 	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
 	if (v < 0) {
-		unsigned mode = 0;
-		v = (PE_parse_boot_argn("tb-ext-vbl", &mode, sizeof(mode)) && mode == 1U) ? 1 : 0;
+		unsigned mode = 1U; /* R159 (A2): INTF0_VSYNC IRQ default ON (rollback: tb-ext-vbl=0) */
+		(void)PE_parse_boot_argn("tb-ext-vbl", &mode, sizeof(mode));
+		v = mode != 0U ? 1 : 0;
 		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
 	}
 	return v != 0;
@@ -389,10 +437,13 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first, uint32_t targetOverride
 	unsigned settlePolls = 0U, wrapRetries = 0U;
 	for (unsigned i = 0; segmented ? true : (i < 75U); ++i) {
 		if (!segmented) {
-			if (!useIrq || settlePolls != 0U ||
+			if (settlePolls != 0U) {
+				/* R159 (A2): 6 x 15 us spin after INTF0_VSYNC IRQ instead of 1 ms IOSleep oversleep! */
+				--settlePolls;
+				IODelay(15);
+			} else if (!useIrq ||
 			    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
 			    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE)) {
-				if (settlePolls != 0U) --settlePolls;
 				IOSleep(1);
 			} else {
 				const uint64_t now = mach_absolute_time();
@@ -408,9 +459,9 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first, uint32_t targetOverride
 					    __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE) != seq ||
 					    (!rd(b, ctl + BALDUR_DPU_CTL_FLUSH) && rd(b, frame) != first)) {
 						clear_wait(current_thread(), THREAD_AWAKENED);
-						settlePolls = 2U;
+						settlePolls = 6U;
 					} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
-						settlePolls = 2U;
+						settlePolls = 6U;
 					}
 				}
 			}
@@ -605,12 +656,14 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	if (!plan || mode >= baldurVideo::Count + BALDUR_DP_MAX_MODES) return false;
 	const auto &v = *plan;
 	const bool split = v.splitDesktop();
+	const bool dsc = split && v.dsc;
 	if (v.patternOnly() || !v.valid(v.slotBytes()) || state.clockHeld || state.failed ||
 	    !routeIdle(generation, split) || !panelReady()) {
 		baldur_boot_log("BALDUR-DP: DPU gen=%u refused route/panel/owner\n", generation);
 		return false;
 	}
 	const uintptr_t b = gDpu.mdss.va;
+	const uint32_t dsc0Before = dsc ? rd(b, BALDUR_DPU_DSC0_COMMON) : 0U;
 	// CTL1 must not be running a merge, compression, writeback or CDM job.
 	if (rd(b, ctl + mergeActive) || rd(b, ctl + 0xE8U) || rd(b, ctl + 0xECU) ||
 	    rd(b, ctl + 0xF0U) || rd(b, ctl + 0xF8U)) {
@@ -621,10 +674,12 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	state.mode = mode;
 	state.plan = v;
 	state.split = split;
+	state.dsc = dsc;
 	state.currentAddr = slotPa(0);
 	state.currentStride = v.pitch();
 	state.intfFlush = rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH);
 	state.savedMergeFlush = split ? rd(b, ctl + mergeFlush) : 0U;
+	state.savedDscFlush = dsc ? rd(b, ctl + BALDUR_DPU_CTL_DSC_FLUSH) : 0U;
 	// Linux dpu_hw_sspp_setup_clk_force_ctrl_v13: CMN_CLK_CTRL, bit 0.
 	// Acquire the pair together and keep both clocked through final readback.
 	state.clock = rd(b, dma);
@@ -654,6 +709,10 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	commitRoute(b);
 	wr(b, out + BALDUR_DPU_INTF_TIMING_EN, 1U);
 	if (latched(b, 0, first)) {
+		if (dsc && rd(b, BALDUR_DPU_DSC0_COMMON) != dsc0Before) {
+			baldur_boot_log("BALDUR-DP: WARNING DSC_0 changed unexpectedly (%x->%x)\n",
+			                dsc0Before, rd(b, BALDUR_DPU_DSC0_COMMON));
+		}
 		dpExtIrqArm();
 		return true;
 	}
@@ -788,7 +847,8 @@ baldur_dpu_dp_end(void)
 		                        rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) |
 		                        rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) |
 		                        rd(b, ctl + BALDUR_DPU_CTL_LAYER_ACTIVE) |
-		                        (state.split ? rd(b, ctl + mergeActive) : 0U);
+		                        (state.split ? rd(b, ctl + mergeActive) : 0U) |
+		                        (state.dsc ? rd(b, ctl + BALDUR_DPU_CTL_DSC_ACTIVE) : 0U);
 		if (!owners && (rd(b, out + BALDUR_DPU_INTF_MUX) & 15U) == 15U) {
 			commitRoute(b);
 			wr(b, ctl + BALDUR_DPU_CTL_START, 1U);
@@ -808,6 +868,13 @@ baldur_dpu_dp_end(void)
 				if (rd(b, ctl + mergeFlush) != state.savedMergeFlush) {
 					++bad;
 					firstBad = ctl + mergeFlush;
+				}
+			}
+			if (state.dsc) {
+				wr(b, ctl + BALDUR_DPU_CTL_DSC_FLUSH, state.savedDscFlush);
+				if (rd(b, ctl + BALDUR_DPU_CTL_DSC_FLUSH) != state.savedDscFlush) {
+					if (!bad) firstBad = ctl + BALDUR_DPU_CTL_DSC_FLUSH;
+					++bad;
 				}
 			}
 			wr(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH, state.intfFlush);

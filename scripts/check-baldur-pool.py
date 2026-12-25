@@ -26,13 +26,13 @@ HOST = r"""
 static unsigned transferred, disposed, refs_released;
 static void baldur_a840_io_free_data(void *p, uint32_t n) {
     assert(n>=sizeof(uint64_t) && (n%sizeof(uint64_t))==0 && *(uint64_t*)p==4096);
-    ++disposed;
+    __atomic_fetch_add(&disposed, 1u, __ATOMIC_RELAXED);
     free(p);
 }
 static void baldur_a840_release_ref(void *r, bool s) {
     if (r) {
         assert(!s);
-        ++refs_released;
+        __atomic_fetch_add(&refs_released, 1u, __ATOMIC_RELAXED);
     }
 }
 static int smmu_unmap_expect;
@@ -149,7 +149,7 @@ static void *allocate(void *arg) {
 }
 static void race(int action) {
     /* Rendezvous before cache sync returns, without relying on scheduling delays. */
-    struct request r={action==0 ? 63*PAGE : 64*PAGE, 123, -1};
+    struct request r={action==0 ? 15*PAGE : 16*PAGE, 123, -1};
     pthread_t th;
     unsigned i=gpu_bo_cursor;
     uint32_t gen=gpu_bo_gen;
@@ -396,7 +396,7 @@ int main(void) {
     pthread_mutex_unlock(&gpu_lock);
     assert(!gpu_pool_read(NULL,NULL,0,info));
     assert(strstr(info,"failed=3 cancelled=4 tlb_quarantined=0 n0=5 "));
-    assert(strstr(info,"n1=1 bytes1=262144 zero_ns1=1 relock_ns1=1 overlap1=1 "));
+    assert(strstr(info,"n1=1 bytes1=65536 zero_ns1=1 relock_ns1=1 overlap1=1 "));
     assert(strstr(info,"n2=1 bytes2=1048576 zero_ns2=1 relock_ns2=1 overlap2=0"));
     assert(strstr(info, PAGE_SHIFT == 14
         ? "n3=3 bytes3=25214976 zero_ns3=3 relock_ns3=0 overlap3=0"

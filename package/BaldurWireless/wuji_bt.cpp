@@ -200,6 +200,7 @@ struct WujiBtState {
 	/* IBS sleep policy and post-READY wire trace. */
 	bool     ibsKeepAwake;
 	bool     coldHold;
+	bool     btCoexClamp;
 	uint64_t coldHoldUntil;
 	uint32_t activeConns;
 	bool     ready;
@@ -207,6 +208,11 @@ struct WujiBtState {
 	uint64_t rxWakeInd;
 	uint64_t rxWakeAck;
 	uint64_t rxSleepInd;
+	/* Zero-loss TX backpressure spill buffer between txFilter and qbt_transmit() */
+	uint8_t  txSpill[2048];
+	uint32_t txSpillHead;
+	uint32_t txSpillLen;
+	uint64_t txSpillEvents;
 	/* Lightweight H4 RX framer mirroring qbt_receive() for exact controller IBS byte accounting */
 	uint8_t  rxH4Type;
 	uint8_t  rxH4Hdr[4];
@@ -300,6 +306,10 @@ WujiBtState *getOrAllocState() {
 		cand->ibsKeepAwake = false;
 	}
 	cand->coldHold = !allowSleep;
+	unsigned coexClamp = 0U;
+	if (PE_parse_boot_argn("tb-bt-coex", &coexClamp, sizeof(coexClamp)) && coexClamp != 0U) {
+		cand->btCoexClamp = true;
+	}
 	if (!__atomic_compare_exchange_n(&gBt, &st, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		IOFreeData(cand, sizeof(WujiBtState));
 		return st;
@@ -917,6 +927,9 @@ void trackRxIbsBytes(WujiBtState *st, const uint8_t *bytes, size_t len) {
 				st->rxH4Type    = b;
 				st->rxH4HdrLen  = 0U;
 				st->rxH4HdrNeed = 2U;
+			} else if (b == 0x00U || b == 0xFFU) {
+				/* Mirrors patched qbt_core.c: absorb single idle/wake glitch byte */
+				continue;
 			} else {
 				/* Mirrors qbt_receive(): skip remainder of buffer on malformed leading byte */
 				break;
@@ -982,10 +995,47 @@ size_t geniRxCb(void *ctx, const uint8_t *bytes, size_t n) {
 	return taken;
 }
 
+void flushTxSpill(WujiBtState *st) {
+	if (!st || !st->core || st->txSpillLen == 0U) return;
+	while (st->txSpillLen > 0U) {
+		size_t cap = qbt_transmit_capacity(st->core);
+		if (cap == 0U) break;
+		size_t send = (st->txSpillLen < cap) ? st->txSpillLen : cap;
+		if (qbt_transmit(st->core, st->txSpill + st->txSpillHead, send) != 0) {
+			break;
+		}
+		st->txSpillHead += static_cast<uint32_t>(send);
+		st->txSpillLen  -= static_cast<uint32_t>(send);
+		if (st->txSpillLen == 0U) {
+			st->txSpillHead = 0U;
+		}
+	}
+}
+
 int txFilterEmitCb(void *ctx, const uint8_t *bytes, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st || !st->core || !bytes || n == 0U) return 0;
-	return qbt_transmit(st->core, bytes, n);
+	if (st->txSpillLen == 0U && n <= qbt_transmit_capacity(st->core)) {
+		if (qbt_transmit(st->core, bytes, n) == 0) {
+			return 0;
+		}
+	}
+	/* Preserve strict FIFO H4 ordering in txSpill so ACL/GATT/SMP bytes are never dropped. */
+	if (st->txSpillHead > 0U &&
+	    static_cast<size_t>(st->txSpillHead) + static_cast<size_t>(st->txSpillLen) + n > sizeof(st->txSpill)) {
+		if (st->txSpillLen > 0U) {
+			memmove(st->txSpill, st->txSpill + st->txSpillHead, st->txSpillLen);
+		}
+		st->txSpillHead = 0U;
+	}
+	if (static_cast<size_t>(st->txSpillHead) + static_cast<size_t>(st->txSpillLen) + n > sizeof(st->txSpill)) {
+		return -ENOSPC;
+	}
+	memcpy(st->txSpill + st->txSpillHead + st->txSpillLen, bytes, n);
+	st->txSpillLen += static_cast<uint32_t>(n);
+	st->txSpillEvents++;
+	flushTxSpill(st);
+	return 0;
 }
 
 void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4Len,
@@ -994,6 +1044,9 @@ void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4L
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st || !h4 || h4Len < 4U) return;
 	st->lastTxOp = opcode;
+	if (opcode == 0x0C03U) {
+		st->activeConns = 0U;
+	}
 	/* Reset and Read Local Version are the first two commands during macOS startup. */
 	if (opcode == 0x0C03U || opcode == 0x1001U)
 		st->fastPollUntil = nowNs(nullptr) + 1000000000ULL;
@@ -1055,7 +1108,6 @@ void traceScanCb(void *ctx, bool tx, uint8_t type, const uint8_t *p, size_t n) {
 		if (op == st->scanWatchOp) st->scanReplyBy = 0ULL;
 		if (op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS) {
 			st->scanAnswered = true;
-			st->coldHoldUntil = 0ULL;
 		}
 		const uint8_t status = p[0] == 0x0EU ? p[5] : p[2];
 		if (st->tbDiag >= 3U &&
@@ -1085,6 +1137,9 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 			rs = bytes[6];
 			st->lastRxOp = op;
 			st->lastRxStatus = rs;
+			if (op == 0x0C03U && rs == 0x00U) {
+				st->activeConns = 0U;
+			}
 		} else if (evt == 0x0FU && n >= 7U) {
 			op = static_cast<uint16_t>(bytes[5] | (static_cast<uint16_t>(bytes[6]) << 8));
 			rs = bytes[3];
@@ -1092,7 +1147,9 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 			st->lastRxStatus = rs;
 		} else if (evt == 0x03U && n >= 4U && bytes[3] == 0x00U) {
 			st->activeConns++;
-		} else if (evt == 0x3EU && n >= 5U && (bytes[3] == 0x01U || bytes[3] == 0x0AU) && bytes[4] == 0x00U) {
+		} else if (evt == 0x3EU && n >= 5U &&
+		           (bytes[3] == 0x01U || bytes[3] == 0x0AU || bytes[3] == 0x29U) &&
+		           bytes[4] == 0x00U) {
 			st->activeConns++;
 		} else if (evt == 0x05U && n >= 4U && bytes[3] == 0x00U && st->activeConns > 0U) {
 			st->activeConns--;
@@ -1131,8 +1188,10 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return 0U;
-	const bool awake = st->ibsKeepAwake || (st->coldHold && st->activeConns > 0U) ||
-	    (st->coldHoldUntil && nowNs(nullptr) < st->coldHoldUntil);
+	const bool screenOn = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) == 0U;
+	const bool awake = st->ibsKeepAwake ||
+	    (st->coldHold && (st->activeConns > 0U || (st->service && screenOn))) ||
+	    (st->coldHoldUntil != 0ULL && nowNs(nullptr) < st->coldHoldUntil);
 	if (wuji_bt_should_suppress_ibs_sleep(awake, st->ready && !st->stage1Only && st->powered, p, n)) {
 		st->ibsSleepSuppressed++;
 		return 1U;
@@ -1425,6 +1484,8 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 		qbt_set_service(st->core, false);
 	}
 	wuji_bt_tx_filter_reset_frame(&st->txFilter);
+	st->txSpillHead = 0U;
+	st->txSpillLen  = 0U;
 	st->service = false;
 	st->scanReplyBy = 0ULL;
 	st->coldHoldUntil = 0ULL;
@@ -1758,6 +1819,14 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	return 0;
 }
 
+uint32_t requestedBtBaud() {
+	unsigned reqBaud = 0U;
+	if (!PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud)) || reqBaud == 0U) {
+		(void)PE_parse_boot_argn("tb-bt-baud", &reqBaud, sizeof(reqBaud));
+	}
+	return static_cast<uint32_t>(reqBaud);
+}
+
 int autoBringupWithFallback(WujiBtState *st) {
 	if (!st) return -EINVAL;
 	if (st->powered && !st->stage1Only) return 0;
@@ -1780,8 +1849,7 @@ int autoBringupWithFallback(WujiBtState *st) {
 		const uint32_t fails = __atomic_load_n(&st->consecBootFails, __ATOMIC_ACQUIRE);
 		uint32_t targetBaud = 0U;
 		uint32_t backoffMs  = 0U;
-		unsigned reqBaud = 0U;
-		(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
+		const uint32_t reqBaud = requestedBtBaud();
 		if (!wuji_bt_auto_retry_plan(fails, reqBaud, &targetBaud, &backoffMs)) {
 			return lastRc;
 		}
@@ -1888,14 +1956,18 @@ int transportPowerCb(void *ctx, bool enabled) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return EINVAL;
 	if (enabled) {
-		/* Reject automatic power-on while screen is OFF or fault latch is active
-		 * without waking the worker or toggling BT_EN / L6K_E1 (protects Wi-Fi & battery). */
-		if ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
-			return EIO;
-		}
-		const uint64_t latch = __atomic_load_n(&st->faultLatchUntilNs, __ATOMIC_ACQUIRE);
-		if (latch != 0ULL && nowNs(nullptr) < latch) {
-			return EIO;
+		/* If already powered and running in Stage 2/3, never reject with EIO during
+		 * screen wake/transition; let the worker reply alreadyReady cleanly. */
+		if (!(st->powered && !st->stage1Only)) {
+			/* Reject automatic cold power-on while screen is OFF or fault latch is active
+			 * without waking the worker or toggling BT_EN / L6K_E1 (protects Wi-Fi & battery). */
+			if ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+				return EIO;
+			}
+			const uint64_t latch = __atomic_load_n(&st->faultLatchUntilNs, __ATOMIC_ACQUIRE);
+			if (latch != 0ULL && nowNs(nullptr) < latch) {
+				return EIO;
+			}
 		}
 	}
 	uint32_t expected = 0U;
@@ -1982,16 +2054,12 @@ void btWorkerThread(void *arg, wait_result_t) {
 			if (req == kReqStage1) {
 				rc = powerOnInternal(st, true, true);
 			} else if (req == kReqStage2) {
-				unsigned reqBaud = 0U;
-				uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD;
-				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
-				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
+				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				(void)wuji_bt_auto_retry_plan(0U, requestedBtBaud(), &targetBaud, nullptr);
 				rc = powerOnInternal(st, false, false, targetBaud);
 			} else if (req == kReqStage3) {
-				unsigned reqBaud = 0U;
-				uint32_t targetBaud = WUJI_BT_SAFE_BOOT_BAUD;
-				(void)PE_parse_boot_argn("wuji-bt-baud", &reqBaud, sizeof(reqBaud));
-				(void)wuji_bt_auto_retry_plan(0U, reqBaud, &targetBaud, nullptr);
+				uint32_t targetBaud = WUJI_BT_OPER_BAUD;
+				(void)wuji_bt_auto_retry_plan(0U, requestedBtBaud(), &targetBaud, nullptr);
 				(void)publishDtAndService(st);
 				rc = powerOnInternal(st, false, false, targetBaud);
 			} else if (req == kReqOff) {
@@ -2093,6 +2161,8 @@ void btWorkerThread(void *arg, wait_result_t) {
 				}
 				st->service = active;
 				wuji_bt_tx_filter_reset_frame(&st->txFilter);
+				st->txSpillHead = 0U;
+				st->txSpillLen  = 0U;
 				qbt_set_service(st->core, active);
 				if (active && (st->tbDiag || st->hciLogSession < 3U)) {
 					st->hciLogSession++;
@@ -2111,33 +2181,36 @@ void btWorkerThread(void *arg, wait_result_t) {
 				}
 				closeAt = active ? 0ULL : (nowNs(nullptr) + 2000000000ULL);
 			}
+			flushTxSpill(st);
 			uint8_t txBuf[512];
-			size_t room = qbt_transmit_capacity(st->core);
-			if (room > st->txFilter.cmd_len) {
+			for (unsigned iter = 0U; iter < 8U && st->txSpillLen == 0U; ++iter) {
+				size_t room = qbt_transmit_capacity(st->core);
+				if (room <= st->txFilter.cmd_len) break;
 				size_t avail = room - st->txFilter.cmd_len;
 				if (avail > sizeof(txBuf)) avail = sizeof(txBuf);
 				uint32_t n = qbt_transport_tx_take(txBuf, static_cast<uint32_t>(avail));
-				if (n > 0U) {
-					/* Mode 4 leaves the host's scan window and interval intact.
-					 * WLAN power alone says nothing about 2.4 GHz activity. */
-					const bool wifiCoex = st->tbDiag != 4U &&
-					    ((wuji_wcn_power_owners() & WUJI_WCN_OWNER_WLAN) != 0U) &&
-					    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U);
-					const uint32_t before = st->txFilter.cmds_seen;
-					const int rc = wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
-					                                      txFilterEmitCb, txFilterCmdHookCb, st);
-					if (!rc && st->txFilter.cmds_seen != before && st->lastTxOp != 0x0C35U) {
-						/* Host Number Of Completed Packets has no success event. */
-						st->watchOp = st->lastTxOp;
-						checkReplyAt = nowNs(nullptr) + 2000000000ULL;
-					}
-					if (st->tbDiag && (st->hciTxLogCount < 8U || (rc && st->hciTxLogCount < 12U))) {
-						++st->hciTxLogCount;
-						const uint32_t cmds = st->txFilter.cmds_seen - before;
-						printf("[tb-bt] hci-tx bytes=%u cmds=%u last=%04x filter_rc=%d\n",
-						       n, cmds, cmds ? st->lastTxOp : 0U, rc);
-					}
+				if (n == 0U) break;
+				/* R159: Disable aggressive 2.4 GHz scan clamp by default so 5/6 GHz Wi-Fi
+				 * never starves BLE HID pairing/reconnect; opt-in via tb-bt-coex=1. */
+				const bool wifiCoex = st->btCoexClamp && st->tbDiag != 4U &&
+				    ((wuji_wcn_power_owners() & WUJI_WCN_OWNER_WLAN) != 0U) &&
+				    (__atomic_load_n(&nw_wifi_stats.stage, __ATOMIC_ACQUIRE) >= 4U);
+				const uint32_t before = st->txFilter.cmds_seen;
+				const int rc = wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
+				                                      txFilterEmitCb, txFilterCmdHookCb, st);
+				flushTxSpill(st);
+				if (!rc && st->txFilter.cmds_seen != before && st->lastTxOp != 0x0C35U) {
+					/* Host Number Of Completed Packets has no success event. */
+					st->watchOp = st->lastTxOp;
+					checkReplyAt = nowNs(nullptr) + 2000000000ULL;
 				}
+				if (st->tbDiag && (st->hciTxLogCount < 8U || (rc && st->hciTxLogCount < 12U))) {
+					++st->hciTxLogCount;
+					const uint32_t cmds = st->txFilter.cmds_seen - before;
+					printf("[tb-bt] hci-tx bytes=%u cmds=%u last=%04x filter_rc=%d\n",
+					       n, cmds, cmds ? st->lastTxOp : 0U, rc);
+				}
+				if (n < avail) break;
 			}
 			qbt_step(st->core);
 
@@ -2171,7 +2244,9 @@ void btWorkerThread(void *arg, wait_result_t) {
 		if (st->service && st->powered && !st->stage1Only) {
 			/* Bound a missed completion IRQ without delaying any earlier protocol timer. */
 			const uint64_t now = nowNs(nullptr);
-			const uint64_t poll = now + (now < st->fastPollUntil ? 10000000ULL : 1000000000ULL);
+			const uint64_t step = (st->txSpillLen > 0U) ? 5000000ULL
+			                    : (now < st->fastPollUntil ? 10000000ULL : 1000000000ULL);
+			const uint64_t poll = now + step;
 			if (poll < dl) dl = poll;
 		}
 		if (dl == 0ULL) {
@@ -2307,7 +2382,7 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    "          edl(prod=0x%x soc=0x%x rom=0x%x patch=0x%x) "
 	    "qbt(st=%u fw=%s tx=%llu rx=%llu irq=%llu dma_e=%llu line_e=%llu) lun4=%s(%u)\r\n"
 	    "          ibs(tx=%llu/%llu/%llu sup=%llu rx=%llu/%llu/%llu mal=%llu unm=%llu) "
-	    "hci(tx=%u rx=%u mask=%u coex=%u last=%04x/%02x disc=%u/%u/%u)\r\n",
+	    "hci(tx=%u rx=%u mask=%u coex=%u last=%04x/%02x disc=%u/%u/%u conns=%u spill=%llu)\r\n",
 	    st->lastStage[0] ? st->lastStage : "idle", static_cast<int>(st->lastErr),
 	    st->powered ? 1U : 0U, st->gated ? 1U : 0U, st->clocked ? 1U : 0U,
 	    st->baud, WUJI_BT_OPER_BAUD, st->dfsEn, st->activeSeHz / 1000U,
@@ -2339,7 +2414,9 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    st->lastTxOp, st->lastRxEvt,
 	    stats.discovery.inquiry_results,
 	    stats.discovery.le_reports,
-	    stats.discovery.le_extended_reports);
+	    stats.discovery.le_extended_reports,
+	    st->activeConns,
+	    static_cast<unsigned long long>(st->txSpillEvents));
 	return (r > 0) ? (static_cast<size_t>(r) < len ? static_cast<size_t>(r) : len - 1U) : 0U;
 }
 
@@ -2369,4 +2446,17 @@ extern "C" size_t wuji_bt_format_scan(char *buf, size_t len) {
 		used += add;
 	}
 	return used;
+}
+
+extern "C" void wuji_bt_display_power_notify(bool off) {
+	WujiBtState *st = __atomic_load_n(&gBt, __ATOMIC_ACQUIRE);
+	if (!st || !st->workerStarted) return;
+	if (!off) {
+		__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
+		if (st->coldHold) {
+			st->coldHoldUntil = nowNs(nullptr) + 15000000000ULL;
+		}
+	}
+	wakeWorker(st);
 }

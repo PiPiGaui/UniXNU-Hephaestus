@@ -337,14 +337,22 @@ wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domain,
 }
 
 void
-wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
+wuji_cpufreq_compute_per_cpu_busy(uint64_t dt_ticks,
                                   const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
                                   uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
-                                  uint16_t busy_pm_out[WUJI_SCMI_MAX_DOMAINS])
+                                  uint16_t cpu_busy_pm_out[WUJI_CPUFREQ_NUM_CPUS],
+                                  uint16_t cluster_busy_pm_out[WUJI_SCMI_MAX_DOMAINS])
 {
-	if (!cur_idle || !prev_idle || !busy_pm_out) return;
-	for (uint32_t d = 0U; d < WUJI_SCMI_MAX_DOMAINS; d++) {
-		busy_pm_out[d] = 0U;
+	if (!cur_idle || !prev_idle) return;
+	if (cluster_busy_pm_out) {
+		for (uint32_t d = 0U; d < WUJI_SCMI_MAX_DOMAINS; d++) {
+			cluster_busy_pm_out[d] = 0U;
+		}
+	}
+	if (cpu_busy_pm_out) {
+		for (uint32_t c = 0U; c < WUJI_CPUFREQ_NUM_CPUS; c++) {
+			cpu_busy_pm_out[c] = 0U;
+		}
 	}
 	for (uint32_t c = 0U; c < WUJI_CPUFREQ_NUM_CPUS; c++) {
 		uint64_t idle = cur_idle[c];
@@ -361,11 +369,25 @@ wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
 			busy = (uint32_t)((active * 1000ULL) / dt_ticks);
 			if (busy > 1000U) busy = 1000U;
 		}
-		uint32_t dom = (c < WUJI_CPUFREQ_DOM0_CPUS) ? 0U : 1U;
-		if (busy > (uint32_t)busy_pm_out[dom]) {
-			busy_pm_out[dom] = (uint16_t)busy;
+		if (cpu_busy_pm_out) {
+			cpu_busy_pm_out[c] = (uint16_t)busy;
+		}
+		if (cluster_busy_pm_out) {
+			uint32_t dom = (c < WUJI_CPUFREQ_DOM0_CPUS) ? 0U : 1U;
+			if (busy > (uint32_t)cluster_busy_pm_out[dom]) {
+				cluster_busy_pm_out[dom] = (uint16_t)busy;
+			}
 		}
 	}
+}
+
+void
+wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
+                                  const uint64_t cur_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                  uint64_t prev_idle[WUJI_CPUFREQ_NUM_CPUS],
+                                  uint16_t busy_pm_out[WUJI_SCMI_MAX_DOMAINS])
+{
+	wuji_cpufreq_compute_per_cpu_busy(dt_ticks, cur_idle, prev_idle, NULL, busy_pm_out);
 }
 
 void
@@ -578,7 +600,8 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	bool disp_active  = disp_policy && !screen_off && g->disp_hold_until_ms != 0ULL && now_ms <= g->disp_hold_until_ms;
 	bool ext_active   = disp_policy && !screen_off && g->ext_hold_until_ms != 0ULL && now_ms <= g->ext_hold_until_ms;
 
-	const bool can_step_down = (now_ms >= g->last_step_down_ms + 60ULL);
+	const uint64_t step_down_ms = (adaptive && (touch_active || disp_active || ext_active)) ? 100ULL : 60ULL;
+	const bool can_step_down = (now_ms >= g->last_step_down_ms + step_down_ms);
 	bool any_step_down = false;
 
 	for (uint32_t d = 0U; d < num_domains; d++) {
@@ -607,20 +630,28 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				want = cur;
 			}
 		} else {
-			/* Interactive skin-comfort floors (fix26): keep 120 Hz scroll without pinning d0 on light load. */
+			/* R160 non-conservative <95C interactive floors while keeping idle busy<150 at OPP0. */
 			uint32_t inter_floor = 0U;
 			if (gpu_heavy) {
-				inter_floor = (d == 0U) ? ((top * 75U) / 100U) : ((top * 80U) / 100U);
+				inter_floor = adaptive
+				    ? ((d == 0U) ? ((top * 80U) / 100U) : ((top * 85U) / 100U))
+				    : ((d == 0U) ? ((top * 75U) / 100U) : ((top * 80U) / 100U));
 			} else if (touch_active) {
-				inter_floor = (d == 0U) ? ((top * 55U) / 100U) : ((top * 65U) / 100U);
+				inter_floor = adaptive
+				    ? ((d == 0U) ? ((top * 65U) / 100U) : ((top * 75U) / 100U))
+				    : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 65U) / 100U));
 			} else if (gpu_active) {
-				inter_floor = (d == 0U) ? ((top * 40U) / 100U) : ((top * 48U) / 100U);
+				inter_floor = adaptive
+				    ? ((d == 0U) ? ((top * 50U) / 100U) : ((top * 60U) / 100U))
+				    : ((d == 0U) ? ((top * 40U) / 100U) : ((top * 48U) / 100U));
 			}
 			if ((disp_active || ext_active) && dtier <= 1U &&
 			    (busy >= WUJI_CPUFREQ_BUSY_MIN_PM || touch_active)) {
 				const uint32_t disp_floor = ext_active
-				    ? ((d == 0U) ? ((top * 65U) / 100U) : ((top * 60U) / 100U))
-				    : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 50U) / 100U));
+				    ? (adaptive ? ((d == 0U) ? ((top * 72U) / 100U) : ((top * 70U) / 100U))
+				                : ((d == 0U) ? ((top * 65U) / 100U) : ((top * 60U) / 100U)))
+				    : (adaptive ? ((d == 0U) ? ((top * 62U) / 100U) : ((top * 60U) / 100U))
+				                : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 50U) / 100U)));
 				if (disp_floor > inter_floor) inter_floor = disp_floor;
 			}
 
@@ -644,25 +675,26 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			}
 
 			if (adaptive) {
-				/* Keep the 96 ms launch and 48 ms per-cluster bridge
-				 * independent of the governor's sampling period. */
+				/* Keep launch (120 ms) and active UI bridge (64 ms, covering touch, GPU,
+				 * and USB/BT mouse display swaps) independent of the sampling period. */
 				if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
-					g->peak_until_ms[d] = now_ms + 96ULL;
-				} else if ((touch_active || gpu_heavy) && busy >= 500U &&
-				           g->peak_until_ms[d] < now_ms + 48ULL) {
-					g->peak_until_ms[d] = now_ms + 48ULL;
+					g->peak_until_ms[d] = now_ms + 120ULL;
+				} else if ((touch_active || gpu_heavy || disp_active || ext_active) &&
+				           busy >= 450U && g->peak_until_ms[d] < now_ms + 64ULL) {
+					g->peak_until_ms[d] = now_ms + 64ULL;
 				}
-				if (busy >= 700U || now_ms < g->peak_until_ms[d]) {
+				const uint32_t hi_busy = (dtier == 0U) ? 600U : 700U;
+				if (busy >= hi_busy || now_ms < g->peak_until_ms[d]) {
 					demand = top;
 				} else if (busy < 500U && inter_floor) {
 					/* Ramp the interactive floor between 15% and 50% busy.
 					 * A hard threshold here makes a lightly loaded sibling
 					 * bounce between two widely separated OPPs. */
-					uint32_t low = top * (d == 0U ? 40U : 30U) / 100U;
+					uint32_t low = top * (d == 0U ? 45U : 38U) / 100U;
 					if ((disp_active || ext_active) && dtier <= 1U && busy >= WUJI_CPUFREQ_BUSY_MIN_PM) {
 						low = ext_active
-						    ? (top * (d == 0U ? 60U : 50U) / 100U)
-						    : (top * (d == 0U ? 55U : 45U) / 100U);
+						    ? (top * (d == 0U ? 65U : 58U) / 100U)
+						    : (top * (d == 0U ? 58U : 52U) / 100U);
 					}
 					const uint32_t load = busy > WUJI_CPUFREQ_BUSY_MIN_PM ? busy - WUJI_CPUFREQ_BUSY_MIN_PM : 0U;
 					if (inter_floor > low)
@@ -734,11 +766,13 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 }
 
 #ifdef KERNEL
+#include <libkern/libkern.h>
 extern void baldur_cpufreq_wake_now(void);
+extern void baldur_cpufreq_set_mode(uint32_t mode);
 extern int  baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c);
 extern uint32_t baldur_thermal_settings(void);
 
-static uint32_t g_baldur_cpu_joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
+static uint32_t g_baldur_cpu_joint_policy = WUJI_CPU_JOINT_MASK;
 
 uint32_t
 baldur_cpu_joint_policy_get(void)
@@ -789,4 +823,73 @@ baldur_thermal_limit_ctrl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, baldur_thermal_limit_ctrl, "I",
     "This boot only: CPU/GPU Tier-1 throttle threshold in C (55..95, 0=default 95C)");
+
+static int
+baldur_cpufreq_mode_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)baldur_cpufreq_get_mode(), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value < 0 || value > 3) return EINVAL;
+	baldur_cpufreq_set_mode((uint32_t)value);
+	baldur_cpufreq_wake_now();
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cpufreq_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_cpufreq_mode_ctrl, "I",
+    "This boot only: CPUFreq governor mode (0=probe, 1=max, 2=auto, 3=adaptive performance)");
+
+static int
+baldur_cpu_util_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	uint64_t at = 0ULL, total_us = 0ULL;
+	uint16_t busy_pm[WUJI_CPUFREQ_NUM_CPUS] = { 0 };
+	uint64_t active_us[WUJI_CPUFREQ_NUM_CPUS] = { 0 };
+	if (!baldur_cpu_util_snapshot(&at, &total_us, busy_pm, active_us)) {
+		const char empty[] = "ready=0";
+		return SYSCTL_OUT(req, empty, sizeof(empty));
+	}
+	char text[384];
+	int n = snprintf(text, sizeof(text),
+	    "stamp=%llu total_us=%llu busy_pm=%u,%u,%u,%u,%u,%u,%u,%u "
+	    "active_us=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu mode=%u joint=%u",
+	    (unsigned long long)at, (unsigned long long)total_us,
+	    (unsigned)busy_pm[0], (unsigned)busy_pm[1], (unsigned)busy_pm[2], (unsigned)busy_pm[3],
+	    (unsigned)busy_pm[4], (unsigned)busy_pm[5], (unsigned)busy_pm[6], (unsigned)busy_pm[7],
+	    (unsigned long long)active_us[0], (unsigned long long)active_us[1],
+	    (unsigned long long)active_us[2], (unsigned long long)active_us[3],
+	    (unsigned long long)active_us[4], (unsigned long long)active_us[5],
+	    (unsigned long long)active_us[6], (unsigned long long)active_us[7],
+	    (unsigned)baldur_cpufreq_get_mode(), (unsigned)baldur_cpu_joint_policy_get());
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cpu_util, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, baldur_cpu_util_read, "A",
+    "Baldur 8-core independent CPU utilization telemetry (per-core busy_pm and active_us)");
+
+extern uint32_t baldur_edge_fixpri __attribute__((weak_import));
+
+static int
+baldur_edge_fixpri_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	if (&baldur_edge_fixpri == NULL) return ENOTSUP;
+	int value = (int)__atomic_load_n(&baldur_edge_fixpri, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	__atomic_store_n(&baldur_edge_fixpri, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_edge_fixpri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_edge_fixpri_ctrl, "I",
+    "This boot only: route user-space FIXPRI threads to Prime cluster (0=E, 1=Prime)");
 #endif /* KERNEL */

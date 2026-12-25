@@ -1,0 +1,53 @@
+From: Baldur R159 <baldur@unixnu.local>
+Subject: [PATCH] pexpert: fall back to board-defined PE_builtin_boot_args
+
+Allow board packages to define strong PE_builtin_boot_args defaults
+(such as macOS vmm-hide and aks-refkey=1) without exhausting the 1023-byte
+DarwinBoot command line. Any argument explicitly present on the boot
+command line always wins over PE_builtin_boot_args.
+
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1ef8caa..d4c9102 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,23 @@ gotit:
+ 	return arg_found;
+ }
+ 
++/*
++ * UniXNU/Baldur: board-defined built-in boot-arg defaults. Command-line
++ * arguments always take precedence; absent keys fall back here.
++ */
++extern char PE_builtin_boot_args[] __attribute__((weak));
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	return PE_builtin_boot_args != NULL && PE_builtin_boot_args[0] != '\0' &&
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -211,10 +221,14 @@ PE_boot_arg_uint64_eq(const char *arg_string, uint64_t value)
+ boolean_t
+ PE_parse_boot_arg_str(
+ 	const char      *arg_string,
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	return PE_builtin_boot_args != NULL && PE_builtin_boot_args[0] != '\0' &&
++	       PE_parse_boot_argn_internal(PE_builtin_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)

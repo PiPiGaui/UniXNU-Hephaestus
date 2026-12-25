@@ -61,7 +61,7 @@ struct MirrorSwap {
 static_assert(sizeof(MirrorSwap) == sizeof(NGPSwap) + 8);
 static_assert(1920 * 1080 * 4 <= slotBytes && 2304 * 1440 * 3 <= slotBytes);
 enum class Kernel { Scalar, Tile, Quad, Tile4, Quad128 };
-constexpr Kernel defaultKernel = Kernel::Tile;
+constexpr Kernel defaultKernel = Kernel::Tile4;
 const char *kernelName(Kernel k) {
     if (k == Kernel::Quad128) return "quad128";
     if (k == Kernel::Tile4) return "tile4";

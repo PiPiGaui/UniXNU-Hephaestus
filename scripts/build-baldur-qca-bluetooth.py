@@ -146,6 +146,9 @@ def apply_brahma_patches(component: Path) -> None:
         "            } else if (b == 0x31 || b == 0x32) {\n"
         "                /* baldur-brahma-peri-evt: absorb WCN7860 Brahma H4 Peri event */\n"
         "                q->type = b; q->header_length = 0; q->header_need = 2; q->drop = true;\n"
+        "            } else if (b == 0x00 || b == 0xff) {\n"
+        "                /* baldur-brahma-glitch: absorb single idle/wake glitch byte without dropping remainder */\n"
+        "                q->stats.malformed++;\n"
         "            } else { q->stats.malformed++; i = length; }\n",
         marker="baldur-brahma-peri-evt",
         label="qbt-core-peri-type",
@@ -177,6 +180,72 @@ def prepare_macos_tty(component: Path, out: Path) -> Path:
     if source.count(timeout) != 3:
         raise AssertionError("Unexpected QcaBluetooth tty power/open/boot timeouts")
     source = source.replace(timeout, "struct timespec timeout={45,0};")
+
+    # R159 (BT-B9): Enlarge RX/TX FIFO rings to 64 KiB in BSS (zero binary bloat),
+    # guarantee atomic whole-frame H4 enqueue, and reserve 16 KiB for ACL/GATT/SMP/control
+    # events so LE advertising floods never drop or corrupt HID/pairing traffic.
+    def _sub(src: str, old: str, new: str, label: str) -> str:
+        if old not in src:
+            raise AssertionError(f"QcaBluetooth tty patch {label} anchor missing")
+        return src.replace(old, new, 1)
+
+    source = _sub(
+        source,
+        "#define BT_TTY_FIFO 8192u",
+        "#define BT_TTY_FIFO 65536u\n#define BT_TTY_RX_RESERVE 16384u",
+        "fifo-size",
+    )
+    source = _sub(
+        source,
+        "    uint8_t rx[BT_TTY_FIFO],tx[BT_TTY_FIFO];",
+        "    /* R159: rx/tx moved to zero-init BSS (bt_tty_rx/bt_tty_tx) */",
+        "fifo-bss-decl",
+    )
+    source = _sub(
+        source,
+        "} bt_tty={.major=-1,.boot=-1,.speed=115200};",
+        "} bt_tty={.major=-1,.boot=-1,.speed=115200};\n"
+        "static uint8_t bt_tty_rx[BT_TTY_FIFO],bt_tty_tx[BT_TTY_FIFO];",
+        "fifo-bss-def",
+    )
+    source = _sub(
+        source,
+        "    if(n>BT_TTY_FIFO-bt_tty.rx_len) n=BT_TTY_FIFO-bt_tty.rx_len;\n"
+        "    if(n) {\n"
+        "        bt_tty_fifo_put(bt_tty.rx,bt_tty.rx_head,&bt_tty.rx_len,data,n);\n"
+        "        bt_tty_wake_readers();\n"
+        "    }",
+        "    const bool is_le_adv=(n>=4u && data[0]==0x04u && data[1]==0x3eu && "
+        "(data[3]==0x02u || data[3]==0x0du));\n"
+        "    const uint32_t free_bytes=BT_TTY_FIFO-bt_tty.rx_len;\n"
+        "    if(is_le_adv && free_bytes<BT_TTY_RX_RESERVE+n) {\n"
+        "        bt_tty.rx_dropped+=n;lck_mtx_unlock(&bt_tty_lock);return n;\n"
+        "    }\n"
+        "    if(n>free_bytes) {\n"
+        "        lck_mtx_unlock(&bt_tty_lock);return 0;\n"
+        "    }\n"
+        "    bt_tty_fifo_put(bt_tty_rx,bt_tty.rx_head,&bt_tty.rx_len,data,n);\n"
+        "    bt_tty_wake_readers();",
+        "rx-atomic-reserve",
+    )
+    source = _sub(
+        source,
+        "bt_tty_fifo_get(bt_tty.tx,&bt_tty.tx_head,&bt_tty.tx_len,data,n);",
+        "bt_tty_fifo_get(bt_tty_tx,&bt_tty.tx_head,&bt_tty.tx_len,data,n);",
+        "tx-take-bss",
+    )
+    source = _sub(
+        source,
+        "bt_tty_fifo_get(bt_tty.rx,&bt_tty.rx_head,&bt_tty.rx_len,chunk,n);",
+        "bt_tty_fifo_get(bt_tty_rx,&bt_tty.rx_head,&bt_tty.rx_len,chunk,n);",
+        "rx-read-bss",
+    )
+    source = _sub(
+        source,
+        "bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);",
+        "bt_tty_fifo_put(bt_tty_tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);",
+        "tx-write-bss",
+    )
     # A daemon restart can queue another power-on during the old session's
     # BT_EN-low delay. Only completion of that request can release its waiter.
     tty.write_text(source + r"""

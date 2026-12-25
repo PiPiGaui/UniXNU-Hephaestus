@@ -812,7 +812,8 @@ extern "C" void native_baldur_gop_display_start(void)
         unsigned test = 0, overlay = 0;
         if (baldur_external_attach &&
             PE_parse_boot_argn("tb-tpg", &test, sizeof(test)) && test == 2U &&
-            PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) && overlay == 1U) {
+            PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) &&
+            (overlay == 1U || overlay >= 4U)) {
             const bool installed = baldur_external_attach();
             printf("BALDUR-EXTDISP: boot connector=%u\n", unsigned(installed));
         }

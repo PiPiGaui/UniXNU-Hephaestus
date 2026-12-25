@@ -238,11 +238,11 @@ bool wuji_bt_should_suppress_ibs_sleep(bool keep_awake,
 
 /* Plan next automatic bring-up attempt for `consec_fails` prior failures.
  * Default schedule (`req_baud` == 0 or unsupported):
- *   0 -> 115200 baud (proven clean boot), 0 ms backoff
- *   1 -> 115200 baud, 2000 ms backoff
+ *   0 -> 3200000 baud (high-speed Brahma 0xFFF1 for BLE HID GATT & audio), 0 ms backoff
+ *   1 -> 115200 baud (automatic safe fallback), 2000 ms backoff
  *   2 -> 115200 baud, 5000 ms backoff
  *   >= 3 -> false (fault latch for 120 s)
- * If `req_baud` is explicitly set (via `wuji-bt-baud`) to a supported baud
+ * If `req_baud` is explicitly set (via `wuji-bt-baud` or `tb-bt-baud`) to a supported baud
  * (115200, 2000000, 3000000, 3200000, or 4000000), attempt 0 uses `req_baud`
  * first, then falls back monotonically to 3000000 (if >3000000) and 115200. */
 bool wuji_bt_auto_retry_plan(uint32_t consec_fails,

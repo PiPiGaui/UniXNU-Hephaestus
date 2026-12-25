@@ -1,7 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in NativeLegacyDisplay. One built-in panel, no IOMFB ABI changes.
-// An unchanged layer survives an update to the other one. Only the currently
-// owned swap request holds an IOSurface. DMA always reads our own panel slot.
+// An unchanged layer survives an update to another layer. Only the currently
+// owned swap request holds an IOSurface. Legacy dpu-overlay=2/3 uses splash
+// slots; R160 multi-layer (dpu-layers=4/5) uses ordinary DRAM staging slots
+// persistently mapped into SMMU Zone 2 (zero conflict with external DP).
+struct TbLayerSlot {
+    IOBufferMemoryDescriptor *buf;
+    uintptr_t va;
+    uint32_t bytes;
+    uint32_t iova;
+};
+struct TbLayerPool {
+    TbLayerSlot slots[BALDUR_DPU_INT_SLOTS_PER_LAYER];
+    unsigned nextSlot;
+    unsigned shownSlot;
+    bool active;
+    baldur_dpu_layer_req req;
+};
 struct TbPlane {
     IOMemoryMap *map;
     IOTimerEventSource *timer;
@@ -11,24 +26,58 @@ struct TbPlane {
     unsigned slot, submits, rejects, retries, flipsLeft, surfaces, cursorOnly;
     bool enabled, active, pulse, testNext, remove, advertised, verified, cursor;
     bool probe, cursorCaps;
+    /* R160 multi-layer (up to 4 total layers: Layer 0 VIG0/1 + Layers 1..3) */
+    bool multiLayer;
+    unsigned maxLayers;
+    baldur_dpu_layer_caps caps;
+    TbLayerPool pools[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    baldur_dpu_layer_req nextReqs[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    unsigned nextSlots[BALDUR_DPU_MAX_EXTRA_LAYERS];
+    unsigned multiSubmits, multiOnlyExtra, multiRejects;
 };
 static TbPlane &tbPlane() { static TbPlane p={};return p; }
 bool tbPlaneAsleep() const {
     return gPanelBlanked || __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE);
 }
-void tbPublishLayers(bool second,bool cursor=false) {
+static uint32_t tbPlaneWord(const OriginalLegacySwapRequest *r,unsigned offset) {
+    uint32_t v;memcpy(&v,reinterpret_cast<const uint8_t *>(r)+offset,4);return v;
+}
+static bool tbPlaneOnlySecond(uint32_t mask) { return (mask&3u)==2u; }
+static bool tbPlaneOnlyExtra(uint32_t mask) { return (mask&0xfu)!=0u && (mask&1u)==0u; }
+static bool tbPlaneHasUpdatedExtra(uint32_t mask,OSObject **s) {
+    for(unsigned i=1u;i<4u;++i)if((mask&(1u<<i)) && s[i])return true;
+    return false;
+}
+static OSObject *tbPlaneSurfaceAt(const OriginalLegacySwapRequest *r,unsigned layer) {
+    OSObject *obj=nullptr;
+    if(layer<4u)memcpy(&obj,reinterpret_cast<const uint8_t *>(r)+kRequestSurfaces+layer*sizeof(obj),sizeof(obj));
+    return obj;
+}
+static OSObject *tbPlaneSurface(const OriginalLegacySwapRequest *r) { return tbPlaneSurfaceAt(r,1u); }
+
+void tbPublishLayersCount(unsigned maxLayers,bool cursor=false) {
     auto &p=tbPlane();
+    const bool multi=maxLayers>=2u;
     OSDictionary *layers=OSDictionary::withCapacity(2);
-    OSNumber *count=OSNumber::withNumber(second?2ULL:1ULL,32);
+    OSNumber *count=OSNumber::withNumber(multi?uint64_t(maxLayers):1ULL,32);
     bool ok=layers && count && layers->setObject("MaxNumLayers",count);
-    if(second) {
-        if(cursor)ok=ok && layers->setObject("FullFrameRequired",kOSBooleanFalse) &&
-            setProperty("IOMFBRGBMultiPlaneSupportKey",kOSBooleanTrue) &&
-            setProperty("IOMFBRGBSupportsCursorOnSCLregionKey",kOSBooleanTrue);
+    if(multi) {
+        if(p.multiLayer) {
+            /* Keep Layer 0 strictly full-frame (3040x1904) and do NOT advertise
+             * IOMFBRGBSupportsCursorOnSCLregionKey / FullFrameRequired=No: macOS 27
+             * WindowServer otherwise places 128x128 cursors onto Layer 0 (flicker)
+             * and hits set_cursor_surface / display unreadiness stalls (R38/R160b). */
+            ok=ok && layers->setObject("FullFrameRequired",kOSBooleanTrue) &&
+                setProperty("IOMFBRGBMultiPlaneSupportKey",kOSBooleanTrue);
+        } else if(cursor) {
+            ok=ok && layers->setObject("FullFrameRequired",kOSBooleanFalse) &&
+                setProperty("IOMFBRGBMultiPlaneSupportKey",kOSBooleanTrue) &&
+                setProperty("IOMFBRGBSupportsCursorOnSCLregionKey",kOSBooleanTrue);
+        }
         ok=ok && setProperty("IOMFBDisableFlip",kOSBooleanTrue) && setProperty("SupportRelbufInfoCb",1ULL,32);
     } else if(p.owner==this) {
         removeProperty("IOMFBDisableFlip");
-        if(p.cursor) {
+        if(p.cursor || p.multiLayer) {
             removeProperty("IOMFBRGBMultiPlaneSupportKey");
             removeProperty("IOMFBRGBSupportsCursorOnSCLregionKey");
         }
@@ -36,18 +85,64 @@ void tbPublishLayers(bool second,bool cursor=false) {
     // Publish the layer count last. Never accept a detached swap on partial setup.
     ok=ok && setProperty("IOMFBNumLayers",layers);
     OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
-    if(p.owner==this){p.advertised=second && ok;p.cursorCaps=p.advertised && cursor;}
-    if(second && !ok)tbPublishLayers(false);
+    if(p.owner==this){
+        p.advertised=multi && ok;
+        p.cursorCaps=p.advertised && cursor && !p.multiLayer;
+        if(p.advertised)p.maxLayers=maxLayers;
+    }
+    if(multi && !ok)tbPublishLayersCount(1u,false);
+}
+void tbPublishLayers(bool second,bool cursor=false) {
+    tbPublishLayersCount(second?2u:1u,cursor);
 }
 void tbPlaneReport(const char *op) {
-    auto &p=tbPlane();char diag[256]={};
+    auto &p=tbPlane();char diag[320]={};
+    if(p.multiLayer) {
+        baldur_dpu_format_layers(diag,sizeof diag);
+        printf("BALDUR GopDisplay: layers %s max=%u latched=%u rejects=%u active=%u extra_only=%u %s\n",
+               op,p.maxLayers,p.multiSubmits,p.multiRejects,(unsigned)p.active,p.multiOnlyExtra,diag);
+        return;
+    }
     baldur_dpu_format_overlay(diag,sizeof diag);
     printf("BALDUR GopDisplay: plane2 %s latched=%u rejects=%u active=%u surfaces=%u cursor_only=%u %s\n",
            op,p.submits,p.rejects,(unsigned)p.active,p.surfaces,p.cursorOnly,diag);
 }
+void tbLayersReleasePools() {
+    auto &p=tbPlane();
+    for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+        auto &pool=p.pools[e];
+        for(unsigned s=0;s<BALDUR_DPU_INT_SLOTS_PER_LAYER;++s) {
+            auto &sl=pool.slots[s];
+            if(sl.iova) {
+                baldur_dpu_int_slot_unmap(e+1u,s);
+                sl.iova=0;
+            }
+            if(sl.buf) {
+                sl.buf->complete(kIODirectionInOut);
+                sl.buf->release();
+                sl.buf=nullptr;
+            }
+            sl.va=0;sl.bytes=0;
+        }
+        pool.active=false;pool.shownSlot=~0u;pool.nextSlot=0;pool.req={};
+    }
+}
 void tbPlaneDrop(bool timerFiring=false,bool hideOnly=false) {
     auto &p=tbPlane();if(p.owner!=this)return;
     p.pending=nullptr;p.flipsLeft=0;
+    if(p.multiLayer) {
+        if(p.active && !baldur_dpu_layers_disable()) {
+            p.enabled=false;tbPublishLayersCount(1u,false);
+            tbPlaneReport("restore-error");return;
+        }
+        p.active=false;
+        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+            p.pools[e].active=false;
+            p.pools[e].shownSlot=~0u;
+            p.pools[e].req={};
+        }
+        return;
+    }
     // Hiding a cursor must not cancel the independent capability timeout.
     const bool keepProbe=hideOnly && p.probe && p.enabled && p.advertised && !tbPlaneAsleep();
     if(!keepProbe) {
@@ -63,7 +158,7 @@ void tbPlaneDrop(bool timerFiring=false,bool hideOnly=false) {
 }
 static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
     auto &p=tbPlane();
-    if(p.owner!=owner)return;
+    if(p.owner!=owner || p.multiLayer)return;
     if(p.probe){
         p.owner->tbPlaneDrop(true);
         p.owner->tbPlaneReport("cursor-expired");
@@ -87,8 +182,69 @@ static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
 void tbPlaneStop() {
     auto &p=tbPlane();if(p.owner!=this)return;
     tbPlaneDrop();
+    if(p.multiLayer) {
+        tbLayersReleasePools();
+        baldur_dpu_int_smmu_release();
+    }
     if(p.timer){if(auto *w=getWorkLoop())w->removeEventSource(p.timer);OSSafeReleaseNULL(p.timer);}
     OSSafeReleaseNULL(p.map);p={};
+}
+static bool tbExtract4kPages(IOBufferMemoryDescriptor *buf,uint32_t bytes,uint64_t *pages,uint32_t maxPages,uint32_t *outCount) {
+    if(!buf || !bytes || (bytes&0xfffu) || !pages || !outCount)return false;
+    const uint32_t total=bytes>>12;
+    if(total==0u || total>maxPages)return false;
+    uint32_t n=0;
+    for(IOByteCount off=0;off<bytes;) {
+        IOByteCount segLen=0;
+        const addr64_t pa=buf->getPhysicalSegment(off,&segLen,kIOMemoryMapperNone);
+        if(!pa || !segLen || (pa&0xfffu) || (pa>>36)!=0ULL)return false;
+        IOByteCount rem=bytes-off;
+        if(segLen>rem)segLen=rem;
+        if(segLen&0xfffu)return false;
+        for(IOByteCount pOff=0;pOff<segLen;pOff+=0x1000u) {
+            if(n>=total)return false;
+            pages[n++]=pa+pOff;
+        }
+        off+=segLen;
+    }
+    if(n!=total)return false;
+    *outCount=n;
+    return true;
+}
+void tbProbeMultiLayers() {
+    auto &p=tbPlane();
+    if(p.owner!=this || !p.multiLayer || !p.enabled || !logicalPM || p.active || p.pending ||
+       gPanelBlanked || __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE))return;
+    const uint32_t probeBytes=16u*0x1000u; /* 64 KiB transparent BGRA probe */
+    auto *buf=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryMapperNone,probeBytes,PAGE_SIZE);
+    if(!buf || buf->prepare(kIODirectionInOut)!=kIOReturnSuccess) {
+        if(buf)buf->release();
+        p.enabled=false;tbPlaneReport("probe-alloc-fail");return;
+    }
+    void *va=buf->getBytesNoCopy();
+    uint64_t pages[16]={};
+    uint32_t pageCount=0;
+    bool ok=false;
+    if(va) {
+        bzero(va,probeBytes);
+        flush_dcache64((addr64_t)va,probeBytes,false);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if(tbExtract4kPages(buf,probeBytes,pages,16u,&pageCount)) {
+            ok=baldur_dpu_layers_probe_pipes(pages,pageCount);
+        }
+    }
+    buf->complete(kIODirectionInOut);
+    buf->release();
+    if(!ok || !baldur_dpu_layers_caps(&p.caps) || p.caps.max_layers<2u) {
+        p.enabled=false;p.multiLayer=false;
+        tbPublishLayersCount(1u,false);
+        tbPlaneReport("probe-fallback-1");
+        return;
+    }
+    p.verified=true;
+    p.maxLayers=p.caps.max_layers;
+    tbPublishLayersCount(p.maxLayers,false);
+    tbPlaneReport(p.advertised?"multi-ready":"multi-unavailable");
 }
 // Run on the display gate before the board registers IOMobileFramebuffer.
 // Repeat the R34 split-DMA latch and full route restore with transparent BGRA.
@@ -111,6 +267,23 @@ void tbPlaneStart() {
     static_assert(BALDUR_DPU_OVERLAY_FIRST>=BALDUR_GOP_FB_PHYS+BALDUR_GOP_PANEL_HEIGHT*BALDUR_GOP_PANEL_STRIDE,"GOP overlap");
     static_assert(BALDUR_DPU_OVERLAY_FIRST+2*BALDUR_DPU_OVERLAY_SLOT_BYTES<=BALDUR_GOP_FB_PHYS+BALDUR_GOP_FB_APERTURE,"outside splash");
     auto &p=tbPlane();auto *wl=getWorkLoop();
+    baldur_dpu_layer_caps caps={};
+    if(!p.owner && wl && primary && tbLandscape && !tbHalfSize && fenceTimer && !tbGopConsoleKeep() &&
+       baldur_dpu_layers_caps(&caps) && caps.max_layers>=2u) {
+        p.owner=this;
+        p.enabled=true;
+        p.multiLayer=true;
+        p.caps=caps;
+        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+            p.pools[e].shownSlot=~0u;
+            p.nextSlots[e]=~0u;
+        }
+        tbPublishLayersCount(1u,false);
+        wl->runAction([](OSObject *o,void *,void *,void *,void *)->IOReturn {
+            static_cast<NativeLegacyDisplay *>(o)->tbProbeMultiLayers();return kIOReturnSuccess;
+        },this);
+        return;
+    }
     if(!p.owner && wl && primary && tbLandscape && !tbHalfSize && fenceTimer && !tbGopConsoleKeep() && baldur_dpu_overlay_ready()){
         const unsigned length=2*BALDUR_DPU_OVERLAY_SLOT_BYTES;
         auto *m=IOMemoryDescriptor::withPhysicalAddress(BALDUR_DPU_OVERLAY_FIRST,length,kIODirectionInOut);
@@ -131,16 +304,6 @@ void tbPlaneStart() {
             static_cast<NativeLegacyDisplay *>(o)->tbProbeCursor();return kIOReturnSuccess;
         },this);
 }
-static uint32_t tbPlaneWord(const OriginalLegacySwapRequest *r,unsigned offset) {
-    uint32_t v;memcpy(&v,reinterpret_cast<const uint8_t *>(r)+offset,4);return v;
-}
-// Classify the two owned slots just as the retirement path does. Clearing
-// unused slots or updating the background does not supply a new desktop.
-// This does not relax the separate stale-ID check in tbPlaneValidate.
-static bool tbPlaneOnlySecond(uint32_t mask) { return (mask&3u)==2u; }
-static OSObject *tbPlaneSurface(const OriginalLegacySwapRequest *r) {
-    OSObject *obj=nullptr;memcpy(&obj,reinterpret_cast<const uint8_t *>(r)+kRequestSurfaces+sizeof(obj),sizeof(obj));return obj;
-}
 struct TbGeometry { uint32_t src[4],dst[4],flip; IOMemoryDescriptor *mem; uint64_t base,pitch; bool hidden; };
 // A hotspot can put the upper-left corner outside the logical display.
 // Clip one-to-one pixels before rotation. Keep source and destination aligned.
@@ -159,15 +322,15 @@ static bool tbClipCursor(TbGeometry &g) {
     }
     return true;
 }
-bool tbPlaneLayout(const OriginalLegacySwapRequest *r,OSObject *s,TbGeometry &g) {
-    if(!s || !s->metaCast("IOSurface") ||
+bool tbPlaneLayoutAt(const OriginalLegacySwapRequest *r,OSObject *s,unsigned layer,TbGeometry &g,uint32_t maxSlotBytes) {
+    if(!s || layer<1u || layer>=4u || !s->metaCast("IOSurface") ||
        !nativeBgra(native_legacy_surface_format(s),native_legacy_surface_planes(s)) ||
-       tbPlaneWord(r,0x268+4)&4U)return false;
+       (tbPlaneWord(r,0x268+4u*layer)&4U))return false;
     // Same layer flags as the Caihong IOMFB frontend. Apply X/Y reflection
     // in logical surface coordinates, before panel rotation.
-    g.flip=tbPlaneWord(r,0x268+4)&3U;
+    g.flip=tbPlaneWord(r,0x268+4u*layer)&3U;
     auto *b=reinterpret_cast<const uint8_t *>(r);
-    memcpy(g.src,b+kRequestRect0+16,16);memcpy(g.dst,b+kRequestRect1+16,16);
+    memcpy(g.src,b+kRequestRect0+16u*layer,16);memcpy(g.dst,b+kRequestRect1+16u*layer,16);
     auto *a=g.src,*d=g.dst;
     if(tbPlane().cursorCaps) {
         if(!tbClipCursor(g))return false;
@@ -176,17 +339,121 @@ bool tbPlaneLayout(const OriginalLegacySwapRequest *r,OSObject *s,TbGeometry &g)
     if(!native_legacy_rect_in_bounds(a,16384,16384) ||
        !native_legacy_rect_in_bounds(a,native_legacy_surface_width(s),native_legacy_surface_height(s)) ||
        !native_legacy_rect_in_bounds(d,BALDUR_GOP_PANEL_HEIGHT,BALDUR_GOP_PANEL_WIDTH) ||
-       a[2]!=d[2] || a[3]!=d[3] || ((d[3]*4u+63u)&~63u)*d[2]>BALDUR_DPU_OVERLAY_SLOT_BYTES)return false;
+       a[2]!=d[2] || a[3]!=d[3] ||
+       uint64_t((d[3]*4u+63u)&~63u)*uint64_t(d[2])>maxSlotBytes)return false;
     g.mem=native_legacy_surface_descriptor(s);g.pitch=native_legacy_surface_stride(s);g.base=native_legacy_surface_base_offset(s);
     return g.mem && g.mem->metaCast("IOMemoryDescriptor") && !((g.base|g.pitch)&3u) && g.pitch<=0x40000 &&
         native_legacy_surface_bounds_bpp(a[0]+a[2],a[1]+a[3],4,g.pitch,native_legacy_surface_allocation(s),g.mem->getLength()) &&
         baldur_gop_plane_span(g.base,g.pitch,a[1]+a[3],g.mem->getLength(),nullptr,nullptr);
 }
+bool tbPlaneLayout(const OriginalLegacySwapRequest *r,OSObject *s,TbGeometry &g) {
+    return tbPlaneLayoutAt(r,s,1u,g,BALDUR_DPU_OVERLAY_SLOT_BYTES);
+}
+void tbMakeRotatedLayerReq(const TbGeometry &g,uint32_t iova,baldur_dpu_layer_req &req) const {
+    const auto *d=g.dst;
+    const uint32_t stride=(d[3]*4u+63u)&~63u;
+    req={};
+    req.iova=iova;
+    req.stride=stride;
+    req.dst_x=tbFlipped?BALDUR_GOP_PANEL_WIDTH-d[1]-d[3]:d[1];
+    req.dst_y=tbFlipped?d[0]:BALDUR_GOP_PANEL_HEIGHT-d[0]-d[2];
+    req.width=d[3];
+    req.height=d[2];
+    req.blend_mode=0u;
+    req.opaque_rgb=0u;
+}
 // IOMFB +4 is the completion mask, NOT a reliable disable bit.
-// Bits 2/3 may be explicitly cleared by the compositor in an all-slot reset.
+// Bits outside updated layers may hold stale IDs; NEVER dereference s[i] unless (u & (1<<i))!
 bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
     auto &p=tbPlane();
     const uint32_t u=tbPlaneWord(r,kRequestMasks),c=tbPlaneWord(r,kRequestMasks+4);
+    if(p.multiLayer) {
+        const uint32_t bgColor=tbPlaneWord(r,kRequestMasks+8);
+        const uint32_t opt0=tbPlaneWord(r,kRequestOptions),opt1=tbPlaneWord(r,kRequestOptions+4),opt2=tbPlaneWord(r,kRequestOptions+8);
+        const uint32_t dimW=tbPlaneWord(r,kRequestDims),dimH=tbPlaneWord(r,kRequestDims+4);
+        const bool anyExtraBit=(u&0xeu)!=0u;
+        static unsigned diagSeen=0u,diagRej=0u;
+        if(anyExtraBit && diagSeen<6u) {
+            ++diagSeen;
+            uint32_t d0[4]={},d1[4]={};
+            auto *rb=reinterpret_cast<const uint8_t *>(r);
+            memcpy(d0,rb+kRequestRect1,16);memcpy(d1,rb+kRequestRect1+16,16);
+            printf("BALDUR GopDisplay: layers seen#%u u=%x c=%x bg=%x opt=%x/%x/%x s=%u/%u/%u/%u d0=%u,%u+%ux%u d1=%u,%u+%ux%u xf=%x/%x/%x/%x\n",
+                   diagSeen,u,c,bgColor,opt0,opt1,opt2,s[0]?1u:0u,s[1]?1u:0u,s[2]?1u:0u,s[3]?1u:0u,
+                   d0[0],d0[1],d0[2],d0[3],d1[0],d1[1],d1[2],d1[3],
+                   tbPlaneWord(r,0x268),tbPlaneWord(r,0x26c),tbPlaneWord(r,0x270),tbPlaneWord(r,0x274));
+        }
+        if(!p.advertised || !p.enabled || p.owner!=this || !tbLandscape || tbHalfSize ||
+           ((u&0x80000000U) ? bgColor!=0xff000000U : bgColor!=0U) ||
+           ((u|c)&~0x8000000fu) || (c&~u) || !(u&0xfu) ||
+           ((u&1u) && !s[0]) ||
+           (s[0] && !(u&1u) && !tbPlaneOnlyExtra(u)) ||
+           dimW!=BALDUR_GOP_PANEL_HEIGHT || dimH!=BALDUR_GOP_PANEL_WIDTH ||
+           opt0 || opt1 || opt2) {
+            if(anyExtraBit && diagRej<12u) {
+                ++diagRej;
+                printf("BALDUR GopDisplay: layers hdr-rej#%u u=%x c=%x bg=%x opt=%x/%x/%x s=%u/%u/%u/%u dim=%ux%u\n",
+                       diagRej,u,c,bgColor,opt0,opt1,opt2,s[0]?1u:0u,s[1]?1u:0u,s[2]?1u:0u,s[3]?1u:0u,dimW,dimH);
+            }
+            return false;
+        }
+        if((u&1u) && s[0]) {
+            uint32_t d0[4]={};
+            memcpy(d0,reinterpret_cast<const uint8_t *>(r)+kRequestRect1,16);
+            if(d0[0]!=0u || d0[1]!=0u || d0[2]!=BALDUR_GOP_PANEL_HEIGHT || d0[3]!=BALDUR_GOP_PANEL_WIDTH) {
+                if(diagRej<12u) {
+                    ++diagRej;
+                    printf("BALDUR GopDisplay: layers l0-partial-rej#%u u=%x d0=%u,%u+%ux%u\n",
+                           diagRej,u,d0[0],d0[1],d0[2],d0[3]);
+                }
+                return false;
+            }
+        }
+        const bool en=baldur_dpu_layers_enable_get()!=0 && !tbPlaneAsleep();
+        if(!en) {
+            /* Runtime A/B disable: allow pure primary swaps and explicit extra-layer clears;
+             * reject any swap carrying an active extra surface so WindowServer composites single-layer. */
+            for(unsigned i=1u;i<4u;++i) {
+                if((u&(1u<<i)) && s[i])return false;
+            }
+            return (u&1u)!=0u || p.active;
+        }
+        baldur_dpu_layer_req cand[BALDUR_DPU_MAX_EXTRA_LAYERS]={};
+        uint64_t transposePixels=0ULL;
+        constexpr uint64_t kMaxLandscapePixels=1048576ULL; /* 1M px (~4 MiB, <1.1 ms CPU) */
+        for(unsigned i=1u;i<4u;++i) {
+            const unsigned e=i-1u;
+            if(!(u&(1u<<i))) {
+                if(p.pools[e].active)cand[e]=p.pools[e].req;
+                continue;
+            }
+            if(!s[i])continue; /* explicit detach of layer i */
+            if(i>=p.maxLayers) {
+                if(p.multiRejects++<8u)printf("BALDUR GopDisplay: layers refused idx=%u>=max=%u\n",i,p.maxLayers);
+                return false;
+            }
+            TbGeometry g={};
+            if(!tbPlaneLayoutAt(r,s[i],i,g,BALDUR_DPU_INT_SLOT_BYTES)) {
+                if(p.multiRejects++<8u)printf("BALDUR GopDisplay: layers refused i=%u fmt=%x mask=%x/%x src=%ux%u dst=%ux%u\n",
+                    i,s[i]->metaCast("IOSurface")?native_legacy_surface_format(s[i]):0,u,c,g.src[2],g.src[3],g.dst[2],g.dst[3]);
+                return false;
+            }
+            if(g.hidden)continue;
+            transposePixels+=uint64_t(g.dst[2])*uint64_t(g.dst[3]);
+            if(transposePixels>kMaxLandscapePixels) {
+                if(p.multiRejects++<8u)printf("BALDUR GopDisplay: layers budget-fallback px=%llu\n",(unsigned long long)transposePixels);
+                return false;
+            }
+            const uint32_t dummyIova=BALDUR_DPU_INT_SLOT_BASE+(i*BALDUR_DPU_INT_SLOTS_PER_LAYER)*BALDUR_DPU_INT_SLOT_BYTES;
+            tbMakeRotatedLayerReq(g,dummyIova,cand[e]);
+        }
+        baldur_dpu_scene_plan plan={};
+        if(!baldur_dpu_plan_layers(cand,BALDUR_DPU_MAX_EXTRA_LAYERS,p.caps.shared_lm,p.caps.dma4_ready,p.caps.int2_ready,&plan)) {
+            if(p.multiRejects++<8u)printf("BALDUR GopDisplay: layers plan-fallback mask=%x\n",u);
+            return false;
+        }
+        return true;
+    }
     if(!p.advertised || !p.enabled || p.owner!=this || !tbLandscape || tbHalfSize || s[2] || s[3] ||
        ((u&0x80000000U) ? tbPlaneWord(r,kRequestMasks+8)!=0xff000000U : tbPlaneWord(r,kRequestMasks+8)!=0U) ||
        ((u|c)&~0x8000000fu) || (c&~u) || ((u&12u)&~c) || !(u&3u) ||
@@ -203,6 +470,94 @@ bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
     // pending layer at commit, and prevent a later compatible request.
     // Explicit detach, probe expiry and hardware faults own the teardown.
     return false;
+}
+static uint32_t tbLayerBucketBytes(uint32_t need) {
+    if(need<=256u*1024u)return 256u*1024u;
+    if(need<=2u*1024u*1024u)return 2u*1024u*1024u;
+    if(need<=8u*1024u*1024u)return 8u*1024u*1024u;
+    return BALDUR_DPU_INT_SLOT_BYTES;
+}
+bool tbLayerEnsureSlot(unsigned layerIdx,unsigned slotIdx,uint32_t needBytes,TbLayerSlot *&outSlot) {
+    auto &p=tbPlane();
+    auto &sl=p.pools[layerIdx-1u].slots[slotIdx];
+    const uint32_t want=tbLayerBucketBytes(needBytes);
+    if(sl.buf && sl.iova && sl.bytes>=needBytes) {
+        outSlot=&sl;
+        return true;
+    }
+    if(sl.iova) {
+        baldur_dpu_int_slot_unmap(layerIdx,slotIdx);
+        sl.iova=0;
+    }
+    if(sl.buf) {
+        sl.buf->complete(kIODirectionInOut);
+        sl.buf->release();
+        sl.buf=nullptr;
+    }
+    sl.va=0;sl.bytes=0;
+    auto *buf=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryMapperNone,want,PAGE_SIZE);
+    if(!buf || buf->prepare(kIODirectionInOut)!=kIOReturnSuccess) {
+        if(buf)buf->release();
+        return false;
+    }
+    void *va=buf->getBytesNoCopy();
+    const uint32_t maxPages=want>>12;
+    auto *pages=static_cast<uint64_t *>(IOMallocData(maxPages*sizeof(uint64_t)));
+    uint32_t pageCount=0;
+    uint32_t iova=0;
+    const bool ok=va && pages && tbExtract4kPages(buf,want,pages,maxPages,&pageCount) &&
+                  baldur_dpu_int_slot_map(layerIdx,slotIdx,pages,pageCount,&iova);
+    if(pages)IOFreeData(pages,maxPages*sizeof(uint64_t));
+    if(!ok) {
+        buf->complete(kIODirectionInOut);
+        buf->release();
+        return false;
+    }
+    sl.buf=buf;
+    sl.va=reinterpret_cast<uintptr_t>(va);
+    sl.bytes=want;
+    sl.iova=iova;
+    outSlot=&sl;
+    return true;
+}
+bool tbLayerCopySlot(const OriginalLegacySwapRequest *r,OSObject *s,unsigned layerIdx,
+                     baldur_dpu_layer_req &outReq,unsigned &outSlotIdx) {
+    auto &p=tbPlane();
+    outReq={};outSlotIdx=~0u;
+    TbGeometry g={};
+    if(!tbPlaneLayoutAt(r,s,layerIdx,g,BALDUR_DPU_INT_SLOT_BYTES))return false;
+    if(g.hidden)return true;
+    auto *m=tbMapSource(g.mem);
+    if(!m || !m->getVirtualAddress() || m->getLength()<g.mem->getLength())return false;
+    auto base=(uintptr_t)m->getVirtualAddress()+g.base+g.pitch*g.src[1];
+    flush_dcache64((addr64_t)base,(unsigned)(g.pitch*g.src[3]),false);
+    const uint32_t *src=reinterpret_cast<const uint32_t *>(base)+g.src[0];
+    const auto *d=g.dst;
+    const uint32_t stride=(d[3]*4u+63u)&~63u;
+    const uint32_t needBytes=stride*d[2];
+    auto &pool=p.pools[layerIdx-1u];
+    unsigned slotIdx=pool.nextSlot%BALDUR_DPU_INT_SLOTS_PER_LAYER;
+    if(slotIdx==pool.shownSlot)slotIdx=(slotIdx+1u)%BALDUR_DPU_INT_SLOTS_PER_LAYER;
+    TbLayerSlot *sl=nullptr;
+    if(!tbLayerEnsureSlot(layerIdx,slotIdx,needBytes,sl))return false;
+    uint32_t *dst=reinterpret_cast<uint32_t *>(sl->va);
+    const unsigned pitch=unsigned(g.pitch/4);
+    for(unsigned y=0;y<d[3];y+=16)for(unsigned x=0;x<d[2];x+=16) {
+        const unsigned w=d[2]-x<16?d[2]-x:16,h=d[3]-y<16?d[3]-y:16;
+        for(unsigned i=x;i<x+w;++i) {
+            auto *line=dst+(tbFlipped?i:d[2]-1-i)*(stride/4);
+            const unsigned sx=(g.flip&1u)?d[2]-1-i:i;
+            for(unsigned j=y;j<y+h;++j) {
+                const unsigned sy=(g.flip&2u)?d[3]-1-j:j;
+                line[tbFlipped?d[3]-1-j:j]=src[sy*pitch+sx];
+            }
+        }
+    }
+    flush_dcache64((addr64_t)sl->va,needBytes,false);
+    __asm__ volatile("dsb sy" ::: "memory");
+    tbMakeRotatedLayerReq(g,sl->iova,outReq);
+    outSlotIdx=slotIdx;
+    return true;
 }
 // Transpose the detached surface only. Flip addresses never alias the active
 // DMA slot. The source is no longer read after the swap completes.
@@ -250,12 +605,42 @@ bool tbPlaneCopy(const OriginalLegacySwapRequest *r,OSObject *s,bool test,bool t
 }
 void tbPlaneFault() {
     auto &p=tbPlane();p.pending=nullptr;p.enabled=false;
-    tbPlaneReport("fallback");p.active=true;tbPlaneDrop();tbPublishLayers(false);
+    tbPlaneReport("fallback");p.active=true;tbPlaneDrop();p.multiLayer=false;tbPublishLayersCount(1u,false);
 }
 void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     auto &p=tbPlane();if(p.pending!=r || p.owner!=this)return;
     p.pending=nullptr;
     if(tbPlaneAsleep()){tbPlaneDrop();return;}
+    if(p.multiLayer) {
+        if(p.remove || !p.advertised){tbPlaneDrop(false,true);return;}
+        if(!baldur_dpu_layers_present(p.nextReqs,BALDUR_DPU_MAX_EXTRA_LAYERS)){tbPlaneFault();return;}
+        bool anyActive=false;
+        for(unsigned e=0;e<BALDUR_DPU_MAX_EXTRA_LAYERS;++e) {
+            auto &pool=p.pools[e];
+            if(p.nextReqs[e].width && p.nextReqs[e].height && p.nextReqs[e].iova) {
+                pool.active=true;
+                pool.req=p.nextReqs[e];
+                if(p.nextSlots[e]!=~0u) {
+                    pool.shownSlot=p.nextSlots[e];
+                    pool.nextSlot=(p.nextSlots[e]+1u)%BALDUR_DPU_INT_SLOTS_PER_LAYER;
+                }
+                anyActive=true;
+            } else {
+                pool.active=false;
+                pool.shownSlot=~0u;
+                pool.req={};
+            }
+            p.nextSlots[e]=~0u;
+        }
+        p.active=anyActive;
+        p.multiSubmits++;
+        const bool onlyExtra=tbPlaneOnlyExtra(tbPlaneWord(r,kRequestMasks));
+        if(onlyExtra)p.multiOnlyExtra++;
+        if(p.multiSubmits<=3u || !(p.multiSubmits%240u) || (onlyExtra && p.multiOnlyExtra==1u)) {
+            tbPlaneReport(onlyExtra?"extra-only":"surface");
+        }
+        return;
+    }
     if(p.remove || (!p.testNext && !p.advertised)){tbPlaneDrop(false,true);return;}
     if(!baldur_dpu_overlay_present(&p.next)){tbPlaneFault();return;}
     p.slot^=1u;p.active=true;p.pulse=p.testNext;p.submits++;
@@ -284,6 +669,47 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
     }
     if(!owner)return false;
     const auto mask=tbPlaneWord(r,kRequestMasks);
+    if(p.multiLayer) {
+        const bool asleep=tbPlaneAsleep();
+        const bool layersEn=p.enabled && p.advertised && !asleep && baldur_dpu_layers_enable_get()!=0;
+        if(!layersEn) {
+            if(p.active && ((mask&1u) || (mask&0xeu))) { p.pending=r; p.remove=true; }
+        } else if(p.pending!=r) {
+            bool anyUpdatedSurf=false;
+            for(unsigned i=1u;i<4u;++i) {
+                if((mask&(1u<<i)) && tbPlaneSurfaceAt(r,i)){anyUpdatedSurf=true;break;}
+            }
+            if(anyUpdatedSurf && !gpuWrote(r)){transferred=true;return true;}
+            bool anyDesired=false,anyChanged=false,copyFail=false;
+            for(unsigned i=1u;i<4u;++i) {
+                const unsigned e=i-1u;
+                p.nextReqs[e]={};p.nextSlots[e]=~0u;
+                if(!(mask&(1u<<i))) {
+                    if(p.pools[e].active){p.nextReqs[e]=p.pools[e].req;anyDesired=true;}
+                } else {
+                    OSObject *s=tbPlaneSurfaceAt(r,i);
+                    if(s) {
+                        if(!tbLayerCopySlot(r,s,i,p.nextReqs[e],p.nextSlots[e])){copyFail=true;break;}
+                        if(p.nextReqs[e].iova){anyDesired=true;anyChanged=true;}
+                        else if(p.pools[e].active)anyChanged=true;
+                    } else if(p.pools[e].active) {
+                        anyChanged=true;
+                    }
+                }
+            }
+            if(copyFail) {
+                tbPlaneFault();
+            } else if(anyChanged || (!anyDesired && p.active)) {
+                p.pending=r;
+                p.remove=!anyDesired;
+            }
+        }
+        if(tbPlaneOnlyExtra(mask)) {
+            transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
+            finishTransfer(r,false,mach_absolute_time());return true;
+        }
+        return false;
+    }
     const bool second=mask&2u;
     if(!p.enabled && p.active && (mask&1U)){p.pending=r;p.remove=true;}
     if(p.enabled && p.pending!=r) {

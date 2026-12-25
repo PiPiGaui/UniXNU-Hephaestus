@@ -112,6 +112,13 @@ static const RailSpec kFrontCamRails[5] = {
 	{ "L1D_E0",  "ldod1",  1200U, 5U }, /* CSIPHY2 1p2 */
 };
 
+/* Isolated front GC08A8 sensor rails ONLY (ZERO shared display/PCIe/USB rails!) */
+static const RailSpec kFrontCamIsolatedRails[3] = {
+	{ "L16B_E0", "ldob16", 2904U, 7U }, /* VANA 2.9V (isolated) */
+	{ "L18B_E0", "ldob18", 1304U, 7U }, /* VDIG 1.3V (isolated) */
+	{ "L10B_E0", "ldob10", 1800U, 7U }, /* VIO  1.8V (isolated) */
+};
+
 struct RegWin {
 	IOMemoryMap      *map;
 	volatile uint8_t *va;
@@ -599,7 +606,7 @@ int spmiFindChannelLocked(uint32_t bus, uint32_t ppid, bool writable, SpmiChanne
 	return found ? 0 : -ENOENT;
 }
 
-int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc)
+int spmiConfigureGpioExLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool enable)
 {
 	SpmiChannel channel = {};
 	const int lookup = spmiFindChannelLocked(bus, ppid, true, channel);
@@ -632,14 +639,25 @@ int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t ou
 		return -EIO;
 	}
 
-	int rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x42U, 5U);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x41U, vin);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x45U, 3U);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x40U, 1U);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x44U, isAltFunc ? 2U : outSrc);
-	if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x46U, 0x80U);
+	int rc = 0;
+	if (enable) {
+		rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x42U, 5U);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x41U, vin);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x45U, 3U);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x40U, 1U);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x44U, outSrc);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x46U, 0x80U);
+	} else {
+		rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x44U, 0x00U);
+		if (!rc) rc = spmiWrite8(chnls.va, rwStride, (uint32_t)apid, 0x46U, 0x00U);
+	}
 	unmapWin(obs); unmapWin(chnls);
 	return rc;
+}
+
+int spmiConfigureGpioLocked(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t outSrc, bool isAltFunc)
+{
+	return spmiConfigureGpioExLocked(bus, ppid, vin, isAltFunc ? 2U : outSrc, true);
 }
 
 uint32_t i2cMmioRd32(void *ctx, uint32_t off)
@@ -1135,12 +1153,49 @@ baldur_rpmh_vote_camera_rails(bool rear, bool enable)
 		}
 		IOSleep(2);
 	}
-	(void)baldur_rpmh_vote_clk("divclk1", "C5A_E0", enable);
+	(void)baldur_rpmh_vote_clk(BALDUR_CAM_MCLK_CLK_NAME, "divclk1", enable);
 	return errs ? -EIO : 0;
 }
 
 extern "C" int
-baldur_rpmh_vote_video_rails(bool enable)
+baldur_rpmh_vote_cam_front_isolated_rails(bool enable)
+{
+	int errs = 0;
+	if (enable) {
+		/* Power up VANA -> VDIG -> VIO, then enable C11A_E0 (RPMH_DIV_CLK1 19.2 MHz). */
+		for (size_t i = 0; i < 3U; ++i) {
+			if (baldur_rpmh_vote_vrm(kFrontCamIsolatedRails[i].name,
+			                         kFrontCamIsolatedRails[i].alt_name,
+			                         kFrontCamIsolatedRails[i].mv,
+			                         kFrontCamIsolatedRails[i].mode, true) != 0) {
+				++errs;
+			}
+			IOSleep(2);
+		}
+		if (baldur_rpmh_vote_clk(BALDUR_CAM_MCLK_CLK_NAME, "divclk1", true) != 0) {
+			++errs;
+		}
+	} else {
+		/* Disable clock first, then power down VIO -> VDIG -> VANA (strict reverse order). */
+		(void)baldur_rpmh_vote_clk(BALDUR_CAM_MCLK_CLK_NAME, "divclk1", false);
+		for (int i = 2; i >= 0; --i) {
+			if (baldur_rpmh_vote_vrm(kFrontCamIsolatedRails[i].name,
+			                         kFrontCamIsolatedRails[i].alt_name,
+			                         kFrontCamIsolatedRails[i].mv,
+			                         kFrontCamIsolatedRails[i].mode, false) != 0) {
+				++errs;
+			}
+			IOSleep(2);
+		}
+	}
+	return errs ? -EIO : 0;
+}
+
+namespace {
+constexpr uint32_t kMmOwnerVideo = (1U << 0);
+constexpr uint32_t kMmOwnerCam   = (1U << 1);
+
+int voteSharedMmRails(uint32_t ownerBit, bool enable)
 {
 	IOLock *l = getAtomicLock(&gPwrLock);
 	if (!l) return -ENOMEM;
@@ -1149,7 +1204,7 @@ baldur_rpmh_vote_video_rails(bool enable)
 	static QcomRpmhResource gMxcArc = {};
 	static uint32_t gMxcNom = 0U, gMxcRestore = 0U;
 	static uint32_t gMm1Addr = 0U;
-	static bool gMxcHeld = false;
+	static uint32_t gMxcOwnerMask = 0U;
 
 	if (!resolveMdpRail(gMdpRail)) {
 		IOLockUnlock(l);
@@ -1190,6 +1245,7 @@ baldur_rpmh_vote_video_rails(bool enable)
 
 	bool ok = true;
 	if (enable) {
+		const bool firstOwner = (gMxcOwnerMask == 0U);
 		/* Raise mmcx.lvl to at least NOM (256), never lowering active MDP TURBO. */
 		uint32_t curMmcx = ~0U;
 		if (rscTransferLocked(rsc.va, &gMdpRail.arc.address, nullptr, 1U, &curMmcx) &&
@@ -1204,23 +1260,30 @@ baldur_rpmh_vote_video_rails(bool enable)
 			uint32_t curMxc = ~0U;
 			if (rscTransferLocked(rsc.va, &gMxcArc.address, nullptr, 1U, &curMxc) &&
 			    curMxc < gMxcArc.level_count && curMxc < gMxcNom) {
-				if (!gMxcHeld) gMxcRestore = curMxc;
-				gMxcHeld = true;
+				if (firstOwner) gMxcRestore = curMxc;
 				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcNom, 1U);
+			} else if (firstOwner && curMxc < gMxcArc.level_count) {
+				gMxcRestore = curMxc;
 			}
 		}
 		if (gMm1Addr) {
 			const uint32_t vote = 0x60000001U;
 			(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
 		}
-	} else {
-		if (gMm1Addr) {
-			const uint32_t vote = 0U;
-			(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
+		if (ok) {
+			gMxcOwnerMask |= ownerBit;
 		}
-		if (gMxcArc.address && gMxcHeld) {
-			(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcRestore, 1U);
-			gMxcHeld = false;
+	} else {
+		const bool wasHeld = (gMxcOwnerMask & ownerBit) != 0U;
+		gMxcOwnerMask &= ~ownerBit;
+		if (wasHeld && gMxcOwnerMask == 0U) {
+			if (gMm1Addr) {
+				const uint32_t vote = 0U;
+				(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
+			}
+			if (gMxcArc.address) {
+				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcRestore, 1U);
+			}
 		}
 		/* Never lower mmcx.lvl below display NOM / active MDP boost. */
 	}
@@ -1229,6 +1292,19 @@ baldur_rpmh_vote_video_rails(bool enable)
 	unmapWin(rsc);
 	IOLockUnlock(l);
 	return ok ? 0 : -EIO;
+}
+} /* namespace */
+
+extern "C" int
+baldur_rpmh_vote_video_rails(bool enable)
+{
+	return voteSharedMmRails(kMmOwnerVideo, enable);
+}
+
+extern "C" int
+baldur_rpmh_vote_camcc_rails(bool enable)
+{
+	return voteSharedMmRails(kMmOwnerCam, enable);
 }
 
 extern "C" uint32_t
@@ -1329,6 +1405,17 @@ baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t out_src, 
 	if (!l) return -ENOMEM;
 	IOLockLock(l);
 	int rc = spmiConfigureGpioLocked(bus, ppid, vin, out_src, is_alt_func);
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_spmi_config_gpio_ex(uint32_t bus, uint32_t ppid, uint8_t vin, uint8_t out_src, bool enable)
+{
+	IOLock *l = getAtomicLock(&gSpmiLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	int rc = spmiConfigureGpioExLocked(bus, ppid, vin, out_src, enable);
 	IOLockUnlock(l);
 	return rc;
 }
@@ -1449,6 +1536,13 @@ baldur_tlmm_config_gpio(uint32_t pin, bool output, bool high, uint32_t pull, uin
 extern "C" int
 baldur_tlmm_config_func(uint32_t pin, uint32_t func, uint32_t pull, uint32_t drv_str)
 {
+	return baldur_tlmm_config_i2c_func(pin, func, pull, drv_str, false, nullptr);
+}
+
+extern "C" int
+baldur_tlmm_config_i2c_func(uint32_t pin, uint32_t func, uint32_t pull,
+                            uint32_t drv_str, bool strong_pull, uint32_t *saved_cfg_out)
+{
 	if (pin >= 220U) return -EINVAL;
 	IOLock *l = getAtomicLock(&gTlmmLock);
 	if (!l) return -ENOMEM;
@@ -1459,9 +1553,27 @@ baldur_tlmm_config_func(uint32_t pin, uint32_t func, uint32_t pull, uint32_t drv
 	}
 	const uint32_t off = pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE;
 	uint32_t cfg = rd32(gTlmmWin.va, off + 0x00U);
+	if (saved_cfg_out) *saved_cfg_out = cfg;
 	uint32_t egpio = (cfg & kTlmmEgpioPresent) ? (kTlmmEgpioPresent | kTlmmEgpioEnable) : 0U;
-	uint32_t ncfg = (pull & 3U) | ((func & 0xFU) << 2) | ((drv_str & 7U) << 6) | egpio;
+	uint32_t ncfg = (pull & 3U) | ((func & 0xFU) << 2) | ((drv_str & 7U) << 6) |
+	                (strong_pull ? BALDUR_TLMM_I2C_STRONG_PULL : 0U) | egpio;
 	wr32(gTlmmWin.va, off + 0x00U, ncfg);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" int
+baldur_tlmm_restore_cfg(uint32_t pin, uint32_t saved_cfg)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	wr32(gTlmmWin.va, pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 0x00U, saved_cfg);
 	IOLockUnlock(l);
 	return 0;
 }

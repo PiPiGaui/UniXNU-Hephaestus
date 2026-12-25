@@ -57,6 +57,33 @@ bool     baldur_dpu_overlay_ready(void);
 bool     baldur_dpu_overlay_present(const struct baldur_dpu_overlay *plane);
 bool     baldur_dpu_overlay_disable(void);
 
+/* R160 Multi-layer (up to 4 layers) hardware compositing via SMMU Zone 1/2
+ * (coexists with External DP 4K120 on DMA2/DMA3 + Zone 0). */
+struct baldur_dpu_layer_req;
+struct baldur_dpu_layer_caps {
+	uint32_t max_layers;            /* 1 = off, 2 = DMA0/1, 4 = DMA0/1+DMA4 (or +INT2) */
+	uint32_t max_straddling_layers; /* 1 = L0 only, 2 = +DMA0/1, 4 = +VIG2/3+DMA4/5 */
+	uint32_t int2_gdsc;             /* read-only DISP_CC + 0xB000 snapshot */
+	uint32_t layers_mode;           /* 0 = off, 4 = CORE-only, 5 = allow INT2 */
+	bool     smmu_ready;
+	bool     dma4_ready;
+	bool     int2_ready;
+	bool     shared_lm;
+};
+bool     baldur_dpu_layers_caps(struct baldur_dpu_layer_caps *out);
+bool     baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_count);
+bool     baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned count);
+bool     baldur_dpu_layers_disable(void);
+bool     baldur_dpu_int_smmu_acquire(void);
+void     baldur_dpu_int_smmu_release(void);
+bool     baldur_dpu_int_slot_map(unsigned layer, unsigned slot,
+                                 const uint64_t *pages, uint32_t page_count,
+                                 uint32_t *out_iova);
+void     baldur_dpu_int_slot_unmap(unsigned layer, unsigned slot);
+size_t   baldur_dpu_format_layers(char *buf, size_t cap);
+int      baldur_dpu_layers_enable_get(void);
+int      baldur_dpu_layers_enable_set(int enable);
+
 /* Strong GopFramebuffer VBlank & standby hooks (supersede weak stubs in GopDisplaySupport.cpp) */
 int      sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
 void     sheng_dpu_vblank_arm(bool enable);

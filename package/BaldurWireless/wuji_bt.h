@@ -49,6 +49,10 @@ size_t wuji_bt_format_status(char *buf, size_t len);
 /* Format last kernel `bt scan` results for USB/usbmux console. */
 size_t wuji_bt_format_scan(char *buf, size_t len);
 
+/* Display sleep/wake hook (called from BaldurDpu13 sheng_display_standby_notify).
+ * On display wake (!off), clears stale fault latch and opens a reconnect grace window. */
+void wuji_bt_display_power_notify(bool off);
+
 #ifdef __cplusplus
 }
 #endif

@@ -73,6 +73,7 @@ struct BaldurCpuFreqState {
 	uint64_t            lastDpLatches;
 	bool                dispBaseline;
 	uint16_t            busy[WUJI_SCMI_MAX_DOMAINS];
+	uint16_t            cpuBusy[WUJI_CPUFREQ_NUM_CPUS];
 	uint32_t            peak[WUJI_SCMI_MAX_DOMAINS];
 	GovernorWindow      window;
 	bool                wasAsleep;
@@ -103,6 +104,8 @@ static uint64_t gCpuVoteUs[2], gCpuVoteMHzUs[2], gCpuBelowUs[2];
  * word above can advance before the current FC_SET transactions finish. */
 static uint32_t gCpuFreqThermal, gCpuValid[2];
 static int32_t gCpuHotDc[2], gCpuHotCh[2];
+static uint16_t gCpuCoreBusyPm[WUJI_CPUFREQ_NUM_CPUS];
+static uint64_t gCpuCoreActiveUs[WUJI_CPUFREQ_NUM_CPUS], gCpuCoreTotalUs;
 
 bool mapFcReg(uint64_t pa, FcMap *out)
 {
@@ -214,7 +217,7 @@ uint32_t samplePeriodMs(const wuji_cpufreq_gov &gov, uint64_t now, bool asleep, 
 	 * raises the floor by itself. Exclude the synthetic boot touch hold. */
 	const bool touch = gov.last_touch_ms && now <= gov.touch_hold_until_ms;
 	const bool render = gov.gpu_rate_hz >= 85U && now <= gov.gpu_hold_until_ms;
-	const bool busy = gov.last_busy_pm[0] >= 350U || gov.last_busy_pm[1] >= 350U;
+	const bool busy = gov.last_busy_pm[0] >= 250U || gov.last_busy_pm[1] >= 250U;
 	const bool disp = dispBoost && ((gov.disp_hold_until_ms && now <= gov.disp_hold_until_ms) ||
 	                                (gov.ext_hold_until_ms && now <= gov.ext_hold_until_ms));
 	return touch || render || submitted || busy || disp ? 8U : 16U;
@@ -229,9 +232,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	__atomic_store_n(&gCf.govRerun, 0U, __ATOMIC_RELAXED);
 
 	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE)) {
-		uint32_t perf = 0;
+		uint32_t perf = 1U; /* R160: default adaptive mode=3; rollback: tb-perf=0 or baldur-cpufreq=2 */
 		PE_parse_boot_argn("tb-perf", &perf, sizeof(perf));
-		uint32_t mode = perf == 1U ? 3U : 2U;
+		uint32_t mode = (perf != 0U) ? 3U : 2U;
 		PE_parse_boot_argn("baldur-cpufreq", &mode, sizeof(mode));
 
 		gCf.txDesc = IOMemoryDescriptor::withPhysicalAddress(
@@ -265,7 +268,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		}
 
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
-		uint32_t jointBoot = WUJI_CPU_JOINT_PER_CLUSTER_T1;
+		uint32_t jointBoot = WUJI_CPU_JOINT_MASK;
 		if (PE_parse_boot_argn("baldur-cpu-joint", &jointBoot, sizeof(jointBoot))) {
 			baldur_cpu_joint_policy_set(jointBoot);
 		}
@@ -422,7 +425,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		uint64_t idle[WUJI_CPUFREQ_NUM_CPUS];
 		for (unsigned i = 0; i < WUJI_CPUFREQ_NUM_CPUS; ++i)
 			idle[i] = baldur_cpu_idle_ticks((int)i);
-		wuji_cpufreq_compute_cluster_busy(dt, idle, gCf.lastIdle, gCf.busy);
+		wuji_cpufreq_compute_per_cpu_busy(dt, idle, gCf.lastIdle, gCf.cpuBusy, gCf.busy);
 		gCf.sampleAt = sample;
 	}
 	uint32_t want[WUJI_SCMI_MAX_DOMAINS] = { 0U, 0U };
@@ -499,12 +502,24 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		}
 		freqMHz |= (uint64_t)(uint16_t)dom.cur_mhz << (16U * d);
 	}
+	static uint64_t coreActiveUs[WUJI_CPUFREQ_NUM_CPUS], coreTotalUs;
+	if (track) {
+		coreTotalUs += elapsedUs;
+		for (unsigned c = 0; c < WUJI_CPUFREQ_NUM_CPUS; ++c) {
+			coreActiveUs[c] += (elapsedUs * (uint64_t)gCf.cpuBusy[c]) / 1000ULL;
+		}
+	}
 	/* Use the monotonic sample time as a generation. A reader which sees
 	 * any new data word must also see the invalidation or the new time. */
 	__atomic_store_n(&gCpuFreqAt, 0ULL, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpuFreqThermal, thermal, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpuFreqMHz, freqMHz, __ATOMIC_RELEASE);
 	__atomic_store_n(&gCpuFreqReads, getCount[0] | ((uint64_t)getCount[1] << 32), __ATOMIC_RELEASE);
+	__atomic_store_n(&gCpuCoreTotalUs, coreTotalUs, __ATOMIC_RELEASE);
+	for (unsigned c = 0; c < WUJI_CPUFREQ_NUM_CPUS; ++c) {
+		__atomic_store_n(&gCpuCoreBusyPm[c], gCf.cpuBusy[c], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuCoreActiveUs[c], coreActiveUs[c], __ATOMIC_RELEASE);
+	}
 	for (unsigned d = 0; d < 2; ++d) {
 		__atomic_store_n(&gCpuHotDc[d], hot[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuHotCh[d], channel[d], __ATOMIC_RELEASE);
@@ -696,7 +711,38 @@ extern "C" void
 baldur_cpufreq_set_mode(uint32_t mode)
 {
 	if (mode > 3U) mode = 2U;
-	gCf.gov.mode = mode;
+	__atomic_store_n(&gCf.gov.mode, mode, __ATOMIC_RELEASE);
+}
+
+extern "C" uint32_t
+baldur_cpufreq_get_mode(void)
+{
+	return __atomic_load_n(&gCf.gov.mode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool
+baldur_cpu_util_snapshot(uint64_t *at, uint64_t *total_us,
+                         uint16_t busy_pm[WUJI_CPUFREQ_NUM_CPUS],
+                         uint64_t active_us[WUJI_CPUFREQ_NUM_CPUS])
+{
+	if (!at || !total_us || !busy_pm || !active_us) return false;
+	const uint64_t stamp = __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE);
+	if (!stamp) return false;
+	const uint64_t tot = __atomic_load_n(&gCpuCoreTotalUs, __ATOMIC_ACQUIRE);
+	uint16_t bp[WUJI_CPUFREQ_NUM_CPUS];
+	uint64_t au[WUJI_CPUFREQ_NUM_CPUS];
+	for (unsigned c = 0; c < WUJI_CPUFREQ_NUM_CPUS; ++c) {
+		bp[c] = __atomic_load_n(&gCpuCoreBusyPm[c], __ATOMIC_ACQUIRE);
+		au[c] = __atomic_load_n(&gCpuCoreActiveUs[c], __ATOMIC_ACQUIRE);
+	}
+	if (stamp != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) return false;
+	*at = stamp;
+	*total_us = tot;
+	for (unsigned c = 0; c < WUJI_CPUFREQ_NUM_CPUS; ++c) {
+		busy_pm[c] = bp[c];
+		active_us[c] = au[c];
+	}
+	return true;
 }
 
 extern "C" size_t

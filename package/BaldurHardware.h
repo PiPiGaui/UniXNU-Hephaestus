@@ -267,9 +267,16 @@
 #define BALDUR_CAMSS_VFE_LITE0_PA        0x092DC000ULL
 #define BALDUR_CAMSS_VFE_LITE1_PA        0x092F0000ULL
 #define BALDUR_CAMSS_CCI0_PA             0x0941B000ULL /* Rear S5KJNS (M0 @ 0x56), SPI 426 */
+#define BALDUR_CAMSS_CCI0_SIZE           0x00001000ULL
 #define BALDUR_CAMSS_CCI0_SPI            426U
 #define BALDUR_CAMSS_CCI2_PA             0x0941D000ULL /* Front GC08A8 (M1 @ 0x31), SPI 428 */
+#define BALDUR_CAMSS_CCI2_SIZE           0x00001000ULL
 #define BALDUR_CAMSS_CCI2_SPI            428U
+#define BALDUR_CAM_FRONT_CCI_SDA_GPIO    115U  /* TLMM GPIO 115 func1 = cci_i2c_sda5 (CCI2 M1) */
+#define BALDUR_CAM_FRONT_CCI_SCL_GPIO    116U  /* TLMM GPIO 116 func1 = cci_i2c_scl5 (CCI2 M1) */
+#define BALDUR_TLMM_I2C_STRONG_PULL      (1U << 13) /* BIT(13) strong I2C pull-up -> 0x2007 */
+#define BALDUR_CAM_MCLK_CLK_NAME         "C11A_E0"  /* RPMH_DIV_CLK1 (19.2 MHz, verified from cmd-db) */
+#define BALDUR_SPMI_GPIO_FUNC2           3U    /* PMIC GPIO OUT_CTL source select for func2 */
 #define BALDUR_CAMSS_CSIPHY2_PA          0x09527000ULL /* Front GC08A8, SPI 479 */
 #define BALDUR_CAMSS_CSIPHY2_SPI         479U
 #define BALDUR_CAMSS_CSIPHY3_PA          0x09529000ULL /* Rear S5KJNS, SPI 448 */

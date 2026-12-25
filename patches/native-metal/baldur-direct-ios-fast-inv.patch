@@ -1,0 +1,318 @@
+Baldur R159: 8x unrolled + 4-thread parallel arm64e dc civac outside Rust mutex + capFence WS gate/dedup.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 112cd54..2df02d1 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10073,6 +10073,114 @@ nmv2_ios_root_unlocked:
+     }
+ }
+ 
++struct NmV2CivacCtx {
++    uintptr_t base;
++    uintptr_t end;
++    size_t chunkBytes;
++};
++
++static void nm_v2_arm64_civac_span(uintptr_t start, uintptr_t end) {
++#if defined(__aarch64__)
++    constexpr uintptr_t kLine = 64u;
++    uintptr_t cur = start & ~(kLine - 1u);
++    while (end > cur && (end - cur) >= (8u * kLine)) {
++        __asm__ volatile(
++            "dc civac, %0\n\t"
++            "dc civac, %1\n\t"
++            "dc civac, %2\n\t"
++            "dc civac, %3\n\t"
++            "dc civac, %4\n\t"
++            "dc civac, %5\n\t"
++            "dc civac, %6\n\t"
++            "dc civac, %7\n\t"
++            :
++            : "r"(cur + 0u * kLine), "r"(cur + 1u * kLine),
++              "r"(cur + 2u * kLine), "r"(cur + 3u * kLine),
++              "r"(cur + 4u * kLine), "r"(cur + 5u * kLine),
++              "r"(cur + 6u * kLine), "r"(cur + 7u * kLine)
++            : "memory");
++        cur += 8u * kLine;
++    }
++    while (cur < end) {
++        __asm__ volatile("dc civac, %0" : : "r"(cur) : "memory");
++        cur += kLine;
++    }
++    __asm__ volatile("dsb sy" : : : "memory");
++#else
++    (void)start;
++    (void)end;
++#endif
++}
++
++static void nm_v2_arm64_civac_slice(void *rawCtx, size_t idx) {
++    const NmV2CivacCtx *ctx = static_cast<const NmV2CivacCtx *>(rawCtx);
++    const uintptr_t s = ctx->base + idx * ctx->chunkBytes;
++    if (s >= ctx->end) return;
++    uintptr_t e = s + ctx->chunkBytes;
++    if (e > ctx->end) e = ctx->end;
++    nm_v2_arm64_civac_span(s, e);
++}
++
++static void nm_v2_arm64_civac_fast(const void *ptr, uint64_t len) {
++#if defined(__aarch64__)
++    if (!ptr || len == 0ULL) return;
++    constexpr uintptr_t kLine = 64u;
++    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~(kLine - 1u);
++    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(len);
++    if (end <= start) return;
++    static const bool sDisableParallelCivac = []() {
++        const char *e = getenv("BALDUR_DISABLE_PARALLEL_CIVAC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const size_t total = static_cast<size_t>(end - start);
++    if (!sDisableParallelCivac && total >= (4u << 20)) {
++        constexpr size_t kThreads = 4u;
++        const size_t chunk = ((total + kThreads - 1u) / kThreads + (kLine - 1u)) & ~(kLine - 1u);
++        NmV2CivacCtx ctx{start, end, chunk};
++        dispatch_apply_f(kThreads, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
++                         &ctx, nm_v2_arm64_civac_slice);
++        return;
++    }
++    nm_v2_arm64_civac_span(start, end);
++#else
++    (void)ptr;
++    (void)len;
++#endif
++}
++
++static __attribute__((noinline)) void nm_v2_prepare_cpu_read_fast(NmV2Device *dev, const NmV2ResourceInfo &tok) {
++    const void *cpuPtr = nullptr;
++    uint64_t sizeBytes = 0ULL;
++    if (nm_v2_resource_prepare_cpu_read_range(
++            dev, tok.token_id, tok.token_generation, tok.token_kind, tok.token_flags,
++            &cpuPtr, &sizeBytes) == NM_V2_OK &&
++        cpuPtr != nullptr && sizeBytes != 0ULL) {
++        nm_v2_arm64_civac_fast(cpuPtr, sizeBytes);
++    }
++}
++
++static __attribute__((noinline)) void nm_v2_invalidate_direct_cap_writes(
++    NmV2Device *dev, const std::vector<NMV2DirectAccessRecord> &accesses) {
++    std::vector<std::pair<uint64_t, uint32_t>> seen;
++    seen.reserve(accesses.size());
++    for (const NMV2DirectAccessRecord &d : accesses) {
++        if (d.isWrite && d.token.token_id != 0ULL &&
++            d.token.token_kind == NM_RES_EXTERNAL_IOSURFACE &&
++            d.token.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++            bool dup = false;
++            for (const auto &p : seen) {
++                if (p.first == d.token.token_id && p.second == d.token.token_generation) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (dup) continue;
++            seen.push_back({d.token.token_id, d.token.token_generation});
++            nm_v2_prepare_cpu_read_fast(dev, d.token);
++        }
++    }
++}
++
+ - (void)_endInFlightDirectLease:(uint64_t)leaseId fenceRetired:(BOOL)fenceRetired {
+     if (leaseId == 0ULL || !_shadowCond) return;
+     static const bool sDisableDirectIosCompleteInv = []() {
+@@ -10132,12 +10240,22 @@ nmv2_ios_root_unlocked:
+     if (!fenceRetired && _directCommitLock) {
+         [_directCommitLock unlock];
+     }
+-    // Execute ARM64 dc civac outside _shadowCond strictly before command buffer completion
+-    // is published so direct IOSurfaceLock(ReadOnly) readers never observe stale CPU L1/L2 lines.
++    // Execute ARM64 dc civac outside _shadowCond and outside the Rust device mutex
++    // strictly before command buffer completion using 4-thread 8x unrolled dc civac on >=4 MiB.
+     if (!writeIosToInv.empty() && _dev) {
++        std::vector<std::pair<uint64_t, uint32_t>> seen;
++        seen.reserve(writeIosToInv.size());
+         for (const NmV2ResourceInfo &tok : writeIosToInv) {
+-            (void)nm_v2_resource_prepare_cpu_read(
+-                _dev, tok.token_id, tok.token_generation, tok.token_kind, tok.token_flags);
++            bool dup = false;
++            for (const auto &p : seen) {
++                if (p.first == tok.token_id && p.second == tok.token_generation) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (dup) continue;
++            seen.push_back({tok.token_id, tok.token_generation});
++            nm_v2_prepare_cpu_read_fast(_dev, tok);
+         }
+     }
+ }
+@@ -28621,16 +28739,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                 return e && e[0] != '\0' && e[0] != '0';
+             }();
+             if (capWrc == NM_V2_OK && !sDisableDirectCapInv &&
+-                nm_v2_is_a840_chip(st->_devInfo.chip_id) && !tailDirectAccesses.empty()) {
+-                for (const NMV2DirectAccessRecord &d : tailDirectAccesses) {
+-                    if (d.isWrite && d.token.token_id != 0ULL &&
+-                        d.token.token_kind == NM_RES_EXTERNAL_IOSURFACE &&
+-                        d.token.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+-                        (void)nm_v2_resource_prepare_cpu_read(
+-                            st->_dev, d.token.token_id, d.token.token_generation,
+-                            d.token.token_kind, d.token.token_flags);
+-                    }
+-                }
++                nm_v2_is_a840_chip(st->_devInfo.chip_id) &&
++                !nm_v2_is_window_server_proc() && !tailDirectAccesses.empty()) {
++                nm_v2_invalidate_direct_cap_writes(st->_dev, tailDirectAccesses);
+             }
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index bf2c0df..4852a0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -189,6 +189,10 @@ int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id
+ int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id,
+                                         uint32_t token_generation, uint16_t token_kind,
+                                         uint16_t token_flags);
++int32_t nm_v2_resource_prepare_cpu_read_range(NmV2Device *dev, uint64_t token_id,
++                                              uint32_t token_generation, uint16_t token_kind,
++                                              uint16_t token_flags,
++                                              const void **out_cpu_ptr, uint64_t *out_size_bytes);
+ int32_t nm_v2_resource_is_gpu_dirty(NmV2Device *dev, uint64_t token_id,
+                                     uint32_t token_generation, uint16_t token_kind,
+                                     uint16_t token_flags);
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index b34e862..6ebecea 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -447,6 +447,13 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
+         let start = (ptr as usize) & !(LINE - 1);
+         let end = (ptr as usize).saturating_add(len);
+         let mut cur = start;
++        // Group complete 512-byte spans to cut loop/branch overhead on large IOSurfaces.
++        while end - cur >= 8 * LINE {
++            for i in 0..8 {
++                core::arch::asm!("dc civac, {0}", in(reg) cur + i * LINE, options(nostack, preserves_flags));
++            }
++            cur += 8 * LINE;
++        }
+         while cur < end {
+             core::arch::asm!("dc civac, {0}", in(reg) cur, options(nostack, preserves_flags));
+             cur = cur.saturating_add(LINE);
+@@ -5429,6 +5436,29 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     #[inline(always)]
++    pub fn take_cpu_invalidate_range(
++        &mut self,
++        token: NmResourceToken,
++    ) -> Result<Option<(*const u8, usize)>, XnuAdrenoError> {
++        let bo = self
++            .bos
++            .get(&token.id)
++            .filter(|b| b.token == token)
++            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
++        if (bo.descriptor.visibility.capability_flags
++            & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
++            != 0
++        {
++            if let Some(ptr) = bo.cpu_ptr {
++                self.cpu_invalidate_count += 1;
++                return Ok(Some((ptr, bo.size_bytes as usize)));
++            }
++        } else if !bo.is_imported && self.owned_wc_nc {
++            arm64_dsb_sy();
++        }
++        Ok(None)
++    }
++
+     pub fn is_imported_id(&self, token_id: u64) -> bool {
+         if self.imported_inline_valid {
+             let n = self.imported_inline_len as usize;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b03b2a1..e367540 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5664,6 +5664,81 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_prepare_cpu_read_range(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_generation: u32,
++    token_kind: u16,
++    token_flags: u16,
++    out_cpu_ptr: *mut *const core::ffi::c_void,
++    out_size_bytes: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if !out_cpu_ptr.is_null() {
++            unsafe { *out_cpu_ptr = core::ptr::null(); }
++        }
++        if !out_size_bytes.is_null() {
++            unsafe { *out_size_bytes = 0; }
++        }
++        if dev.is_null() || token_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        d.drain_pending_cpu_writes(&mut g);
++        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++        let desc = match g.registry.get_live(tok) {
++            Ok(r) => r.descriptor,
++            Err(_) => return NM_V2_ERR_PLAN,
++        };
++        let root_tok = g.root_bo_token(tok);
++        let tok_inv = g.cache.prepare_for_cpu_read(&desc) == CacheAction::MakeCpuVisible(tok);
++        let root_inv = if root_tok != tok {
++            let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
++            root_desc.is_some_and(|rd| {
++                g.cache.prepare_for_cpu_read(&rd) == CacheAction::MakeCpuVisible(root_tok)
++            })
++        } else {
++            false
++        };
++        if tok_inv || root_inv {
++            match g.backend.take_cpu_invalidate_range(root_tok) {
++                Ok(Some((ptr, len))) => {
++                    g.telemetry.cache_invalidate_calls =
++                        g.telemetry.cache_invalidate_calls.saturating_add(1);
++                    g.telemetry.cache_invalidate_bytes = g
++                        .telemetry
++                        .cache_invalidate_bytes
++                        .saturating_add(desc.gpu_addr.size_bytes);
++                    if !out_cpu_ptr.is_null() && !out_size_bytes.is_null() {
++                        unsafe {
++                            *out_cpu_ptr = ptr as *const core::ffi::c_void;
++                            *out_size_bytes = len as u64;
++                        }
++                    } else {
++                        let _ = g.backend.make_cpu_visible(root_tok);
++                    }
++                }
++                Ok(None) => {
++                    g.telemetry.cache_invalidate_calls =
++                        g.telemetry.cache_invalidate_calls.saturating_add(1);
++                    g.telemetry.cache_invalidate_bytes = g
++                        .telemetry
++                        .cache_invalidate_bytes
++                        .saturating_add(desc.gpu_addr.size_bytes);
++                }
++                Err(_) => return NM_V2_ERR_BACKEND,
++            }
++        } else if g.backend.owned_wc_nc() && !g.backend.is_imported_id(root_tok.id) {
++            backend_xnu_adreno::arm64_dsb_sy();
++        }
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_create(
+     dev: *mut NmV2Device,

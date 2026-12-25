@@ -27,9 +27,36 @@ extern "C" {
 #define BALDUR_DPU_MDSS_PA              BALDUR_MDSS_PA
 #define BALDUR_DPU_MDSS_SIZE            0x001C9000ULL
 
-/* VIG0/VIG1 REC0 offsets relative to MDSS (MDP base +0x1000 + sspp_base +0x1000 REC0) */
+/* VIG0..3 / DMA0..5 SSPP bases relative to MDSS (MDP base +0x1000, step 0x9000, REC0 +0x1000) */
+#define BALDUR_DPU_VIG0                 0x0002C000U
+#define BALDUR_DPU_VIG_STEP             0x00009000U
+#define BALDUR_DPU_SSPP_REC0            0x00001000U
+#define BALDUR_DPU_SSPP_CMN_CLK_CTRL    0x0000U
 #define BALDUR_DPU_VIG0_REC0            0x0002D000U
 #define BALDUR_DPU_VIG1_REC0            0x00036000U
+#define BALDUR_DPU_DISPCC_INT2_GDSCR    0x0000B000U
+#define BALDUR_DPU_DP_PIPE_MASK         ((1U << 2) | (1U << 3))
+#define BALDUR_DPU_INT2_PIPE_MASK       ((1U << 18) | (1U << 19) | (1U << 5))
+#define BALDUR_DPU_BLEND_OPAQUE         0x40000100U
+#define BALDUR_DPU_BLEND_PREMULTI       0x40000600U
+#define BALDUR_DPU_BLEND_COVERAGE       0x40000602U
+#define BALDUR_DPU_CONST_ALPHA_OPAQUE   0x03FF0000U
+#define BALDUR_DPU_MAX_EXTRA_LAYERS     3U
+
+enum baldur_dpu_sspp_id {
+	BALDUR_SSPP_DMA0 = 0U,
+	BALDUR_SSPP_DMA1 = 1U,
+	BALDUR_SSPP_DMA2 = 2U, /* PERMANENTLY RESERVED: External DP CTL1/LM4 */
+	BALDUR_SSPP_DMA3 = 3U, /* PERMANENTLY RESERVED: External DP CTL1/LM5 */
+	BALDUR_SSPP_DMA4 = 4U, /* CORE GDSC: single-half / Layer 3 left */
+	BALDUR_SSPP_DMA5 = 5U, /* INT2 GDSC: Layer 3 right */
+	BALDUR_SSPP_VIG0 = 6U, /* CORE GDSC: ABL primary Layer 0 left */
+	BALDUR_SSPP_VIG1 = 7U, /* CORE GDSC: ABL primary Layer 0 right */
+	BALDUR_SSPP_VIG2 = 8U, /* INT2 GDSC: Layer 2 left */
+	BALDUR_SSPP_VIG3 = 9U, /* INT2 GDSC: Layer 2 right */
+	BALDUR_SSPP_COUNT = 10U,
+	BALDUR_SSPP_NONE = 0xFFU,
+};
 #define BALDUR_DPU_REC_SIZE             0x0014U /* SRC_SIZE: (height << 16) | pipe_width */
 #define BALDUR_DPU_REC_XY               0x0018U /* SRC_XY:   (y << 16) | x */
 #define BALDUR_DPU_REC_OUT_SIZE         0x001CU
@@ -161,16 +188,28 @@ extern "C" {
 #define BALDUR_DPU_SMMU_CB_TLBSYNC      0x07F0U
 #define BALDUR_DPU_SMMU_CB_TLBSTATUS    0x07F4U
 
-/* Direct scanout IOVA window: 4 x 32 MiB slots in L1[1] (0x40000000..0x47FFFFFF)
- * so BOTH L1[2] (0x80000000..0xBFFFFFFF) and L1[3] (0xC0000000..0xFFFFFFFF) stay
- * full 1 GiB identity blocks covering all <4 GiB UEFI/splash/DP/DMA buffers. */
+/* Direct scanout IOVA window in L1[1] (0x40000000..0x7FFFFFFF) so BOTH L1[2]
+ * (0x80000000..0xBFFFFFFF) and L1[3] (0xC0000000..0xFFFFFFFF) stay full 1 GiB
+ * identity blocks covering all <4 GiB UEFI/splash/DP/DMA buffers:
+ *   Zone 0 (External DP):  L2[0..63]   0x40000000..0x47FFFFFF  4 x 32 MiB (64 L3 pages)
+ *   Zone 1/2 (Int L0..L3): L2[64..207] 0x48000000..0x59FFFFFF 12 x 24 MiB (144 L3 pages) */
 #define BALDUR_DPU_SLOT_BASE            0x40000000U
 #define BALDUR_DPU_SLOT_BYTES           (32U << 20)
 #define BALDUR_DPU_SLOTS                4U
 #define BALDUR_DPU_SLOT_PAGES           (BALDUR_DPU_SLOT_BYTES / 0x1000U)
 #define BALDUR_DPU_SLOT_L3_PER_SLOT     (BALDUR_DPU_SLOT_BYTES >> 21)
 #define BALDUR_DPU_PT_L3_FIRST_PAGE     2U
-#define BALDUR_DPU_PT_TOTAL_PAGES       (BALDUR_DPU_PT_L3_FIRST_PAGE + BALDUR_DPU_SLOTS * BALDUR_DPU_SLOT_L3_PER_SLOT)
+#define BALDUR_DPU_PT_EXT_L3_PAGES      (BALDUR_DPU_SLOTS * BALDUR_DPU_SLOT_L3_PER_SLOT) /* 64 */
+#define BALDUR_DPU_INT_SLOT_BASE        0x48000000U
+#define BALDUR_DPU_INT_SLOT_BYTES       (24U << 20)
+#define BALDUR_DPU_INT_SLOT_PAGES       (BALDUR_DPU_INT_SLOT_BYTES / 0x1000U) /* 6144 */
+#define BALDUR_DPU_INT_SLOT_L3_PER_SLOT (BALDUR_DPU_INT_SLOT_BYTES >> 21)     /* 12 */
+#define BALDUR_DPU_INT_LAYERS           4U
+#define BALDUR_DPU_INT_SLOTS_PER_LAYER  3U
+#define BALDUR_DPU_INT_TOTAL_SLOTS      (BALDUR_DPU_INT_LAYERS * BALDUR_DPU_INT_SLOTS_PER_LAYER) /* 12 */
+#define BALDUR_DPU_PT_INT_L3_FIRST_PAGE (BALDUR_DPU_PT_L3_FIRST_PAGE + BALDUR_DPU_PT_EXT_L3_PAGES) /* 66 */
+#define BALDUR_DPU_PT_INT_L3_PAGES      (BALDUR_DPU_INT_TOTAL_SLOTS * BALDUR_DPU_INT_SLOT_L3_PER_SLOT) /* 144 */
+#define BALDUR_DPU_PT_TOTAL_PAGES       (BALDUR_DPU_PT_INT_L3_FIRST_PAGE + BALDUR_DPU_PT_INT_L3_PAGES) /* 210 */
 
 #define BALDUR_DPU_VSYNC_STORM_LIMIT    64U
 
@@ -193,6 +232,50 @@ struct baldur_dpu_overlay_rect {
 /* Returns the participating DMA pipe mask, or zero on invalid geometry. */
 uint32_t baldur_dpu_split_overlay(const struct baldur_dpu_overlay *plane, bool shared,
                                   struct baldur_dpu_overlay_rect out[2]);
+
+/* R160 Multi-layer (up to 4 total layers: Layer 0 VIG0/1 + 3 extra layers) pure planner. */
+struct baldur_dpu_layer_req {
+	uint32_t iova;
+	uint32_t stride;
+	uint32_t src_x, src_y, dst_x, dst_y, width, height;
+	uint8_t  blend_mode; /* 0 = premulti (0x40000600), 1 = opaque (0x40000100) */
+	uint8_t  opaque_rgb; /* 0 = ARGB8888 (0x237FF), 1 = XRGB8888 (0x236FF) */
+	uint8_t  reserved[2];
+};
+
+struct baldur_dpu_layer_plan {
+	uint8_t  pipe[2];    /* [0]=left or lone SSPP, [1]=right SSPP (BALDUR_SSPP_NONE if unused) */
+	uint8_t  lm_side[2]; /* 0=LM0, 1=LM1 for each pipe */
+	uint8_t  pipe_count; /* 0, 1, or 2 */
+	uint8_t  opaque_rgb;
+	uint8_t  reserved[2];
+	struct baldur_dpu_overlay_rect rect[2];
+	uint32_t iova;
+	uint32_t stride;
+	uint32_t lm_sel[2];  /* LM0 / LM1 FG_SRC_SEL */
+	uint32_t lm_op;
+	uint32_t lm_alpha;
+};
+
+struct baldur_dpu_scene_plan {
+	struct baldur_dpu_layer_plan extra[BALDUR_DPU_MAX_EXTRA_LAYERS];
+	uint32_t active_pipe_mask; /* CTL FETCH/PIPE_ACTIVE bits for extra layers ONLY */
+	uint32_t pipe_flush_mask;  /* CTL_FLUSH bits for extra layers ONLY */
+	uint8_t  extra_count;      /* active non-empty extra layers (0..3) */
+	uint8_t  used_dma4;
+	uint8_t  used_int2;
+	uint8_t  reserved;
+};
+
+uint32_t baldur_dpu_sspp_mdss_base(uint8_t id);
+uint32_t baldur_dpu_sspp_fetch_bit(uint8_t id);
+uint32_t baldur_dpu_sspp_flush_bit(uint8_t id);
+uint8_t  baldur_dpu_sspp_src_sel(uint8_t id);
+bool     baldur_dpu_sspp_is_vig(uint8_t id);
+bool     baldur_dpu_sspp_needs_int2(uint8_t id);
+bool     baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count,
+                                bool shared, bool dma4_ready, bool int2_ready,
+                                struct baldur_dpu_scene_plan *out);
 
 struct baldur_dpu_ctl_regs {
 	uint32_t layer0;
@@ -255,6 +338,8 @@ bool     baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
                                    uint32_t panel_pa, uint64_t panel_bytes);
 uint32_t baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,
                                 const uint64_t *pages, unsigned count);
+uint32_t baldur_dpu_pt_map_int_slot(uint64_t *pt_va, unsigned layer, unsigned slot,
+                                    const uint64_t *pages, unsigned count);
 uint32_t baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz);
 uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
 bool     baldur_dpu_line_in_unsafe_window(uint32_t line, uint32_t vt, uint32_t guard_end, uint32_t guard_start);

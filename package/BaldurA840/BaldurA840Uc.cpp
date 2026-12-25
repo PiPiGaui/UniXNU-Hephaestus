@@ -432,6 +432,54 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 	if (!enterOp(&c)) {
 		return kIOReturnNotReady;
 	}
+	static IOBufferMemoryDescriptor *gStatusPageDesc;
+	static IOLock *gStatusPageLock;
+	if (type == NativeAdrenoStatusPageType) {
+		IOLock *sl = __atomic_load_n(&gStatusPageLock, __ATOMIC_ACQUIRE);
+		if (!sl) {
+			IOLock *fresh = IOLockAlloc();
+			if (!fresh) {
+				leaveOp();
+				return kIOReturnNoMemory;
+			}
+			IOLock *exp = nullptr;
+			if (__atomic_compare_exchange_n(&gStatusPageLock, &exp, fresh, false,
+			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				sl = fresh;
+			} else {
+				IOLockFree(fresh);
+				sl = exp;
+			}
+		}
+		IOLockLock(sl);
+		if (!gStatusPageDesc) {
+			IOBufferMemoryDescriptor *sd = IOBufferMemoryDescriptor::inTaskWithOptions(
+			    kernel_task, kIODirectionInOut | kIOMemoryMapperNone, PAGE_SIZE, PAGE_SIZE);
+			if (sd && sd->prepare() == kIOReturnSuccess) {
+				if (void *sva = sd->getBytesNoCopy()) {
+					bzero(sva, PAGE_SIZE);
+					gStatusPageDesc = sd;
+					baldur_a840_set_status_page(sva);
+				} else {
+					sd->complete();
+					sd->release();
+				}
+			} else if (sd) {
+				sd->release();
+			}
+		}
+		IOBufferMemoryDescriptor *retDesc = gStatusPageDesc;
+		if (retDesc) retDesc->retain();
+		IOLockUnlock(sl);
+		if (!retDesc) {
+			leaveOp();
+			return kIOReturnNoMemory;
+		}
+		*memory = retDesc;
+		*options = (*options & ~kIOMapCacheMask) | kIOMapReadOnly;
+		leaveOp();
+		return kIOReturnSuccess;
+	}
 	uint64_t pa = 0, bytes = 0;
 	void *backing = nullptr;
 	if (type < 1 || type > BALDUR_GPU_TOKENS ||
@@ -513,8 +561,8 @@ static const uint16_t baldur_gpu_sizes[NativeAdrenoMethodSubmitManifest + 1][2] 
 	{ 0, sizeof(NativeAdrenoAbiStatus) },
 	{ sizeof(NativeAdrenoAbiMetadata), 0 },
 	{ sizeof(NativeAdrenoAbiMetadata), sizeof(NativeAdrenoAbiMetadata) },
-	{ 0xffff, 0xffff },
-	{ 0xffff, 0xffff },
+	{ sizeof(NativeAdrenoAbiQueue), sizeof(NativeAdrenoAbiQueueReply) },
+	{ sizeof(NativeAdrenoAbiQueue), 0 },
 	{ sizeof(NativeAdrenoAbiBoCpuMap), sizeof(NativeAdrenoAbiBoCpuMapReply) },
 	{ sizeof(NativeAdrenoAbiBoCpuUnmap), 0 },
 	{ 0, sizeof(NativeAdrenoAbiDeviceInfo) },
@@ -541,7 +589,8 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 			NativeAdrenoAbiVersion,
 			baldur_a840_input_bits(),
 			36u,
-			(uint32_t)NativeAdrenoParamsHostImport | (baldur_a840_writers_enabled() ? (uint32_t)NativeAdrenoParamsSubmitManifest : 0u),
+			(uint32_t)NativeAdrenoParamsHostImport | (uint32_t)NativeAdrenoParamsStatusPage |
+			    (baldur_a840_writers_enabled() ? (uint32_t)NativeAdrenoParamsSubmitManifest : 0u),
 			BALDUR_MAX_BO_BYTES
 		};
 		memcpy(out, &p, sizeof(p));
@@ -655,7 +704,7 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 		const size_t head = offsetof(NativeAdrenoAbiSubmit, buffers);
 		memcpy(&a, in, head);
 		const uint32_t max = (uint32_t)((in_len - head) / sizeof(NativeAdrenoAbiSubmitBuffer));
-		if (!a.buffer_count || a.buffer_count > max || a.queue) {
+		if (!a.buffer_count || a.buffer_count > max || a.queue > 1) {
 			return kIOReturnBadArgument;
 		}
 		if (a.reserved != 0) {
@@ -685,6 +734,7 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 	}
 	case NativeAdrenoMethodGetStatus: {
 		NativeAdrenoAbiStatus r = { 0, 0 };
+		baldur_a840_status_counts(&r.faults, &r.suspends);
 		memcpy(out, &r, sizeof(r));
 		return kIOReturnSuccess;
 	}
@@ -719,6 +769,24 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 			memcpy(out, &a, sizeof(a));
 		}
 		return baldur_gpu_ret(err);
+	}
+	case NativeAdrenoMethodCreateQueue: {
+		NativeAdrenoAbiQueue a;
+		memcpy(&a, in, sizeof(a));
+		if (a.queue != 0) {
+			return kIOReturnBadArgument;
+		}
+		NativeAdrenoAbiQueueReply r = { 1 };
+		memcpy(out, &r, sizeof(r));
+		return kIOReturnSuccess;
+	}
+	case NativeAdrenoMethodCloseQueue: {
+		NativeAdrenoAbiQueue a;
+		memcpy(&a, in, sizeof(a));
+		if (a.queue != 1) {
+			return kIOReturnBadArgument;
+		}
+		return kIOReturnSuccess;
 	}
 	case NativeAdrenoMethodBoCpuMap: {
 		NativeAdrenoAbiBoCpuMap a;
@@ -873,7 +941,7 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			memcpy(&w, in, sizeof(w));
 		}
 		static uint32_t polls, waits;
-		if (w.timeout_ns <= 2000000ull) {
+		if (w.timeout_ns > 0 && w.timeout_ns <= 2000000ull) {
 			if ((++polls % 1000) == 1) {
 				uc_log("[BALDUR-A840-UC] client %d short fence polls timed out %u times\n", c, polls);
 			}

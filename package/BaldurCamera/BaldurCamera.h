@@ -46,8 +46,12 @@ int  baldur_cam_grab_yuy2(uint32_t cam_idx, uint8_t *dst_yuy2,
 /* Pure-kernel macOS 27.3 Virtual UVC 1.1 Host Controller bootstrap */
 void baldur_virtual_uvc_start(void);
 
-/* Strictly read-only Phase-0 camera census (SPMI Observer + cmd-db, zero writes). */
+/* Strictly read-only Phase-0 camera census (SPMI Observer + cmd-db + TLMM + GCC, zero writes). */
 size_t baldur_cam_run_phase0_census(char *dst, size_t cap);
+
+/* Opt-in Phase-1 isolated-rail front GC08A8 CCI2 probe (1=100kHz, 2=400kHz; zero boot side-effects). */
+int    baldur_cam_trigger_probe(int mode);
+size_t baldur_cam_format_status(char *dst, size_t cap);
 
 #ifdef __cplusplus
 }

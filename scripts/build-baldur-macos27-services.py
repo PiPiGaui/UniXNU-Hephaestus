@@ -154,6 +154,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (aks_dir / "NativeKeyStoreEvents.cpp", []),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"]),
         (svc_dir / "AppleKeyStoreHooks.cpp", []),
+        (svc_dir / "BaldurFairPlayIdentity.cpp", []),
         (svc_dir / "BaldurEthernet.cpp", []),
         (svc_dir / "BaldurAddonFw.cpp", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
