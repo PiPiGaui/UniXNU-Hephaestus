@@ -271,7 +271,58 @@ uint64_t baldur_dpu_dp_vblank_abs(void);
 bool baldur_dpu_dp_check_feed(void);
 bool baldur_dpu_dp_feed_lost(void);
 bool baldur_dpu_dp_flip(uint32_t slot);
+bool baldur_dpu_dp_flip_ext(uint32_t target_addr, uint32_t target_stride, uint32_t slot_tag);
 void baldur_dpu_dp_end(void);
+
+/* Pure-C 4-slot LRU IOVA cache for external DP SMMU zero-copy scanout.
+ * Guarantees shown_slot and pending_slot are NEVER evicted on cache miss. */
+struct baldur_dpu_zc_entry {
+	uint64_t cookie;
+	uint64_t base_off;
+	uint64_t pa_first;
+	uint64_t pa_mid;
+	uint64_t pa_last;
+	uint64_t last_use;
+	uint32_t page_count;
+	uint32_t iova;
+	bool     valid;
+};
+
+struct baldur_dpu_zc_cache {
+	struct baldur_dpu_zc_entry slots[BALDUR_DPU_SLOTS];
+	uint64_t clock;
+	int      shown_slot;
+	int      pending_slot;
+	uint64_t hits;
+	uint64_t misses;
+	uint64_t evictions;
+};
+
+void     baldur_dpu_zc_init(struct baldur_dpu_zc_cache *c);
+int      baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
+                                      uint64_t cookie, uint64_t base_off, uint32_t page_count,
+                                      uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
+                                      bool *out_hit);
+bool     baldur_dpu_zc_commit(struct baldur_dpu_zc_cache *c, int slot,
+                              uint64_t cookie, uint64_t base_off, uint32_t page_count,
+                              uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
+                              uint32_t iova);
+int      baldur_dpu_zc_on_latched(struct baldur_dpu_zc_cache *c, int latched_slot);
+void     baldur_dpu_zc_cancel_pending(struct baldur_dpu_zc_cache *c);
+void     baldur_dpu_zc_invalidate_all(struct baldur_dpu_zc_cache *c);
+unsigned baldur_dpu_zc_active_count(const struct baldur_dpu_zc_cache *c);
+
+/* Runtime-controlled External DP SMMU Phase 1 (takeover) & Phase 2A (zero-copy) */
+int      baldur_dpu_ext_smmu_set(int mode);
+int      baldur_dpu_ext_smmu_get(void);
+bool     baldur_dpu_ext_smmu_zc_ready(void);
+size_t   baldur_dpu_ext_smmu_format(char *buf, size_t cap);
+bool     baldur_dpu_ext_zc_map(uint64_t cookie, uint64_t base_off,
+                               const uint64_t *pages, uint32_t page_count,
+                               uint32_t *out_iova, int *out_slot);
+void     baldur_dpu_ext_zc_latched(int latched_slot);
+void     baldur_dpu_ext_zc_cancel(void);
+void     baldur_dpu_ext_zc_reset_active(void);
 
 /* Backlight curve helpers (16.16 fixed-point nits / milliNits / slider -> 12-bit 0..4095) */
 uint16_t baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits);

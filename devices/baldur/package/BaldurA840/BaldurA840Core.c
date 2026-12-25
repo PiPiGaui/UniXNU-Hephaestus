@@ -5433,6 +5433,38 @@ gpu_bw_status_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_bw_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, gpu_bw_status_read, "A", "Baldur DDR bandwidth policy and TSENS5 ch11 status");
 
+extern int baldur_dpu_ext_smmu_set(int mode) __attribute__((weak_import));
+extern int baldur_dpu_ext_smmu_get(void) __attribute__((weak_import));
+extern size_t baldur_dpu_ext_smmu_format(char *buf, size_t cap) __attribute__((weak_import));
+
+static int
+dpu_ext_smmu_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int cur = baldur_dpu_ext_smmu_get ? baldur_dpu_ext_smmu_get() : 0;
+	int val = cur;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (!baldur_dpu_ext_smmu_set) return ENOTSUP;
+	return baldur_dpu_ext_smmu_set(val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_ext_smmu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, dpu_ext_smmu_ctl, "I", "This boot only: 0 off, 1 DPU SID 0x0800 CB takeover, 2 external 4K120 zero-copy");
+
+static int
+dpu_ext_smmu_stats_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[256];
+	size_t n = baldur_dpu_ext_smmu_format
+	    ? baldur_dpu_ext_smmu_format(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_ext_smmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, dpu_ext_smmu_stats_read, "A", "Baldur DPU13 external SMMU zero-copy slot cache and fault counters");
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {

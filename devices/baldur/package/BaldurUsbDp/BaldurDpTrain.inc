@@ -553,8 +553,11 @@
 		while (attached && canScan()) {
 			if (handleFeedLost()) break;
 			bool stop = false, pending = false, urgentCheck = false, periodicCheck = false, slept = false;
+			bool isZc = false;
 			unsigned notices = 0;
-			uint32_t slot = 0;
+			uint32_t slot = 0, zcIova = 0, zcStride = 0;
+			int zcSlot = -1;
+			IOMemoryDescriptor *zcMem = nullptr;
 			IOLockLock(st->lock);
 			for (unsigned pass = 0; pass < 2U; ++pass) {
 				if (!current() || !st->desktop || st->changing) {
@@ -564,6 +567,11 @@
 				notices = st->serviceIrqs;
 				pending = st->queued;
 				slot = st->backSlot;
+				isZc = st->pendingZc;
+				zcIova = st->pendingZcIova;
+				zcStride = st->pendingZcStride;
+				zcSlot = st->pendingZcSlot;
+				zcMem = st->pendingZcMem;
 				const uint64_t now = dpMirror::nowUs();
 				urgentCheck = (notices != irq) || (misses != 0U);
 				periodicCheck = !urgentCheck && (now >= nextCheck);
@@ -586,13 +594,34 @@
 			}
 			if (!pending) continue;
 			const uint64_t startUs = dpMirror::nowUs();
-			if (!canScan() || !baldur_dpu_dp_flip(slot)) break;
+			const bool flipped = canScan() && (isZc
+			    ? baldur_dpu_dp_flip_ext(zcIova, zcStride, 2U + (unsigned)zcSlot)
+			    : baldur_dpu_dp_flip(slot));
+			if (!flipped) break;
 			const uint64_t shownUs = dpMirror::nowUs();
 			latchUs += shownUs - startUs;
+			IOMemoryDescriptor *retireMem = nullptr;
 			IOLockLock(st->lock);
-			st->backSlot ^= 1U;
+			if (!isZc) st->backSlot ^= 1U;
 			st->queued = false;
+			if (isZc) {
+				retireMem = st->shownZcMem;
+				st->shownZcMem = zcMem;
+				st->pendingZc = false;
+				st->pendingZcIova = 0U;
+				st->pendingZcStride = 0U;
+				st->pendingZcSlot = -1;
+				st->pendingZcMem = nullptr;
+			} else if (st->shownZcMem) {
+				retireMem = st->shownZcMem;
+				st->shownZcMem = nullptr;
+			}
 			IOLockUnlock(st->lock);
+			baldur_dpu_ext_zc_latched(isZc ? zcSlot : -1);
+			if (retireMem) {
+				retireMem->complete(kIODirectionOut);
+				retireMem->release();
+			}
 			baldur_external_latched(&video().t);
 			if (!(++flips % 120U)) {
 				baldur_boot_log("BALDUR-DP: independent flips=%u last120_ms=%llu latch_us=%u\n",
@@ -775,6 +804,28 @@
 			}
 			stopPattern();
 			if (dpuTouched) baldur_dpu_dp_end();
+			{
+				IOMemoryDescriptor *dropPending = nullptr, *dropShown = nullptr;
+				IOLockLock(st->lock);
+				dropPending = st->pendingZcMem;
+				dropShown = st->shownZcMem;
+				st->pendingZc = false;
+				st->pendingZcIova = 0U;
+				st->pendingZcStride = 0U;
+				st->pendingZcSlot = -1;
+				st->pendingZcMem = nullptr;
+				st->shownZcMem = nullptr;
+				IOLockUnlock(st->lock);
+				baldur_dpu_ext_zc_reset_active();
+				if (dropPending) {
+					dropPending->complete(kIODirectionOut);
+					dropPending->release();
+				}
+				if (dropShown) {
+					dropShown->complete(kIODirectionOut);
+					dropShown->release();
+				}
+			}
 			mdpRelease();
 			// Check the restored route before dropping the DPU clocks.
 			if (nextRequest && (!canScan() || !baldur_dpu_dp_available())) nextRequest = 0;
