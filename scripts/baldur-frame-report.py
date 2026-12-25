@@ -323,6 +323,18 @@ def latch_report(lines, begin, end, steps=None):
             raise ValueError("invalid display refresh rate")
         starts = [a["move"] for a in steps]
         ends = [a["done"] for a in steps]
+        if "peak_begin" in steps[0]:
+            # Only the longest dispatch per complete step is retained.
+            # A single event can straddle two gaps, so count gaps, not events.
+            # Use the same nominal display mode as the gap threshold.
+            slow = [a for a in steps if (a["type"], a["subtype"]) == (13, 4)
+                    and a["peak"] >= 0.5e9/hz]
+            begins = [a["peak_begin"] for a in slow]
+            finishes = [a["peak_end"] for a in slow]
+
+            def overlaps(left, right):
+                return bisect_left(begins, right) > bisect_right(finishes, left)
+
         for periods in (1.5, 2.5):
             threshold = periods*1e9/hz
             inside = [bisect_right(ends, bounds[i+1][0]) - bisect_left(starts, bounds[i][1])
@@ -330,6 +342,18 @@ def latch_report(lines, begin, end, steps=None):
             possible = sum(v >= threshold for v in upper)
             print(f"latch-late periods={periods} gaps={len(inside)}..{possible}"
                   f" move_ge1={sum(v >= 1 for v in inside)} move_ge2={sum(v >= 2 for v in inside)}")
+            if "peak_begin" in steps[0]:
+                definite = possible_overlap = 0
+                for i, gap in enumerate(lower):
+                    if gap < threshold:
+                        continue
+                    lo, hi = bounds[i]
+                    next_lo, next_hi = bounds[i+1]
+                    definite += overlaps(hi, next_lo)
+                    possible_overlap += overlaps(lo, next_hi)
+                print(f"latch-dispatch periods={periods} confirmed_gaps={len(inside)}"
+                      f" moved_peaks_ge_half_period={len(slow)}"
+                      f" overlapping_gaps={definite}..{possible_overlap}")
     lower.sort()
     upper.sort()
     n = len(lower)
