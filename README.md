@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **双簇频率**　[R122](records/2026-12-25-r122.md) 修正提前唤醒时的计时，按簇对照固件读回和上次请求。模拟调频决策保持一致，未部署。
 - **共享纹理视图**　[R121](records/2026-12-25-r121.md) 构建机模拟 A840 的共享视图编码用时缩短，8 帧 GPU 命令一致。独立纹理约持平，Y700 尚未实测。
 - **分级复制**　[R120](records/2026-12-25-r120.md) 修正压缩纹理复制第 0 级时同时覆盖后续级别的问题。命令和读回分开验证，尚未部署。
 - **零拷贝纹理**　[R119](records/2026-12-25-r119.md) 修复直接导入的可写纹理在用途未指定时丢失局部写入。构建机回归通过，待真机验证。
@@ -235,9 +236,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R121 的实测索引与早期移植结果</summary>
+<summary>R38 至 R122 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R122 双簇频率](records/2026-12-25-r122.md)。已编译并通过模拟回放，尚无真机新数据。
 
 [R121 共享视图登记](records/2026-12-25-r121.md)。按资源筛选候选，保留合并和同步顺序。
 
@@ -439,6 +442,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R122](records/2026-12-25-r122.md) aligns cluster readbacks with elapsed time and the previous accepted request. Governor decisions matched in 200,000 simulated callbacks.
 - [R121](records/2026-12-25-r121.md) reduces host encoding time in the shared-view test. Eight PM4 frames matched. Device results are pending.
 - [R120](records/2026-12-25-r120.md) bounds linear compressed blits to the requested mip and slice. Host command and M4 data checks passed. Y700 testing is pending.
 - [R119](records/2026-12-25-r119.md) fixes dropped writes to aligned, writable no-copy textures of unspecified usage. Host checks passed. Device testing is pending.

@@ -528,11 +528,33 @@ static void reportWindowDVFS(NSDictionary *a, NSDictionary *b, long long gpuUs) 
             if (us) mean[d]=[NSString stringWithFormat:@"%.2f",double(m1-m0)/us];
         }
     }
+    // Both endpoints must refer to a complete frequency publication.
+    // The accepted target precedes the matched FC_GET, not the new FC_SET.
+    NSString *compare[2]={@"--",@"--"}, *target[2]={@"--",@"--"}, *below[2]={@"--",@"--"};
+    const bool hasCompare=counterValue(a[@"cpu_cmp_ok"])==1 && counterValue(b[@"cpu_cmp_ok"])==1;
+    if (hasCompare && span>0) {
+        for (unsigned d=0; d<2; ++d) {
+            auto diff=[&](NSString *key) -> long long {
+                NSArray *lo=[a[key] componentsSeparatedByString:@"/"], *hi=[b[key] componentsSeparatedByString:@"/"];
+                if (lo.count!=2 || hi.count!=2) return -1;
+                const long long first=counterValue(lo[d]), last=counterValue(hi[d]);
+                return first>=0 && last>=first ? last-first : -1;
+            };
+            const long long us=diff(@"cpu_cmp_us"), weighted=diff(@"cpu_target_mhz_us"), low=diff(@"cpu_below_us");
+            if (us<=0 || us>counterValue(read[d]) || weighted<=0 || low<0 || low>us) continue;
+            compare[d]=number(us);
+            target[d]=[NSString stringWithFormat:@"%.2f",double(weighted)/us];
+            below[d]=number(low);
+        }
+    }
     NSString *line=[NSString stringWithFormat:
         @"window-dvfs gpu_elapsed_us=%@ gpu_vote_us=%@ extra_bw_us=%@ extra_bw_pct=%@ "
          "cpu_elapsed_us=%@ cpu_edge_us=%@/%@ cpu_read_us=%@/%@ cpu_mean_mhz=%@/%@ cpu_coverage_pct=%@/%@",
         number(gpuUs),windowVotes(a[@"gpu_vote_us"],b[@"gpu_vote_us"],gpuUs),number(extra),pct(extra,gpuUs),
         number(span),number(age0),number(age1),read[0],read[1],mean[0],mean[1],coverage[0],coverage[1]];
+    if (hasCompare) line=[line stringByAppendingFormat:
+        @" cpu_cmp_us=%@/%@ cpu_target_mhz=%@/%@ cpu_below_us=%@/%@",
+        compare[0],compare[1],target[0],target[1],below[0],below[1]];
     puts(line.UTF8String);
 }
 static void reportCounts(const char *phase, DisplayCounts a, DisplayCounts b) {

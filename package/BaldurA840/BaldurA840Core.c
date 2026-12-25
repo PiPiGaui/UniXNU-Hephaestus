@@ -4461,6 +4461,8 @@ uint32_t baldur_a840_body_top;
 extern uint32_t baldur_thermal_settings(void) __attribute__((weak_import));
 extern int32_t baldur_cpu_temp_dc(void) __attribute__((weak_import));
 extern uint32_t baldur_cpu_thermal_tier(void) __attribute__((weak_import));
+extern bool baldur_cpu_vote_snapshot(uint64_t at, uint64_t vote_us[2], uint64_t vote_mhz_us[2],
+    uint64_t below_us[2]) __attribute__((weak_import));
 extern bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
     uint32_t valid[2], int32_t *dc, uint32_t *tier) __attribute__((weak_import));
 extern uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t read_us[2],
@@ -4833,6 +4835,9 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 			if (have_tsens) break;
 		}
 	}
+	uint64_t compare_us[2] = { 0 }, target_us[2] = { 0 }, below_us[2] = { 0 };
+	const bool have_compare = at && baldur_cpu_vote_snapshot &&
+	    baldur_cpu_vote_snapshot(at, compare_us, target_us, below_us);
 	uint32_t dsi_left = 0, dsi_right = 0, dsi_epoch = 0;
 	uint64_t dsi_ns = 0;
 	const uint64_t stamp = baldur_panel_counters ? baldur_panel_counters(&dsi_left, &dsi_right, &dsi_epoch) : 0;
@@ -4848,6 +4853,7 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    "issued=%u retired=%u depth=%u head16=%llu head48=%llu "
 	    "cpu_req_mhz=%u/%u cpu_get_mhz=%u/%u cpu_get_count=%u/%u cpu_age_us=%lld "
 	    "cpu_read_us=%llu/%llu cpu_mhz_us=%llu/%llu cpu_top_us=%llu/%llu "
+	    "cpu_cmp_ok=%u cpu_cmp_us=%llu/%llu cpu_target_mhz_us=%llu/%llu cpu_below_us=%llu/%llu "
 	    "cpu_dC=%d cpu_tier=%u cpu_limit_us=%llu gpu_dC=%d gpu_src=%s gpu_tier=%u gpu_limit_us=%llu "
 	    "cpu_tsens_us=%llu cpu_hot_dC=%d/%d cpu_hot_ch=%d/%d cpu_valid=%u/%u "
 	    "gpu_demand_mhz=%u gpu_thermal_cap_mhz=%u gpu_cap_mhz=%u gpu_clip_us=%llu "
@@ -4863,6 +4869,9 @@ baldur_dvfs_read SYSCTL_HANDLER_ARGS
 	    (unsigned long long)read_us[0], (unsigned long long)read_us[1],
 	    (unsigned long long)mhz_us[0], (unsigned long long)mhz_us[1],
 	    (unsigned long long)top_us[0], (unsigned long long)top_us[1],
+	    (unsigned)have_compare, (unsigned long long)compare_us[0], (unsigned long long)compare_us[1],
+	    (unsigned long long)target_us[0], (unsigned long long)target_us[1],
+	    (unsigned long long)below_us[0], (unsigned long long)below_us[1],
 	    s.cpu_dc, s.cpu_tier, s.cpu_limit_ns / 1000ull, s.gpu_dc,
 	    s.source == 1 ? "gpuss" : s.source == 2 ? "cpu" : "none", s.gpu_tier, s.gpu_limit_ns / 1000ull,
 	    have_tsens ? cpu_ns / 1000ull : 0ull, hot[0], hot[1], channel[0], channel[1], valid[0], valid[1],
