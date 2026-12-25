@@ -60,9 +60,17 @@ constexpr uint32_t kDpAuxTimeout = 0x03CU;
 constexpr uint32_t kDpAuxLimits  = 0x040U;
 constexpr uint32_t kDpAuxStatus = 0x044U;
 constexpr uint32_t kDpPhyIntClear = 0x04CU;
-constexpr uint32_t kAuxDone = 1U << 3;
-constexpr uint32_t kAuxStatusMask = kAuxDone | (1U << 6) | (1U << 9) | (1U << 12) |
-    (1U << 15) | (1U << 18) | (1U << 21) | (1U << 24) | (1U << 27);
+constexpr uint32_t kAuxDone       = 1U << 3;  /* DP_INTR_AUX_I2C_DONE (AUX_ACK / I2C_ACK) */
+constexpr uint32_t kAuxWrongAddr  = 1U << 6;  /* DP_INTR_WRONG_ADDR */
+constexpr uint32_t kAuxTimeout    = 1U << 9;  /* DP_INTR_TIMEOUT */
+constexpr uint32_t kAuxNackDefer  = 1U << 12; /* DP_INTR_NACK_DEFER (Native AUX_NACK / AUX_DEFER) */
+constexpr uint32_t kAuxWrongCount = 1U << 15; /* DP_INTR_WRONG_DATA_CNT */
+constexpr uint32_t kAuxI2cNack    = 1U << 18; /* DP_INTR_I2C_NACK */
+constexpr uint32_t kAuxI2cDefer   = 1U << 21; /* DP_INTR_I2C_DEFER */
+constexpr uint32_t kAuxPllUnlock  = 1U << 24; /* DP_INTR_PLL_UNLOCK_DET */
+constexpr uint32_t kAuxPhyError   = 1U << 27; /* DP_INTR_AUX_ERROR */
+constexpr uint32_t kAuxStatusMask = kAuxDone | kAuxWrongAddr | kAuxTimeout | kAuxNackDefer |
+    kAuxWrongCount | kAuxI2cNack | kAuxI2cDefer | kAuxPllUnlock | kAuxPhyError;
 constexpr uint32_t kClockOff = 1U << 31;
 constexpr uint32_t kPowerOn = 1U << 31;
 constexpr uint32_t kComOffsets[] = {0U, 4U, 8U, 12U, 16U, 28U};
@@ -137,7 +145,7 @@ struct DpState {
 	unsigned switchRequested, videoMode;
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
-	bool followHotplug, resumeOnWake;
+	bool followHotplug, resumeOnWake, sleepD3;
 	// The catalog can be rebuilt while the display's work loop is busy.
 	// Track what the framebuffer saw independently of planGeneration.
 	bool published;
@@ -355,15 +363,20 @@ struct AuxProbe {
 	{
 		// Keep AUX errors distinct from a receiver returning all ones.
 		// The base capability is the first byte at 0x090 in both reads.
-		uint8_t ignored = 0, one = 0xff, pair[2] = {0xff, 0xff};
+		uint8_t ignored = 0, one = 0xff, pair[2] = {0xff, 0xff}, fstat = 0xff;
 		(void)transfer(false, true, 0x102, &ignored, 1);
 		const bool a = dpcd(true, 0x90, &one, 1);
+		const uint8_t rep = lastAuxReply;
+		const uint32_t hdr = lastAuxHdr, auxSt = lastAuxStatus;
 		const bool b = dpcd(true, 0x90, pair, sizeof(pair));
+		const uint32_t sRc = current() && auxClocked() ?
+		                     transfer(false, true, 0x280U, &fstat, 1U) : (1U << 31);
 		receiver.fec = a ? one : pair[0];
 		receiver.fecValid = a && b && one == pair[0] && one != 0xff;
-		baldur_boot_log("BALDUR-DP: FEC D0=%u one=%02x/%u pair=%02x,%02x/%u valid=%u\n",
-		                (unsigned)awake, one, (unsigned)a, pair[0], pair[1], (unsigned)b, receiver.fecValid);
-		if (awake && receiver.fecValid) {
+		baldur_boot_log("BALDUR-DP: FEC D0=%u one=%02x/%u pair=%02x,%02x/%u valid=%u stat280=%02x/%x rep=%02x hdr=%08x aux=%08x\n",
+		                (unsigned)awake, one, (unsigned)a, pair[0], pair[1], (unsigned)b, receiver.fecValid,
+		                fstat, sRc, rep, hdr, auxSt);
+		if (awake && (receiver.fecValid || receiver.dscValid)) {
 			IOLockLock(st->lock);
 			if (current() && st->edidLen) {
 				st->receiver = receiver;
@@ -411,9 +424,53 @@ struct AuxProbe {
 	uint8_t fsaEn, fsaSel;
 	bool savedClocks, changedCfg, savedPhy, savedController, savedSwitch;
 	bool acquiredGdsc, acquiredAux, acquiredCom, acquiredRef;
+	uint32_t lastAuxIntr, lastAuxStatus, lastAuxHdr;
+	uint8_t lastAuxReply;
 
 	bool current() const {
 		return generation == __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
+	}
+
+	bool dispAhbLive() const
+	{
+		if (!gcc || !cc) return false;
+		const uint32_t disp = rd32(gcc, 0x27004U);
+		if ((disp & kClockOff) && (disp & 3U) != 3U) return false;
+		return (rd32(cc, 0x9000U) & kPowerOn) && !(rd32(cc, 0x80C4U) & kClockOff);
+	}
+
+	bool phyAuxLive() const
+	{
+		return gcc && qmp && (rd32(gcc, 0x50018U) & kPowerOn) &&
+		       !((rd32(gcc, 0x39068U) | rd32(gcc, 0x3906cU)) & kClockOff);
+	}
+
+	bool auxClocked() const
+	{
+		return dp && phyAuxLive() && dispAhbLive() &&
+		       (rd32(cc, kDispCcDptx0AuxCbcr) & (kClockOff | 1U)) == 1U;
+	}
+
+	struct ScopedUsbPhy {
+		ScopedUsbPhy() { baldur_usb_phy_lock(); baldur_usb_phy_transition_begin(); }
+		~ScopedUsbPhy() { baldur_usb_phy_transition_end(); baldur_usb_phy_unlock(); }
+	};
+
+	/* Strictly read-only, non-fatal LTTPR capability & repeater FEC diagnostic dump. */
+	void probeLttprDiag(const char *tag)
+	{
+		if (!current() || !auxClocked()) return;
+		uint8_t lttpr[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
+		uint8_t repFec = 0xff;
+		const uint32_t rc1 = transfer(false, true, 0xF0000U, lttpr, sizeof(lttpr));
+		const uint8_t rep1 = lastAuxReply;
+		const uint32_t aux1 = lastAuxStatus;
+		const uint32_t rc2 = current() && auxClocked() ?
+		                     transfer(false, true, 0xF0294U, &repFec, 1U) : (1U << 31);
+		const uint8_t rep2 = lastAuxReply;
+		baldur_boot_log("BALDUR-DP: LTTPR[%s] f0000=%02x,%02x,%02x,%02x,%02x rc=%x/%02x f0294=%02x rc2=%x/%02x aux=%08x\n",
+		                tag, lttpr[0], lttpr[1], lttpr[2], lttpr[3], lttpr[4],
+		                rc1, rep1, repFec, rc2, rep2, aux1);
 	}
 
 	bool clocks()
@@ -505,35 +562,39 @@ struct AuxProbe {
 
 	bool init(bool reverse, bool combo)
 	{
+		if (!auxClocked()) return false;
 		const uintptr_t phy = qmp + BALDUR_QMP8_DP_PHY_OFF;
 		const uintptr_t ser = qmp + BALDUR_QMP8_DP_SERDES_OFF;
 		const uintptr_t aux = dp + kDpAuxOff;
 		const uint32_t ver = rd32(dp, kDpHwVersion);
 		baldur_boot_log("BALDUR-DP: AUX hw=%08x reverse=%u\n", ver, (unsigned)reverse);
 		if (!ver || ver == 0xffffffffU) return false;
-		for (unsigned i = 0; i < 6U; ++i) oldCom[i] = rd32(qmp, kComOffsets[i]);
-		oldPd = rd32(phy, BALDUR_QMP_DP_PHY_PD_CTL);
-		oldBias = rd32(ser, BALDUR_QMP_SERDES_BIAS_CLKBUF);
-		oldMask = rd32(phy, BALDUR_QMP_DP_PHY_AUX_INT_MASK);
-		for (unsigned i = 0; i < 10U; ++i) oldAuxCfg[i] = rd32(phy, BALDUR_QMP_DP_PHY_AUX_CFG0 + 4U*i);
-		savedPhy = true;
-		wr32(qmp, BALDUR_QMP_COM_POWER_DOWN_CTRL, oldCom[2] | 1U);
-		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | (quad ? 0x3fU : 3U));
-		wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, (st->shared ? oldCom[4] & ~3U : 0U) | 2U | (reverse ? 1U : 0U));
-		/* D/F reserves the other pair for USB. Only the isolated test
-		 * selects combo mode. The shared AUX probe preserves its host. */
-		// Pin C owns both superspeed pairs (TB323FU Linux 0138/0139).
-		// Hold USB3/4 in reset on this route, keeping UTMI and USB2 live.
-		wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, quad ? 2U : oldCom[0] | (combo ? 3U : 2U));
-		wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, (oldCom[5] & ~3U) | (quad ? 0x3cU : 0U));
-		wr32(qmp, BALDUR_QMP_COM_SWI_CTRL, oldCom[3] & ~3U);
-		wr32(qmp, BALDUR_QMP_COM_SW_RESET, oldCom[1] & ~1U);
+		{
+			ScopedUsbPhy phyGuard;
+			for (unsigned i = 0; i < 6U; ++i) oldCom[i] = rd32(qmp, kComOffsets[i]);
+			oldPd = rd32(phy, BALDUR_QMP_DP_PHY_PD_CTL);
+			oldBias = rd32(ser, BALDUR_QMP_SERDES_BIAS_CLKBUF);
+			oldMask = rd32(phy, BALDUR_QMP_DP_PHY_AUX_INT_MASK);
+			for (unsigned i = 0; i < 10U; ++i) oldAuxCfg[i] = rd32(phy, BALDUR_QMP_DP_PHY_AUX_CFG0 + 4U*i);
+			savedPhy = true;
+			wr32(qmp, BALDUR_QMP_COM_POWER_DOWN_CTRL, oldCom[2] | 1U);
+			wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, oldCom[5] | (quad ? 0x3fU : 3U));
+			wr32(qmp, BALDUR_QMP_COM_TYPEC_CTRL, (st->shared ? oldCom[4] & ~3U : 0U) | 2U | (reverse ? 1U : 0U));
+			/* D/F reserves the other pair for USB. Only the isolated test
+			 * selects combo mode. The shared AUX probe preserves its host. */
+			// Pin C owns both superspeed pairs (TB323FU Linux 0138/0139).
+			// Hold USB3/4 in reset on this route, keeping UTMI and USB2 live.
+			wr32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL, quad ? 2U : oldCom[0] | (combo ? 3U : 2U));
+			wr32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL, (oldCom[5] & ~3U) | (quad ? 0x3cU : 0U));
+			wr32(qmp, BALDUR_QMP_COM_SWI_CTRL, oldCom[3] & ~3U);
+			wr32(qmp, BALDUR_QMP_COM_SW_RESET, oldCom[1] & ~1U);
 
-		if (quad) {
-			const uint32_t mode = rd32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL);
-			baldur_boot_log("BALDUR-DP: pin C x4 mode=%x->%x ovrd=%x->%x\n", oldCom[0], mode,
-			                oldCom[5], rd32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL));
-			if ((mode & 3U) != 2U) return false;
+			if (quad) {
+				const uint32_t mode = rd32(qmp, BALDUR_QMP_COM_PHY_MODE_CTRL);
+				baldur_boot_log("BALDUR-DP: pin C x4 mode=%x->%x ovrd=%x->%x\n", oldCom[0], mode,
+				                oldCom[5], rd32(qmp, BALDUR_QMP_COM_RESET_OVRD_CTRL));
+				if ((mode & 3U) != 2U) return false;
+			}
 		}
 		oldCtrl = rd32(aux, kDpAuxCtrl);
 		oldTimeout = rd32(aux, kDpAuxTimeout);
@@ -543,6 +604,7 @@ struct AuxProbe {
 		savedController = true;
 		wr32(dp, kDpSwReset, oldReset | 1U);
 		IOSleep(1);
+		if (!auxClocked()) return false;
 		wr32(dp, kDpSwReset, oldReset & ~1U);
 		wr32(aux, kDpAuxTimeout, 0xffffU);
 		wr32(aux, kDpAuxLimits, 0xffffU);
@@ -550,7 +612,9 @@ struct AuxProbe {
 		/* PHY reset precedes configuration or the AUX settings are lost. */
 		wr32(dp, kDpPhyCtrl, 5U);
 		IOSleep(1);
+		if (!auxClocked()) return false;
 		wr32(dp, kDpPhyCtrl, 0U);
+		ScopedUsbPhy phyGuard;
 		static const uint8_t cfg[] = {0x00,0x13,0xa4,0x00,0x0a,0x26,0x0a,0x03,0xb7,0x03};
 		wr32(phy, BALDUR_QMP_DP_PHY_PD_CTL, 0x67U);
 		wr32(ser, BALDUR_QMP_SERDES_BIAS_CLKBUF, 0x17U);
@@ -565,7 +629,7 @@ struct AuxProbe {
 
 	void restore()
 	{
-		if (savedController) {
+		if (savedController && auxClocked()) {
 			const uintptr_t aux = dp + kDpAuxOff;
 			wr32(aux, kDpAuxTrans, 0U);
 			wr32(aux, kDpAuxCtrl, oldCtrl);
@@ -574,7 +638,8 @@ struct AuxProbe {
 			wr32(dp, kDpPhyCtrl, oldPhy);
 			wr32(dp, kDpSwReset, oldReset);
 		}
-		if (savedPhy) {
+		if (savedPhy && phyAuxLive()) {
+			ScopedUsbPhy phyGuard;
 			const uintptr_t phy = qmp + BALDUR_QMP8_DP_PHY_OFF;
 			wr32(phy, BALDUR_QMP_DP_PHY_PD_CTL, oldPd);
 			wr32(phy, BALDUR_QMP_DP_PHY_AUX_INT_MASK, oldMask);
@@ -596,8 +661,8 @@ struct AuxProbe {
 		if (acquiredRef) wr32(st->tcsr.va, 0x4cU, rd32(st->tcsr.va, 0x4cU) & ~1U);
 		if (acquiredAux) wr32(gcc, 0x39068U, rd32(gcc, 0x39068U) & ~1U);
 		if (acquiredGdsc) wr32(gcc, 0x50018U, rd32(gcc, 0x50018U) | 1U);
-		if (savedClocks && !(oldAux & 1U)) wr32(cc, kDispCcDptx0AuxCbcr, oldAux);
-		if (changedCfg) {
+		if (savedClocks && !(oldAux & 1U) && dispAhbLive()) wr32(cc, kDispCcDptx0AuxCbcr, oldAux);
+		if (changedCfg && dispAhbLive()) {
 			wr32(cc, kDispCcDptx0AuxRcg + 4U, oldCfg);
 			wr32(cc, kDispCcDptx0AuxRcg, rd32(cc, kDispCcDptx0AuxRcg) | 1U);
 			(void)waitMask(cc, kDispCcDptx0AuxRcg, 1U, 0U, 500U, 5U);
@@ -608,52 +673,94 @@ struct AuxProbe {
 	 * enable interrupts or clear HPD while polling the AUX engine. */
 	uint32_t status()
 	{
+		if (!auxClocked()) return 0U;
 		const uint32_t raw = rd32(dp, kDpIntrStat);
 		const uint32_t bits = raw & kAuxStatusMask;
 		if (bits) wr32(dp, kDpIntrStat, (bits << 1) | (raw & (kAuxStatusMask << 2)));
 		// PLL_UNLOCK_DET is not an AUX reply. Acknowledge the latch
 		// but continue polling if that was all we saw (board patch 0203).
-		return bits & ~(1U << 24);
+		return bits & ~kAuxPllUnlock;
 	}
 
-	uint32_t transfer(bool i2c, bool read, uint32_t addr, uint8_t *buf, unsigned len)
+	uint32_t transfer(bool i2c, bool read, uint32_t addr, uint8_t *buf, unsigned len, bool allowStandby = false)
 	{
-		if (!current() || !buf || !len || len > 16U || (!read && !i2c && !st->testPattern))
+		if ((!current() && !allowStandby) || !auxClocked() || !buf || !len || len > 16U ||
+		    (!read && !i2c && !st->testPattern))
 			return 1U << 31;
 		const uintptr_t aux = dp + kDpAuxOff;
-		(void)status();
-		/* Only the read flag goes into the header. Native vs I2C is
-		 * selected by AUX_TRANS_CTRL, not by the DPCD command nibble. */
-		const uint32_t hdr[] = {((addr >> 16) & 15U) | (read ? 0x10U : 0U),
-		                        (addr >> 8) & 0xffU, addr & 0xffU, len - 1U};
-		for (unsigned i = 0; i < 4U; ++i)
-			wr32(aux, kDpAuxData, (hdr[i] << 8) | (i ? 0U : 0x80000000U));
-		if (!read) for (unsigned i = 0; i < len; ++i)
-			wr32(aux, kDpAuxData, (uint32_t)buf[i] << 8);
-		wr32(aux, kDpAuxTrans, 0U);
-		wr32(aux, kDpPhyIntClear, 0x1fU);
-		wr32(aux, kDpPhyIntClear, 0x9fU);
-		wr32(aux, kDpPhyIntClear, 0U);
-		wr32(aux, kDpAuxTrans, 0x200U | (i2c ? (read ? 0x500U : 0xd00U) : 0U));
-		uint32_t intr = 0;
-		for (unsigned i = 0; i < 250U && current(); ++i) {
-			intr = status();
-			if (intr) break;
-			if (i < 20U) IODelay(10);
-			else IOSleep(1);
-		}
-		wr32(aux, kDpAuxTrans, 0U);
-		if (intr != kAuxDone) return intr ? intr : 1U << 31;
-		if (read) {
-			wr32(aux, kDpAuxData, 0x80000001U);
-			(void)rd32(aux, kDpAuxData); /* reply command */
-			for (unsigned i = 0; i < len; ++i) {
-				const uint32_t word = rd32(aux, kDpAuxData);
-				if (((word >> 16) & 0xffU) != i) return 1U << 30;
-				buf[i] = (uint8_t)(word >> 8);
+		/* VESA DP 1.4a §2.11.1.2 / §2.11.2: distinguish AUX_ACK (0x00),
+		 * AUX_NACK (0x10), AUX_DEFER (0x20), I2C_NACK (0x40), I2C_DEFER (0x80),
+		 * and retry transient DEFER replies up to 7 times before failing. */
+		for (unsigned defer = 0; defer < 8U; ++defer) {
+			if ((!current() && !allowStandby) || !auxClocked()) return 1U << 31;
+			(void)status();
+			/* Only the read flag goes into the header. Native vs I2C is
+			 * selected by AUX_TRANS_CTRL, not by the DPCD command nibble. */
+			const uint32_t hdr[] = {((addr >> 16) & 15U) | (read ? 0x10U : 0U),
+			                        (addr >> 8) & 0xffU, addr & 0xffU, len - 1U};
+			for (unsigned i = 0; i < 4U; ++i)
+				wr32(aux, kDpAuxData, (hdr[i] << 8) | (i ? 0U : 0x80000000U));
+			if (!read) for (unsigned i = 0; i < len; ++i)
+				wr32(aux, kDpAuxData, (uint32_t)buf[i] << 8);
+			wr32(aux, kDpAuxTrans, 0U);
+			wr32(aux, kDpPhyIntClear, 0x1fU);
+			wr32(aux, kDpPhyIntClear, 0x9fU);
+			wr32(aux, kDpPhyIntClear, 0U);
+			wr32(aux, kDpAuxTrans, 0x200U | (i2c ? (read ? 0x500U : 0xd00U) : 0U));
+			uint32_t intr = 0;
+			for (unsigned i = 0; i < 250U && (current() || allowStandby) && auxClocked(); ++i) {
+				intr |= status();
+				if (intr && !(rd32(aux, kDpAuxTrans) & 0x200U)) break;
+				if (i < 20U) IODelay(10);
+				else IOSleep(1);
 			}
+			if (!auxClocked()) return 1U << 31;
+			wr32(aux, kDpAuxTrans, 0U);
+			intr |= status();
+			lastAuxIntr = intr;
+			lastAuxStatus = rd32(aux, kDpAuxStatus);
+			if (!intr) {
+				lastAuxReply = 0xffU;
+				return 1U << 31;
+			}
+			if (intr & kAuxI2cDefer) {
+				lastAuxReply = 0x80U; /* I2C_DEFER */
+				if (defer < 7U && !allowStandby) { IODelay(400); continue; }
+				return intr & ~kAuxDone;
+			}
+			if (intr & kAuxI2cNack) {
+				lastAuxReply = 0x40U; /* I2C_NACK */
+				return intr & ~kAuxDone;
+			}
+			if (intr & kAuxNackDefer) {
+				wr32(aux, kDpAuxData, 0x80000001U);
+				lastAuxHdr = rd32(aux, kDpAuxData);
+				const uint8_t cmd = (uint8_t)((lastAuxHdr >> 8) & 0xf0U);
+				if (cmd == 0x20U) {
+					lastAuxReply = 0x20U; /* AUX_DEFER */
+					if (defer < 7U && !allowStandby) { IODelay(400); continue; }
+				} else {
+					lastAuxReply = (cmd == 0x40U || cmd == 0x80U) ? cmd : 0x10U; /* AUX_NACK */
+				}
+				return intr & ~kAuxDone;
+			}
+			if (intr != kAuxDone) {
+				lastAuxReply = 0xfeU;
+				return intr & ~kAuxDone;
+			}
+			lastAuxReply = 0x00U; /* AUX_ACK / I2C_ACK */
+			if (read) {
+				wr32(aux, kDpAuxData, 0x80000001U);
+				lastAuxHdr = rd32(aux, kDpAuxData); /* reply header / FIFO prime slot */
+				for (unsigned i = 0; i < len; ++i) {
+					const uint32_t word = rd32(aux, kDpAuxData);
+					if (((word >> 16) & 0xffU) != i) return 1U << 30;
+					buf[i] = (uint8_t)(word >> 8);
+				}
+			}
+			return 0U;
 		}
-		return 0U;
+		return 1U << 31;
 	}
 
 	bool sink(uint8_t *edid)
@@ -823,7 +930,10 @@ void dpWorkerThread(void *arg, wait_result_t)
 		}
 		if (ok && probe.current()) {
 			const unsigned bytes = probe.readExtensions(edid);
-			if (probe.current()) probe.readReceiver();
+			if (probe.current()) {
+				probe.readReceiver();
+				probe.probeLttprDiag("pre-train");
+			}
 			/* Report the base block before training. A disconnect during the
 			 * 30 s test must not erase the evidence of a valid AUX read. */
 			IOLockLock(st->lock);
@@ -1012,11 +1122,13 @@ extern "C" void baldur_dp_mirror_blank(void)
 // starting the test pattern or publishing a screen that cannot receive frames.
 static void refreshConnectorLocked(DpState *st, const BaldurDpAltEvent *ev)
 {
+	const bool asleep = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0;
+	const bool autoProbe = st->followHotplug || !st->testPattern;
 	st->profile = 0;
 	st->videoMode = baldurVideo::FHD;
 	st->halfBlank = false;
-	st->resumeOnWake = st->followHotplug && __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE);
-	st->desktop = st->followHotplug && !st->resumeOnWake;
+	st->resumeOnWake = ev->connected && autoProbe && asleep;
+	st->desktop = st->followHotplug && ev->connected && !asleep;
 	st->online = st->changing = false;
 	IOLockWakeup(st->lock, &st->changing, false);
 	IOLockWakeup(st->lock, &st->queued, false);
@@ -1027,20 +1139,41 @@ static void refreshConnectorLocked(DpState *st, const BaldurDpAltEvent *ev)
 	st->edidLen = st->modeCount = 0U;
 	__atomic_add_fetch(&st->generation, 1U, __ATOMIC_RELEASE);
 	st->retry = false;
-	reportSink(st, st->resumeOnWake ? "display-asleep" : ev->connected ? "probing" : (ev->pin_assign ? "hpd-low" : "disconnected"));
-	st->dirty = ev->connected && !st->resumeOnWake;
+	reportSink(st, asleep && ev->connected ? "display-asleep" :
+	               ev->connected ? (autoProbe ? "probing" : "dp-stopped") :
+	               (ev->pin_assign ? "hpd-low" : "disconnected"));
+	st->dirty = ev->connected && autoProbe && !asleep;
 	IOLockWakeup(st->lock, &st->dirty, false);
 }
 
 // Some direct displays keep HPD high across standby. Wait for a real wake
 // edge in that case. A physical unplug or an explicit dp-stop cancels it.
+// Also quiesce non-hotplug TPG/scanout/mirror/AUX sessions before MDSS sleep.
 extern "C" void baldur_dp_display_power(void)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-	if (!st || !st->scanout) return;
+	if (!st) return;
 	IOLockLock(st->lock);
 	const bool asleep = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0;
-	if (st->followHotplug && st->alt.connected && st->resumeOnWake != asleep) {
+	const bool autoProbe = st->followHotplug || !st->testPattern;
+	if (st->alt.connected && autoProbe && st->resumeOnWake != asleep) {
+		const auto ev = st->alt;
+		refreshConnectorLocked(st, &ev);
+	} else if (asleep && (st->running || st->dirty || st->desktop ||
+	                      st->online || st->changing || st->canSwitch)) {
+		const auto ev = st->alt;
+		refreshConnectorLocked(st, &ev);
+	}
+	IOLockUnlock(st->lock);
+}
+
+extern "C" void baldur_dp_usb_host_ready(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st || !st->shared) return;
+	IOLockLock(st->lock);
+	if (st->alt.connected && !st->running && !st->dirty && !st->online && !st->edidLen) {
+		st->followHotplug = st->testPattern && st->scanout;
 		const auto ev = st->alt;
 		refreshConnectorLocked(st, &ev);
 	}
@@ -1136,10 +1269,11 @@ baldur_dp_start(bool shared_usb2)
 		baldur_boot_log("BALDUR-DP: AUX worker allocation failed\n");
 		return;
 	}
-	uint32_t tpg = 0U;
+	uint32_t tpg = 0U, sleepD3 = 0U;
 	st->shared = shared_usb2;
 	st->testPattern = PE_parse_boot_argn("tb-tpg", &tpg, sizeof(tpg)) &&
 	                  tpg == (st->shared ? 2U : 1U);
+	st->sleepD3 = PE_parse_boot_argn("dp-sleep-d3", &sleepD3, sizeof(sleepD3)) && sleepD3 == 1U;
 	st->lock = IOLockAlloc();
 	thread_t th = nullptr;
 	if (st->lock && kernel_thread_start(dpWorkerThread, st, &th) == KERN_SUCCESS) {
@@ -1156,8 +1290,8 @@ baldur_dp_start(bool shared_usb2)
 		reportSink(st, "disconnected");
 		__atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
 		thread_deallocate(th);
-		baldur_boot_log("BALDUR-DP: AUX worker ready dp=2 tb-tpg=%u shared=%u, waiting for port0 HPD\n",
-		                st->testPattern ? tpg : 0U, (unsigned)st->shared);
+		baldur_boot_log("BALDUR-DP: AUX worker ready dp=2 tb-tpg=%u shared=%u sleep-d3=%u, waiting for port0 HPD\n",
+		                st->testPattern ? tpg : 0U, (unsigned)st->shared, (unsigned)st->sleepD3);
 		return;
 	}
 	if (st->lock) IOLockFree(st->lock);
@@ -1439,11 +1573,15 @@ static void copyDesktop(DesktopFlush &job, uint8_t *dst, const void *src, unsign
 // The source is WindowServer's *external* surface, never the panel. Pin
 // the inactive slot until the copy completes, including across an unplug.
 static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint32_t width, uint32_t height,
-                          const uint32_t *crop, const uint32_t *rect)
+                          const uint32_t *crop, const uint32_t *rect,
+                          int (*blit)(volatile void *, uint64_t, uint64_t, uint32_t, uint32_t, void *) = nullptr,
+                          void *ctx = nullptr)
 {
 	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
 	if (!st || !width || !height || width > 3840 || height > 2160) return false;
-	if (crop) {
+	if (blit) {
+		if (src || crop || rect) return false;
+	} else if (crop) {
 		if (!src || !rect || !crop[2] || !crop[3] || !rect[2] || !rect[3] ||
 		    ((uintptr_t(src) | stride) & 3U) || uint64_t(crop[0]) + crop[2] > 16384U ||
 		    uint64_t(crop[1]) + crop[3] > 16384U || uint64_t(rect[0]) + rect[2] > width ||
@@ -1462,7 +1600,21 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 	st->writing = true;
 	auto *dst = reinterpret_cast<uint8_t *>(st->deskBase + st->backSlot * v.slotBytes());
 	IOLockUnlock(st->lock);
-	if (!src) memset(dst, 0, width*height*4U);
+	auto fillBlack = [](void *target, unsigned pixels) {
+		auto *p = static_cast<uint8_t *>(target);
+		const uint32_t px = 0xff000000U;
+		if ((reinterpret_cast<uintptr_t>(p) & 7U) && pixels) {
+			memcpy(p, &px, 4U);
+			p += 4U;
+			--pixels;
+		}
+		const uint64_t pair = 0xff000000ff000000ULL;
+		for (; pixels >= 2U; pixels -= 2U, p += 8U) memcpy(p, &pair, 8U);
+		if (pixels) memcpy(p, &px, 4U);
+	};
+	bool copied = true;
+	if (blit) copied = blit(dst, uint64_t(width) * height * 4U, width * 4U, width, height, ctx) != 0;
+	else if (!src) fillBlack(dst, width * height);
 	else if (crop) {
 		// IOSurface origin and both rectangles are in pixels. Fill only
 		// the margins; a scaled compositor surface can be much smaller
@@ -1470,27 +1622,27 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 		const unsigned left = rect[0], top = rect[1], w = rect[2], h = rect[3];
 		const unsigned pitch = width * 4U;
 		const uint64_t step = (uint64_t(crop[2]) << 32) / w;
-		if (top) memset(dst, 0, top*pitch);
+		if (top) fillBlack(dst, top * width);
 		for (unsigned y = 0; y < h; ++y) {
 			const unsigned sy = crop[1] + ((2U*y+1U) * crop[3]) / (2U*h);
 			const auto *in = reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(src) + uint64_t(sy)*stride) + crop[0];
 			auto *out = reinterpret_cast<uint32_t *>(dst + (y+top)*pitch);
-			if (left) memset(out, 0, left*4U);
+			if (left) fillBlack(out, left);
 			if (w == crop[2]) memcpy(out+left, in, 4U*w);
 			else {
 				uint64_t sx = step >> 1;
 				for (unsigned x = 0; x < w; ++x, sx += step) out[left+x] = in[sx >> 32];
 			}
-			if (left+w < width) memset(out+left+w, 0, (width-left-w)*4U);
+			if (left+w < width) fillBlack(out + left + w, width - left - w);
 		}
-		if (top+h < height) memset(dst+(top+h)*pitch, 0, (height-top-h)*pitch);
+		if (top+h < height) fillBlack(dst + (top+h)*pitch, (height - top - h) * width);
 	} else if (stride == width*4U) copyDesktop(st->flush, dst, src, width*height*4U);
 	else for (unsigned y = 0; y < height; ++y)
 		memcpy(dst + y * width * 4U, static_cast<const uint8_t *>(src) + uint64_t(y)*stride, width * 4U);
 	__asm__ volatile("dsb sy" ::: "memory");
 	IOLockLock(st->lock);
 	st->writing = false;
-	const bool publish = st->currentDesktop() && !st->reconnect &&
+	const bool publish = copied && st->currentDesktop() && !st->reconnect &&
 	                     st->desktop && st->online && !st->changing;
 	st->queued = publish;
 	IOLockWakeup(st->lock, &st->queued, false);
@@ -1508,4 +1660,11 @@ extern "C" bool baldur_dp_external_scale(const void *src, uint64_t bytes, uint32
                                          uint32_t width, uint32_t height, const uint32_t *crop, const uint32_t *rect)
 {
 	return crop && rect && submitDesktop(src,bytes,stride,width,height,crop,rect);
+}
+
+extern "C" bool baldur_dp_external_blit(uint32_t width, uint32_t height,
+                                        int (*blit)(volatile void *, uint64_t, uint64_t, uint32_t, uint32_t, void *),
+                                        void *ctx)
+{
+	return blit && submitDesktop(nullptr,0,0,width,height,nullptr,nullptr,blit,ctx);
 }

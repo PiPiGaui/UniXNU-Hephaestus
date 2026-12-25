@@ -164,7 +164,7 @@ bool tbExtPublish(const BaldurDpTiming *modes, unsigned count, unsigned selected
             !putNumber(attrs, "PreciseAspectRatio", (uint64_t(native.width) << 16) / native.height)) break;
         if (edid[21] && edid[22] && (!putNumber(attrs, "MaxHorizontalImageSize", edid[21]) ||
                                      !putNumber(attrs, "MaxVerticalImageSize", edid[22]))) break;
-        const unsigned ratio = baldur_dp_external_scale ? 4U : 1U;
+        const unsigned ratio = baldur_dp_external_scale ? 8U : 1U;
         if (!putString(transport, "Upstream", "DisplayPort") || !putString(transport, "Downstream", "DisplayPort") ||
             !putNumber(layers, "MaxNumLayers", 1) || !putNumber(scale, "RGBLayer_MinScaleFraction", ratio) ||
             !putNumber(scale, "RGBLayer_MaxScale", ratio) || !putNumber(source, "MaxSrcBufferWidth", 16384) ||

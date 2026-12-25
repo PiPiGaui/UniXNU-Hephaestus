@@ -204,11 +204,13 @@
 		if (!patClockOwned) return;
 		if (patConfigured && patClocked()) patTiming(true);
 		patConfigured = false;
-		/* Switch back while the PHY clock still runs, then release PIXEL0. */
-		for (unsigned i = 4; i; --i) wr32(cc, patRcg + i * 4, patOldClock[i - 1]);
-		wr32(cc, patRcg, rd32(cc, patRcg) | 1U);
-		if (!waitMask(cc, patRcg, 1, 0, 1000, 5))
-			baldur_boot_log("BALDUR-DP: PIXEL0 restore timeout\n");
-		wr32(cc, patBranch, rd32(cc, patBranch) & ~1U);
+		if (dispAhbLive()) {
+			/* Switch back while the PHY clock still runs, then release PIXEL0. */
+			for (unsigned i = 4; i; --i) wr32(cc, patRcg + i * 4, patOldClock[i - 1]);
+			wr32(cc, patRcg, rd32(cc, patRcg) | 1U);
+			if (!waitMask(cc, patRcg, 1, 0, 1000, 5))
+				baldur_boot_log("BALDUR-DP: PIXEL0 restore timeout\n");
+			wr32(cc, patBranch, rd32(cc, patBranch) & ~1U);
+		}
 		patClockOwned = false;
 	}

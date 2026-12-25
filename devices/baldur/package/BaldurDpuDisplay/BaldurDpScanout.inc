@@ -114,7 +114,7 @@ struct Trial {
 	Word words[112];
 	baldurVideo::Mode plan;
 	unsigned count, mode;
-	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns, raw;
+	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns, raw, vblSeqStart;
 	bool split, clockHeld, programmed, running, failed;
 };
 static Trial state = {};
@@ -273,14 +273,100 @@ bool sampleUnderrun(uintptr_t b)
 	return seen;
 }
 
+bool dpExtVblEnabled()
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		unsigned mode = 0;
+		v = (PE_parse_boot_argn("tb-ext-vbl", &mode, sizeof(mode)) && mode == 1U) ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v != 0;
+}
+
+void dpExtIrqArm()
+{
+	if (!dpExtVblEnabled() || !state.running || !state.clockHeld || !gDpu.mdss.va || !gIrq.lock) return;
+	if (__atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) == 0U ||
+	    __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) != 0U ||
+	    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) != 0U) return;
+	IOLockLock(gIrq.lock);
+	if (__atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) == 0U &&
+	    __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) == 0U &&
+	    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) == 0U) {
+		state.vblSeqStart = __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE);
+		__atomic_store_n(&gIrq.extOwnedByDp, 1U, __ATOMIC_RELEASE);
+		updateMdssIrqMaskLocked();
+	}
+	IOLockUnlock(gIrq.lock);
+}
+
+void dpExtIrqDisarm()
+{
+	if (!__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE)) return;
+	if (gIrq.lock) {
+		IOLockLock(gIrq.lock);
+		__atomic_store_n(&gIrq.extOwnedByDp, 0U, __ATOMIC_RELEASE);
+		if (gDpu.mdss.va && __atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE) != 0U &&
+		    __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) == 0U) {
+			updateMdssIrqMaskLocked();
+		}
+		IOLockUnlock(gIrq.lock);
+	} else {
+		__atomic_store_n(&gIrq.extOwnedByDp, 0U, __ATOMIC_RELEASE);
+	}
+	thread_wakeup(reinterpret_cast<event_t>(&gIrq.extVblSeq));
+	for (unsigned i = 0; i < 200U && __atomic_load_n(&gIrq.isrActive, __ATOMIC_ACQUIRE) != 0U; ++i) {
+		IODelay(10);
+	}
+}
+
 bool latched(uintptr_t b, unsigned slot, uint32_t first)
 {
 	uint32_t fc = first, pending = 0, addr = 0, right = 0;
 	const uint32_t target = slotPa(slot);
 	bool ok = false;
 	const char *why = "sleep";
+	const bool useIrq = __atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U &&
+	                    !__atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE);
+	uint64_t limitTicks = 0ULL, stepTicks = 0ULL;
+	if (useIrq) {
+		uint64_t budgetTicks = 0ULL;
+		nanoseconds_to_absolutetime(75000000ULL, &budgetTicks);
+		limitTicks = mach_absolute_time() + budgetTicks;
+		const unsigned hz = state.plan.t.refresh_hz ? state.plan.t.refresh_hz : 60U;
+		uint64_t stepNs = 1000000000ULL / hz + 2000000ULL;
+		if (stepNs > 20000000ULL) stepNs = 20000000ULL;
+		nanoseconds_to_absolutetime(stepNs, &stepTicks);
+	}
+	unsigned settlePolls = 0U;
 	for (unsigned i = 0; i < 75; ++i) {
-		IOSleep(1);
+		if (!useIrq || settlePolls != 0U ||
+		    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE)) {
+			if (settlePolls != 0U) --settlePolls;
+			IOSleep(1);
+		} else {
+			const uint64_t now = mach_absolute_time();
+			if (now >= limitTicks) break;
+			const uint32_t seq = __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE);
+			uint64_t deadline = now + stepTicks;
+			if (deadline > limitTicks) deadline = limitTicks;
+			if (assert_wait_deadline(reinterpret_cast<event_t>(&gIrq.extVblSeq),
+			                         THREAD_UNINT, deadline) == THREAD_WAITING) {
+				if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
+				    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) ||
+				    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
+				    __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE) != seq ||
+				    (!rd(b, ctl + BALDUR_DPU_CTL_FLUSH) && rd(b, frame) != first)) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					settlePolls = 2U;
+				} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
+					settlePolls = 2U;
+				}
+			}
+		}
 		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) { why = "sleep"; break; }
 		pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
 		fc = rd(b, frame);
@@ -350,7 +436,7 @@ baldur_dpu_dp_sample(uint32_t *fc, uint32_t *line)
 	using namespace dpTrial;
 	const uintptr_t b = gDpu.mdss.va;
 	if (!state.running || !state.clockHeld || __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
-	    __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) || !mdssClocksAlive() ||
 	    rd(b, out + BALDUR_DPU_INTF_TIMING_EN) != 1U) return false;
 	// If the frame rolled during the read, sample the new one once.
 	uint32_t f = rd(b, frame);
@@ -372,6 +458,20 @@ baldur_dpu_dp_position(uint32_t *fc, uint32_t *line)
 {
 	// Timestamp the handoff before checking both complete routes.
 	return baldur_dpu_dp_sample(fc, line) && dpTrial::panelReady() && dpTrial::active(gDpu.mdss.va);
+}
+
+extern "C" uint64_t
+baldur_dpu_dp_vblank_abs(void)
+{
+	using namespace dpTrial;
+	if (!state.running || !state.clockHeld ||
+	    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE) == state.vblSeqStart) {
+		return 0ULL;
+	}
+	return __atomic_load_n(&gIrq.extLastAbs, __ATOMIC_ACQUIRE);
 }
 
 // A DP receiver can be synchronized while INTF0 supplies only its blue
@@ -407,7 +507,7 @@ extern "C" bool
 baldur_dpu_dp_feed_lost(void)
 {
 	using namespace dpTrial;
-	if (!state.split || state.plan.t.refresh_hz<=60U) return false;
+	if (!state.split || state.plan.t.refresh_hz<=60U || !mdssClocksAlive()) return false;
 	uint32_t fc=0, line=0;
 	if (!baldur_dpu_dp_sample(&fc,&line)) return false;
 	if (state.feed.primed && fc==state.feed.frame) return false;
@@ -468,7 +568,10 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	const uint32_t first = rd(b, frame);
 	commitRoute(b);
 	wr(b, out + BALDUR_DPU_INTF_TIMING_EN, 1U);
-	if (latched(b, 0, first)) return true;
+	if (latched(b, 0, first)) {
+		dpExtIrqArm();
+		return true;
+	}
 	baldur_dpu_dp_end();
 	return false;
 }
@@ -491,6 +594,7 @@ baldur_dpu_dp_flip(uint32_t slot)
 	    rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR) != current ||
 	    (state.split && rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR) != current)) {
 		state.running = false;
+		dpExtIrqDisarm();
 		baldur_boot_log("BALDUR-DP: DPU gen=%u flip refused (route changed)\n", state.generation);
 		return false;
 	}
@@ -498,7 +602,9 @@ baldur_dpu_dp_flip(uint32_t slot)
 	wr(b, rec + BALDUR_DPU_REC_ADDR, target);
 	if (state.split) wr(b, recRight + BALDUR_DPU_REC_ADDR, target);
 	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.split ? splitDmaFlush : dmaFlush);
-	return latched(b, slot, first);
+	const bool ok = latched(b, slot, first);
+	if (!ok) dpExtIrqDisarm();
+	return ok;
 }
 
 extern "C" void
@@ -507,6 +613,13 @@ baldur_dpu_dp_end(void)
 	using namespace dpTrial;
 	if (!state.clockHeld) return;
 	state.running = false;
+	dpExtIrqDisarm();
+	if (!mdssClocksAlive()) {
+		state.clockHeld = false;
+		state.failed = true;
+		baldur_boot_log("BALDUR-DP: DPU gen=%u end aborted (MDSS clocks off)\n", state.generation);
+		return;
+	}
 	const uintptr_t b = gDpu.mdss.va;
 	uint32_t bad = 0, firstBad = 0, pending = 0;
 	bool cleaned = !state.programmed;

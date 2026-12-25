@@ -2,7 +2,7 @@
 // Members of a second NativeLegacyDisplay. It shares the audited family
 // bindings, never the primary's mapping, presenter, layers or PM callbacks.
 // See UniXNU-sheng 7ef6081, ShengExternalDisplay.cpp (IOAV, hot plug).
-bool tbExternal = false, tbExtConnected = false;
+bool tbExternal = false, tbExtConnected = false, tbExtAsleep = false;
 uint32_t tbExtWidth = 0, tbExtHeight = 0, tbExtHz = 60;
 BaldurDpTiming tbExtModes[baldurVideo::DesktopCount] = {};
 unsigned tbExtCount = 0, tbExtSelected = 0, tbExtCm = 0;
@@ -63,6 +63,27 @@ void tbExtAnnounce(bool on)
     const uint32_t v = on ? 1U : 0U;
     OriginalLegacyStateRequest state = {0, v, 0, v, 1, {}};
     native_legacy_parent_apply_state_request(this, &state, false);
+}
+
+void tbExtSetPower(bool on)
+{
+    if (IOWorkLoop *wl = getWorkLoop()) {
+        wl->runAction([](OSObject *o, void *arg, void *, void *, void *) -> IOReturn {
+            auto *d = static_cast<NativeLegacyDisplay *>(o);
+            const bool awake = arg != nullptr;
+            if (d->tbExtAsleep == !awake) return kIOReturnSuccess;
+            d->tbExtAsleep = !awake;
+            if (!awake) {
+                d->tbExtNext = 0;
+            } else if (d->tbExtTimer) {
+                d->tbExtTimer->wakeAtTime(mach_absolute_time());
+            }
+            return kIOReturnSuccess;
+        }, this, on ? reinterpret_cast<void *>(1) : nullptr);
+    } else {
+        tbExtAsleep = !on;
+        if (!on) tbExtNext = 0;
+    }
 }
 
 bool tbExtStart(IOService *provider)

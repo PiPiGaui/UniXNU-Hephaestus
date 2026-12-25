@@ -6,6 +6,7 @@
 extern "C" int baldur_soccp_send(const void *, uint32_t);
 extern "C" void baldur_battery_soccp_receive(const uint8_t *, uint32_t);
 extern "C" void baldur_battery_soccp_tick(int, unsigned);
+extern "C" volatile uint32_t baldur_screen_state;
 
 namespace {
 static BaldurBatteryProtocol gCharger{};
@@ -22,8 +23,24 @@ baldur_battery_soccp_tick(int up, unsigned pdSinks)
 {
     // Never wait for a reply here. The same GLINK pump also delivers HPD.
     static unsigned ticks, samples;
+    static uint32_t lastScreenOff = 0U;
     if (!up && source) source->removeProperty("BaldurPower");
     bool enable = __atomic_load_n(&baldurPdAuto, __ATOMIC_ACQUIRE) == 1;
+    const uint32_t screenOff = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U;
+    /* DEF-PD-04: while screen-off below 80% SoC, allow normal fast charge overnight. */
+    if (screenOff && gCharger.percent >= 0 && gCharger.percent < 80) {
+        enable = false;
+    }
+    /* Fast-restore on screen wake (1->0) if currently holding 100 mA and drawing current. */
+    if (lastScreenOff && !screenOff && gCharger.saved) {
+        int fastRestore = 1;
+        (void)PE_parse_boot_argn("baldur-pd-fast-restore", &fastRestore, sizeof(fastRestore));
+        if (fastRestore) {
+            gCharger.restoring = true;
+            gCharger.pauseTicks = 0;
+        }
+    }
+    lastScreenOff = screenOff;
     if (gCharger.tick(up, baldur_soccp_send, enable, pdSinks)) {
         const int rc = baldur_battery_publish(gCharger.percent, gCharger.charging,
             gCharger.external, gCharger.millivolts, gCharger.milliamps);

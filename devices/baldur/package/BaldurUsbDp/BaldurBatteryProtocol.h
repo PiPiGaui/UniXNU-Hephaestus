@@ -21,9 +21,9 @@ struct BaldurBatteryProtocol {
     };
     uint32_t field, waitTicks, pauseTicks, valid, raw[Count];
     uint32_t pending, saved, writes, stable, held, deficit, retries, cooldown;
-    uint32_t path, ownerPath, backoff;
+    uint32_t path, ownerPath, backoff, deficitTrips;
     int setResult;
-    bool enabled, restoring, changed;
+    bool enabled, restoring, changed, bootChecked;
     const char *state;
 
     static inline uint32_t load32(const uint8_t *p) {
@@ -65,6 +65,17 @@ struct BaldurBatteryProtocol {
         const bool fast = pd && measured &&
             (input > 0 || (input == 0 && adapter >= 6 && adapter <= 8));
         if (cooldown) --cooldown;
+        /* DEF-PD-01: recover an orphan 100 mA FCC left in SoCCP across a hot reset. */
+        if (!saved && !bootChecked && has(Limit) && has(Maximum) && has(Temperature)) {
+            bootChecked = true;
+            const int temp = value(Temperature);
+            if (fcc == int(HoldUA) && max > int(HoldUA) && max <= 30000000 &&
+                temp >= 1500 && temp <= 4300) {
+                saved = uint32_t(max);
+                restoring = true;
+                retries = backoff = 0;
+            }
+        }
         if (saved) {
             if (fcc <= 0 || max <= 0) {
                 // A missing limit during detach does not release our override.
@@ -74,7 +85,8 @@ struct BaldurBatteryProtocol {
             }
             if (fcc != int(HoldUA)) {
                 // The original value is back, or firmware took ownership.
-                bool ok = fcc == int(saved);
+                bool ok = fcc == int(saved) ||
+                    (max > int(HoldUA) && uint32_t(max) < saved && fcc == max);
                 bool wasRestoring = restoring;
                 saved = ownerPath = retries = deficit = held = backoff = 0;
                 restoring = false;
@@ -84,12 +96,25 @@ struct BaldurBatteryProtocol {
             if (!enabled || !fast || path != ownerPath)
                 restoring = true;
             // A sustained deficit means the adapter cannot cover this load.
-            if (milliamps != INT32_MIN && milliamps < -300) ++deficit;
-            else deficit = 0;
-            if (deficit >= 3) { restoring = true; cooldown = 12; }
+            // Fast-restore immediately on heavy discharge (<-500 mA) to prevent brownout.
+            if (milliamps != INT32_MIN && milliamps < -500) {
+                deficit = 3;
+            } else if (milliamps != INT32_MIN && milliamps < -300) {
+                ++deficit;
+            } else {
+                deficit = 0;
+            }
+            if (deficit >= 3) {
+                restoring = true;
+                if (deficitTrips < 5u) ++deficitTrips;
+                const unsigned shift = deficitTrips > 1u ? (deficitTrips - 1u < 4u ? deficitTrips - 1u : 4u) : 0u;
+                cooldown = 12u << shift;
+            }
             if (restoring) {
                 held = 0;
-                if (fcc != int(HoldUA) || max < int(saved)) return "restore-wait";
+                /* DEF-PD-02: clamp restore target to current firmware max if JEITA lowered it. */
+                if (fcc != int(HoldUA) || max <= int(HoldUA)) return "restore-wait";
+                const uint32_t target = uint32_t(max) < saved ? uint32_t(max) : saved;
                 // After three attempts without a matching
                 // readback, wait twelve polls. Recheck actual FCC and
                 // the firmware maximum before each subsequent retry.
@@ -97,13 +122,17 @@ struct BaldurBatteryProtocol {
                     if (++backoff <= 12) return "restore-backoff";
                     backoff = 0;
                 }
-                pending = saved;
+                pending = target;
                 return "restoring";
             }
             if (milliamps >= -300 && milliamps <= 300) {
                 if (held < 3) ++held;
             } else held = 0;
             return held >= 3 ? "holding" : "limited";
+        }
+        if (deficitTrips >= 3u) {
+            stable = 0;
+            return !enabled ? "monitor" : !pd ? "no-fast-pd" : "adapter-weak";
         }
         if (enabled && !cooldown && fast && charging == 1 && milliamps > 300 &&
             fcc > int(HoldUA) && fcc <= max && max <= 30000000) {
@@ -120,6 +149,9 @@ struct BaldurBatteryProtocol {
 
     // One outstanding request. Keep the lock-free hotplug pump responsive.
     bool tick(int up, int (*send)(const void *, uint32_t), bool enable = false, unsigned sink = 0) {
+        if (sink != path) {
+            deficitTrips = 0;
+        }
         if (!up || enable != enabled || sink != path) {
             enabled = enable;
             path = sink;

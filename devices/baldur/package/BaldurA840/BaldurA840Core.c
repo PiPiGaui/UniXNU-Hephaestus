@@ -989,6 +989,8 @@ static const struct { uint32_t hz, level; } gpu_opps[] = {
 #define NGMU (1 + sizeof(gmu_opps) / sizeof(gmu_opps[0]))
 
 static uint32_t hfi_seq;
+static uint32_t gpu_gmu_fatal;
+static uint64_t gpu_stat_tlb_quarantined;
 
 static unsigned
 gpu_lvl(const char *res, uint16_t *out, unsigned max)
@@ -1050,11 +1052,38 @@ hfi_inval(const void *va, size_t len)
 }
 
 static bool
+gmu_check_fatal(const char *where, uint32_t *intr_out, uint32_t *ao_out, uint32_t *init_out)
+{
+	const uint32_t intr = gmu_rd(GMU_GMU2HOST_INTR_INFO);
+	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS);
+	const uint32_t init = gmu_rd(GMU_CM3_FW_INIT_RESULT);
+	if (intr_out) *intr_out = intr;
+	if (ao_out) *ao_out = ao;
+	if (init_out) *init_out = init;
+	const bool cm3_fault = (intr & (1u << 15)) != 0u;
+	const bool wdog_bite = (ao & 1u) != 0u;
+	const bool fw_nmi = gpu_ready && ((init & 0xf00u) == 0xe00u);
+	if (cm3_fault || wdog_bite || fw_nmi) {
+		if (!__atomic_exchange_n(&gpu_gmu_fatal, 1u, __ATOMIC_ACQ_REL)) {
+			printf("[BALDUR-A840] GMU FATAL (%s): intr=%08x ao=%08x fw_init=%08x\n",
+			    where, intr, ao, init);
+		}
+		return true;
+	}
+	return false;
+}
+
+static bool
 hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 {
+	if (__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
 	uint32_t *cq = hfi_q(0), *rq = hfi_q(1);
 	uint32_t *cdata = (uint32_t *)(gmu_bufs[3].va + 0x1000), *rdata = (uint32_t *)(gmu_bufs[3].va + 0x2000);
-	uint32_t seq = (++hfi_seq) % 0xfff;
+	hfi_seq = (hfi_seq + 1u) & 0xfffu;
+	if (!hfi_seq) hfi_seq = 1u;
+	const uint32_t seq = hfi_seq;
 	msg[0] = (seq << 20) | (dwords << 8) | id;
 
 	hfi_inval(cq, 48);
@@ -1078,15 +1107,42 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	gmu_wr(GMU_HOST2GMU_INTR_SET, 1);
 
-	for (unsigned tries = 0; tries < 8; tries++) {
-		bool ok;
-		uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, 1000000, &ok);
+	static int hfi_sleep_mode = -1;
+	if (hfi_sleep_mode < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("baldur-a840-hfi-sleep", &v, sizeof(v));
+		hfi_sleep_mode = v != 0 ? 1 : 0;
+	}
+
+	const unsigned max_tries = gpu_ready ? 4u : 8u;
+	for (unsigned tries = 0; tries < max_tries; tries++) {
+		bool ok = false;
+		uint32_t info = 0;
+		if (hfi_sleep_mode && gpu_ready) {
+			/* Fast 200 us spin, then 1 ms sleep ticks up to 200 ms per round. */
+			for (unsigned s = 0; s < 20u; s++) {
+				info = gmu_rd(GMU_GMU2HOST_INTR_INFO);
+				if (info & 1u) { ok = true; break; }
+				delay(10);
+			}
+			for (unsigned ms = 0; !ok && ms < 200u; ms++) {
+				if (gmu_check_fatal("hfi_wait", &info, NULL, NULL)) {
+					return false;
+				}
+				if (info & 1u) { ok = true; break; }
+				gpu_sleep(1);
+			}
+		} else {
+			info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, 1000000, &ok);
+		}
 		if (!ok) {
+			(void)gmu_check_fatal("hfi_timeout", NULL, NULL, NULL);
 			printf("[BALDUR-A840]: HFI id %u seq %u: no response (intr info %08x, cmd r %u w %u)\n", id, seq,
 			    info, (hfi_inval(cq, 48), cq[10]), cq[11]);
 			return false;
 		}
 		gmu_wr(GMU_GMU2HOST_INTR_CLR, 1);
+		bool matched = false, match_ok = false, bad_size = false;
 		for (;;) {
 			hfi_inval(rq, 48);
 			hfi_inval(rdata, 0x1000);
@@ -1097,9 +1153,12 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 				break;
 			}
 			uint32_t resp[19] = {0}, hdr = rdata[ri], size = (hdr >> 8) & 0xff;
-			if (size > 19) {
-				printf("[BALDUR-A840]: HFI response size %u too large (hdr %08x)\n", size, hdr);
-				return false;
+			if (!size || size > 19) {
+				printf("[BALDUR-A840]: HFI response size %u invalid (hdr %08x)\n", size, hdr);
+				rq[8] = 1;
+				hfi_clean(rq, 48);
+				bad_size = true;
+				break;
 			}
 			for (uint32_t i = 0; i < size; i++) {
 				resp[i] = rdata[ri];
@@ -1124,10 +1183,16 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 					printf("[BALDUR-A840]: HFI response %08x for %08x error %u\n", resp[0], resp[1], resp[2]);
 				}
 			}
-			if (rseq != seq) {
-				continue;
+			if (rseq == seq) {
+				matched = true;
+				match_ok = (resp[2] == 0);
 			}
-			return resp[2] == 0;
+		}
+		if (bad_size) {
+			return false;
+		}
+		if (matched) {
+			return match_ok;
 		}
 	}
 	return false;
@@ -1816,12 +1881,15 @@ gpu_level12(void)
 
 static bool smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *pages,
     uint64_t bytes, unsigned perm);
-static void smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
+static bool smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes);
 
 #define SMMU_TLBI_PAGES   512u
+#define SMMU_CB_TLBIASID  0x610u
 #define SMMU_CB_TLBIVAL   0x620u
 #define SMMU_CB_TLBSYNC   0x7f0u
 #define SMMU_CB_TLBSTATUS 0x7f4u
+#define SMMU_CB_RESUME    0x008u
+#define SMMU_FSR_SS       (1u << 30)
 
 static void
 smmu_clean_run(uint64_t lo, uint64_t hi)
@@ -1857,39 +1925,68 @@ smmu_tlb_legacy(struct smmu_ctx *c)
 	return st == ArmSmmu4KSuccess;
 }
 
+static uint64_t
+smmu_tlb_budget_ticks(void)
+{
+	static uint64_t cached = 0;
+	if (!cached) {
+		uint32_t us = 10000u; /* 10 ms default time budget */
+		(void)PE_parse_boot_argn("baldur-a840-tlb-budget-us", &us, sizeof(us));
+		if (us < 500u) us = 500u;
+		if (us > 100000u) us = 100000u;
+		nanoseconds_to_absolutetime((uint64_t)us * 1000ull, &cached);
+	}
+	return cached;
+}
+
+static bool
+smmu_tlb_sync_wait(struct smmu_ctx *c, uint64_t pages, uint64_t iova, bool by_asid)
+{
+	(void)smmu_io.barrier(smmu_io.cookie);
+	(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBSYNC, UINT32_MAX);
+	(void)smmu_io.barrier(smmu_io.cookie);
+	for (unsigned i = 0; i < 10u; i++) {
+		uint32_t status = 1;
+		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1u)) {
+			(void)smmu_io.barrier(smmu_io.cookie);
+			return true;
+		}
+	}
+	const uint64_t start = mach_absolute_time();
+	const uint64_t budget = smmu_tlb_budget_ticks();
+	uint32_t backoff_us = 1u;
+	while (mach_absolute_time() - start < budget) {
+		delay(backoff_us);
+		uint32_t status = 1;
+		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1u)) {
+			(void)smmu_io.barrier(smmu_io.cookie);
+			return true;
+		}
+		if (backoff_us < 512u) backoff_us <<= 1;
+	}
+	printf("[BALDUR-A840]: TLB sync (%s) for bank %u (ASID %u) timed out (%llu pages at %#llx)\n",
+	    by_asid ? "ASID" : "IVAL", c->bank, c->ctx.asid,
+	    (unsigned long long)pages, (unsigned long long)iova);
+	return false;
+}
+
 static bool
 smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 {
 	const uint64_t pages = bytes >> 12;
-	ArmSmmu4KProgramResult r;
 	if (smmu_legacy_on()) {
 		return smmu_tlb_legacy(c);
 	}
 	if (pages > SMMU_TLBI_PAGES) {
-		ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 1000, &r);
-		if (st != ArmSmmu4KSuccess) {
-			printf("[BALDUR-A840]: TLB invalidate (ASID %u) for bank %u: status %d\n",
-			    c->ctx.asid, c->bank, st);
-		}
-		return st == ArmSmmu4KSuccess;
+		(void)smmu_io.barrier(smmu_io.cookie);
+		(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBIASID, c->ctx.asid);
+		return smmu_tlb_sync_wait(c, pages, iova, true);
 	}
 	const uint64_t asid = (uint64_t)c->ctx.asid << 48;
 	for (uint64_t p = 0; p < pages; p++) {
 		(void)smmu_io.write64(smmu_io.cookie, c->cb + SMMU_CB_TLBIVAL, asid | ((iova >> 12) + p));
 	}
-	(void)smmu_io.barrier(smmu_io.cookie);
-	(void)smmu_io.write32(smmu_io.cookie, c->cb + SMMU_CB_TLBSYNC, UINT32_MAX);
-	(void)smmu_io.barrier(smmu_io.cookie);
-	for (unsigned i = 0; i < 1000; i++) {
-		uint32_t status = 1;
-		if (smmu_io.read32(smmu_io.cookie, c->cb + SMMU_CB_TLBSTATUS, &status) == 0 && !(status & 1)) {
-			(void)smmu_io.barrier(smmu_io.cookie);
-			return true;
-		}
-	}
-	printf("[BALDUR-A840]: TLB sync for bank %u did not finish (%llu pages at %#llx)\n",
-	    c->bank, (unsigned long long)pages, (unsigned long long)iova);
-	return false;
+	return smmu_tlb_sync_wait(c, pages, iova, false);
 }
 
 /* Runtime maps are serialized by gpu_lock. Each slab is separately wired,
@@ -2417,8 +2514,21 @@ static struct gpu_bo gpu_bos[GPU_MAX_BOS];
 static void
 gpu_bo_release(struct gpu_bo *b)
 {
+	bool tlb_ok = true;
 	if (b->iova) {
-		smmu_unmap(&gpu_smmu, b->iova, b->bytes);
+		tlb_ok = smmu_unmap(&gpu_smmu, b->iova, b->bytes);
+	}
+	if (!tlb_ok) {
+		/* Never return pages to XNU VM or pool when SMMU TLBSYNC timed out:
+		 * stale GPU TLB DMA would corrupt newly reallocated physical pages. */
+		const uint64_t q = __atomic_add_fetch(&gpu_stat_tlb_quarantined, 1ull, __ATOMIC_RELAXED);
+		printf("[BALDUR-A840] QUARANTINE #%llu: retaining %llu bytes (iova=%#llx import=%u) after TLB sync timeout\n",
+		    (unsigned long long)q, (unsigned long long)b->bytes, (unsigned long long)b->iova,
+		    b->pages ? 1u : 0u);
+		b->pages = NULL;
+		b->ref = NULL;
+		b->used = false;
+		return;
 	}
 	if (b->pages) {
 		baldur_a840_io_free_data(b->pages, (uint32_t)(b->bytes >> 12) * sizeof(uint64_t));
@@ -2554,7 +2664,7 @@ native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *ri
 	return true;
 }
 
-static void
+static bool
 smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 {
 	uint64_t table_pa = c->tables.root_physical;
@@ -2587,7 +2697,7 @@ smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	}
 	smmu_clean_run(run, run_end);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	(void)smmu_tlb_inv(c, iova, bytes);
+	return smmu_tlb_inv(c, iova, bytes);
 }
 
 static struct gpu_bo *
@@ -2964,6 +3074,10 @@ static thread_call_t gpu_reap_call;
 static void
 gpu_schedule_reap_locked(void)
 {
+	if (!gpu_reap_call) {
+		printf("[BALDUR-A840]: deferred reap unavailable (gpu_reap_call is NULL)\n");
+		return;
+	}
 	uint64_t deadline;
 	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
 	(void)thread_call_enter_delayed(gpu_reap_call, deadline);
@@ -3045,9 +3159,10 @@ gpu_pool_read SYSCTL_HANDLER_ARGS
 	const uint64_t failed = gpu_clear_failed, cancelled = gpu_clear_cancelled;
 	lck_mtx_unlock(&gpu_lock);
 	char text[960];
-	int n = snprintf(text, sizeof(text), "carved=%u pool_bytes=%llu failed=%llu cancelled=%llu",
+	int n = snprintf(text, sizeof(text), "carved=%u pool_bytes=%llu failed=%llu cancelled=%llu tlb_quarantined=%llu",
 	    (unsigned)gpu_pool_carved, (unsigned long long)gpu_pool_bytes,
-	    (unsigned long long)failed, (unsigned long long)cancelled);
+	    (unsigned long long)failed, (unsigned long long)cancelled,
+	    (unsigned long long)__atomic_load_n(&gpu_stat_tlb_quarantined, __ATOMIC_RELAXED));
 	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
 	size_t used = (size_t)n;
 	for (unsigned i = 0; i < 4; i++) {
@@ -3263,6 +3378,27 @@ baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, ui
 }
 
 int
+baldur_a840_bo_unmap_lease(int client, uint64_t handle, uint32_t expected_token, uint32_t *token, uint32_t *leases)
+{
+	if (client < 0 || client >= (int)GPU_MAX_CLIENTS || !token || !leases) {
+		return EINVAL;
+	}
+	int err = 0;
+	lck_mtx_lock(&gpu_lock);
+	struct gpu_bo *b = gpu_bo_get(client, handle);
+	const uint32_t actual = b ? (uint32_t)(b - gpu_bos) + 1u : 0u;
+	if (!gpu_client_open_locked(client) || !b || b->pages || !b->leases || actual != expected_token) {
+		err = EINVAL;
+	} else {
+		b->leases--;
+		*token = actual;
+		*leases = b->leases;
+	}
+	lck_mtx_unlock(&gpu_lock);
+	return err;
+}
+
+int
 baldur_a840_bo_import(int client, uint64_t *pages, uint32_t n, void *ref, bool readonly,
     bool scanout, uint64_t *handle)
 {
@@ -3394,6 +3530,29 @@ gpu_follow_control SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dcvs_follow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpu_follow_control, "I", "This boot only: recheck sparse GPU updates before idle resume");
+
+#define GPU_BW_POLICY_TUNED        (1u << 0)
+#define GPU_BW_POLICY_DDR_DECOUPLE (1u << 1)
+#define GPU_BW_POLICY_EXT_DP_FLOOR (1u << 2)
+#define GPU_BW_POLICY_MASK         0x7u
+static uint32_t gpu_bw_policy;
+
+static int
+gpu_bw_policy_control SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value < 0 || (uint32_t)value > GPU_BW_POLICY_MASK) return EINVAL;
+	__atomic_store_n(&gpu_bw_policy, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_bw_policy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpu_bw_policy_control, "I",
+    "This boot only: bit0=tuned opp-bw, bit1=tier1 ddr<70C decouple, bit2=ext-dp floor");
 
 void baldur_a840_kick_touch(void);
 void
@@ -3757,7 +3916,41 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		lck_mtx_unlock(&gpu_lock);
 		return ENXIO;
 	}
-	for (unsigned i = 0; i < n; i++) {
+	const uint64_t epoch = gpu_clients[client].epoch;
+	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
+	/* Wait for ring space BEFORE reading BO handles; drop gpu_lock during
+	 * sleep so WindowServer/rotate/other clients are never stalled up to 1s. */
+	for (unsigned waited_ms = 0; ; ) {
+		uint32_t rptr = gr(CP_RB_RPTR);
+		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
+			break;
+		}
+		if (waited_ms == 0) {
+			bool fast_ok = false;
+			for (unsigned s = 0; s < 20u; s++) {
+				delay(10);
+				rptr = gr(CP_RB_RPTR);
+				if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
+					fast_ok = true;
+					break;
+				}
+			}
+			if (fast_ok) break;
+		}
+		if (waited_ms >= 1000u) {
+			err = EBUSY;
+			break;
+		}
+		lck_mtx_unlock(&gpu_lock);
+		gpu_sleep(1);
+		waited_ms++;
+		lck_mtx_lock(&gpu_lock);
+		if (!gpu_client_open_locked(client) || gpu_clients[client].epoch != epoch) {
+			lck_mtx_unlock(&gpu_lock);
+			return ENXIO;
+		}
+	}
+	for (unsigned i = 0; !err && i < n; i++) {
 		struct baldur_a840_ib rec;
 		memcpy(&rec, (const uint8_t *)records + i * sizeof(rec), sizeof(rec));
 		if ((rec.iova & 3) || !rec.bytes || (rec.bytes & 3) || rec.bytes / 4 > 0xfffff ||
@@ -3786,17 +3979,6 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 		}
 		ib[i] = rec.iova;
 		dw[i] = (uint32_t)(rec.bytes / 4);
-	}
-	const uint32_t size = (uint32_t)(gpu_bufs[0].bytes / 4), need = 128 + 4 * n;
-	for (unsigned t = 0; !err; t++) {
-		uint32_t rptr = gr(CP_RB_RPTR);
-		if (((rptr - ring_wptr - 1) & (size - 1)) >= need) {
-			break;
-		}
-		if (t == 10000) {
-			err = EBUSY;
-		}
-		delay(100);
 	}
 	if (!err && gpu_flush_all()) {
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
@@ -4128,6 +4310,9 @@ gpu_level14(bool rest)
 	    (expanded == 2u ? GPU_MAX_CLIENTS : expanded == 1u ? GPU_R8_CLIENTS : GPU_WIDE_CLIENTS);
 	gpu_reap_call = thread_call_allocate_with_options(gpu_reap_closed, NULL,
 	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	if (!gpu_reap_call) {
+		printf("[BALDUR-A840]: WARNING: gpu_reap_call allocation failed\n");
+	}
 	__atomic_store_n(&gpu_ready, true, __ATOMIC_RELEASE);
 	gpu_step("user interface: kernel self-test through it");
 	int c = baldur_a840_open();
@@ -4503,6 +4688,7 @@ baldur_a840_cap_mhz(void)
  * generation keeps a stale sample from authorizing a new session. */
 #define GPUSS_ALL 0x7ffu
 static uint32_t gpuss_request;
+static uint32_t gpuss_smooth_enabled;
 struct gpuss_sample {
 	uint64_t stamp_us;
 	uint32_t request, valid, full;
@@ -4511,26 +4697,69 @@ struct gpuss_sample {
 
 struct gpu_thermal_state {
 	struct gpuss_sample gpuss;
-	bool map_attempted;
+	bool map_attempted, filt_valid;
 	vm_offset_t tm;
 	uint64_t elapsed_ns;
 	uint32_t tier, source, first_c, ceiling;
-	int32_t dc;
+	uint32_t filt_req, hold_ticks, cool_streak;
+	int32_t dc, filt_dc;
+	int32_t ddr_dc;
+	bool ddr_valid, ddr_hot;
 };
+
+static int
+gpuss_smooth_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)__atomic_load_n(&gpuss_smooth_enabled, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && value != 1) return EINVAL;
+	__atomic_store_n(&gpuss_smooth_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_therm_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, gpuss_smooth_ctl, "I", "This boot only: 0 raw GPUSS tiering, 1 IIR+dwell+confirm smoothing");
 
 static void
 gpuss_poll(struct gpu_thermal_state *s)
 {
 	uint32_t request = __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE);
+	const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
+	const bool want_gpuss = (request & 3u) != 0;
+	const bool want_ddr = (bw_pol & GPU_BW_POLICY_DDR_DECOUPLE) != 0;
 	uint32_t full = s->gpuss.request == request ? s->gpuss.full : 0;
 	uint64_t prev = s->gpuss.stamp_us;
 	s->gpuss = (struct gpuss_sample){ .request = request, .hottest = -1000, .channel = -1 };
-	if (!(request & 3u) || (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return;
+	s->ddr_valid = false;
+	s->ddr_dc = -1000;
+	if ((!want_gpuss && !want_ddr) || (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
+		if (!want_ddr) s->ddr_hot = false;
+		return;
+	}
 	if (!s->map_attempted) {
 		s->map_attempted = true;
 		s->tm = ml_io_map_with_prot(0x0c22e000ull, 0x1000u, VM_PROT_READ);
 	}
 	if (!s->tm) return;
+	if (want_ddr) {
+		/* TSENS5 ch11 (DDR): strictly read-only TM_Sn_STATUS read; fail-closed if invalid. */
+		const uint32_t st = gpu_rd(s->tm, 0xa0u + 4u * 11u);
+		if (st != 0xffffffffu && (st & (1u << 21)) &&
+		    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
+			const int32_t ddc = (int32_t)(st << 20) >> 20;
+			if (ddc > -400 && ddc < 1500) {
+				s->ddr_dc = ddc;
+				s->ddr_valid = true;
+				if (ddc >= 700) s->ddr_hot = true;
+				else if (ddc <= 670) s->ddr_hot = false;
+			}
+		}
+	} else {
+		s->ddr_hot = false;
+	}
+	if (!want_gpuss) return;
 	struct gpuss_sample v = s->gpuss;
 	for (unsigned i = 0; i < 11; i++) {
 		const uint32_t status = gpu_rd(s->tm, 0xa0u + 4u * i);
@@ -4560,23 +4789,56 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	if (first < 55 || first > 73) first = 70;
 	const int32_t trips[] = { (int32_t)first * 10, 760, 820 };
 	gpuss_poll(s);
-	int32_t dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
-	uint32_t source = dc == -1000 ? 0 : 2;
+	const bool smooth = __atomic_load_n(&gpuss_smooth_enabled, __ATOMIC_ACQUIRE) != 0u;
+	if (!s->gpuss.stamp_us || s->gpuss.request != s->filt_req) {
+		s->filt_valid = false;
+		s->filt_req = s->gpuss.request;
+	} else if (s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0) {
+		s->filt_dc = s->filt_valid ? ((3 * s->filt_dc + s->gpuss.hottest + 2) >> 2) : s->gpuss.hottest;
+		s->filt_valid = true;
+	}
+
+	const int32_t cpu_dc = baldur_cpu_temp_dc ? baldur_cpu_temp_dc() : -1000;
+	int32_t raw_dc = cpu_dc, eval_dc = cpu_dc;
+	uint32_t source = cpu_dc == -1000 ? 0 : 2;
+	const bool mode2 = (s->gpuss.request & 3u) == 2u;
+	const bool full_gpuss = s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0 && s->gpuss.full > 0;
 	/* Require full coverage to replace the CPU proxy. Keep CPU protection
 	 * at the second and emergency trips. A partial scan may only raise
 	 * the temperature. Observation alone never changes this decision. */
-	if ((s->gpuss.request & 3u) == 2u && s->gpuss.channel >= 0 &&
-	    ((s->gpuss.full && dc < trips[1] && (s->tier < 2 || dc <= trips[1] - 30)) ||
-	     s->gpuss.hottest > dc)) {
-		dc = s->gpuss.hottest;
+	if (mode2 && s->gpuss.channel >= 0 &&
+	    ((full_gpuss && cpu_dc < trips[1] && (s->tier < 2 || cpu_dc <= trips[1] - 30)) ||
+	     s->gpuss.hottest > cpu_dc)) {
+		raw_dc = s->gpuss.hottest;
+		eval_dc = (smooth && full_gpuss && s->filt_valid) ? s->filt_dc : raw_dc;
 		source = 1;
 	}
 	/* A missing reading is not a cooldown. Keep the last tier until a
 	 * valid sample arrives. A runtime trip change takes effect here too. */
 	uint32_t tier = s->tier;
+	if (s->hold_ticks) s->hold_ticks--;
 	if (source) {
-		while (tier < 3 && dc >= trips[tier]) tier++;
-		while (tier && dc <= trips[tier - 1] - 30) tier--;
+		/* Safety invariant: Tier 2 (76C) & Tier 3 (82C) escalate with 0 delay on raw peak. */
+		const int32_t hot_dc = MAX(raw_dc, eval_dc);
+		if (hot_dc >= trips[2]) tier = 3;
+		else if (hot_dc >= trips[1] && tier < 2) tier = 2;
+		else if (eval_dc >= trips[0] && tier < 1) tier = 1;
+
+		if (tier > s->tier) {
+			s->hold_ticks = (smooth && source == 1) ? 15u : 0u;
+			s->cool_streak = 0;
+		} else {
+			/* Never relax a GPUSS tier on an incomplete (<11 ch) TSENS5 scan. */
+			const bool allow_cool = !mode2 || full_gpuss;
+			if (tier && allow_cool && hot_dc <= trips[tier - 1] - 30) {
+				if (!smooth || source != 1 || (!s->hold_ticks && ++s->cool_streak >= 3u)) {
+					while (tier && hot_dc <= trips[tier - 1] - 30) tier--;
+					s->cool_streak = 0;
+				}
+			} else {
+				s->cool_streak = 0;
+			}
+		}
 	}
 	/* Use this board's OPP table, not another device's level numbers.
 	 * Keep the paired DDR vote and every pre-existing cap in force. */
@@ -4584,12 +4846,12 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	uint32_t ceiling = top;
 	while (tier && ceiling > 1 && gpu_opps[ceiling - 1].hz > limits_hz[tier]) ceiling--;
 	if (tier != s->tier || first != s->first_c || source != s->source) {
-		printf("[BALDUR-A840] thermal: source=%s temp_dC=%d first_C=%u tier=%u policy_max_MHz=%u\n",
-		    source == 1 ? "gpuss" : source == 2 ? "cpu" : "none", dc, first, tier,
-		    gpu_opps[ceiling - 1].hz / 1000000u);
+		printf("[BALDUR-A840] thermal: source=%s temp_dC=%d(raw=%d,smooth=%u) first_C=%u tier=%u policy_max_MHz=%u\n",
+		    source == 1 ? "gpuss" : source == 2 ? "cpu" : "none", eval_dc, raw_dc, (unsigned)smooth,
+		    first, tier, gpu_opps[ceiling - 1].hz / 1000000u);
 	}
 	s->tier = tier;
-	s->dc = dc;
+	s->dc = raw_dc;
 	s->source = source;
 	s->first_c = first;
 	s->ceiling = ceiling;
@@ -4647,6 +4909,8 @@ gpu_pick_boost(uint32_t kicks, uint32_t submitted, uint32_t depth, uint64_t busy
 }
 
 static const uint8_t gpu_opp_bw[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11 };
+/* Aligned with TB323FU 0227 / upstream 0003: avoid DDR drops at 826/902/1000/1050 MHz. */
+static const uint8_t gpu_opp_bw_tuned[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 9, 9, 10, 11, 11, 11 };
 
 /* As in iceland's IcelandGpuPower.cpp, distinguish an isolated desktop
  * update from continuous mouse/touch compositing. Use our own OPP table:
@@ -4685,7 +4949,7 @@ gpu_ui_floor(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t su
 }
 
 #define UCHE_CLIENT_PF_A8XX 0x0e11u
-static uint32_t gpu_fault_fsr, gpu_fault_far;
+static uint32_t gpu_fault_fsr, gpu_fault_far_lo, gpu_fault_far_hi;
 
 static void
 gpu_fault_check(void)
@@ -4696,21 +4960,40 @@ gpu_fault_check(void)
 		return;
 	}
 	const uint32_t far_lo = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60);
-	if (fsr == gpu_fault_fsr && far_lo == gpu_fault_far) {
+	const uint32_t far_hi = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64);
+	const uint32_t fsynr0 = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68);
+	const uint32_t fsynr1 = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c);
+	/* Always clear FSR (and terminate stalled CB transactions if FSR_SS is set)
+	 * so subsequent distinct faults are not permanently masked. */
+	gpu_wr(gpu_smmu_va, gpu_smmu.cb + 0x58, fsr);
+	if (fsr & SMMU_FSR_SS) {
+		gpu_wr(gpu_smmu_va, gpu_smmu.cb + SMMU_CB_RESUME, 1u);
+	}
+	if (fsr == gpu_fault_fsr && far_lo == gpu_fault_far_lo && far_hi == gpu_fault_far_hi) {
 		return;
 	}
 	gpu_fault_fsr = fsr;
-	gpu_fault_far = far_lo;
+	gpu_fault_far_lo = far_lo;
+	gpu_fault_far_hi = far_hi;
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
 	flush_dcache64((addr64_t)gpu_bufs[2].pa + MEMPTRS_OFF, 16, TRUE);
 	const uint32_t ring = mem[1];
-	const struct gpu_hist *h = &gpu_hist[(ring + 1) % GPU_HIST];
-	const bool known = h->seq == ring + 1 && h->client >= 0 && h->client < (int)GPU_MAX_CLIENTS;
+	uint32_t issued = baldur_a840_issued();
+	struct gpu_hist snap = { 0 };
+	char cname[sizeof(gpu_clients[0].name)] = "?";
+	if (lck_mtx_try_lock(&gpu_lock)) {
+		issued = gpu_seqno;
+		snap = gpu_hist[(ring + 1) % GPU_HIST];
+		if (snap.seq == ring + 1 && snap.client >= 0 && snap.client < (int)GPU_MAX_CLIENTS &&
+		    gpu_clients[snap.client].used) {
+			strlcpy(cname, gpu_clients[snap.client].name, sizeof(cname));
+		}
+		lck_mtx_unlock(&gpu_lock);
+	}
 	printf("[BALDUR-A840] FAULT: fsr %08x far %08x%08x fsynr0 %08x fsynr1 %08x uche client pf %08x; retired %u issued %u; "
 	    "next fence %u client %d (%s) thread %u ibs %u ib0 %llx+%u\n", fsr,
-	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), far_lo, gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x68),
-	    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x6c), gr(UCHE_CLIENT_PF_A8XX), ring, gpu_seqno, h->seq, h->client,
-	    known ? gpu_clients[h->client].name : "?", h->thread, h->n, (unsigned long long)h->ib0, h->dw0);
+	    far_hi, far_lo, fsynr0, fsynr1, gr(UCHE_CLIENT_PF_A8XX), ring, issued, snap.seq, snap.client,
+	    cname, snap.thread, snap.n, (unsigned long long)snap.ib0, snap.dw0);
 }
 
 static uint64_t
@@ -4769,6 +5052,9 @@ struct baldur_dvfs_stats {
 	uint32_t issued, retired, depth, vote, demand, bw, cap, thermal_cap;
 	uint32_t cpu_tier, gpu_tier, source;
 	int32_t cpu_dc, gpu_dc;
+	int32_t ddr_dc;
+	uint32_t bw_policy, bw_cap;
+	bool ddr_valid, ddr_hot, dp_active;
 };
 
 /* One DCVS writer with its own totals. A concurrent reader can defer
@@ -4799,6 +5085,7 @@ baldur_vote_mhz(uint32_t level)
 extern uint64_t baldur_panel_swaps(void) __attribute__((weak_import));
 extern uint64_t baldur_panel_counters(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 
 static int
 baldur_dvfs_read SYSCTL_HANDLER_ARGS
@@ -4948,6 +5235,25 @@ gpuss_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpuss, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, gpuss_read, "A", "Baldur TSENS5 GPUSS sample, decimal validity mask");
 
+static int
+gpu_bw_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	lck_mtx_lock(&baldur_dvfs_lock);
+	struct baldur_dvfs_stats s = baldur_dvfs_last;
+	lck_mtx_unlock(&baldur_dvfs_lock);
+	char text[160];
+	int n = snprintf(text, sizeof(text),
+	    "policy=%u ddr_dC=%d ddr_valid=%u ddr_hot=%u dp_active=%u bw=%u bw_cap=%u bw_kBps=%u",
+	    s.bw_policy, s.ddr_valid ? s.ddr_dc : -1000, (unsigned)s.ddr_valid,
+	    (unsigned)s.ddr_hot, (unsigned)s.dp_active, s.bw, s.bw_cap,
+	    s.bw < NBW ? gpu_ddr_kbps[s.bw] : 0u);
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_bw_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, gpu_bw_status_read, "A", "Baldur DDR bandwidth policy and TSENS5 ch11 status");
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
@@ -4959,6 +5265,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	(void)PE_parse_boot_argn("baldur-a840-perf-max", &top, sizeof(top));
 	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
 	_Static_assert(sizeof(gpu_opp_bw) == NGPU - 1, "a bus-freq index per level");
+	_Static_assert(sizeof(gpu_opp_bw_tuned) == NGPU - 1, "a tuned bus-freq index per level");
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
 	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
@@ -4994,6 +5301,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	struct gpu_ui_window ui = { 0 };
 	uint64_t ui_ns = 0, extra_bw_ns = 0;
 	uint32_t bw_only = 0;
+	uint64_t last_dp_latches = 0, dp_active_until = 0;
+	bool dp_baseline = false;
 	uint32_t reasons[GPU_BOOST_COUNT] = { 0 }, max_depth = 0, long_heads = 0;
 	uint64_t clipped_ns = 0;
 	uint32_t last_issued = baldur_a840_issued();
@@ -5005,6 +5314,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t stage = 0, n16 = 0, n48 = 0;
 	uint64_t win_busy = 0, win_ns = 0, at_level[NGPU] = { 0 };
 	uint32_t down = 0, hold = 0, changes = 0, failed = 0, boosts = 0, dcvs_logs = 0;
+	uint32_t consec_fail = 0;
+	uint64_t vote_backoff_until = 0;
+	bool vote_fused = false;
+	uint32_t screenoff_clamp = 1u;
+	(void)PE_parse_boot_argn("baldur-a840-dcvs-screenoff", &screenoff_clamp, sizeof(screenoff_clamp));
 	__atomic_store_n(&gpu_touch_enabled, interactive, __ATOMIC_RELEASE);
 	for (;;) {
 		uint64_t deadline;
@@ -5170,19 +5484,68 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		thermal.elapsed_ns += ns;
 		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC) gpu_thermal_sample(&thermal, top);
 		const uint32_t cap = gpu_thermal_limit(&thermal);
-		want = MAX(want, floor);
+		const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
+		const bool screen_off = screenoff_clamp && panel_asleep;
+		if (screen_off && !queued) {
+			/* Keep GX/CX powered (never enter slumber here), clamp to OPP1 160 MHz. */
+			want = 1u;
+			floor = 1u;
+			tick_ms = DCVS_QUIET_MS;
+		} else {
+			want = MAX(want, floor);
+		}
 		stats.demand = want;
 		if (want > cap) clipped_ns += ns;
 		want = MIN(want, cap);
 		/* Keep the normal paired DDR vote as the minimum. During a UI
 		 * burst allow BW11, bounded by the same thermal/body/user cap
 		 * as GX. Do not resend an unchanged acknowledged pair. */
-		uint32_t bw = gpu_opp_bw[want - 1];
-		if (interactive && since < ui.ui_until && thermal.source)
-			bw = gpu_opp_bw[cap - 1];
-		if (want != cur || bw != cur_bw) {
+		const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
+		bool dp_active = false;
+		if (bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) {
+			uint64_t dp_under = 0;
+			const uint64_t dp_now = baldur_dp_latches ? baldur_dp_latches(&dp_under) : 0;
+			if (dp_baseline && dp_now != last_dp_latches && !panel_asleep) {
+				dp_active_until = since + 150ull * NSEC_PER_MSEC;
+			}
+			last_dp_latches = dp_now;
+			dp_baseline = true;
+			if (panel_asleep) {
+				dp_active_until = 0;
+			} else {
+				const bool legacy_ext = (&native_external_display_active &&
+				    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
+				dp_active = legacy_ext || (dp_active_until != 0 && since < dp_active_until);
+			}
+		} else {
+			dp_baseline = false;
+			dp_active_until = 0;
+		}
+		const uint8_t *bw_tbl = (bw_pol & GPU_BW_POLICY_TUNED) ? gpu_opp_bw_tuned : gpu_opp_bw;
+		uint32_t bw_cap = bw_tbl[cap - 1];
+		/* bit1: Tier 1 DDR decouple strictly requires TSENS5 ch11 valid & < 70 C
+		 * (hysteresis clear <= 67 C), screen on, tier == 1, and no body/user cap below
+		 * thermal.ceiling. Fail-closed to coupled bw_tbl[cap - 1] otherwise. */
+		if ((bw_pol & GPU_BW_POLICY_DDR_DECOUPLE) && !panel_asleep &&
+		    thermal.source != 0 && thermal.tier == 1u && cap == thermal.ceiling &&
+		    thermal.ddr_valid && !thermal.ddr_hot && thermal.ddr_dc < 700) {
+			bw_cap = bw_tbl[top - 1];
+		}
+		uint32_t bw = bw_tbl[want - 1];
+		if (!screen_off && interactive && since < ui.ui_until && thermal.source)
+			bw = MAX(bw, bw_cap);
+		if ((bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) && dp_active && !panel_asleep &&
+		    thermal.source != 0 && thermal.tier <= 1u) {
+			const uint32_t dp_floor = (active || since < ui.ui_until) ? 9u : 7u;
+			const uint32_t dp_want = MIN(dp_floor, bw_cap);
+			if (bw < dp_want) bw = dp_want;
+		}
+		if ((want != cur || bw != cur_bw) && !vote_fused &&
+		    !__atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE) && since >= vote_backoff_until) {
 			const bool freq_change = want != cur;
 			if (gpu_vote(want, bw)) {
+				consec_fail = 0;
+				vote_backoff_until = 0;
 				stats.vote = want;
 				stats.bw = bw;
 				cur_bw = bw;
@@ -5195,6 +5558,16 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			} else {
 				failed++;
 				stats.failures++;
+				consec_fail++;
+				if (consec_fail >= 5u || __atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE)) {
+					vote_fused = true;
+					printf("[BALDUR-A840] DCVS: fusing HFI votes after %u consecutive failures (fatal=%u)\n",
+					    consec_fail, __atomic_load_n(&gpu_gmu_fatal, __ATOMIC_ACQUIRE));
+				} else {
+					const uint64_t delay_ms = consec_fail == 1u ? 200ull :
+					    consec_fail == 2u ? 1000ull : 5000ull;
+					vote_backoff_until = since + delay_ms * NSEC_PER_MSEC;
+				}
 			}
 			if (freq_change) down = 0;
 		}
@@ -5213,6 +5586,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		stats.gpuss = thermal.gpuss;
 		stats.cap = cap;
 		stats.thermal_cap = thermal.ceiling;
+		stats.ddr_dc = thermal.ddr_dc;
+		stats.ddr_valid = thermal.ddr_valid;
+		stats.ddr_hot = thermal.ddr_hot;
+		stats.dp_active = dp_active;
+		stats.bw_policy = bw_pol;
+		stats.bw_cap = bw_cap;
 		if (lck_mtx_try_lock(&baldur_dvfs_lock)) {
 			baldur_dvfs_last = stats;
 			lck_mtx_unlock(&baldur_dvfs_lock);

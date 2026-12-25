@@ -871,10 +871,24 @@ se4_delay_adapter(void *ctx, uint32_t us)
 	hw_delay(hw, us);
 }
 
+static bool
+hw_uses_ext_i2c(const struct wuji_aw88480_hw *hw)
+{
+	return hw && hw->ops.ext_reg_read16 && hw->ops.ext_reg_write16;
+}
+
 static int
 hw_bus_rd16(void *ctx, uint8_t addr, uint8_t reg, uint16_t *val_out)
 {
 	struct wuji_aw88480_hw *hw = (struct wuji_aw88480_hw *)ctx;
+	if (hw_uses_ext_i2c(hw)) {
+		hw->i2c.xfer_count++;
+		int rc = hw->ops.ext_reg_read16(hw->ops.ext_i2c_ctx, addr, reg, val_out);
+		if (rc != 0) {
+			hw->i2c.fail_count++;
+		}
+		return rc;
+	}
 	return wuji_aw88480_geni_read16(&hw->i2c, addr, reg, val_out);
 }
 
@@ -882,6 +896,14 @@ static int
 hw_bus_wr16(void *ctx, uint8_t addr, uint8_t reg, uint16_t val)
 {
 	struct wuji_aw88480_hw *hw = (struct wuji_aw88480_hw *)ctx;
+	if (hw_uses_ext_i2c(hw)) {
+		hw->i2c.xfer_count++;
+		int rc = hw->ops.ext_reg_write16(hw->ops.ext_i2c_ctx, addr, reg, val);
+		if (rc != 0) {
+			hw->i2c.fail_count++;
+		}
+		return rc;
+	}
 	return wuji_aw88480_geni_write16(&hw->i2c, addr, reg, val);
 }
 
@@ -928,6 +950,34 @@ restore_pin(const struct wuji_aud_reg_io *io, struct wuji_aud_saved_pin *src)
 	reg_wr32(io, WUJI_AUD_TLMM_IO_OFF, src->io);
 	reg_wr32(io, WUJI_AUD_TLMM_CTL_OFF, src->ctl);
 	src->valid = false;
+}
+
+static void
+pulse_reset_pins(struct wuji_aw88480_hw *hw)
+{
+	/* Active-low reset on GPIO 114 (Left 0x34) and GPIO 71 (Right 0x37, TB323FU):
+	 * ALWAYS write IO=0 BEFORE enabling OE (BIT 9) to prevent glitches!
+	 * Standard TLMM (< 210): NEVER set EGPIO_ENABLE BIT(12). */
+	if (!hw || !hw->ops.tlmm_rst_l.wr32 || !hw->ops.tlmm_rst_r.wr32) {
+		return;
+	}
+	save_pin(&hw->ops.tlmm_rst_l, &hw->saved_rst_l);
+	save_pin(&hw->ops.tlmm_rst_r, &hw->saved_rst_r);
+
+	uint32_t rst_l_ctl = wuji_aud_tlmm_build_rst_cfg(hw->saved_rst_l.ctl);
+	uint32_t rst_r_ctl = wuji_aud_tlmm_build_rst_cfg(hw->saved_rst_r.ctl);
+
+	/* Assert active-low reset (IO=0 before OE=1) */
+	reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_IO_OFF, 0U);
+	reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_IO_OFF, 0U);
+	reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_CTL_OFF, rst_l_ctl);
+	reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_CTL_OFF, rst_r_ctl);
+	hw_delay(hw, WUJI_AW88480_RST_LOW_US);
+
+	/* Release reset (IO=BIT 1 = HIGH) and wait >= 3 ms for I2C readiness */
+	reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_IO_OFF, WUJI_AUD_TLMM_IO_OUT_BIT);
+	reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_IO_OFF, WUJI_AUD_TLMM_IO_OUT_BIT);
+	hw_delay(hw, WUJI_AW88480_RST_HIGH_US);
 }
 
 void
@@ -1066,27 +1116,8 @@ wuji_aw88480_hw_configure_i2c_pins(struct wuji_aw88480_hw *hw, bool pulse_reset)
 	reg_wr32(&hw->ops.tlmm_sda, WUJI_AUD_TLMM_CTL_OFF, sda_ctl);
 	reg_wr32(&hw->ops.tlmm_scl, WUJI_AUD_TLMM_CTL_OFF, scl_ctl);
 
-	/* Active-low reset on GPIO 114 (Left) and GPIO 69 (Right):
-	 * ALWAYS write IO=0 BEFORE enabling OE (BIT 9) to prevent glitches!
-	 * Standard TLMM (< 210): NEVER set EGPIO_ENABLE BIT(12). */
-	if (pulse_reset && hw->ops.tlmm_rst_l.wr32 && hw->ops.tlmm_rst_r.wr32) {
-		save_pin(&hw->ops.tlmm_rst_l, &hw->saved_rst_l);
-		save_pin(&hw->ops.tlmm_rst_r, &hw->saved_rst_r);
-
-		uint32_t rst_l_ctl = wuji_aud_tlmm_build_rst_cfg(hw->saved_rst_l.ctl);
-		uint32_t rst_r_ctl = wuji_aud_tlmm_build_rst_cfg(hw->saved_rst_r.ctl);
-
-		/* Assert active-low reset (IO=0 before OE=1) */
-		reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_IO_OFF, 0U);
-		reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_IO_OFF, 0U);
-		reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_CTL_OFF, rst_l_ctl);
-		reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_CTL_OFF, rst_r_ctl);
-		hw_delay(hw, WUJI_AW88480_RST_LOW_US);
-
-		/* Release reset (IO=BIT 1 = HIGH) and wait >= 3 ms for I2C readiness */
-		reg_wr32(&hw->ops.tlmm_rst_l, WUJI_AUD_TLMM_IO_OFF, WUJI_AUD_TLMM_IO_OUT_BIT);
-		reg_wr32(&hw->ops.tlmm_rst_r, WUJI_AUD_TLMM_IO_OFF, WUJI_AUD_TLMM_IO_OUT_BIT);
-		hw_delay(hw, WUJI_AW88480_RST_HIGH_US);
+	if (pulse_reset) {
+		pulse_reset_pins(hw);
 	}
 
 	hw->i2c_pins_configured = true;
@@ -1137,21 +1168,37 @@ wuji_aw88480_hw_bringup(struct wuji_aw88480_hw *hw, bool read_only,
 	hw->read_only  = read_only;
 	hw->ready_mask = 0U;
 
-	int rc = wuji_aw88480_hw_enable_clocks(hw);
-	if (rc != 0) {
-		return rc;
-	}
-	rc = wuji_aw88480_hw_configure_i2c_pins(hw, !read_only);
-	if (rc != 0) {
-		wuji_aw88480_hw_release_clocks(hw);
-		return rc;
-	}
-	rc = wuji_geni_i2c_init(&hw->i2c);
-	if (rc != 0) {
-		wuji_aw88480_hw_restore_i2c_pins(hw);
-		wuji_aw88480_hw_release_clocks(hw);
-		hw->last_err = rc;
-		return rc;
+	int rc = 0;
+	if (hw_uses_ext_i2c(hw)) {
+		if (hw->ops.ext_i2c_ensure) {
+			rc = hw->ops.ext_i2c_ensure(hw->ops.ext_i2c_ctx, hw->i2c.bus_khz);
+			if (rc != 0) {
+				hw->last_err = rc;
+				return rc;
+			}
+		}
+		hw->ext_i2c_active  = true;
+		hw->i2c.initialized = true;
+		if (!read_only) {
+			pulse_reset_pins(hw);
+		}
+	} else {
+		rc = wuji_aw88480_hw_enable_clocks(hw);
+		if (rc != 0) {
+			return rc;
+		}
+		rc = wuji_aw88480_hw_configure_i2c_pins(hw, !read_only);
+		if (rc != 0) {
+			wuji_aw88480_hw_release_clocks(hw);
+			return rc;
+		}
+		rc = wuji_geni_i2c_init(&hw->i2c);
+		if (rc != 0) {
+			wuji_aw88480_hw_restore_i2c_pins(hw);
+			wuji_aw88480_hw_release_clocks(hw);
+			hw->last_err = rc;
+			return rc;
+		}
 	}
 
 	int rc_l = 0, rc_r = 0;
@@ -1160,7 +1207,11 @@ wuji_aw88480_hw_bringup(struct wuji_aw88480_hw *hw, bool read_only,
 		rc_r = wuji_aw88480_probe(&hw->right);
 		/* If both NACK because amps were held in reset by UEFI, release reset once and retry probe. */
 		if (rc_l != 0 && rc_r != 0 && hw->ops.tlmm_rst_l.wr32 && hw->ops.tlmm_rst_r.wr32) {
-			(void)wuji_aw88480_hw_configure_i2c_pins(hw, true);
+			if (hw->ext_i2c_active) {
+				pulse_reset_pins(hw);
+			} else {
+				(void)wuji_aw88480_hw_configure_i2c_pins(hw, true);
+			}
 			rc_l = wuji_aw88480_probe(&hw->left);
 			rc_r = wuji_aw88480_probe(&hw->right);
 		}
@@ -1189,7 +1240,7 @@ wuji_aw88480_hw_bringup(struct wuji_aw88480_hw *hw, bool read_only,
 	}
 
 	/* Fallback once to 100 kHz I2C if 400 kHz hit a bus/protocol error on both amps */
-	if (hw->ready_mask == 0U && hw->i2c.bus_khz != 100U) {
+	if (hw->ready_mask == 0U && !hw->ext_i2c_active && hw->i2c.bus_khz != 100U) {
 		if (wuji_geni_i2c_set_bus_khz(&hw->i2c, 100U) == 0) {
 			if (read_only) {
 				rc_l = wuji_aw88480_probe(&hw->left);
@@ -1325,6 +1376,11 @@ wuji_aw88480_hw_teardown(struct wuji_aw88480_hw *hw)
 	}
 	hw->ready_mask      = 0U;
 	hw->i2c.initialized = false;
+	if (hw->ext_i2c_active) {
+		restore_pin(&hw->ops.tlmm_rst_l, &hw->saved_rst_l);
+		restore_pin(&hw->ops.tlmm_rst_r, &hw->saved_rst_r);
+		hw->ext_i2c_active = false;
+	}
 	wuji_aw88480_hw_restore_i2c_pins(hw);
 	wuji_aw88480_hw_release_clocks(hw);
 }

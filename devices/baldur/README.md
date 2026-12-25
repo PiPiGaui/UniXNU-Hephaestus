@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　R145 在原生 Metal 下完成 36 轮双屏测试，随后出现两次意外重启。[R149 复查](records/2026-12-25-r149.md)确认内核未变，两个显示进程已回到兼容驱动。内屏和 4K120 扩展桌面均可用。兼容模式下八轮移窗对照中，内屏轮询和中断等待分别测得每秒 93.84 和 86.92 次外屏换帧确认。保留轮询，重启和快速拖窗掉帧仍在排查。
 
+- **内核稳定性、显示同步与全外设候选（主机已验，待上机）**　[R151](records/2026-12-25-r151.md) 集成 PON/SMEM 复位原因取证、SPMI/VRM 防护、默认移除 `cam=1`、A840 UC/SMMU 隔离与 HFI/DCVS/Fault 加固、显示休眠唤醒与背光/DPU13 VSync/4K120 试验开关、USB/DP PHY 互斥与冷启动错峰、PD 旁路与 SoCCP 恢复、默认关闭的联合调频/带宽 sysctl，以及音频、Wi-Fi 25 s GARP 保活、蓝牙、触控/手写笔与 USB 自适应轮询修复。已在 M4 Max 完成全量内核、AVB2 签名 `boot.img` 与用户态构建并通过全部 7 套主机验证（含 ASan/UBSan/TSan）；尚未部署或实机验证。
 - **原生图形候选（主机已验，待上机）**　[R150](records/2026-12-25-r150.md) 基于 R137 新增 `--owned-cache`、`--visual-fixes`、`--sync-fastpath` 与探针遥测。已构建 arm64e 4096 字节页签名包并通过 Schema、ASan/UBSan PM4、Rust 123/123 及 ObjC++ 54 项零回归对照；尚未部署或实机验证。
 - **双屏高负载**　[R148](records/2026-12-25-r148.md) 两屏均以每秒 120 次为目标移窗。串行与分担缓存维护及复制分别为每秒 85.21 和 85.09 次外屏确认，保留串行。
 - **换帧前的负载**　[R147](records/2026-12-25-r147.md) 在 R145 上完成 12 轮独立测量。双屏高负载下，GPU 请求在上限内和超过上限时都出现了长间隔。
@@ -263,9 +264,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R150 的实测索引与早期移植结果</summary>
+<summary>R38 至 R151 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R151 静默重启加固、显示同步、4K120、联合调频与外设修复](records/2026-12-25-r151.md)。已完成全量内核、AVB2 签名启动镜像、用户态组件编译与 7 套主机验证，尚未部署或实机验证。
 
 [R150 NativeMetal 缓存维护、视觉修复与同步](records/2026-12-25-r150.md)。已构建 arm64e 4096 字节页签名包并通过主机对照，尚未部署或实机验证。
 
@@ -525,6 +528,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　R145 completed 36 dual-screen trials with NativeMetal. Two unexpected restarts followed. [R149](records/2026-12-25-r149.md) confirmed the same kernel and both display clients running the compatibility driver. The panel and 4K120 extended desktop work together. In eight fallback trials, polling and interrupt waits on the panel yielded 93.84 and 86.92 external flip confirmations/s respectively. Polling remains the default. Restarts and dropped frames remain under investigation.
 
+- [R151](records/2026-12-25-r151.md) integrates PON/SMEM boot reset-reason capture, SPMI/VRM guards, default `cam=1` removal, A840 UC/SMMU/HFI/DCVS/fault hardening, display sleep/wake and opt-in DPU13 VSync/4K120 pacing controls, USB/DP PHY arbitration and cold-boot stagger, PD/SoCCP fixes, default-off joint CPU/GPU/DDR governors, and audio/Wi-Fi/BT/touch/USB updates. Full kernel, AVB2-signed `boot.img`, and userspace tools built and verified across 7 host sanitizer/test suites; not yet deployed or tested on the tablet.
 - [R150](records/2026-12-25-r150.md) adds opt-in NativeMetal owned-BO cache, A840 visual/IOSurface and unlocked BO_FREE/sync fast-path patches plus probe telemetry. Built as signed arm64e 4096-page bundles and host-verified with zero regressions against R137; not yet deployed or tested on the tablet.
 - [R148](records/2026-12-25-r148.md) compared serial and shared cache maintenance and copying at 120 requested moves/s per screen. The driver confirmed 85.21 and 85.09 external flips/s respectively. Serial remains the default.
 - [R147](records/2026-12-25-r147.md) compared the GPU governor and internal display activity before each external flip. Under dual-screen load, long gaps occurred both within and above the GPU request cap.

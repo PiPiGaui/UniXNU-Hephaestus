@@ -168,6 +168,7 @@ extern volatile uint64_t nw_wifi_where[4];
 
 /* Wuji Stage 2a extension exported by build-wuji-ath12k.py */
 int nw_wifi_direct_scan(void);
+void nw_wifi_set_ps_default(int enabled);
 
 #ifndef NW_CONTROL_H
 #define NW_CONTROL_H

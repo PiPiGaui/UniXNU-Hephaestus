@@ -590,23 +590,38 @@ void touchWorker(void *, wait_result_t)
     bool loggedContact = false;
     uint16_t scanTime = 0;
 
+    unsigned rawPollArg = 0u;
+    (void)PE_parse_boot_argn("touch-raw-poll", &rawPollArg, sizeof(rawPollArg));
+    const bool rawPoll = (rawPollArg != 0u);
+
     unsigned badFrames = 0;
     uint32_t idlePolls = 0;
+    uint32_t liftConfirm = 0;
     for (;;) {
         if (__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u ||
-            __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_load_n(&st->panelAwake, __ATOMIC_ACQUIRE) == 0u ||
+            (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u) {
             if (prevHadTouch) baldur_hid_cancel_touch();
+            if (prevHadPen) baldur_hid_cancel_pen();
             prevHadTouch = false;
+            prevHadPen = false;
+            idlePolls = 0u;
+            liftConfirm = 0u;
             IOSleep(25);
             continue;
         }
         baldur_hid_poll_display_pairing();
 
-        /* GPIO 158 INT is active-high per baldur-touch.dtsi; poll every 4ms when idle,
-         * 2ms when active, with a lightweight 32ms fallback poll if INT pulse was short. */
+        /* GPIO 158 INT is active-high per baldur-touch.dtsi; do not hammer NT36536 SRAM at
+         * 500 Hz while INT == 0 during drags (24 ms = 12 x 2 ms active fallback, 32 ms idle). */
         uint32_t intLvl = rd32(st->tlmm.va, BALDUR_TOUCH_GPIO_INT * (uint32_t)BALDUR_TLMM_PIN_STRIDE + 4u) & 1u;
-        if (intLvl == 0u && !prevHadTouch && !prevHadPen) {
-            if (++idlePolls < 8u) {
+        if (!rawPoll && intLvl == 0u) {
+            if (prevHadTouch || prevHadPen) {
+                if (++idlePolls < 12u) {
+                    IOSleep(2);
+                    continue;
+                }
+            } else if (++idlePolls < 8u) {
                 IOSleep(4);
                 continue;
             }
@@ -616,7 +631,10 @@ void touchWorker(void *, wait_result_t)
         int frc = baldur_nvt_read_frame(&st->nvt, &frame);
         if (frc == 1) {
             if (prevHadTouch) baldur_hid_cancel_touch();
+            if (prevHadPen) baldur_hid_cancel_pen();
             prevHadTouch = false;
+            prevHadPen = false;
+            liftConfirm = 0u;
             /* WDT recovery requested by NT36536. */
             if (fwData && fwSize >= 4096u) {
                 baldur_nvt_sw_reset_idle(&st->nvt);
@@ -626,9 +644,12 @@ void touchWorker(void *, wait_result_t)
             continue;
         }
         if (frc != 0) {
-            if (prevHadTouch && ++badFrames >= 25) {
-                baldur_hid_cancel_touch();
+            if ((prevHadTouch || prevHadPen) && ++badFrames >= 25) {
+                if (prevHadTouch) baldur_hid_cancel_touch();
+                if (prevHadPen) baldur_hid_cancel_pen();
                 prevHadTouch = false;
+                prevHadPen = false;
+                liftConfirm = 0u;
             }
             IOSleep(4);
             continue;
@@ -638,7 +659,14 @@ void touchWorker(void *, wait_result_t)
         uint64_t nowAbs = mach_absolute_time();
         scanTime = (uint16_t)(scanTime + 40u);
 
-        if (frame.count > 0u || prevHadTouch) {
+        if (frame.count > 0u) {
+            liftConfirm = 0u;
+        }
+        const bool deferLift = (!rawPoll && prevHadTouch && frame.count == 0u && ++liftConfirm < 2u);
+        if (deferLift) {
+            idlePolls = 11u; /* Re-read in 2 ms to confirm genuine lift vs torn SRAM frame */
+        } else if (frame.count > 0u || prevHadTouch) {
+            liftConfirm = 0u;
             int hidRc = baldur_hid_publish_touch(&frame, scanTime, nowAbs);
             if (!loggedContact && frame.count > 0u) {
                 printf("BALDUR Touch: first contact count=%u HID rc=%d\n", (unsigned)frame.count, hidRc);
@@ -758,6 +786,7 @@ void buttonsAndLidWorker(void *, wait_result_t)
                 lidDebounceCnt = 0u;
                 __atomic_store_n(&native_keyboard_lid_closed, lidClosed ? 1u : 0u, __ATOMIC_RELEASE);
                 printf("BALDUR Lid: magnetic folio %s\n", lidClosed ? "CLOSED" : "OPENED");
+                baldur_touch_set_panel_awake(!lidClosed);
                 baldur_hid_notify_lid(lidClosed);
                 if (baldur_backlight_power) {
                     baldur_backlight_power(!lidClosed);

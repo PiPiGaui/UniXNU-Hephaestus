@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // On-device diagnostic. Build with clang++ -O2 -fobjc-arc -std=c++17
 // -I<tree>/drivers/Adreno740 -framework Foundation -framework CoreImage
-// -framework Metal -framework CoreGraphics -framework IOKit -framework AppKit -framework QuartzCore -framework WebKit.
+// -framework Metal -framework IOSurface -framework CoreGraphics -framework IOKit -framework AppKit -framework QuartzCore -framework WebKit.
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreGraphics/CGSession.h>
@@ -2160,6 +2161,551 @@ static int desktopSession(unsigned seconds) {
     return rc;
 }
 
+namespace baldurR151 {
+struct ScopedSurface {
+    IOSurfaceRef ref = nullptr;
+    explicit ScopedSurface(IOSurfaceRef r) : ref(r) {}
+    ~ScopedSurface() { if (ref) CFRelease(ref); }
+};
+static uint32_t deepCfgRef(uint32_t seed, uint32_t tid, unsigned depth, const uint32_t *lut) {
+    uint32_t acc = seed ^ (tid * 0x27d4eb2du);
+    for (unsigned d = 0; d < depth; ++d) {
+        const uint32_t gate = (lut[(acc + d * 17u) & 255u] + tid + d) % 19u;
+        if (gate != 0u) {
+            const uint32_t v = lut[(acc ^ (d * 13u + tid)) & 255u];
+            acc = ((acc * 0x01000193u) ^ v) + d + 1u;
+        } else {
+            const uint32_t v = lut[((acc >> 3) + d * 29u + (tid & 63u)) & 255u];
+            acc = ((acc << 5) | (acc >> 27)) + (v ^ (0x9e3779b9u + d));
+            break;
+        }
+    }
+    return acc;
+}
+static int verifyDeepCfg(id<MTLDevice> gpu, id<MTLCommandQueue> q) {
+    constexpr uint32_t nThreads = 16384u, tgSize = 64u;
+    std::array<uint32_t, 256> lut{};
+    for (uint32_t i = 0; i < 256u; ++i) lut[i] = 0x811c9dc5u ^ (i * 0x01000193u) ^ (i >> 3);
+    id<MTLBuffer> inB = [gpu newBufferWithLength:nThreads * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> lutB = [gpu newBufferWithBytes:lut.data() length:sizeof(lut) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outB = [gpu newBufferWithLength:nThreads * 4u options:MTLResourceStorageModeShared];
+    if (!inB || !lutB || !outB) return 10;
+    auto *inP = static_cast<uint32_t *>(inB.contents);
+    auto *outP = static_cast<uint32_t *>(outB.contents);
+    for (unsigned depth : {36u, 60u}) @autoreleasepool {
+        NSMutableString *msl = [NSMutableString stringWithString:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "kernel void deep_cfg(device const uint *inB [[buffer(0)]],\n"
+             "                     device const uint *lut [[buffer(1)]],\n"
+             "                     device uint *outB [[buffer(2)]],\n"
+             "                     uint tid [[thread_position_in_grid]],\n"
+             "                     uint lid [[thread_index_in_threadgroup]]) {\n"
+             "    threadgroup uint sharedWave[64];\n"
+             "    uint acc = inB[tid] ^ (tid * 0x27d4eb2du);\n"];
+        auto emit = [&](auto &&self, unsigned d) -> void {
+            if (d >= depth) return;
+            [msl appendFormat:@"if (((lut[(acc + %uu) & 255u] + tid + %uu) %% 19u) != 0u) {\n"
+                               "uint v = lut[(acc ^ (%uu + tid)) & 255u];\n"
+                               "acc = ((acc * 0x01000193u) ^ v) + %uu;\n",
+                              d * 17u, d, d * 13u, d + 1u];
+            self(self, d + 1u);
+            [msl appendFormat:@"} else {\n"
+                               "uint v = lut[((acc >> 3) + %uu + (tid & 63u)) & 255u];\n"
+                               "acc = ((acc << 5) | (acc >> 27)) + (v ^ %uu);\n}\n",
+                              d * 29u, 0x9e3779b9u + d];
+        };
+        emit(emit, 0u);
+        [msl appendString:@"    sharedWave[lid] = acc;\n"
+                           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+                           "    outB[tid] = acc ^ sharedWave[(lid + 17u) & 63u];\n}\n"];
+        NSError *err = nil;
+        id<MTLLibrary> lib = [gpu newLibraryWithSource:msl options:nil error:&err];
+        if (!lib) { fprintf(stderr, "verify-cfg depth=%u msl err=%s\n", depth, err.description.UTF8String); return 11; }
+        id<MTLComputePipelineState> pso = [gpu newComputePipelineStateWithFunction:[lib newFunctionWithName:@"deep_cfg"] error:&err];
+        if (!pso) { fprintf(stderr, "verify-cfg depth=%u pso err=%s\n", depth, err.description.UTF8String); return 12; }
+        for (uint32_t i = 0; i < nThreads; ++i) { inP[i] = 0x13579bdfu + i * 31u + depth; outP[i] = 0xdeadbeefu; }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:inB offset:0 atIndex:0];
+        [enc setBuffer:lutB offset:0 atIndex:1];
+        [enc setBuffer:outB offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(nThreads / tgSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(tgSize, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 13;
+        std::vector<uint32_t> ref(nThreads);
+        for (uint32_t i = 0; i < nThreads; ++i) ref[i] = deepCfgRef(inP[i], i, depth, lut.data());
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < nThreads; ++i) {
+            const uint32_t base = i & ~63u, mate = base + (((i & 63u) + 17u) & 63u);
+            if (outP[i] != (ref[i] ^ ref[mate])) ++bad;
+        }
+        printf("verify-deep-cfg depth=%u threads=%u bad=%u\n", depth, nThreads, bad);
+        if (bad) return 14;
+    }
+    return 0;
+}
+static int verifyFormats(id<MTLDevice> gpu, id<MTLCommandQueue> q) {
+    constexpr unsigned W = 257u, H = 131u, blendDraws = 64u;
+    NSString *src = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 tri(uint id [[vertex_id]]) {
+            return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f);
+        }
+        fragment float4 unormPaint(float4 pos [[position]]) {
+            uint2 p = uint2(pos.xy);
+            float r = float((p.x * 3u + 17u) & 255u) / 255.f;
+            float g = float((p.y * 5u + 43u) & 255u) / 255.f;
+            float b = float(((p.x ^ p.y) * 7u + 99u) & 255u) / 255.f;
+            float a = float(((p.x + p.y) & 1u) ? 255u : 180u) / 255.f;
+            return float4(r, g, b, a);
+        }
+        fragment half4 fp16Hdr(float4 pos [[position]]) {
+            uint2 p = uint2(pos.xy);
+            return half4(half(1.5f) + half(p.x & 7u) * half(0.125f),
+                         half(-0.25f) + half(p.y & 3u) * half(0.25f),
+                         half(0.125f) * half((p.x ^ p.y) & 7u), half(1.0f));
+        }
+        fragment half4 fp16Step() {
+            return half4(half(1.f / 64.f), half(3.f / 64.f), half(5.f / 64.f), half(2.f / 64.f));
+        }
+    )msl";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return 20;
+    auto checkUnorm = [&](MTLPixelFormat fmt, const char *name, bool bgra) -> int {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"tri"];
+        pd.fragmentFunction = [lib newFunctionWithName:@"unormPaint"];
+        pd.colorAttachments[0].pixelFormat = fmt;
+        id<MTLRenderPipelineState> pso = [gpu newRenderPipelineStateWithDescriptor:pd error:&err];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = [gpu newTextureWithDescriptor:td];
+        if (!pso || !tex) return 21;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = tex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pso];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 22;
+        std::vector<uint8_t> buf(W * H * 4u, 0);
+        [tex getBytes:buf.data() bytesPerRow:W * 4u fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        unsigned bad = 0;
+        for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+            const int r = int((x * 3u + 17u) & 255u), g = int((y * 5u + 43u) & 255u);
+            const int b = int(((x ^ y) * 7u + 99u) & 255u), a = ((x + y) & 1u) ? 255 : 180;
+            const uint8_t *p = &buf[(y * W + x) * 4u];
+            const int c0 = bgra ? b : r, c2 = bgra ? r : b;
+            bad += (std::abs(int(p[0]) - c0) > 1) || (std::abs(int(p[1]) - g) > 1) ||
+                   (std::abs(int(p[2]) - c2) > 1) || (std::abs(int(p[3]) - a) > 1);
+        }
+        printf("verify-format fmt=%s size=%ux%u bad=%u\n", name, W, H, bad);
+        return bad ? 23 : 0;
+    };
+    if (int rc = checkUnorm(MTLPixelFormatBGRA8Unorm, "BGRA8Unorm", true)) return rc;
+    if (int rc = checkUnorm(MTLPixelFormatRGBA8Unorm, "RGBA8Unorm", false)) return rc;
+    MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+    hd.storageMode = MTLStorageModeShared;
+    hd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> htex = [gpu newTextureWithDescriptor:hd];
+    MTLRenderPipelineDescriptor *hpd = [MTLRenderPipelineDescriptor new];
+    hpd.vertexFunction = [lib newFunctionWithName:@"tri"];
+    hpd.fragmentFunction = [lib newFunctionWithName:@"fp16Hdr"];
+    hpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    id<MTLRenderPipelineState> hpso = [gpu newRenderPipelineStateWithDescriptor:hpd error:&err];
+    hpd.fragmentFunction = [lib newFunctionWithName:@"fp16Step"];
+    hpd.colorAttachments[0].blendingEnabled = YES;
+    hpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+    hpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+    hpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    hpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    id<MTLRenderPipelineState> bpso = [gpu newRenderPipelineStateWithDescriptor:hpd error:&err];
+    if (!htex || !hpso || !bpso) return 24;
+    std::vector<__fp16> hbuf(W * H * 4u);
+    for (int mode = 0; mode < 2; ++mode) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = htex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:mode ? bpso : hpso];
+        for (unsigned d = 0; d < (mode ? blendDraws : 1u); ++d)
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 25;
+        [htex getBytes:hbuf.data() bytesPerRow:W * 8u fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        unsigned bad = 0;
+        for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+            const __fp16 *p = &hbuf[(y * W + x) * 4u];
+            const float want[4] = {
+                mode ? 1.f : (1.5f + float(x & 7u) * 0.125f),
+                mode ? 3.f : (-0.25f + float(y & 3u) * 0.25f),
+                mode ? 5.f : (0.125f * float((x ^ y) & 7u)),
+                mode ? 2.f : 1.f,
+            };
+            for (int c = 0; c < 4; ++c) bad += !std::isfinite(float(p[c])) || float(p[c]) != want[c];
+        }
+        printf("verify-format fmt=%s size=%ux%u bad=%u\n", mode ? "RGBA16Float-blend64" : "RGBA16Float-hdr", W, H, bad);
+        if (bad) return 26;
+    }
+    return 0;
+}
+static int verifyIOSurfaceCoherence(id<MTLDevice> gpu, id<MTLCommandQueue> q) {
+    NSString *src = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 tri(uint id [[vertex_id]]) {
+            return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f);
+        }
+        fragment float4 bgraSurf(float4 pos [[position]], constant uint &r [[buffer(0)]]) {
+            uint2 p = uint2(pos.xy);
+            return float4(float(((p.x >> 2) ^ r) & 255u) / 255.f, float((p.y + r * 5u) & 255u) / 255.f,
+                          float((p.x + r * 11u) & 255u) / 255.f, 1.f);
+        }
+        fragment half4 rghaSurf(float4 pos [[position]], constant uint &r [[buffer(0)]]) {
+            uint2 p = uint2(pos.xy);
+            return half4(half(0.25f) * half((p.x + r) & 7u), half(0.5f) * half((p.y + r) & 3u),
+                         half(1.25f), half(1.0f));
+        }
+    )msl";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return 30;
+    for (int halfFmt = 0; halfFmt < 2; ++halfFmt) @autoreleasepool {
+        const uint32_t W = 320u, H = 128u, bpe = halfFmt ? 8u : 4u;
+        const uint32_t bpr = W * bpe + 256u;
+        const uint32_t fourcc = halfFmt ? 0x52476841u : 0x42475241u;
+        const MTLPixelFormat fmt = halfFmt ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        ScopedSurface surf(IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kIOSurfaceWidth: @(W),
+            (__bridge NSString *)kIOSurfaceHeight: @(H),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(bpe),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(bpr),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(bpr * H),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(fourcc),
+        }));
+        if (!surf.ref) return 31;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> iosTex = [gpu newTextureWithDescriptor:td iosurface:surf.ref plane:0];
+        MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:W height:H / 2u mipmapped:NO];
+        pd.storageMode = MTLStorageModePrivate;
+        pd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> privTex = [gpu newTextureWithDescriptor:pd];
+        MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = [lib newFunctionWithName:@"tri"];
+        rpd.fragmentFunction = [lib newFunctionWithName:halfFmt ? @"rghaSurf" : @"bgraSurf"];
+        rpd.colorAttachments[0].pixelFormat = fmt;
+        id<MTLRenderPipelineState> pso = [gpu newRenderPipelineStateWithDescriptor:rpd error:&err];
+        if (!iosTex || !privTex || !pso) return 32;
+        unsigned bad = 0, padBad = 0;
+        for (uint32_t r = 0; r < 8u; ++r) {
+            const uint8_t guard = uint8_t(0xa5u ^ (r * 17u));
+            IOSurfaceLock(surf.ref, 0, nullptr);
+            memset(IOSurfaceGetBaseAddress(surf.ref), guard, IOSurfaceGetAllocSize(surf.ref));
+            IOSurfaceUnlock(surf.ref, 0, nullptr);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            auto drawHalf = [&](id<MTLTexture> dst, uint32_t h, uint32_t tag) {
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dst;
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setRenderPipelineState:pso];
+                [enc setScissorRect:MTLScissorRect{0, 0, W, h}];
+                [enc setFragmentBytes:&tag length:sizeof(tag) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+            };
+            drawHalf(iosTex, H / 2u, r);
+            drawHalf(privTex, H / 2u, r + 33u);
+            id<MTLBlitCommandEncoder> benc = [cb blitCommandEncoder];
+            [benc copyFromTexture:privTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(W, H / 2u, 1) toTexture:iosTex destinationSlice:0
+                 destinationLevel:0 destinationOrigin:MTLOriginMake(0, H / 2u, 0)];
+            [benc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 33;
+            IOSurfaceLock(surf.ref, kIOSurfaceLockReadOnly, nullptr);
+            const auto *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surf.ref));
+            const size_t realBpr = IOSurfaceGetBytesPerRow(surf.ref);
+            for (uint32_t y = 0; y < H; ++y) {
+                const uint8_t *row = base + y * realBpr;
+                const uint32_t tag = (y < H / 2u) ? r : (r + 33u);
+                const uint32_t ly = (y < H / 2u) ? y : (y - H / 2u);
+                for (uint32_t x = 0; x < W; ++x) {
+                    if (!halfFmt) {
+                        const uint32_t want = 0xff000000u | ((((x >> 2) ^ tag) & 255u) << 16) |
+                                              (((ly + tag * 5u) & 255u) << 8) | ((x + tag * 11u) & 255u);
+                        uint32_t got = 0;
+                        memcpy(&got, row + x * 4u, 4u);
+                        bad += got != want;
+                    } else {
+                        __fp16 px[4];
+                        memcpy(px, row + x * 8u, 8u);
+                        bad += float(px[0]) != 0.25f * float((x + tag) & 7u) ||
+                               float(px[1]) != 0.5f * float((ly + tag) & 3u) ||
+                               float(px[2]) != 1.25f || float(px[3]) != 1.0f;
+                    }
+                }
+                for (size_t pad = W * bpe; pad < realBpr; ++pad) padBad += row[pad] != guard;
+            }
+            IOSurfaceUnlock(surf.ref, kIOSurfaceLockReadOnly, nullptr);
+        }
+        printf("verify-iosurface fourcc=%s rounds=8 pixel_bad=%u pad_bad=%u\n",
+               halfFmt ? "RGhA" : "BGRA", bad, padBad);
+        if (bad || padBad) return 34;
+    }
+    return 0;
+}
+static int runBenchAndPacing(id<MTLDevice> gpu, id<MTLCommandQueue> q, bool benchMode,
+                             unsigned frames, unsigned paceHz, unsigned seconds, bool jsonOut) {
+    NSString *src = @R"msl(
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void fp32_fma(device float4 *io [[buffer(0)]], constant float4 &k [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            float4 a = io[i], b = k, c = a + b, d = a - b;
+            for (uint n = 0; n < 256u; ++n) {
+                a = fma(a, b, c); d = fma(d, b, a); c = fma(c, b, d); a = fma(a, b, d);
+            }
+            io[i] = a + c + d;
+        }
+        kernel void fp16_fma(device half4 *io [[buffer(0)]], constant half4 &k [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            half4 a = io[i], b = k, c = a + b, d = a - b;
+            for (uint n = 0; n < 256u; ++n) {
+                a = fma(a, b, c); d = fma(d, b, a); c = fma(c, b, d); a = fma(a, b, d);
+            }
+            io[i] = a + c + d;
+        }
+        kernel void stream_copy(device const uint4 *src [[buffer(0)]], device uint4 *dst [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            dst[i] = src[i] ^ uint4(0x55aa55aau);
+        }
+        vertex float4 tri(uint id [[vertex_id]]) {
+            return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f);
+        }
+        fragment half4 layerMix(float4 pos [[position]], constant uint &f [[buffer(0)]]) {
+            uint2 p = uint2(pos.xy);
+            return half4(half(((p.x + f * 7u) & 255u) / 255.f), half(((p.y + f * 3u) & 255u) / 255.f), half(0.625f), half(1.f));
+        }
+        fragment float4 resolveOut(float4 pos [[position]], texture2d<half> src [[texture(0)]]) {
+            constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);
+            return float4(src.sample(s, pos.xy));
+        }
+    )msl";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [gpu newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return 40;
+    double fp32Gflops = 0., fp16Gflops = 0., bwGBs = 0.;
+    if (benchMode) {
+        constexpr uint32_t elems = 262144u;
+        id<MTLComputePipelineState> p32 = [gpu newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fp32_fma"] error:&err];
+        id<MTLComputePipelineState> p16 = [gpu newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fp16_fma"] error:&err];
+        id<MTLComputePipelineState> pBw = [gpu newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stream_copy"] error:&err];
+        constexpr size_t bwBytes = 16u * 1024u * 1024u;
+        id<MTLBuffer> bA = [gpu newBufferWithLength:bwBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB = [gpu newBufferWithLength:bwBytes options:MTLResourceStorageModeShared];
+        if (!p32 || !p16 || !pBw || !bA || !bB) return 41;
+        const double stageMs = std::max(250., seconds * 500.);
+        auto runAlu = [&](id<MTLComputePipelineState> pso, bool halfMode) -> double {
+            const float kf[4] = {0.5f, 0.25f, 0.125f, 0.5f};
+            const __fp16 kh[4] = {0.5f, 0.25f, 0.125f, 0.5f};
+            memset(bA.contents, 0, elems * (halfMode ? 8u : 16u));
+            unsigned iters = 0;
+            const double t0 = ms();
+            while (ms() - t0 < stageMs || iters < 4u) @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bA offset:0 atIndex:0];
+                if (halfMode) [enc setBytes:kh length:sizeof(kh) atIndex:1];
+                else [enc setBytes:kf length:sizeof(kf) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(elems / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return -1.;
+                ++iters;
+            }
+            const double dt = (ms() - t0) * 1e-3;
+            const double ops = double(iters) * double(elems) * 4. * 256. * 8.;
+            return dt > 0. ? (ops * 1e-9 / dt) : 0.;
+        };
+        fp32Gflops = runAlu(p32, false);
+        fp16Gflops = runAlu(p16, true);
+        if (fp32Gflops < 0. || fp16Gflops < 0.) return 42;
+        auto *srcW = static_cast<uint32_t *>(bA.contents), *dstW = static_cast<uint32_t *>(bB.contents);
+        for (size_t i = 0; i < bwBytes / 4u; ++i) { srcW[i] = uint32_t(0x9e3779b9u ^ i); dstW[i] = 0; }
+        unsigned bwIters = 0;
+        const double t0 = ms();
+        while (ms() - t0 < stageMs || bwIters < 4u) @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pBw];
+            [enc setBuffer:bA offset:0 atIndex:0];
+            [enc setBuffer:bB offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((bwBytes / 16u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 43;
+            ++bwIters;
+        }
+        const double bwSec = (ms() - t0) * 1e-3;
+        if (dstW[0] != (srcW[0] ^ 0x55aa55aau) || dstW[bwBytes / 4u - 1u] != (srcW[bwBytes / 4u - 1u] ^ 0x55aa55aau)) return 44;
+        bwGBs = (double(bwIters) * double(bwBytes) * 2. * 1e-9) / std::max(bwSec, 1e-6);
+        printf("bench-alu fp32_gflops=%.2f fp16_gflops=%.2f mem_bw_gbs=%.2f\n", fp32Gflops, fp16Gflops, bwGBs);
+    }
+    const unsigned W = benchMode ? 3840u : 1280u, H = benchMode ? 2160u : 720u;
+    MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
+    hd.storageMode = MTLStorageModePrivate;
+    hd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> htex = [gpu newTextureWithDescriptor:hd];
+    ScopedSurface surf(IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kIOSurfaceWidth: @(W), (__bridge NSString *)kIOSurfaceHeight: @(H),
+        (__bridge NSString *)kIOSurfaceBytesPerElement: @(4), (__bridge NSString *)kIOSurfaceBytesPerRow: @(W * 4u),
+        (__bridge NSString *)kIOSurfaceAllocSize: @(W * H * 4u), (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241u),
+    }));
+    if (!htex || !surf.ref) return 45;
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    od.storageMode = MTLStorageModeShared;
+    od.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> outTex = [gpu newTextureWithDescriptor:od iosurface:surf.ref plane:0];
+    MTLRenderPipelineDescriptor *pd1 = [MTLRenderPipelineDescriptor new];
+    pd1.vertexFunction = [lib newFunctionWithName:@"tri"];
+    pd1.fragmentFunction = [lib newFunctionWithName:@"layerMix"];
+    pd1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    id<MTLRenderPipelineState> pso1 = [gpu newRenderPipelineStateWithDescriptor:pd1 error:&err];
+    MTLRenderPipelineDescriptor *pd2 = [MTLRenderPipelineDescriptor new];
+    pd2.vertexFunction = [lib newFunctionWithName:@"tri"];
+    pd2.fragmentFunction = [lib newFunctionWithName:@"resolveOut"];
+    pd2.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pso2 = [gpu newRenderPipelineStateWithDescriptor:pd2 error:&err];
+    if (!outTex || !pso1 || !pso2) return 46;
+    const unsigned warmup = 8u;
+    NSDictionary *perfBefore = readPerf(), *poolBefore = readPool();
+    std::vector<double> frameMs;
+    frameMs.reserve(frames);
+    const uint64_t periodNs = paceHz ? (1000000000ULL / paceHz) : 0ULL;
+    uint64_t nextDue = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (unsigned f = 0; f < warmup + frames; ++f) @autoreleasepool {
+        if (periodNs) {
+            nextDue += periodNs;
+            const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (nextDue > now) {
+                const uint64_t waitNs = nextDue - now;
+                timespec ts{time_t(waitNs / 1000000000ULL), long(waitNs % 1000000000ULL)};
+                nanosleep(&ts, nullptr);
+            } else nextDue = now;
+        }
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp1.colorAttachments[0].texture = htex;
+        rp1.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
+        [e1 setRenderPipelineState:pso1];
+        [e1 setFragmentBytes:&f length:sizeof(f) atIndex:0];
+        [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e1 endEncoding];
+        MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp2.colorAttachments[0].texture = outTex;
+        rp2.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rp2];
+        [e2 setRenderPipelineState:pso2];
+        [e2 setFragmentTexture:htex atIndex:0];
+        [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [e2 endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return 47;
+        if (f >= warmup) frameMs.push_back((t1 - t0) * 1e-6);
+    }
+    NSDictionary *perfAfter = readPerf(), *poolAfter = readPool();
+    IOSurfaceLock(surf.ref, kIOSurfaceLockReadOnly, nullptr);
+    const auto *px = static_cast<const uint32_t *>(IOSurfaceGetBaseAddress(surf.ref));
+    const uint32_t lastF = warmup + frames - 1u;
+    const uint32_t want0 = 0xff000000u | (((lastF * 7u) & 255u) << 16) | (((lastF * 3u) & 255u) << 8) | 159u;
+    const bool witnessOk = ((px[0] >> 24) == 0xffu) && (std::abs(int((px[0] >> 16) & 255u) - int((want0 >> 16) & 255u)) <= 2) &&
+                           (std::abs(int((px[0] >> 8) & 255u) - int((want0 >> 8) & 255u)) <= 2);
+    IOSurfaceUnlock(surf.ref, kIOSurfaceLockReadOnly, nullptr);
+    if (!witnessOk) return 48;
+    std::sort(frameMs.begin(), frameMs.end());
+    const size_t n = frameMs.size();
+    double sum = 0.;
+    size_t miss120 = 0, miss60 = 0;
+    for (double v : frameMs) { sum += v; miss120 += v > 8.333; miss60 += v > 16.667; }
+    const double p50 = frameMs[(50 * n - 1) / 100], p95 = frameMs[(95 * n - 1) / 100];
+    const double p99 = frameMs[(99 * n - 1) / 100], hi = frameMs.back();
+    const double fps = sum > 0. ? (1000. * double(n) / sum) : 0.;
+    const long long underDelta = (perfBefore && perfAfter) ?
+        (counterValue(perfAfter[@"dp_under"]) - counterValue(perfBefore[@"dp_under"])) : 0;
+    NSString *poolTxt = poolSummary(poolBefore, poolAfter, true);
+    printf("%s size=%ux%u frames=%zu gpu_fps=%.2f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f"
+           " miss_8.33ms=%zu miss_16.67ms=%zu dp_under_delta=%lld pool=%s\n",
+           benchMode ? "bench-compositor" : "verify-pacing", W, H, n, fps, p50, p95, p99, hi,
+           miss120, miss60, underDelta, poolTxt ? [poolTxt stringByReplacingOccurrencesOfString:@" " withString:@","].UTF8String : "na");
+    if (jsonOut) {
+        printf("{\"mode\":\"%s\",\"gpu\":\"%s\",\"fp32_gflops\":%.2f,\"fp16_gflops\":%.2f,\"mem_bw_gbs\":%.2f,"
+               "\"frames\":%zu,\"gpu_fps\":%.2f,\"p50_ms\":%.3f,\"p95_ms\":%.3f,\"p99_ms\":%.3f,"
+               "\"max_ms\":%.3f,\"miss_8_33ms\":%zu,\"miss_16_67ms\":%zu,\"dp_under_delta\":%lld}\n",
+               benchMode ? "bench" : "verify", gpu.name.UTF8String, fp32Gflops, fp16Gflops, bwGBs,
+               n, fps, p50, p95, p99, hi, miss120, miss60, underDelta);
+    }
+    return underDelta > 0 ? 49 : 0;
+}
+static int runVerifyOrBench(id<MTLDevice> gpu, int argc, char **argv) {
+    const bool benchMode = !strcmp(argv[1], "bench");
+    unsigned frames = benchMode ? 60u : 120u, paceHz = 0u, seconds = 2u;
+    bool jsonOut = false;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--json")) jsonOut = true;
+        else if (!strncmp(argv[i], "--frames=", 9)) {
+            char *e = nullptr; long v = strtol(argv[i] + 9, &e, 10);
+            if (!e || *e || v < 4 || v > 10000) return 2;
+            frames = unsigned(v);
+        } else if (!strncmp(argv[i], "--pace=", 7)) {
+            char *e = nullptr; long v = strtol(argv[i] + 7, &e, 10);
+            if (!e || *e || v < 1 || v > 1000) return 2;
+            paceHz = unsigned(v);
+        } else if (!strncmp(argv[i], "--seconds=", 10)) {
+            char *e = nullptr; long v = strtol(argv[i] + 10, &e, 10);
+            if (!e || *e || v < 1 || v > 120) return 2;
+            seconds = unsigned(v);
+        } else return 2;
+    }
+    id<MTLCommandQueue> q = [gpu newCommandQueue];
+    if (!q) return 2;
+    if (!benchMode) {
+        if (int rc = verifyFormats(gpu, q)) return rc;
+        if (int rc = verifyDeepCfg(gpu, q)) return rc;
+        if (int rc = verifyIOSurfaceCoherence(gpu, q)) return rc;
+    }
+    if (int rc = runBenchAndPacing(gpu, q, benchMode, frames, paceHz, seconds, jsonOut)) return rc;
+    puts(benchMode ? "PASS baldur-metal-check bench" : "PASS baldur-metal-check verify");
+    return 0;
+}
+} // namespace baldurR151
+
 int main(int argc, char **argv) { @autoreleasepool {
     // A trace is often piped over SSH. Flush at each complete row instead
     // of writing a separate packet-sized fragment for every scalar.
@@ -2270,6 +2816,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     id<MTLDevice> gpu=MTLCreateSystemDefaultDevice();
     if (!gpu) return 2;
     printf("gpu=%s\n",gpu.name.UTF8String);
+    if (argc>1 && (!strcmp(argv[1],"verify") || !strcmp(argv[1],"bench")))
+        return baldurR151::runVerifyOrBench(gpu, argc, argv);
     if (argc>1 && !strcmp(argv[1],"pool")) return argc==2 ? poolBatches(gpu) : 2;
     if (argc>1 && !strcmp(argv[1],"layers")) return layers(gpu);
     if (argc>1 && !strcmp(argv[1],"fullscreen")) return fullscreen(gpu,false);

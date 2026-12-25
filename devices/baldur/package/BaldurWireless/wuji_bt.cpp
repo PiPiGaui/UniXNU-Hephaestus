@@ -298,7 +298,7 @@ WujiBtState *getOrAllocState() {
 	if (PE_parse_boot_argn("wuji-bt-sleep", &allowSleep, sizeof(allowSleep)) && allowSleep != 0U) {
 		cand->ibsKeepAwake = false;
 	}
-	cand->coldHold = cand->tbDiag == 3U && !allowSleep;
+	cand->coldHold = !allowSleep;
 	if (!__atomic_compare_exchange_n(&gBt, &st, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		IOFreeData(cand, sizeof(WujiBtState));
 		return st;
@@ -912,6 +912,10 @@ void trackRxIbsBytes(WujiBtState *st, const uint8_t *bytes, size_t len) {
 				st->rxH4Type    = b;
 				st->rxH4HdrLen  = 0U;
 				st->rxH4HdrNeed = (b == 4U) ? 2U : (b == 3U) ? 3U : 4U;
+			} else if (b == 0x31U || b == 0x32U) {
+				st->rxH4Type    = b;
+				st->rxH4HdrLen  = 0U;
+				st->rxH4HdrNeed = 2U;
 			} else {
 				/* Mirrors qbt_receive(): skip remainder of buffer on malformed leading byte */
 				break;
@@ -922,7 +926,13 @@ void trackRxIbsBytes(WujiBtState *st, const uint8_t *bytes, size_t len) {
 			st->rxH4Hdr[st->rxH4HdrLen++] = bytes[i++];
 			if (--st->rxH4HdrNeed == 0U) {
 				const uint8_t t = st->rxH4Type;
-				if (t == 4U) {
+				if ((t == 0x31U || t == 0x32U) && st->rxH4HdrLen == 2U && st->rxH4Hdr[0] == 0x00U) {
+					st->rxH4HdrNeed = (st->rxH4Hdr[1] == 0xF1U) ? 2U : 1U;
+					continue;
+				}
+				if (t == 0x31U || t == 0x32U) {
+					st->rxH4Body = st->rxH4Hdr[st->rxH4HdrLen - 1U];
+				} else if (t == 4U) {
 					st->rxH4Body = st->rxH4Hdr[1];
 				} else if (t == 3U) {
 					st->rxH4Body = st->rxH4Hdr[2];
@@ -983,10 +993,10 @@ void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4L
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st || !h4 || h4Len < 4U) return;
 	st->lastTxOp = opcode;
+	/* Reset and Read Local Version are the first two commands during macOS startup. */
+	if (opcode == 0x0C03U || opcode == 0x1001U)
+		st->fastPollUntil = nowNs(nullptr) + 1000000000ULL;
 	if (st->tbDiag) {
-		/* Reset and Read Local Version are the first two commands during macOS startup. */
-		if (opcode == 0x0C03U || opcode == 0x1001U)
-			st->fastPollUntil = nowNs(nullptr) + 1000000000ULL;
 		return; /* Trace the filter result below, without command parameters. */
 	}
 	const uint8_t plen = h4[3];
@@ -1019,23 +1029,22 @@ void traceScanCb(void *ctx, bool tx, uint8_t type, const uint8_t *p, size_t n) {
 		const uint16_t op = p[0] | (static_cast<uint16_t>(p[1]) << 8);
 		const bool params = op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS && n >= 11U;
 		const bool enable = op == 0x2042U && n >= 9U;
-		/* Mode 3 watched only the first parameter request. Mode 4 also
-		 * tracks each later disable / reconfigure / enable transition. */
-		const bool watch = st->tbDiag == 4U ? (params || enable)
-		    : (params && !st->scanAnswered && st->hciLogSession == 1U);
+		/* Default self-heal watches 0x2041 & 0x2042 during cold startup (2s timeout). */
+		const bool watch = (params || enable) &&
+		    (st->tbDiag == 4U || !st->scanAnswered || st->hciLogSession <= 2U);
 		if (watch && !st->scanReplyBy) {
 			st->scanWatchOp = op;
-			st->scanReplyBy = nowNs(nullptr) + 3000000000ULL;
+			st->scanReplyBy = nowNs(nullptr) + 2000000000ULL;
 		}
 		if (params) {
 			st->scanInterval = p[7] | (p[8] << 8);
 			st->scanWindow = p[9] | (p[10] << 8);
-			if (++st->scanTxCount <= 6U)
+			if (++st->scanTxCount <= 6U && st->tbDiag >= 3U)
 				printf("[tb-bt] scan tx=2041 session=%u phy=%x type=%u interval=%u window=%u clamps=%u held=%llu\n",
 				       st->hciLogSession, p[5], p[6], st->scanInterval,
 				       st->scanWindow, st->txFilter.coex_clamps,
 				       static_cast<unsigned long long>(st->ibsSleepSuppressed));
-		} else if (enable && st->scanTxCount <= 6U) {
+		} else if (enable && st->scanTxCount <= 6U && st->tbDiag >= 3U) {
 			printf("[tb-bt] scan tx=2042 enable=%u\n", p[3]);
 		}
 	} else if (!tx && type == 4U && n >= 6U && (p[0] == 0x0EU || p[0] == 0x0FU)) {
@@ -1048,7 +1057,8 @@ void traceScanCb(void *ctx, bool tx, uint8_t type, const uint8_t *p, size_t n) {
 			st->coldHoldUntil = 0ULL;
 		}
 		const uint8_t status = p[0] == 0x0EU ? p[5] : p[2];
-		if ((op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS || op == 0x2042U) &&
+		if (st->tbDiag >= 3U &&
+		    (op == WUJI_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS || op == 0x2042U) &&
 		    (st->scanTxCount <= 6U || status))
 			printf("[tb-bt] scan rx=%04x status=%02x\n", op, status);
 	}
@@ -1080,8 +1090,8 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 			st->lastRxOp = op;
 			st->lastRxStatus = rs;
 		}
+		if (op && op == st->watchOp) st->watchOp = 0U;
 		if (st->tbDiag) {
-			if (op && op == st->watchOp) st->watchOp = 0U;
 			if (st->tbDiag >= 3U && evt == 0x3EU && n >= 5U && taken == n &&
 			    (bytes[3] == 0x02U || bytes[3] == 0x0DU) && bytes[4]) {
 				if (!st->scanReports)
@@ -1676,8 +1686,12 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 		}
 	}
 
-	/* Release BT_EN HIGH, settle 100 ms, check SW_CTRL (GPIO 18), THEN mux UART GPIOs 24..27 func 1 */
+	/* Mux QUP3 SE5 UART GPIOs 24..27 func 1 BEFORE asserting BT_EN HIGH so TXD is idle-high
+	 * and RFR_N is deasserted (G_RFR_OFF from qbt_geni_prepare) throughout Brahma ROM reset. */
 	setStage(st, "bt-en-high", -7);
+	setUartPins(st, true);
+	disarmRxWake(st);
+	IODelay(200);
 	rc = wuji_wcn_set_bt_en(true);
 	if (rc != 0) {
 		setStage(st, "bt-en-hi-fail", rc);
@@ -1686,8 +1700,6 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	}
 	IOSleep(100);
 	st->swCtrlIo = rd32(st->tlmm.va, tlmmPinOff(WUJI_BT_GPIO_SW_CTRL) + WUJI_TLMM_PIN_IN_OUT_OFF);
-	setUartPins(st, true);
-	disarmRxWake(st);
 	IOLog("wuji: bt: step=7/bt-en-hi sw=%u\r\n", st->swCtrlIo & 1U);
 	wlog("wuji: bt: bt-en-hi sw=%u\r\n", st->swCtrlIo & 1U);
 	if (stopAt == 7U) { setStage(st, "STOP-7-bt-en-hi", 0); return 0; }
@@ -1908,7 +1920,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 		fwGetCb,
 		fwPutCb,
 		coreLogCb,
-		st->tbDiag >= 3U ? traceScanCb : nullptr
+		traceScanCb
 	};
 	st->core = qbt_create(&ops);
 	if (!st->core) {
@@ -2031,7 +2043,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 					qbt_fail(st->core, -ETIMEDOUT);
 				}
 			}
-			if (st->tbDiag >= 2U && st->service && st->watchOp && nowNs(nullptr) >= checkReplyAt) {
+			if (st->service && st->watchOp && nowNs(nullptr) >= checkReplyAt) {
 				/* Keep the first slow command visible even after bluetoothd has restarted. */
 				if (!slowTx) {
 					slowTx = st->watchOp;
@@ -2043,12 +2055,12 @@ void btWorkerThread(void *arg, wait_result_t) {
 			}
 			if (active != st->service) {
 				st->scanReplyBy = 0ULL;
-				if (st->tbDiag >= 2U && active) {
+				if (active) {
 					openDma = st->geni.stats.tx_dma;
 					openRx = st->hciRxEvents;
 					resetBlocked = false;
 					st->watchOp = 0U;
-				} else if (st->tbDiag >= 2U && st->clocked && !st->gated && st->geni.state == QBT_GENI_RUN) {
+				} else if (st->clocked && !st->gated && st->geni.state == QBT_GENI_RUN) {
 					/* Sample before qbt_set_service(false) discards unsent host bytes. */
 					const uint32_t status = rd32(st->uart.va, 0x40U);
 					const uint32_t fifo = rd32(st->uart.va, 0x800U);
@@ -2059,9 +2071,11 @@ void btWorkerThread(void *arg, wait_result_t) {
 					const bool reset = recoveriesLeft && resetBlocked && st->watchOp == 0x1001U &&
 					    nowNs(nullptr) >= checkReplyAt && openRx == st->hciRxEvents &&
 					    (st->tbDiag == 4U || (stuck && openDma == st->geni.stats.tx_dma));
-					printf("[tb-bt] slow=%04x prev_rx=%04x last=%04x/%04x room=%u busy=%u status=%x fifo=%x cts=%u reset=%u\n",
-					       slowTx, slowRx, st->lastTxOp, st->lastRxOp, static_cast<unsigned>(qbt_transmit_capacity(st->core)),
-					       st->geni.tx_busy ? 1U : 0U, status, fifo, cts, reset ? 1U : 0U);
+					if (st->tbDiag >= 2U || reset) {
+						printf("[tb-bt] slow=%04x prev_rx=%04x last=%04x/%04x room=%u busy=%u status=%x fifo=%x cts=%u reset=%u\n",
+						       slowTx, slowRx, st->lastTxOp, st->lastRxOp, static_cast<unsigned>(qbt_transmit_capacity(st->core)),
+						       st->geni.tx_busy ? 1U : 0U, status, fifo, cts, reset ? 1U : 0U);
+					}
 					if (reset) {
 						/* Reuse normal fault shutdown. Next client starts real firmware again. */
 						--recoveriesLeft;
@@ -2103,7 +2117,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 					const uint32_t before = st->txFilter.cmds_seen;
 					const int rc = wuji_bt_tx_filter_feed(&st->txFilter, txBuf, n, wifiCoex,
 					                                      txFilterEmitCb, txFilterCmdHookCb, st);
-					if (st->tbDiag >= 2U && !rc && st->txFilter.cmds_seen != before && st->lastTxOp != 0x0C35U) {
+					if (!rc && st->txFilter.cmds_seen != before && st->lastTxOp != 0x0C35U) {
 						/* Host Number Of Completed Packets has no success event. */
 						st->watchOp = st->lastTxOp;
 						checkReplyAt = nowNs(nullptr) + 2000000000ULL;
@@ -2144,7 +2158,8 @@ void btWorkerThread(void *arg, wait_result_t) {
 		                   ? qbt_geni_deadline(&st->geni) : UINT64_MAX;
 		if (gdl < dl) dl = gdl;
 		if (st->scanReplyBy && st->scanReplyBy < dl) dl = st->scanReplyBy;
-		if (st->tbDiag && st->service && st->powered && !st->stage1Only) {
+		if (st->watchOp && checkReplyAt && checkReplyAt < dl) dl = checkReplyAt;
+		if (st->service && st->powered && !st->stage1Only) {
 			/* Bound a missed completion IRQ without delaying any earlier protocol timer. */
 			const uint64_t now = nowNs(nullptr);
 			const uint64_t poll = now + (now < st->fastPollUntil ? 10000000ULL : 1000000000ULL);

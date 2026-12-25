@@ -121,6 +121,13 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_EMERGENCY          0x4U
 #define WUJI_THERM_SCREEN_OFF         (1U << 8)
 #define WUJI_THERM_HOLD_COOL          (1U << 9)
+#define WUJI_THERM_DISP_ACTIVE        (1U << 10)
+#define WUJI_THERM_EXT_ACTIVE         (1U << 11)
+
+/* Opt-in joint CPU-display-thermal policy bits (hw.baldur_cpu_joint_policy, default 0). */
+#define WUJI_CPU_JOINT_PER_CLUSTER_T1 (1U << 0)
+#define WUJI_CPU_JOINT_DISP_BOOST     (1U << 1)
+#define WUJI_CPU_JOINT_MASK           0x3U
 
 /* First tier is adjustable in whole degrees C. All tiers retain 3 C hysteresis. */
 #define WUJI_THERM_TIER1_MIN_C        55U
@@ -158,6 +165,13 @@ struct wuji_cpufreq_gov {
 	uint64_t peak_until_ms[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t gpu_sample_ms;
 	uint64_t gpu_recent_ms[4]; /* Earliest possible times of the last four cold submits. */
+	uint32_t joint_policy;                           /* 0=default, bit0=per-cluster T1, bit1=disp boost */
+	uint8_t  dom_tier[WUJI_SCMI_MAX_DOMAINS];        /* per-cluster effective tier (0..3) */
+	uint8_t  dom_hold_cool[WUJI_SCMI_MAX_DOMAINS];   /* per-cluster R95 hotspot-dropout hold */
+	int32_t  dom_temp_dc[WUJI_SCMI_MAX_DOMAINS];     /* per-cluster hottest TSENS reading (0.1 C) */
+	uint32_t dom_hotspot_bit[WUJI_SCMI_MAX_DOMAINS]; /* per-cluster local hotspot channel bit */
+	uint64_t disp_hold_until_ms;                     /* display swap/latch activity hold */
+	uint64_t ext_hold_until_ms;                      /* external DP activity hold */
 };
 
 static inline uint32_t
@@ -196,6 +210,11 @@ void     wuji_cpufreq_compute_cluster_busy(uint64_t dt_ticks,
                                            uint16_t busy_pm_out[WUJI_SCMI_MAX_DOMAINS]);
 uint32_t wuji_cpufreq_tsens_flags(struct wuji_cpufreq_gov *g,
                                    uint32_t valid_mask, uint32_t hottest_bit);
+uint32_t wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domain,
+                                      uint32_t valid_mask, uint32_t hottest_bit);
+#ifdef KERNEL
+uint32_t baldur_cpu_joint_policy_get(void);
+#endif
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],
                                uint32_t num_domains);

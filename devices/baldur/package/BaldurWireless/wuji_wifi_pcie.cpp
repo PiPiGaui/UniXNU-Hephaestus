@@ -36,6 +36,7 @@
 #include "wuji_goodix_proto.h"
 #include "wuji_wifi_proto.h"
 #include "wuji_pcie0_phy_table.h"
+#include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
 #include "wuji_gcc_arbiter.h"
 #include "wuji_wcn_power.h"
 #include "wuji_wifi_stage2.h"
@@ -172,6 +173,7 @@ struct WifiSaved {
 	uint32_t sidTbl[256];
 	uint32_t rpXcap, rpCmd, rpWin;
 	uint32_t epCmd, bar0, bar1;
+	uint16_t rpLnkCtl, epLnkCtl;
 	bool     bar64;
 	uint32_t ufsCensus[4];
 	bool     ufsCensusValid;
@@ -410,8 +412,14 @@ void quiesceLocked(const char *reason) {
 	if ((d & kDoneBar0) && gWifi.epCfg.va && gWifi.dmCore.va && gWifi.iatu.va) {
 		if (epLive) {
 			wr32(gWifi.epCfg.va, 0x0004U, (rd32(gWifi.epCfg.va, 0x0004U) & 0xFFFF0000U) | gWifi.saved.epCmd);
+			if (gWifi.epPcieCap != 0U) {
+				wr32(gWifi.epCfg.va, gWifi.epPcieCap + 0x10U, gWifi.saved.epLnkCtl);
+			}
 		}
 		wr32(gWifi.iatu.va, 0x0204U, 0U);
+		if (gWifi.saved.rpXcap != 0U) {
+			wr32(gWifi.dmCore.va, gWifi.saved.rpXcap + 0x10U, gWifi.saved.rpLnkCtl);
+		}
 		wr32(gWifi.dmCore.va, 0x0004U, gWifi.saved.rpCmd);
 		wr32(gWifi.dmCore.va, 0x0020U, gWifi.saved.rpWin);
 		if (epLive) {
@@ -501,7 +509,7 @@ int bringUpLocked() {
 	uint32_t g19 = gpioReadCfg(WUJI_GPIO_WLAN_SW_CTRL);
 	gpioWriteCfg(WUJI_GPIO_PCIE0_CLKREQ, (1U << 2) | 3U);
 	gpioWriteCfg(WUJI_GPIO_PCIE0_WAKE, 3U);
-	gpioWriteCfg(WUJI_GPIO_WLAN_HOST_SOL, (1U << 6) | 1U);
+	(void)baldur_tlmm_config_gpio(WUJI_GPIO_WLAN_HOST_SOL, false, false, 1U, 1U);
 	gpioWriteCfg(WUJI_GPIO_SW_CTRL, (g18 & ~0x3CU) | (1U << 2));
 	gpioWriteCfg(WUJI_GPIO_WLAN_SW_CTRL, (g19 & ~0x3CU) | (1U << 2));
 	gpioWriteCfg(WUJI_GPIO_WLAN_EN, (1U << 9) | (7U << 6) | 3U);
@@ -716,6 +724,18 @@ int bringUpLocked() {
 		}
 	}
 
+	/* Clear ASPM L0s/L1 (LNKCTL[1:0]) on both EP and RC so idle links never drop out of L0.
+	 * Write 0 to upper 16 bits to avoid clearing RW1C LNKSTA status bits [31:30]. */
+	gWifi.saved.rpLnkCtl = gWifi.saved.rpXcap
+	    ? static_cast<uint16_t>(rd32(gWifi.dmCore.va, gWifi.saved.rpXcap + 0x10U) & 0xFFFFU) : 0U;
+	gWifi.saved.epLnkCtl = gWifi.epPcieCap
+	    ? static_cast<uint16_t>(rd32(gWifi.epCfg.va, gWifi.epPcieCap + 0x10U) & 0xFFFFU) : 0U;
+	if (gWifi.epPcieCap != 0U) {
+		wr32(gWifi.epCfg.va, gWifi.epPcieCap + 0x10U, static_cast<uint32_t>(gWifi.saved.epLnkCtl & ~0x3U));
+	}
+	if (gWifi.saved.rpXcap != 0U) {
+		wr32(gWifi.dmCore.va, gWifi.saved.rpXcap + 0x10U, static_cast<uint32_t>(gWifi.saved.rpLnkCtl & ~0x3U));
+	}
 	gWifi.saved.bar0  = rd32(gWifi.epCfg.va, 0x0010U);
 	gWifi.saved.bar1  = rd32(gWifi.epCfg.va, 0x0014U);
 	gWifi.saved.epCmd = rd32(gWifi.epCfg.va, 0x0004U) & 0xFFFFU;

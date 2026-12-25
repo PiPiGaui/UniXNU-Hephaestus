@@ -6,7 +6,7 @@ IOTimerEventSource *tbExtTimer;
 IOInterruptEventSource *tbExtWake;
 uint64_t tbExtPoll, tbExtNext, tbExtInterval, tbExtAnchor;
 uint32_t tbExtStreamEpoch;
-uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales;
+uint32_t tbExtRate, tbExtFrames, tbExtRetries, tbExtDrops, tbExtRejects, tbExtScales, tbExtProbeFrame;
 bool tbExtTicking, tbExtDraining, tbExtDrainPending, tbExtAdjusted;
 const OriginalLegacySwapRequest *tbExtHead;
 uint64_t tbExtSince, tbExtFenceStart, tbExtSlotStart;
@@ -106,6 +106,7 @@ struct TbExtFrame {
     IOMemoryDescriptor *memory;
     uint64_t base, bytes;
     uint32_t stride, format;
+    bool half;
 };
 
 // First ready attempt for this head. The family owns the descriptor;
@@ -254,7 +255,10 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
         ticket.ready=ready;
         if(!s)return native_legacy_blank_state(update,ready,bg);
         // With a real layer 0, bit 0 can also mean already completed.
-        if(!native_legacy_single_layer_state(update,ready&~1U,bg))return false;
+        // Accept pillarboxed/letterboxed swaps that paint an opaque black background.
+        const bool blackBg=update==0x80000001U && bg==0xff000000U && !(ready & ~0x80000001U);
+        if(!blackBg && !native_legacy_single_layer_state(update,ready&~1U,bg))return false;
+        if((word(0x268u) & 7U)!=0U)return false;
         memcpy(ticket.src,bytes+kRequestRect0,sizeof(ticket.src));
         memcpy(ticket.dst,bytes+kRequestRect1,sizeof(ticket.dst));
         ticket.scaled=!native_legacy_is_full_rect(ticket.src,tbExtWidth,tbExtHeight) ||
@@ -270,17 +274,21 @@ bool tbExtFrame(const OriginalLegacySwapRequest *request,TbExtFrame &f,TbExtTick
     }
     if(!s->metaCast("IOSurface"))return false;
     f.format=native_legacy_surface_format(s);
+    const uint32_t planes=native_legacy_surface_planes(s);
+    f.half=nativeHalf(f.format,planes);
     const auto *src=ticket.src;
-    if(!nativeBgra(f.format,native_legacy_surface_planes(s)) ||
+    if((!f.half && !nativeBgra(f.format,planes)) ||
+       (f.half && (!&baldur_dp_external_blit || !native_legacy_rect_in_bounds(ticket.dst,tbExtWidth,tbExtHeight))) ||
        !native_legacy_rect_in_bounds(src,native_legacy_surface_width(s),native_legacy_surface_height(s)))return false;
     // The DP copier receives the plane origin and offsets into it with src.
     // Bound the bottom-right pixel of a crop, not the physical output size.
+    const uint32_t bpp=f.half?8u:4u;
     const uint32_t rows=src[1]+src[3];
     f.memory=native_legacy_surface_descriptor(s);
     f.base=native_legacy_surface_base_offset(s);
     const uint64_t pitch=native_legacy_surface_stride(s);
-    if(!f.memory || !f.memory->metaCast("IOMemoryDescriptor") || ((pitch|f.base)&3u) ||
-       pitch>UINT32_MAX/rows || !native_legacy_surface_bounds(src[0]+src[2],rows,pitch,
+    if(!f.memory || !f.memory->metaCast("IOMemoryDescriptor") || ((pitch|f.base)&(bpp-1u)) ||
+       pitch>UINT32_MAX/rows || !native_legacy_surface_bounds_bpp(src[0]+src[2],rows,bpp,pitch,
            native_legacy_surface_allocation(s),f.memory->getLength()) ||
        !baldur_gop_plane_span(f.base,pitch,rows,f.memory->getLength(),nullptr,nullptr))return false;
     f.stride=uint32_t(pitch);
@@ -357,6 +365,19 @@ bool tbExtSnapshot(const TbExtFrame &f,uint32_t &submitted,uint32_t &retired,boo
     if(submitted!=tail)++p.trimmed;
     return true;
 }
+struct TbExtHalfCtx {
+    const void *pixels;
+    uint64_t bytes;
+    uint32_t stride;
+    const uint32_t *src, *dst;
+    const uint8_t *table;
+};
+static int tbExtHalfBlit(volatile void *dst,uint64_t dstBytes,uint64_t dstStride,
+                         uint32_t w,uint32_t h,void *arg) {
+    const auto *c=static_cast<const TbExtHalfCtx *>(arg);
+    return native_legacy_blit_scaled(dst,dstBytes,dstStride,w,h,
+        c->pixels,c->bytes,c->stride,c->src,c->dst,1,c->table,0xff000000U);
+}
 bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(!f.memory)return baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
     // Capture one A840 sequence number. Waiting on newer submissions (including
@@ -416,7 +437,7 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         // Sorting preserves a set of whole pages. Crops, partial spans and
         // unpinned or aliased surfaces use the original virtual range.
         const bool exact=pinned && pinned->memory==f.memory && pinned->base==f.base &&
-            pinned->bytes==f.bytes && !ticket.scaled && !((start|f.base|f.bytes)&4095u);
+            pinned->bytes==f.bytes && !ticket.scaled && !f.half && !((start|f.base|f.bytes)&4095u);
         const int ranges=&baldur_dp_flush_pinned ?
             baldur_dp_flush_pinned(exact?pinned->pfns:nullptr,exact?pinned->count:0,unsigned(f.bytes)):0;
         if(ranges>0) {
@@ -437,9 +458,18 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         tbExtStage=TbExtStage::Flushed;
     }
     const uint64_t startUs=nowUs();
-    const bool ok=ticket.scaled ?
-        baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
-        baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+    bool ok=false;
+    if(f.half) {
+        const uint8_t *table=halfTable();
+        if(table && &baldur_dp_external_blit) {
+            TbExtHalfCtx ctx={pixels,f.bytes,f.stride,ticket.src,ticket.dst,table};
+            ok=baldur_dp_external_blit(tbExtWidth,tbExtHeight,&NativeLegacyDisplay::tbExtHalfBlit,&ctx);
+        }
+    } else {
+        ok=ticket.scaled ?
+            baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
+            baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+    }
     if(ok) {
         tbExtPerf.copyUs+=nowUs()-startUs;
         if(tbExtSlotStart) {
@@ -486,6 +516,7 @@ void tbExtForgetPending() {
 }
 void clear_up_swap_queue_gated() override {
     if(tbExternal)tbExtForgetPending();
+    else tbPrimaryCancelAsync();
     native_legacy_parent_clear_swap_queue(this);
 }
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
@@ -530,9 +561,10 @@ void tbExtSubmit() {
         // A signal can arrive after the first kick. Never copy on timeout.
         const uint32_t update=tbPlaneWord(request,kRequestMasks);
         const uint32_t ready=tbPlaneWord(request,kRequestMasks+4);
-        if(ready!=update && !tbPlaneWord(request,kRequestDropReasons) &&
+        const bool layerReady=!(ready & ~update) && (ready & ~0x80000000U)==(update & ~0x80000000U);
+        if(!layerReady && !tbPlaneWord(request,kRequestDropReasons) &&
            nowUs()-tbExtSince<250000u){++tbExtPerf.layer;++tbExtRetries;return;}
-        bool valid=ready==update && tbExtFrame(request,f,*ticket,true);
+        bool valid=layerReady && tbExtFrame(request,f,*ticket,true);
         if(valid) {
             if(tbExtStage==TbExtStage::New)
                 tbExtSource={uintptr_t(f.memory),f.base,f.bytes,f.stride,f.format};
@@ -582,7 +614,7 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: pace=%u armed=%u short=%u over=%u head_max=%llu queue_avg=%llu queue_max=%llu gap_n=%u gap_avg=%llu gap_max=%llu overlap=%u idle=%u\n",
                       tbExtFrames,p.armed,p.shortRetries,p.overBudget,p.headMax,p.queueUs/120U,
                       p.queueMax,p.gapSamples,p.gapSamples?p.gapUs/p.gapSamples:0ULL,p.gapMax,p.overlap,p.idle);
-                IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u total_us=%u max_us=%u depth=%u unavailable=%u slot_frames=%u total_us=%u max_us=%u\n",
+                IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u gpu_us=%u gpu_max=%u depth=%u unavailable=%u slot_frames=%u slot_us=%u slot_max=%u\n",
                       tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
                       p.slotFrames,p.slotUs,p.slotMax);
                 IOLog("BALDUR-EXTDISP: flush=%u jobs=%u shared=%u canceled=%u helper_avg_kib=%u max_us=%u\n",
@@ -629,6 +661,7 @@ void tbExtDrain() {
     tbExtForgetPending();
     tbExtNext=tbExtAnchor=0;tbExtRate=0;
     tbExtFrames=tbExtRetries=tbExtDrops=tbExtRejects=tbExtScales=0;
+    tbExtProbeFrame=0;
     tbExtPerf={};
     tbExtSignals={};
     tbExtClearPages();
@@ -693,7 +726,7 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
     tbExtTicking=true;
     tbExtPollConnection();
     uint64_t wake=tbExtPoll;
-    if(tbExtConnected && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
+    if(tbExtConnected && !tbExtAsleep && !tbExtDrainPending && tbExtMode() && timer==tbExtTimer) {
         if(tbExtRate!=tbExtHz) {
             tbExtRate=tbExtHz;
             nanoseconds_to_absolutetime(tbExtPeriodNs(),&tbExtInterval);
@@ -715,11 +748,34 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
                     ++tbExtSignals.vsync;
                 else ++tbExtSignals.vsyncFailed;
             }
-        } else tbExtNext=tbExtAnchor=0;
+        } else {
+            tbExtNext=0;
+            static int tbExtVblCached=-1;
+            int extVbl=__atomic_load_n(&tbExtVblCached,__ATOMIC_ACQUIRE);
+            if(extVbl<0) {
+                unsigned v=0;
+                extVbl=(PE_parse_boot_argn("tb-ext-vbl",&v,sizeof(v)) && v==1U)?1:0;
+                __atomic_store_n(&tbExtVblCached,extVbl,__ATOMIC_RELEASE);
+            }
+            if(extVbl && tbExtWake && latched) {
+                const uint64_t edge=baldur_gop_external_phase(tbExtModes[tbExtSelected].pclk_khz);
+                const uint64_t now=mach_absolute_time();
+                if(edge && edge<=now && edge!=tbExtAnchor) {
+                    tbExtAnchor=edge;
+                    ++tbExtPerf.phased;
+                }
+            } else if(!extVbl) {
+                tbExtAnchor=0;
+            }
+        }
         // One bounded attempt per wake. The worker still owns both scanout
         // slots until latch. A retry never fabricates a vsync or repeats
         // the cache flush and copy for an already submitted request.
         if(tbExtConnected && !tbExtDrainPending && timer==tbExtTimer)tbExtSubmit();
+        if(tbExtFrames && tbExtProbeFrame!=tbExtFrames && (tbExtFrames==1U || !(tbExtFrames%120U))) {
+            tbExtProbeFrame=tbExtFrames;
+            baldur_gop_probe_vsync_queues(this,"ext");
+        }
         if(tbExtNext && tbExtNext<wake)wake=tbExtNext;
         const auto *head=pendingSwapRequest();
         if(tbExtConnected && !tbExtDrainPending && head && isValidated(head)) {

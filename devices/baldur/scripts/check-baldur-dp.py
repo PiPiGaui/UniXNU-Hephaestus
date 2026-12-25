@@ -608,6 +608,7 @@ struct Queue : QueueBase {
     uint64_t mach_absolute_time() { return 12; }
     uint64_t mach_continuous_time() { return 25; }
     void removeValidated(const Request *r) { for(auto &v:validated)if(v==r)v=nullptr; }
+    void tbPrimaryCancelAsync() {}
     void native_legacy_parent_clear_swap_queue(Queue *) {
         ++parentCalls;
         if(!tbExternal)return;

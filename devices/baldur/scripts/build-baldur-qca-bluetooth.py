@@ -131,6 +131,42 @@ def apply_brahma_patches(component: Path) -> None:
         label="qbt-linux-brahma-0xfff1",
     )
 
+    # 3. qbt_core.c: Absorb Brahma H4 0x31/0x32 Peri response frames without flagging malformed
+    #    or discarding trailing 0xFC48 speed_reply bytes in the same RX DMA buffer.
+    qbt_core = component / "src/qbt_core.c"
+    patch_once(
+        qbt_core,
+        "            else if (b >= 2 && b <= 5) {\n"
+        "                q->type = b; q->header_length = 0; q->header_need = b == 4 ? 2 : b == 3 ? 3 : 4;\n"
+        "                q->drop = !q->service;\n"
+        "            } else { q->stats.malformed++; i = length; }\n",
+        "            else if (b >= 2 && b <= 5) {\n"
+        "                q->type = b; q->header_length = 0; q->header_need = b == 4 ? 2 : b == 3 ? 3 : 4;\n"
+        "                q->drop = !q->service;\n"
+        "            } else if (b == 0x31 || b == 0x32) {\n"
+        "                /* baldur-brahma-peri-evt: absorb WCN7860 Brahma H4 Peri event */\n"
+        "                q->type = b; q->header_length = 0; q->header_need = 2; q->drop = true;\n"
+        "            } else { q->stats.malformed++; i = length; }\n",
+        marker="baldur-brahma-peri-evt",
+        label="qbt-core-peri-type",
+    )
+    patch_once(
+        qbt_core,
+        "            uint8_t t = q->type;\n"
+        "            q->body = t == 4 ? q->header[1] : t == 3 ? q->header[2] :\n"
+        "                (q->header[2] | (unsigned)q->header[3] << 8) & (t == 5 ? 0x3fff : 0xffff);\n",
+        "            uint8_t t = q->type;\n"
+        "            if ((t == 0x31 || t == 0x32) && q->header_length == 2 && q->header[0] == 0x00) {\n"
+        "                q->header_need = q->header[1] == 0xf1 ? 2u : 1u; /* baldur-brahma-peri-len */\n"
+        "                continue;\n"
+        "            }\n"
+        "            q->body = (t == 0x31 || t == 0x32) ? q->header[q->header_length - 1] :\n"
+        "                t == 4 ? q->header[1] : t == 3 ? q->header[2] :\n"
+        "                (q->header[2] | (unsigned)q->header[3] << 8) & (t == 5 ? 0x3fff : 0xffff);\n",
+        marker="baldur-brahma-peri-len",
+        label="qbt-core-peri-len",
+    )
+
 
 def prepare_macos_tty(component: Path, out: Path) -> Path:
     """Adapt the generated macOS tty without modifying the pinned source."""

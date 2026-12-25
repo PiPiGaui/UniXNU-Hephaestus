@@ -26,17 +26,28 @@ extern "C" void baldur_external_latched(const BaldurDpTiming *mode)
 	if (mode && mode->pclk_khz && mode->refresh_hz) {
 		const uint32_t ht = mode->width + mode->h_front_porch + mode->h_sync_width + mode->h_back_porch;
 		const uint32_t vt = mode->height + mode->v_front_porch + mode->v_sync_width + mode->v_back_porch;
-		uint32_t frame = 0, line = 0;
-		const uint64_t before = mach_absolute_time();
-		if (baldur_dpu_dp_sample(&frame, &line) && frame && line < vt) {
-			const uint64_t after = mach_absolute_time();
-			uint64_t limit = 0, elapsed = 0;
-			nanoseconds_to_absolutetime(250000ULL, &limit);
-			// Use the middle of the sampled scanline. The pixel clock already
-			// accounts for both pixels transferred per wide-bus INTF clock.
-			nanoseconds_to_absolutetime((2ULL * line + 1U) * ht * 500000ULL / mode->pclk_khz, &elapsed);
-			if (after - before <= limit && before >= elapsed)
-				edge = before + (after - before) / 2U - elapsed;
+		const uint64_t vbl = baldur_dpu_dp_vblank_abs();
+		if (vbl) {
+			const uint64_t now = mach_absolute_time();
+			uint64_t period = 0;
+			nanoseconds_to_absolutetime((uint64_t(ht) * vt * 1000000ULL + mode->pclk_khz / 2U) / mode->pclk_khz, &period);
+			if (now >= vbl && period && now - vbl <= period) {
+				edge = vbl;
+			}
+		}
+		if (!edge) {
+			uint32_t frame = 0, line = 0;
+			const uint64_t before = mach_absolute_time();
+			if (baldur_dpu_dp_sample(&frame, &line) && frame && line < vt) {
+				const uint64_t after = mach_absolute_time();
+				uint64_t limit = 0, elapsed = 0;
+				nanoseconds_to_absolutetime(250000ULL, &limit);
+				// Use the middle of the sampled scanline. The pixel clock already
+				// accounts for both pixels transferred per wide-bus INTF clock.
+				nanoseconds_to_absolutetime((2ULL * line + 1U) * ht * 500000ULL / mode->pclk_khz, &elapsed);
+				if (after - before <= limit && before >= elapsed)
+					edge = before + (after - before) / 2U - elapsed;
+			}
 		}
 	}
 	baldur_gop_external_latched(mode ? mode->pclk_khz : 0U, edge);

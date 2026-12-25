@@ -43,6 +43,7 @@ extern "C" bool baldur_dp_set_external_flush(unsigned mode) __attribute__((weak_
 extern "C" bool baldur_dp_set_external_pacing(unsigned mode) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
+extern "C" volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
 
 static bool thermalNumber(OSDictionary *dict, const char *name, uint32_t value)
 {
@@ -267,11 +268,21 @@ class BaldurBacklight : public IOService {
 		if (goal > kMaxLevel) {
 			goal = kMaxLevel;
 		}
-		const uint64_t packed = (1ULL << 63) |
-		    (syncProps ? (1ULL << 62) : 0ULL) |
-		    (reinit    ? (1ULL << 61) : 0ULL) |
-		    (uint64_t)(goal & 0x0FFFU);
-		__atomic_store_n(&gPendingReq, packed, __ATOMIC_RELEASE);
+		uint64_t cur = __atomic_load_n(&gPendingReq, __ATOMIC_ACQUIRE);
+		for (;;) {
+			/* Preserve pending syncProps/reinit flags when coalescing into a non-zero target
+			 * so a CoreBrightness update arriving during wake never drops CFG13=0xF8 reinit. */
+			const uint64_t sticky = (goal != 0U && (cur >> 63) != 0ULL)
+			    ? (cur & ((1ULL << 62) | (1ULL << 61))) : 0ULL;
+			const uint64_t packed = (1ULL << 63) | sticky |
+			    (syncProps ? (1ULL << 62) : 0ULL) |
+			    (reinit    ? (1ULL << 61) : 0ULL) |
+			    (uint64_t)(goal & 0x0FFFU);
+			if (__atomic_compare_exchange_n(&gPendingReq, &cur, packed, false,
+			                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				break;
+			}
+		}
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		if (applyCall) {
 			thread_call_enter(applyCall);
@@ -331,6 +342,20 @@ class BaldurBacklight : public IOService {
 		}
 	}
 
+	static IOReturn updateWakeGuardAction(OSObject *owner, void *arg0, void *, void *, void *)
+	{
+		BaldurBacklight *self = static_cast<BaldurBacklight *>(owner);
+		if (!self || !self->wakeGuardTimer) {
+			return kIOReturnSuccess;
+		}
+		if (arg0 != nullptr) {
+			self->wakeGuardTimer->setTimeoutMS(350);
+		} else {
+			self->wakeGuardTimer->cancelTimeout();
+		}
+		return kIOReturnSuccess;
+	}
+
 public:
 	void handleDisplayPower(bool on)
 	{
@@ -341,8 +366,8 @@ public:
 				__atomic_store_n(&gSavedLevel, cur, __ATOMIC_RELEASE);
 			}
 			__atomic_store_n(&gZeroAtMs, blNowMs(), __ATOMIC_RELEASE);
-			if (wakeGuardTimer) {
-				wakeGuardTimer->cancelTimeout();
+			if (loop && wakeGuardTimer) {
+				loop->runAction(&BaldurBacklight::updateWakeGuardAction, this, nullptr);
 			}
 			scheduleApply(0U, true, false);
 		} else {
@@ -355,8 +380,8 @@ public:
 				restore = kInitLevel;
 			}
 			scheduleApply(restore, true, true);
-			if (wakeGuardTimer) {
-				wakeGuardTimer->setTimeoutMS(350);
+			if (loop && wakeGuardTimer) {
+				loop->runAction(&BaldurBacklight::updateWakeGuardAction, this, (void *)(uintptr_t)1);
 			}
 		}
 	}
@@ -640,6 +665,14 @@ baldur_backlight_power(bool on)
 extern "C" void
 baldur_backlight_note_frame(void)
 {
+	/* Never re-enable backlight on a stale frame swap while panel is asleep or lid is closed. */
+	if ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
+		return;
+	}
+	if (&native_keyboard_lid_closed &&
+	    __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0U) {
+		return;
+	}
 	const uint32_t sleeping = __atomic_load_n(&gPanelSleeping, __ATOMIC_RELAXED);
 	const uint32_t lastLvl  = __atomic_load_n(&gLastLevel, __ATOMIC_RELAXED);
 	if (sleeping == 0U && lastLvl != 0U) {

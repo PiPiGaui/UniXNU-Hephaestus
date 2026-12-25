@@ -112,6 +112,10 @@ static int pdMode() {
 
 static BOOL savePd(int value) {
     if (geteuid() != 0) {
+        if (![NSFileManager.defaultManager isExecutableFileAtPath:installed]) {
+            lastError = @"请先安装到「应用程序」文件夹。";
+            return NO;
+        }
         NSString *script = [NSString stringWithFormat:@"do shell script \"'%@' %@\" with administrator privileges",
                             installed, value ? @"pd-on" : @"pd-off"];
         NSDictionary *error = nil;
@@ -155,13 +159,16 @@ static NSString *pdSummary(int mode) {
     long long age = (long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000) - [d[@"stamp_us"] longLongValue];
     if (!d[@"stamp_us"] || age < 0 || age > 15000000) return @"电池数据已过期，等待下一次采样";
     NSString *state = d[@"state"];
-    NSString *title = @{@"monitor":@"监测中", @"holding":@"小电流维持", @"limited":@"已限流",
+    const int sinks = [d[@"pd_sinks"] intValue];
+    NSString *title = sinks == 3 ? @"双口同时受电（已停用旁路）" :
+        @{@"monitor":@"监测中", @"holding":@"小电流维持", @"limited":@"已限流",
         @"applying":@"正在限流", @"qualifying":@"核实快充", @"restoring":@"恢复中", @"restored":@"已恢复",
         @"restore-wait":@"等待恢复", @"restore-backoff":@"稍后重试恢复", @"external-change":@"固件已调整",
+        @"adapter-weak":@"适配器功率不足",
         @"no-fast-pd":@"等待 PD 快充", @"waiting":@"等待起充", @"backoff":@"稍后重试", @"not-applied":@"未生效"}[state ?: @""] ?: @"检查中";
     int uv = [d[@"input_uv"] intValue], ma = [d[@"ma"] intValue], temp = [d[@"temp_raw"] intValue];
     NSString *input = [d[@"online"] intValue] == 0 ? @"电池供电" : (uv > 0 ?
-        [NSString stringWithFormat:@"%@ %.2f V", [d[@"pd_sinks"] intValue] ? @"PD 输入" : @"输入", uv/1.e6] : @"输入未知");
+        [NSString stringWithFormat:@"%@ %.2f V", sinks ? @"PD 输入" : @"输入", uv/1.e6] : @"输入未知");
     NSString *cell = d[@"ma"] && ma != INT32_MIN ? [NSString stringWithFormat:@"电池 %+d mA",ma] : @"电流未知";
     NSString *therm = d[@"temp_raw"] && temp != INT32_MIN ? [NSString stringWithFormat:@"%.1f °C",temp/100.] : @"温度未知";
     return [NSString stringWithFormat:@"%@   ·   %@   ·   %@   ·   %@",title,input,cell,therm];

@@ -111,6 +111,8 @@ uint32_t qcom_cam_cci_read_reg(const QcomCamOps *ops, uint32_t region, uint32_t 
                                uint8_t *out, uint32_t nbytes);
 uint32_t qcom_cam_cci_write_reg(const QcomCamOps *ops, uint32_t region, uint32_t master,
                                 uint8_t addr7, uint16_t reg, uint16_t val, uint8_t nbytes);
+uint32_t qcom_cam_cci_write_reg8(const QcomCamOps *ops, uint32_t region, uint32_t master,
+                                 uint8_t addr7, uint8_t reg, uint16_t val, uint8_t nbytes);
 
 #ifdef __cplusplus
 }

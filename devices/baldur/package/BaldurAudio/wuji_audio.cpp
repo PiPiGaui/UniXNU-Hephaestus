@@ -36,18 +36,20 @@
 
 extern "C" void wuji_audio_service_publish(void);
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
-extern "C" const uint8_t *baldur_addon_fw_get_cached(const char *name, size_t *size_out)
+extern "C" int baldur_addon_fw_get_cached(const char *name,
+                                          const uint8_t **out_data,
+                                          uint32_t *out_len)
     __attribute__((weak_import));
 extern "C" volatile int32_t wuji_audio_service_stats[8];
 
 namespace {
 
-constexpr uint32_t kGlinkIntentSize  = WUJI_GPR_MAX_PACKET;
-constexpr uint32_t kGlinkIntentCount = 20U;
-constexpr uint32_t kRxRingSlots      = 16U;
-constexpr uint32_t kRxSlotBytes      = 128U;
-constexpr uint32_t kGprClientPort    = WUJI_GPR_CLIENT_PORT;
-constexpr uint32_t kLeadFrames       = 2400U; /* 50 ms initial lead */
+constexpr uint32_t kGlinkIntentSize       = WUJI_GPR_MAX_PACKET; /* 1024 B (Kaanapali patch 0077) */
+constexpr uint32_t kGlinkIntentCount      = 20U;
+constexpr uint32_t kRxRingSlots           = 16U;
+constexpr uint32_t kRxSlotBytes           = WUJI_GPR_MAX_PACKET; /* 1024 B: never truncate >128 B GPR replies */
+constexpr uint32_t kShengAudioOutputMuted = 1U << 4;             /* matches hal/ShengAudioPlugIn.c */
+constexpr uint32_t kLeadFrames            = 2400U;               /* 50 ms initial lead */
 constexpr uint32_t kIdleStopMs       = 5000U; /* 5 s idle power-down for speaker protection */
 constexpr uint32_t kToneDurationMs   = 1500U;
 constexpr uint16_t kToneGainQ15      = 8192U; /* -12 dBFS clear, safe test tone (above AW88480 NG floor) */
@@ -91,6 +93,9 @@ struct WujiAudioState {
 	uint64_t dmaPa;        /* default 0xD0000000 */
 	uint16_t streamBits;   /* 16 or 24 */
 	uint8_t  initVolPct;   /* default 40% */
+	uint32_t apmSrcPort;   /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
+	uint32_t prmSrcPort;   /* default WUJI_GPR_PORT_PRM (2); overridable via audio-gpr-port */
+	uint32_t dataSrcPort;  /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
 
 	/* Hardware mappings & SMMU */
 	MmioWin                     smmuWin;
@@ -144,6 +149,12 @@ struct WujiAudioState {
 	uint32_t          periodsDone;
 	uint32_t          resyncCount;
 	uint32_t          healthChecks;
+
+	/* CoreAudio HAL volume / mute sync tracking (zero I2C traffic when unchanged) */
+	uint32_t          lastHalVolQ24;
+	uint8_t           lastHwVolPct;
+	bool              lastHalMuted;
+	bool              halVolSyncInit;
 
 	/* Console test-tone request */
 	bool              toneReqActive;
@@ -657,6 +668,71 @@ frames_now(const WujiAudioState *st)
 	return (uint64_t)(((__uint128_t)(now - anchor) << 32) / st->ctl->ticks_per_frame_q32);
 }
 
+static uint8_t
+hal_gain_q24_to_hw_pct(uint32_t gain_q24, uint8_t max_pct)
+{
+	if (gain_q24 == 0U || max_pct == 0U) {
+		return 0U;
+	}
+	if (gain_q24 >= 0x01000000U) {
+		return max_pct;
+	}
+	/* HAL already applies the perceptual dB curve to PCM in gOut; track hardware
+	 * attenuation gently (~10 pct per 6 dB octave, pure integer) to lower analog
+	 * noise floor at quiet levels without double-attenuating mid-range playback. */
+	const uint32_t bit = 31U - (uint32_t)__builtin_clz(gain_q24);
+	const uint32_t octaves_down = (bit < 24U) ? (24U - bit) : 0U;
+	const uint32_t drop = octaves_down * 10U;
+	if (drop >= (uint32_t)max_pct) {
+		return 1U;
+	}
+	return (uint8_t)((uint32_t)max_pct - drop);
+}
+
+static void
+sync_hal_volume_mute(WujiAudioState *st)
+{
+	if (!st || !st->ctl || st->toneRunning) {
+		return;
+	}
+	const uint32_t ctlState = __atomic_load_n(&st->ctl->state, __ATOMIC_ACQUIRE);
+	const uint32_t volQ24   = __atomic_load_n(&st->ctl->volume_gain_q24, __ATOMIC_ACQUIRE);
+	const bool     wantMute = ((ctlState & kShengAudioOutputMuted) != 0U) || (volQ24 == 0U);
+
+	if (!st->halVolSyncInit) {
+		st->lastHalVolQ24  = volQ24;
+		st->lastHalMuted   = wantMute;
+		st->lastHwVolPct   = st->initVolPct;
+		st->halVolSyncInit = true;
+		if (wantMute) {
+			(void)wuji_aw88480_drv_set_mute(true);
+		}
+		return;
+	}
+
+	if (wantMute) {
+		if (!st->lastHalMuted) {
+			st->lastHalMuted = true;
+			(void)wuji_aw88480_drv_set_mute(true);
+		}
+		st->lastHalVolQ24 = volQ24;
+		return;
+	}
+
+	if (volQ24 != st->lastHalVolQ24) {
+		st->lastHalVolQ24 = volQ24;
+		const uint8_t targetPct = hal_gain_q24_to_hw_pct(volQ24, st->initVolPct);
+		if (targetPct != st->lastHwVolPct) {
+			st->lastHwVolPct = targetPct;
+			(void)wuji_aw88480_drv_set_volume(targetPct);
+		}
+	}
+	if (st->lastHalMuted) {
+		st->lastHalMuted = false;
+		(void)wuji_aw88480_drv_set_mute(false);
+	}
+}
+
 /* --- AudioReach Graph Bring-Up, Period Streaming & AW88480 Ordering --- */
 
 static bool
@@ -666,9 +742,9 @@ run_graph_cmd_pair(WujiAudioState *st, uint32_t opcode)
 	const uint32_t sg1 = (opcode == WUJI_AR_OP_GRAPH_STOP) ? WUJI_AR_SG_PLAY : WUJI_AR_SG_SPEAKER;
 	const uint32_t sg2 = (sg1 == WUJI_AR_SG_PLAY) ? WUJI_AR_SG_SPEAKER : WUJI_AR_SG_PLAY;
 
-	uint32_t n1 = wuji_ar_graph_command(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, opcode, sg1);
+	uint32_t n1 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, opcode, sg1);
 	bool ok1 = send_apm_cmd(st, pkt, n1, opcode);
-	uint32_t n2 = wuji_ar_graph_command(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, opcode, sg2);
+	uint32_t n2 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, opcode, sg2);
 	bool ok2 = send_apm_cmd(st, pkt, n2, opcode);
 	return ok1 && ok2;
 }
@@ -681,7 +757,7 @@ bringup_audioreach_graph(WujiAudioState *st)
 	/* 1. Probe APM SPF readiness */
 	st->stage = kStageSpfProbe;
 	struct wuji_gpr_spf_probe spf;
-	wuji_gpr_spf_init(&spf, kGprClientPort, 50U);
+	wuji_gpr_spf_init(&spf, st->apmSrcPort, 50U);
 	while (spf.state != WUJI_SPF_READY && spf.state != WUJI_SPF_GAVE_UP) {
 		uint8_t q[WUJI_GPR_HEADER_BYTES];
 		uint32_t qlen = wuji_gpr_spf_next(&spf, q);
@@ -732,7 +808,7 @@ bringup_audioreach_graph(WujiAudioState *st)
 	st->stage = kStageGraphOpen;
 	uint32_t n = 0U;
 	if (st->memHandle == 0U) {
-		n = wuji_ar_mem_map(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+		n = wuji_ar_mem_map(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
 		                    st->dmaRing.dsp_addr, st->dmaRing.region_bytes);
 		if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_MEM_MAP)) {
 			wuji_boot_log("wuji-audio: AR_OP_MEM_MAP failed status=0x%x\r\n",
@@ -746,32 +822,32 @@ bringup_audioreach_graph(WujiAudioState *st)
 	const struct wuji_ar_format streamFmt = { WUJI_AUDIO_RATE, st->streamBits, WUJI_AUDIO_CHANNELS };
 	const struct wuji_ar_format hwEpFmt   = { WUJI_AUDIO_RATE, 32U, WUJI_AUDIO_CHANNELS };
 
-	n = wuji_ar_open_speaker_device(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken);
+	n = wuji_ar_open_speaker_device(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken);
 	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
 		wuji_boot_log("wuji-audio: open_speaker_device failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
 		return false;
 	}
 
-	n = wuji_ar_config_speaker_device(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, &hwEpFmt);
+	n = wuji_ar_config_speaker_device(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, &hwEpFmt);
 	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
 		wuji_boot_log("wuji-audio: config_speaker_device failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
 		return false;
 	}
 
-	n = wuji_ar_open_playback_stream(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken);
+	n = wuji_ar_open_playback_stream(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken);
 	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_GRAPH_OPEN)) {
 		wuji_boot_log("wuji-audio: open_playback_stream failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
 		return false;
 	}
 
-	n = wuji_ar_config_playback_stream(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+	n = wuji_ar_config_playback_stream(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
 	                                   &streamFmt, &hwEpFmt);
 	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
 		wuji_boot_log("wuji-audio: config_playback_stream failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
 		return false;
 	}
 
-	n = wuji_ar_config_playback_shmem(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken, &streamFmt);
+	n = wuji_ar_config_playback_shmem(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken, &streamFmt);
 	if (!send_apm_cmd(st, pkt, n, WUJI_AR_OP_SET_CFG)) {
 		wuji_boot_log("wuji-audio: config_playback_shmem failed status=0x%x\r\n", (unsigned)st->lastDspStatus);
 		return false;
@@ -823,6 +899,14 @@ submit_period(WujiAudioState *st, uint64_t period_idx, bool force_silence)
 		memset(slot_va, 0, st->dmaRing.period_bytes);
 	}
 
+	if (st->ctl && !st->toneRunning) {
+		const uint64_t end_frame = (period_idx + 1ULL) * (uint64_t)WUJI_AUDIO_PERIOD_FRAMES;
+		const uint64_t prev_consumed = __atomic_load_n(&st->ctl->out_consumed, __ATOMIC_ACQUIRE);
+		if (end_frame > prev_consumed) {
+			__atomic_store_n(&st->ctl->out_consumed, end_frame, __ATOMIC_RELEASE);
+		}
+	}
+
 #if defined(__aarch64__)
 	__asm__ volatile("dsb sy" ::: "memory");
 #else
@@ -830,13 +914,16 @@ submit_period(WujiAudioState *st, uint64_t period_idx, bool force_silence)
 #endif
 
 	uint64_t dsp_addr = wuji_audio_dma_ring_slot_dsp_addr(&st->dmaRing, period_idx);
-	uint32_t n = wuji_ar_write(pkt, sizeof(pkt), kGprClientPort, (uint32_t)period_idx,
+	uint32_t n = wuji_ar_write(pkt, sizeof(pkt), st->dataSrcPort, (uint32_t)period_idx,
 	                           dsp_addr, st->memHandle, st->dmaRing.period_bytes);
 	if (!send_gpr(st, pkt, n)) {
 		return false;
 	}
 	st->inFlight++;
 	st->periodsSent++;
+	if (st->ctl) {
+		st->ctl->periods_sent = st->periodsSent;
+	}
 	return true;
 }
 
@@ -902,6 +989,9 @@ start_output_path(WujiAudioState *st, bool for_tone)
 	st->toneRunning = for_tone;
 	if (st->ctl) {
 		st->ctl->out_frames = 0ULL;
+		__atomic_store_n(&st->ctl->out_consumed,
+		                 st->firstPeriod * (uint64_t)WUJI_AUDIO_PERIOD_FRAMES,
+		                 __ATOMIC_RELEASE);
 	}
 
 	/* Queue 4 initial silent periods before powering up AW88480 amps */
@@ -919,7 +1009,7 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		static const uint32_t kAttrs[2] = { 1U /* COUPLE_NO */, WUJI_AR_CLK_ATTR_NO_COUPLE };
 		bool prmOk = false;
 		for (unsigned ai = 0U; ai < 2U && !prmOk; ++ai) {
-			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken,
 			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT,
 			                                WUJI_AR_PRI_MI2S_IBIT_HZ, kAttrs[ai]);
 			if (pn > 0U && send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_REQUEST)) {
@@ -944,7 +1034,7 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 		if (st->prmClkHeld) {
 			uint8_t pkt[WUJI_GPR_MAX_PACKET];
-			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+			uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken,
 			                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
 			if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
 			st->prmClkHeld = false;
@@ -972,6 +1062,9 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		              (unsigned)as.volume_pct);
 	}
 
+	if (!for_tone) {
+		sync_hal_volume_mute(st);
+	}
 	if (st->ctl) {
 		__atomic_or_fetch(&st->ctl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
 	}
@@ -995,7 +1088,7 @@ stop_output_path(WujiAudioState *st)
 	(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 	if (st->prmClkHeld) {
 		uint8_t pkt[WUJI_GPR_MAX_PACKET];
-		uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), kGprClientPort, ++st->gprToken,
+		uint32_t pn = wuji_ar_prm_clock(pkt, sizeof(pkt), st->prmSrcPort, ++st->gprToken,
 		                                WUJI_AR_CLK_ID_PRI_MI2S_IBIT, 0U, 0U);
 		if (pn > 0U) (void)send_apm_cmd(st, pkt, pn, WUJI_AR_OP_PRM_RELEASE);
 		st->prmClkHeld = false;
@@ -1027,7 +1120,11 @@ handle_async_answer(WujiAudioState *st, const struct wuji_ar_answer &a)
 	st->donePeriod++;
 	st->periodsDone++;
 	if (st->ctl) {
-		st->ctl->out_frames = (st->donePeriod - st->firstPeriod) * WUJI_AUDIO_PERIOD_FRAMES;
+		st->ctl->out_frames   = (st->donePeriod - st->firstPeriod) * WUJI_AUDIO_PERIOD_FRAMES;
+		st->ctl->periods_done = st->periodsDone;
+		if (a.status != 0U) {
+			st->ctl->dsp_status = (int32_t)a.status;
+		}
 	}
 	if (!st->running) {
 		return;
@@ -1053,11 +1150,14 @@ audio_worker_thread(void *arg, wait_result_t)
 
 	/* Stage 1: Probe or initialize dual AW882xx SmartPAs on QUP1 SE4 (with optional ACF tuning) */
 	const bool probe_only = (st->bootMode == 1U);
-	size_t acf_len = 0U;
-	const uint8_t *acf_blob = baldur_addon_fw_get_cached
-	    ? baldur_addon_fw_get_cached("aw882xx_acf.bin", &acf_len)
-	    : nullptr;
-	int pa_rc = wuji_aw88480_drv_init(probe_only, acf_blob, acf_len, 32U);
+	const uint8_t *acf_blob = nullptr;
+	uint32_t acf_len = 0U;
+	if (baldur_addon_fw_get_cached &&
+	    baldur_addon_fw_get_cached("aw882xx_acf.bin", &acf_blob, &acf_len) != 0) {
+		acf_blob = nullptr;
+		acf_len  = 0U;
+	}
+	int pa_rc = wuji_aw88480_drv_init(probe_only, acf_blob, (size_t)acf_len, 32U);
 	if (pa_rc == 0 && !probe_only) {
 		(void)wuji_aw88480_drv_set_volume(st->initVolPct);
 		(void)wuji_aw88480_drv_set_mute(false);
@@ -1180,6 +1280,9 @@ audio_worker_thread(void *arg, wait_result_t)
 				st->stopAskedMs = 0ULL;
 			}
 		}
+
+		/* Sync CoreAudio HAL mute & volume changes to AW882xx SmartPAs */
+		sync_hal_volume_mute(st);
 
 		/* Periodic speaker health check while running (~every 100 periods = 1 s) */
 		if (st->running && (st->periodsDone / 100U) > st->healthChecks) {
@@ -1363,10 +1466,13 @@ wuji_audio_start(void)
 		return;
 	}
 
-	st->bootMode   = mode;
-	st->dmaPa      = WUJI_AR_DMA_PA_DEFAULT;
-	st->streamBits = 16U;
-	st->initVolPct = 40U;
+	st->bootMode    = mode;
+	st->dmaPa       = WUJI_AR_DMA_PA_DEFAULT;
+	st->streamBits  = 16U;
+	st->initVolPct  = 40U;
+	st->apmSrcPort  = WUJI_GPR_PORT_APM; /* 1U: Kaanapali ADSP APM service port (patch 0076) */
+	st->prmSrcPort  = WUJI_GPR_PORT_PRM; /* 2U: Kaanapali ADSP PRM service port */
+	st->dataSrcPort = WUJI_GPR_PORT_APM; /* 1U default; override via audio-gpr-port=0x2001 */
 
 	uint64_t paArg = 0ULL;
 	if (PE_parse_boot_argn("wuji-audio-pa", &paArg, sizeof(paArg)) &&
@@ -1382,6 +1488,13 @@ wuji_audio_start(void)
 	if (PE_parse_boot_argn("wuji-audio-bits", &bitsArg, sizeof(bitsArg)) &&
 	    (bitsArg == 16U || bitsArg == 24U)) {
 		st->streamBits = (uint16_t)bitsArg;
+	}
+	uint32_t gprPortArg = 0U;
+	if (PE_parse_boot_argn("audio-gpr-port", &gprPortArg, sizeof(gprPortArg)) &&
+	    gprPortArg != 0U) {
+		st->apmSrcPort  = gprPortArg;
+		st->dataSrcPort = gprPortArg;
+		st->prmSrcPort  = (gprPortArg == WUJI_GPR_PORT_APM) ? WUJI_GPR_PORT_PRM : gprPortArg;
 	}
 
 	__atomic_store_n(&gAud, st, __ATOMIC_RELEASE);
@@ -1416,9 +1529,11 @@ wuji_audio_start(void)
 		return;
 	}
 	thread_deallocate(st->worker);
-	wuji_boot_log("wuji-audio: started mode=%u dma=0x%llx bits=%u vol=%u%%\r\n",
+	wuji_boot_log("wuji-audio: started mode=%u dma=0x%llx bits=%u vol=%u%% gpr=(%u/%u/0x%x) intent=%u\r\n",
 	              (unsigned)st->bootMode, (unsigned long long)st->dmaPa,
-	              (unsigned)st->streamBits, (unsigned)st->initVolPct);
+	              (unsigned)st->streamBits, (unsigned)st->initVolPct,
+	              (unsigned)st->apmSrcPort, (unsigned)st->prmSrcPort,
+	              (unsigned)st->dataSrcPort, (unsigned)kGlinkIntentSize);
 }
 
 extern "C" size_t

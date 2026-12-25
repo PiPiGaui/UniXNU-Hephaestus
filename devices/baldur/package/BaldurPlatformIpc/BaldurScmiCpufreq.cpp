@@ -18,6 +18,9 @@
 extern "C" {
 uint32_t baldur_a840_issued(void) __attribute__((weak_import));
 void baldur_a840_kick_touch(void) __attribute__((weak_import));
+uint64_t baldur_panel_swaps(void) __attribute__((weak_import));
+uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
 bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
                                uint32_t valid[2], int32_t *dc, uint32_t *tier);
@@ -66,6 +69,9 @@ struct BaldurCpuFreqState {
 	uint64_t            sampleAt, reportAt, readAtUs;
 	bool                haveVote[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t            lastIdle[WUJI_CPUFREQ_NUM_CPUS];
+	uint64_t            lastPanelSwaps;
+	uint64_t            lastDpLatches;
+	bool                dispBaseline;
 	uint16_t            busy[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t            peak[WUJI_SCMI_MAX_DOMAINS];
 	GovernorWindow      window;
@@ -200,7 +206,8 @@ uint32_t samplePeriodMs(const wuji_cpufreq_gov &gov, uint64_t now, bool asleep, 
 {
 	if (asleep) return 250U;
 	if (gov.mode != 3U) return 40U;
-	if (gov.legacy_boost || gov.therm_tier) return 16U;
+	const bool dispBoost = (gov.joint_policy & WUJI_CPU_JOINT_DISP_BOOST) != 0U;
+	if (gov.legacy_boost || (dispBoost ? gov.therm_tier >= 2U : gov.therm_tier != 0U)) return 16U;
 
 	/* Recheck within one 120 Hz frame during real input, rendering or a
 	 * rising CPU load. A new submit only shortens the next poll, never
@@ -208,7 +215,9 @@ uint32_t samplePeriodMs(const wuji_cpufreq_gov &gov, uint64_t now, bool asleep, 
 	const bool touch = gov.last_touch_ms && now <= gov.touch_hold_until_ms;
 	const bool render = gov.gpu_rate_hz >= 85U && now <= gov.gpu_hold_until_ms;
 	const bool busy = gov.last_busy_pm[0] >= 350U || gov.last_busy_pm[1] >= 350U;
-	return touch || render || submitted || busy ? 8U : 16U;
+	const bool disp = dispBoost && ((gov.disp_hold_until_ms && now <= gov.disp_hold_until_ms) ||
+	                                (gov.ext_hold_until_ms && now <= gov.ext_hold_until_ms));
+	return touch || render || submitted || busy || disp ? 8U : 16U;
 }
 
 void govCallback(thread_call_param_t, thread_call_param_t)
@@ -346,6 +355,35 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	absolutetime_to_nanoseconds(dt, &ns);
 	auto &w = gCf.window;
 	const bool asleep = (tflags & WUJI_THERM_SCREEN_OFF) != 0U;
+	const uint32_t jointPol = baldur_cpu_joint_policy_get();
+	gCf.gov.joint_policy = jointPol;
+	for (uint32_t td = 0U; td < WUJI_SCMI_MAX_DOMAINS; td++) {
+		const uint32_t domHotBit = channel[td] >= 0 ? (1U << (uint32_t)channel[td]) : 0U;
+		gCf.gov.dom_temp_dc[td] = hot[td];
+		gCf.gov.dom_hold_cool[td] =
+		    wuji_cpufreq_tsens_flags_dom(&gCf.gov, td, valid[td], domHotBit) != 0U ? 1U : 0U;
+	}
+	if (jointPol & WUJI_CPU_JOINT_DISP_BOOST) {
+		const uint64_t panelSwaps = baldur_panel_swaps ? baldur_panel_swaps() : 0ULL;
+		uint64_t dpUnder = 0ULL;
+		const uint64_t dpLatches = baldur_dp_latches ? baldur_dp_latches(&dpUnder) : 0ULL;
+		bool dispTick = false, extTick = false;
+		if (gCf.dispBaseline && !asleep) {
+			if (panelSwaps != gCf.lastPanelSwaps) dispTick = true;
+			if (dpLatches != gCf.lastDpLatches) { dispTick = true; extTick = true; }
+		}
+		gCf.lastPanelSwaps = panelSwaps;
+		gCf.lastDpLatches = dpLatches;
+		gCf.dispBaseline = true;
+		if (!asleep && (&native_external_display_active &&
+		    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0U)) {
+			extTick = true;
+		}
+		if (dispTick) tflags |= WUJI_THERM_DISP_ACTIVE;
+		if (extTick) tflags |= WUJI_THERM_EXT_ACTIVE;
+	} else {
+		gCf.dispBaseline = false;
+	}
 	/* FC_GET is sampled on every callback, even when the busy estimator
 	 * reuses its last value for an early touch kick. Use the same absolute
 	 * microsecond endpoints as cpu_tsens_us, never the idle sample origin. */

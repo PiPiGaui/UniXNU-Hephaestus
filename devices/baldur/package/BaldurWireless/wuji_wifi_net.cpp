@@ -215,6 +215,8 @@ uint32_t             gCachedScanGen = 0U;
 uint64_t             gScanStartMs = 0ULL;
 wuji_wifi_air_state  gAir;
 uint64_t             gLinkUpMs = 0ULL;
+uint64_t             gLastTxMs = 0ULL;
+uint64_t             gNextKeepaliveMs = 0ULL;
 int8_t               gLastLinkUp = -1;
 thread_call_t        gCachedScanCall = nullptr;
 
@@ -303,8 +305,11 @@ void postLink(bool up) {
 		return;
 	}
 	gLastLinkUp = next;
+	const uint64_t now = continuousMs();
 	__atomic_store_n(&gLeaseState, up ? 10u : 0u, __ATOMIC_RELEASE);
-	gLinkUpMs = up ? continuousMs() : 0ULL;
+	gLinkUpMs = up ? now : 0ULL;
+	__atomic_store_n(&gLastTxMs, up ? now : 0ULL, __ATOMIC_RELAXED);
+	gNextKeepaliveMs = up ? (now + 25000ULL) : 0ULL;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	baldur_ethernet_wifi_link(up);
 	return;
@@ -793,6 +798,7 @@ errno_t ifOutput(ifnet_t, mbuf_t m) {
 		if (gIf) bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0U);
 		int txRc = nw_wifi_tx_packet(m, len, mbufReadCb, mbufReleaseCb);
 		if (txRc == 0) {
+			__atomic_store_n(&gLastTxMs, continuousMs(), __ATOMIC_RELAXED);
 			__atomic_fetch_add(&gTxFrames, 1U, __ATOMIC_RELAXED);
 			if (gIf) ifnet_stat_increment_out(gIf, 1U, static_cast<uint32_t>(len), 0U);
 			wuji_wifi_stage2_wake();
@@ -2013,9 +2019,70 @@ void wuji_wifi_net_stop(void) {
 	gRxSpare = nullptr;
 }
 
+static void maybeSendKeepalive(uint64_t now) {
+	static int8_t sKeepaliveCfg = -1;
+	if (sKeepaliveCfg < 0) {
+		unsigned arg = 1U;
+		(void)PE_parse_boot_argn("wifi-keepalive", &arg, sizeof(arg));
+		sKeepaliveCfg = (arg != 0U) ? 1 : 0;
+	}
+	if (sKeepaliveCfg == 0 || !gIf || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U) {
+		return;
+	}
+	const uint64_t lastTx = __atomic_load_n(&gLastTxMs, __ATOMIC_RELAXED);
+	if ((lastTx != 0ULL && now < lastTx + 25000ULL) || now < gNextKeepaliveMs) {
+		return;
+	}
+	gNextKeepaliveMs = now + 5000ULL;
+
+	nw_wifi_status st{};
+	nw_wifi_status_get(&st);
+	if (st.state != NW_STA_UP) return;
+
+	uint8_t ip4[4] = {};
+	ifaddr_t *list = nullptr;
+	if (ifnet_get_address_list_family(gIf, &list, AF_INET) == 0 && list) {
+		if (list[0]) {
+			struct sockaddr_in sin;
+			memset(&sin, 0, sizeof(sin));
+			if (ifaddr_address(list[0], reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) == 0) {
+				memcpy(ip4, &sin.sin_addr, 4U);
+			}
+		}
+		ifnet_free_address_list(list);
+	}
+	if ((ip4[0] | ip4[1] | ip4[2] | ip4[3]) == 0U) return;
+
+	/* 42-byte Gratuitous ARP Request keeps AP ARP cache & WCN7860 STA link alive */
+	uint8_t garp[42];
+	memset(garp, 0xFF, 6U);
+	memcpy(garp + 6U, gMac, 6U);
+	garp[12] = 0x08U; garp[13] = 0x06U;
+	garp[14] = 0x00U; garp[15] = 0x01U; /* HTYPE Ethernet */
+	garp[16] = 0x08U; garp[17] = 0x00U; /* PTYPE IPv4 */
+	garp[18] = 6U;    garp[19] = 4U;    /* HLEN=6, PLEN=4 */
+	garp[20] = 0x00U; garp[21] = 0x01U; /* OPER Request */
+	memcpy(garp + 22U, gMac, 6U);
+	memcpy(garp + 28U, ip4, 4U);
+	memset(garp + 32U, 0x00, 6U);
+	memcpy(garp + 38U, ip4, 4U);
+	if (nw_wifi_tx(garp, sizeof(garp)) == 0) {
+		__atomic_store_n(&gLastTxMs, now, __ATOMIC_RELAXED);
+		gNextKeepaliveMs = now + 25000ULL;
+	}
+}
+
 void wuji_wifi_net_poll(void) {
-	if (!gStarted || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) == 0U) return;
+	if (!gStarted) return;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (!gIf) gIf = baldur_ethernet_ifnet();
+#endif
+	if (gRxHead) {
+		flushRx();
+	}
 	uint64_t now = continuousMs();
+	maybeSendKeepalive(now);
+	if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) == 0U) return;
 	bool timedOut = false;
 	uint64_t elapsed = 0ULL;
 	uint32_t wasOnAir = 0U;

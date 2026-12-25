@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * SM8850P (Kaanapali) TrustZone SIP SCM PAS client with QCOM_SCM_INTERRUPTED
- * and WAITQ_SLEEP/GET_WQ_CTX/RESUME handling (matches BaldurA840Core.c).
+ * and WAITQ_SLEEP/GET_WQ_CTX/RESUME + WAITQ_WAKE/ACK handling.
+ * HARD INVARIANT: NEVER add or invoke PAS_SHUTDOWN on ADSP (resets Kaanapali SoC).
  */
 #ifndef BALDUR_PAS_SCM_H
 #define BALDUR_PAS_SCM_H
@@ -38,7 +39,9 @@ typedef struct BaldurPasScm {
 #define BALDUR_SCM_ARGS(n)       ((uint64_t)(n) & 0xfULL)
 #define BALDUR_SCM_RW            2ULL
 #define BALDUR_SCM_WAITQ_SLEEP   2LL
+#define BALDUR_SCM_WAITQ_WAKE    3LL
 #define BALDUR_SCM_SVC_WAITQ     0x24U
+#define BALDUR_SCM_WAITQ_ACK     0x01U
 #define BALDUR_SCM_WAITQ_RESUME  0x02U
 #define BALDUR_SCM_WAITQ_GET_CTX 0x03U
 #define BALDUR_SCM_WAKE_ONE      1ULL
@@ -92,8 +95,16 @@ baldur_pas_smc_call(BaldurPasScm *scm, uint64_t fn, uint64_t arginfo,
 	if (scm && scm->lock) IOLockLock(scm->lock);
 	for (unsigned retry = 0; retry < 32U; ++retry) {
 		baldur_pas_smc_raw(fn, arginfo, x2, x3, x4, x5, res);
-		for (unsigned n = 0; res->x0 == BALDUR_SCM_WAITQ_SLEEP && n < 32U; ++n) {
+		for (unsigned n = 0;
+		     (res->x0 == BALDUR_SCM_WAITQ_SLEEP || res->x0 == BALDUR_SCM_WAITQ_WAKE) && n < 64U;
+		     ++n) {
 			res->waitq++;
+			if (res->x0 == BALDUR_SCM_WAITQ_WAKE) {
+				uint64_t wake_ctx = res->x2 & 0xffffffffULL;
+				baldur_pas_smc_raw(BALDUR_SCM_FN(BALDUR_SCM_SVC_WAITQ, BALDUR_SCM_WAITQ_ACK),
+				                   BALDUR_SCM_ARGS(1), wake_ctx, 0, 0, 0, res);
+				continue;
+			}
 			uint64_t call_id = res->x2;
 			BaldurPasSmcResult w = {0, 0, 0, 0, 0, 0};
 			for (unsigned ms = 0; ms < 5000U; ++ms) {

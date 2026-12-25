@@ -10,7 +10,7 @@ summary = "Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P, 16 GiB, 512 
 id = "configuration"
 status = "host-verified"
 components = ["SoftwareAES", "XnuPrelink", "AppleKeyStoreState"]
-paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md", "records/2026-12-24-*.md", "TODO.md"]
+paths = ["board.toml", "feeds.toml", "configs/**", "unixnu.lock", "local.toml.example", "soc/sm8850/soc.toml", "soc/sm8850/configs/**", "soc/sm8850/patches/**", "soc/sm8850/README.md", "soc/sm8850/AGENTS.md", "patches/**", "README.md", "AGENTS.md", "porting.toml", ".gitignore", "records/p0/**", "records/2026-12-23-host.md", "records/2026-12-24-*.md", "records/2026-12-25-*.md", "TODO.md"]
 inputs = [
   "The framework at 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009 resolved both profiles. unixnu.lock pins XNU 12377.121.6 at ac9718fb1af618d5ce8678d0dc6e8a58f252216f.",
   "The TB323FU test unit reported ZUXOS 2.0.12.043. The upstream inventory and GPU firmware hashes describe 2.0.12.088. The platform has 16 GiB RAM, 512 GB UFS and a 1904 x 3040 dual-DSI LCD.",
@@ -25,6 +25,7 @@ procedure = [
   "Run python3 scripts/porting-record.py check --device ../UniXNU-baldur and repeat with --base origin/main on committed changes.",
 ]
 findings = [
+  "R151 removes cam=1 from the macOS board profile and boot menu entries and updates 0018-baldur-edge.patch with opt-in baldur-edge-fixpri=1, is_recommended checks, and deferred IPI safeguards. Full macOS 27.3 kernel and AVB2-signed boot.img built and host-verified; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "With device revision 4d5d1c8 the macOS override resolves 10 components and 186 patches. The iPadOS default resolves 16 components and 111 patches. Each listed patch file was present.",
   "The macOS profile inserts native_owner_macos_materialize_library_apple before patch 0013 adds the board hook. That call is part of the required kern_exec.c context.",
   "Patch 0009 touches serial_console.c on both systems. Check the console_mirror context separately when changing the shared hunk.",
@@ -101,6 +102,7 @@ procedure = [
   "Compile the board DTS and check each affinity against the MPIDR map. Record per-core scheduler, timer and IPI events during boot.",
 ]
 findings = [
+  "R151 adds default-off hw.baldur_cpu_joint_policy (per-cluster Tier 1 with -6 C sibling coupling, global T2/T3 wall, and display boost) and XNU Edge deferred-IPI/fixpri guards. Verified on host with ASan/UBSan in scripts/check-baldur-r151.py and full kernel link; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "R68b verifies automatic low battery current on stock PPS, restore on detach and re-entry on reconnect. No physical isolation claim. System Settings visibility correlates with slower window moves. See records/2026-12-24-r68.md.",
   "R67 verifies 11 GPUSS channels. A CPU proxy missed 82.2 C in a compute workload. Independent control is experimental with a measured FP16 regression. See records/2026-12-24-r67.md.",
   "R66b adds per-cluster TSENS sample metadata and permits default QoS spill to Prime. CoreMark 8T median 179930, still 2.79% below R64. See records/2026-12-24-r66.md for thermal and display measurements.",
@@ -210,6 +212,7 @@ procedure = [
   "Record the chosen menu entry and actual kernel parameters. Check the firmware menu, console output and desktop independently. Keep the framebuffer mapped write-combine.",
 ]
 findings = [
+  "R151 adds mdssClocksAlive() guards, extOwnedByDp ownership tracking, sleep/wake backlight alignment, baldur_dpu_dp_vblank_abs(), opt-in pacing/probe switches (tb-hw-pace=1, tb-vsync-probe=1, tb-primary-async=1, tb-vbl=2), RGhA half-blit, opaque 0xff000000 pillarbox fill, and split gpu_us/slot_us external wait counters. Passed 14/14 ASan/UBSan cases in scripts/check-baldur-dp.py and full kernel build; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "R73 secondary path included in R75, host replay only. Reject incompatible secondary requests without withdrawing pending planes. Skip untouched primary identifiers in validation, tracing and direct lookahead. The daily menu keeps the external display path. See records/2026-12-25-r73.md.",
   "R57 and later macOS images run touch and external hotplug together. Keep the separate DPU overlay entry for manual tests. Query the active display mode, point scale and monitor independently.",
   "R61 compares external-window with and without a window shadow. Correlate each run with complete DP latch batches and the WindowServer submission profile. Use metrics for unattended sampling. The visible HUD has its own compositor cost.",
@@ -286,6 +289,7 @@ procedure = [
   "Compare the event service displayUUID with the built-in IOMFBUUID. Check BaldurDirectFrames, BaldurDirectFailures and BaldurDirectMaxContacts alongside one-finger scrolling, title bar dragging, pinch, rotation, switching spaces and releasing fingers in different orders.",
 ]
 findings = [
+  "R151 cancels active contacts and pen on baldur_screen_state off (baldur_hid_cancel_pen), replaces 500 Hz drag raw polling with a 24 ms fallback and 2x lift confirmation (rollback touch-raw-poll=1), fixes pt[66]==0x00 pen release and 2x pen coordinates, and pairs the 190x118 mm pen descriptor with displayUUID. Kernel compiled and linked; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "The local macOS 27.3 (26C5035r) desktop build b1051d1ff14ed438 responded to volume and display buttons but did not respond to touch.",
   "On the macOS 4be16839 build SPI19 DMA initialized with cbcr=0 and the NT36536 probe returned 0 before a platform abort. This does not establish contact tracking.",
   "On R2 menu item 3 the operator confirmed absolute cursor tracking at macOS login and no reaction to taps. R3 uses mouse reports for clicks and dragging and a separate keyboard HID service for the overlay.",
@@ -327,6 +331,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R151 hardens BaldurA840 client teardown (per-connection closing barrier and dropAllViews), tracks SMMU TLB unmap failures via gpu_stat_tlb_quarantined (preserving CB_TLBIASID + TLBSYNC), adds HFI sleep RX drain/rearm, DCVS backoff/fuse and screen-off OPP1 clamp, non-blocking fault recovery, default-off hw.baldur_gpu_therm_smooth and hw.baldur_bw_policy (TSENS5 ch11 DDR), and baldur-metal-check verify/bench modes. Passed ASan/UBSan + TSan check-baldur-pool.py, check-baldur-r151.py, and M4 Max Metal verify/bench; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "R150 adds opt-in NativeMetal patches (--owned-cache, --visual-fixes, --sync-fastpath) and probe telemetry on top of R137. Built signed arm64e 4096-page base150 and full150 bundles (zero Vulkan deps). Host checks passed: schemas, ASan/UBSan pm4_a8xx_test and pm4_a740_test, 123 Rust tests, differential ObjC++ matrix vs base150 (0 regressions: A840 50/54, A740 53/54) and 12/12 R139 working-set cases. Not deployed or device-verified. See records/2026-12-25-r150.md.",
   "R149 observed two unexpected boot transitions on R145. Both display processes now use the compatibility driver. Eight trials showed no gain from panel IRQ waits. The independent control tool now targets the built-in screen. See records/2026-12-25-r149.md.",
   "R148 requires a preceding matched marker for complete DP timing batches. In eight dual 120 moves/s trials on R145, serial and shared maintenance plus copy measured 85.21 and 85.09 external confirmations/s. No new underruns. Serial remains the default. See records/2026-12-25-r148.md.",
@@ -476,6 +481,7 @@ procedure = [
   "Check UART initialization and HCI responses before pairing.",
 ]
 findings = [
+  "R151 sizes the ath12k DMA pool to 12 MiB, fixes eGPIO 204, clears PCIe ASPM L0s/L1, adds 3x50 ms link debounce, flushRx(), default-off aggressive PS and 25 s GARP idle keepalive (rollbacks wifi-ps=1 and wifi-keepalive=0); Bluetooth adds Brahma H4 0x31/0x32 peri event parsing, default coldHold, pre-BT_EN UART pin setup, and 2 s 0x2041/0x2042 self-heal. Kernel compiled and linked; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "The Wi-Fi loader searches modem_a then modem_b on UFS LUN 4 through the read-only board adapter.",
   "R3 generated different addresses for IOEthernetController and wlan_mac.bin. R5 uses wuji_wifi_board_mac for both and retries controller attachment before reporting readiness.",
   "R5 acquired a DHCP lease. Confirmed matching en0 and neighbor addresses, two gateway replies, an external HTTPS 200 response and an inbound SSH session with live logging.",
@@ -514,6 +520,7 @@ procedure = [
   "Test stereo playback and microphone capture separately.",
 ]
 findings = [
+  "R151 updates AW88480 protocol handling (including 0x2308 guard and external I2C4 bypass), ADSP PAS/GPR checks (preserving no PAS_SHUTDOWN), and CoreAudio BaldurAudio.driver (built and strict-signed as arm64e 4096-page Mach-O on M4 Max). Passed ASan/UBSan audio checks in scripts/check-baldur-r151.py; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "The board releases the codec reset on GPIO 161 and starts the audio worker before ADSP startup to register the adsp_apps channel in time.",
 ]
 completion = [
@@ -548,6 +555,7 @@ procedure = [
   "Build the application with sh scripts/build-hephaestus-thermal.sh on macOS. On a matching kernel, compare each requested setting with the returned status and record which sensor supplied the GPU reading.",
 ]
 findings = [
+  "R151 adds read-only PMK8850 PON and SMEM Item 403 boot reset reason capture (published to IOResources.BaldurBootResetReason), SPMI v8 shared critical VRM write blocklist, PD bypass fast-restore (< -500 mA), adapter-weak and sinks==3 handling, Hephaestus Thermal app updates, and SoCCP hot-reboot peer preservation. Passed ASan/UBSan in scripts/check-baldur-pon.py and scripts/check-baldur-r151.py plus signed app build; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "R46 retains saved thermal settings and adds sampling of time clipped by the GPU limit and both thermal tiers on long fences. Hardware comparisons under equal loads remain pending.",
   "R44 shared USB2 and DP diagnostics read FSA4480 enable/select 0x98/0x18 before switching and 0xf8/0x18 with AUX active. R45 accepts shared scanout only with all four USB rail votes present, keeping USB2 on UTMI.",
   "In R42 log mode 19 of 22 successive policy windows showed at most 1 percent GPU busy alongside at least 80 percent residency at the 1200 MHz target. Separate isolated work from interaction boosts before changing the power policy.",
@@ -599,6 +607,7 @@ procedure = [
   "Move one dock from the short edge to the long edge and back. Check UCSI routing, xHCI enumeration and keyboard and mouse input after each move. On port 0, connect a display directly and via a USB-C dock. Inspect BaldurDPState, BaldurDPGeneration and BaldurDPBaseEDID. Unplug only HDMI and verify stale EDID removal and uninterrupted USB HID device IDs.",
 ]
 findings = [
+  "R151 adds gUsbDpPhyLock and atomic gUsbPhyTransition zero-MMIO guards across pollSecondary and computePollDelayMs, SoCCP/USB cold-boot stagger (rollback baldur-usb-stagger=0), idempotent setUtmiPipeLocked, AUX ACK/NACK/DEFER 7x400 us retry, D0+30 ms read-only DSC/FEC/LTTPR diagnostics, opt-in dp-sleep-d3=1, adaptive secondary USB polling (rollback usb-poll-ms=4), and side-port FSA4480 @0x42 init under usb=2. Passed 14/14 ASan/UBSan check-baldur-dp.py and kernel build; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "R47 preserves live devices, enabled ports and active resets. With two candidates on an empty route it prefers the side dock. A stale host hint no longer suppresses polling every 2.5 seconds.",
   "R47 PG27UCDM EDID and five USB devices on a simultaneous boot. The keyboard and mouse worked during 1440p60 desktop mirroring. USB IDs stayed unchanged through two display HPD cycles.",
   "R46 left an empty long-edge DP connector selected with no USB devices. Attaching the side dock first restored the keyboard and mouse. The same five USB registry IDs and six HID interfaces remained after adding the display.",
@@ -646,12 +655,13 @@ inputs = [
   "Rear S5KJNS on CCI0 and CSIPHY3, front GC08A8 on CCI2 and CSIPHY2, sensor reset lines and 19.2 MHz master clocks.",
 ]
 configuration = [
-  "macOS 27.3 (26C5035r) sets cam=1 and includes BaldurCamera. The default iPadOS 27 profile omits this archive.",
+  "macOS 27.3 (26C5035r) includes BaldurCamera but R151 removes cam=1 from board.toml defaults and gates unverified CCI writes behind cam-unsafe-cci=1. The default iPadOS 27 profile omits this archive.",
 ]
 procedure = [
   "Read both sensor IDs over CCI, check changing RAW10 frames on each CAMSS path, then test YUY2 capture through virtual UVC.",
 ]
 findings = [
+  "R151 removes cam=1 from default macOS boot arguments and gates unverified CCI writes behind cam-unsafe-cci=1 to isolate silent-reboot suspects while keeping BaldurCamera compiled. Host-compiled only; not yet deployed or device-verified. See records/2026-12-25-r151.md.",
   "The RAW10 conversion selects GRBG for the rear sensor and RGGB for the front sensor. Each stream needs its own color check.",
 ]
 completion = [
@@ -685,6 +695,7 @@ procedure = [
   "Use the package workflow or scripts/package.sh on a prepared build host. Record all revisions and the payload and boot image hashes.",
 ]
 findings = [
+  "R151 publishes IOResources.BaldurBootResetReason via Macos27Services and packs a full AVB2 SHA256_RSA4096 signed 96 MiB boot.img (55.17 MiB UNXNFAT1 payload, 707202 B margin, inner kernel UUID F2A9E933-9916-32D3-974A-C86EAD284679) with BALDUR_BOOT_GPT bound (_baldur_ufs_boot_update verified) and R145 dual-driver layout preserved. Host-built and verified only; not yet deployed. See records/2026-12-25-r151.md.",
   "The dry runs selected the expected profiles. The wrapper prints 16k for both OS aliases unless explicitly overridden, while both base defconfigs disable CONFIG_XNU_ARM64_16K_PAGES. The parsed board page size is 4096.",
   "The macOS services can load a requested A840 firmware file before the precache pass finishes. The Ethernet service obtains its initial address from the board Wi-Fi provider before association. The m2v builder applies four device patches to its private AdrenoMetal checkout.",
 ]
@@ -708,7 +719,7 @@ evidence = [
 id = "diagnostics"
 status = "implemented"
 components = []
-paths = ["scripts/probe-device.sh", "scripts/win-edl-readonly.py", "scripts/win-edl-flash-verified.py", "scripts/unpack-xbl.py", "scripts/pack-m3-stage2-boot.py", "tools/ci_audit.py", "docs/**", "device/**", "package/BaldurEarlyConsole/**", "scripts/build-baldur-early-console.py"]
+paths = ["scripts/probe-device.sh", "scripts/win-edl-readonly.py", "scripts/win-edl-flash-verified.py", "scripts/unpack-xbl.py", "scripts/pack-m3-stage2-boot.py", "scripts/baldur-frame-report.py", "scripts/check-baldur-*.py", "tools/ci_audit.py", "docs/**", "device/**", "package/BaldurEarlyConsole/**", "scripts/build-baldur-early-console.py"]
 inputs = [
   "Stock serial console disabled. Diagnostics rely on the UniXNU/DarwinBoot/BaldurEarlyConsole paths (USB CDC console via DWC3 0x0a600000, qscratch 0x0a6f8800, GCC page 0x139000, IRQ 133, SMMU SID 0x40).",
   "The stock device baseline is in device/host-probe-20261220.txt. scripts/win-edl-readonly.py is the read-only helper.",
@@ -722,6 +733,7 @@ procedure = [
   "Run scripts/probe-device.sh for the Android baseline. Capture the boot arguments and exception registers on the target OS.",
 ]
 findings = [
+  "R151 extends baldur-frame-report.py (separating scanout_latch_hz and content_fps, stage budgets, Phase-0 VSync jitter, --compare-abba gating, and legacy/R151 ext_waits parsing) and adds host ASan/UBSan suites check-baldur-r151.py (4/4 pass), check-baldur-pon.py (pass), and check-baldur-frame-report.py (8/8 pass). Host-verified only. See records/2026-12-25-r151.md.",
   "Local macOS 27.3 (26C5035r) boot image 4be16839ccac55da logged APFS, launchd, NT36536 probe rc=0 and DWC3 ready before ESR 0x96000010. The visible caller identifies the panic path. The offending instruction remains unknown.",
   "The local panic image had early CDC disabled while the USB host worker remained enabled. These are separate controls.",
   "The later local boot image 9103401debbc2dad returned to Fastboot before the UniXNU menu. This result provides no evidence about kernel driver behavior.",

@@ -197,3 +197,18 @@ uint32_t qcom_cam_cci_write_reg(const QcomCamOps *ops, uint32_t region, uint32_t
     b[3] = (uint8_t)(val & 0xFFU);
     return qcom_cam_cci_write(ops, region, master, addr7, b, 4U);
 }
+
+uint32_t qcom_cam_cci_write_reg8(const QcomCamOps *ops, uint32_t region, uint32_t master,
+                                 uint8_t addr7, uint8_t reg, uint16_t val, uint8_t nbytes)
+{
+    if (nbytes != 1U && nbytes != 2U) return CCI2_ERR_BAD_ARG;
+    uint8_t b[3];
+    b[0] = reg;
+    if (nbytes == 1U) {
+        b[1] = (uint8_t)(val & 0xFFU);
+        return qcom_cam_cci_write(ops, region, master, addr7, b, 2U);
+    }
+    b[1] = (uint8_t)(val >> 8);
+    b[2] = (uint8_t)(val & 0xFFU);
+    return qcom_cam_cci_write(ops, region, master, addr7, b, 3U);
+}

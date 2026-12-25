@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host ASan/UBSan unit tests for SPMI v8 Observer, SMEM Item 403 PON decoder & VRM rail blocklist."""
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+IOKIT_LOCKS_H = r'''
+#pragma once
+struct IOLock { int held; };
+inline IOLock *IOLockAlloc(void) { return new IOLock{0}; }
+inline void IOLockFree(IOLock *l) { delete l; }
+inline void IOLockLock(IOLock *l) { if (l) l->held = 1; }
+inline void IOLockUnlock(IOLock *l) { if (l) l->held = 0; }
+'''
+
+IOKIT_LIB_H = r'''
+#pragma once
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+inline void IODelay(unsigned) {}
+inline void IOSleep(unsigned) {}
+inline void *IOMallocData(size_t sz) { return calloc(1, sz ? sz : 1); }
+inline void IOFreeData(void *p, size_t) { free(p); }
+'''
+
+IOKIT_DEVMEM_H = r'''
+#pragma once
+#include <stdint.h>
+enum {
+    kIODirectionIn = 1,
+    kIOMapAnywhere = 1,
+    kIOMapInhibitCache = 2,
+    kIOMapWriteCombineCache = 4,
+};
+uint8_t *host_lookup_pa(uint64_t pa, uint64_t len);
+
+class IOMemoryMap {
+    uint8_t *va_;
+    uint64_t len_;
+public:
+    IOMemoryMap(uint8_t *v, uint64_t l) : va_(v), len_(l) {}
+    uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(va_); }
+    uint64_t getLength() const { return len_; }
+    void release() { delete this; }
+};
+
+class IOMemoryDescriptor {
+protected:
+    uint64_t pa_;
+    uint64_t len_;
+public:
+    IOMemoryDescriptor(uint64_t pa, uint64_t len) : pa_(pa), len_(len) {}
+    virtual ~IOMemoryDescriptor() = default;
+    static IOMemoryDescriptor *withPhysicalAddress(uint64_t pa, uint64_t len, int) {
+        uint8_t *p = host_lookup_pa(pa, len);
+        return p ? new IOMemoryDescriptor(pa, len) : nullptr;
+    }
+    IOMemoryMap *map(unsigned) {
+        uint8_t *p = host_lookup_pa(pa_, len_);
+        return p ? new IOMemoryMap(p, len_) : nullptr;
+    }
+    void release() { delete this; }
+};
+
+class IODeviceMemory : public IOMemoryDescriptor {
+public:
+    using IOMemoryDescriptor::IOMemoryDescriptor;
+    static IODeviceMemory *withRange(uint64_t pa, uint64_t len) {
+        uint8_t *p = host_lookup_pa(pa, len);
+        return p ? new IODeviceMemory(pa, len) : nullptr;
+    }
+};
+'''
+
+PEXPERT_H = r'''
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+bool host_parse_boot_argn(const char *name, void *val, size_t sz);
+#define PE_parse_boot_argn(n, v, s) host_parse_boot_argn((n), (v), (s))
+'''
+
+HOST_HARNESS_CPP = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <map>
+#include <string>
+#include <vector>
+
+#ifndef __APPLE__
+static size_t host_strlcpy(char *dst, const char *src, size_t cap) {
+    size_t slen = strlen(src);
+    if (cap) {
+        size_t n = slen >= cap ? cap - 1 : slen;
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+    }
+    return slen;
+}
+#define strlcpy host_strlcpy
+#endif
+
+#include "BaldurHardware.h"
+#include "BaldurGccArbiter.h"
+#include "BaldurGeniI2c.h"
+#include "BaldurPlatformIpc.h"
+#include "BaldurQcomRpmh.h"
+#include "BaldurQcomSmem.h"
+#include "BaldurUfsFat.h"
+
+struct MmioRegion {
+    uint64_t pa;
+    std::vector<uint8_t> buf;
+};
+static std::vector<MmioRegion *> g_regions;
+static uint32_t g_pon_log_arg = 1U;
+static int g_spmi_fault_mode = 0; /* 0=ok, 1=bus_err(0xE), 2=timeout(0) */
+static std::map<uint32_t, uint8_t> g_pmic_regs; /* key = (apid << 8) | reg */
+
+struct RscCmdRecord {
+    uint32_t msg_id, addr, data;
+};
+static std::vector<RscCmdRecord> g_rsc_cmds;
+
+uint8_t *host_lookup_pa(uint64_t pa, uint64_t len) {
+    for (MmioRegion *r : g_regions) {
+        if (r->pa == pa && r->buf.size() >= len) return r->buf.data();
+    }
+    return nullptr;
+}
+
+bool host_parse_boot_argn(const char *name, void *val, size_t sz) {
+    if (strcmp(name, "baldur-pon-log") == 0 && sz == sizeof(uint32_t)) {
+        memcpy(val, &g_pon_log_arg, sizeof(uint32_t));
+        return true;
+    }
+    return false;
+}
+
+static MmioRegion *find_region_by_ptr(volatile uint8_t *base, uint32_t off, uint64_t *rel_out) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(const_cast<uint8_t *>(base)) + off;
+    for (MmioRegion *r : g_regions) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(r->buf.data());
+        const uintptr_t hi = lo + r->buf.size();
+        if (p >= lo && p + 4U <= hi) {
+            *rel_out = p - lo;
+            return r;
+        }
+    }
+    assert(false && "MMIO access outside mapped region");
+    return nullptr;
+}
+
+static uint32_t host_mmio_rd32(volatile uint8_t *b, uint32_t off) {
+    uint64_t rel = 0;
+    MmioRegion *r = find_region_by_ptr(b, off, &rel);
+    uint32_t v = 0;
+    memcpy(&v, r->buf.data() + rel, 4U);
+    return v;
+}
+
+static void host_mmio_wr32(volatile uint8_t *b, uint32_t off, uint32_t v) {
+    uint64_t rel = 0;
+    MmioRegion *r = find_region_by_ptr(b, off, &rel);
+    memcpy(r->buf.data() + rel, &v, 4U);
+
+    if (r->pa == BALDUR_SPMI_OBSRVR_PA || r->pa == BALDUR_SPMI_CHNLS_PA) {
+        uint8_t *core = host_lookup_pa(BALDUR_SPMI_CORE_PA, 16);
+        uint32_t ver = 0;
+        if (core) memcpy(&ver, core, 4U);
+        const bool is_v8 = ver >= 0x80000000U;
+        const uint32_t stride = (r->pa == BALDUR_SPMI_OBSRVR_PA)
+                                ? (is_v8 ? 0x20U : 0x1000U)
+                                : (is_v8 ? 0x200U : 0x1000U);
+        const uint32_t apid = (uint32_t)(rel / stride);
+        const uint32_t reg_in_ch = (uint32_t)(rel % stride);
+        if (reg_in_ch == 0x00U) {
+            const uint32_t op = (v >> 27) & 0x1FU;
+            const uint8_t target_reg = (uint8_t)((v >> 4) & 0xFFU);
+            const uint32_t st = (g_spmi_fault_mode == 2) ? 0U :
+                                (g_spmi_fault_mode == 1) ? 0x3U : 0x1U;
+            memcpy(r->buf.data() + (size_t)apid * stride + 0x08U, &st, 4U);
+            if (op == 1U && g_spmi_fault_mode == 0) {
+                const auto it = g_pmic_regs.find((apid << 8) | target_reg);
+                const uint32_t data = (it != g_pmic_regs.end()) ? it->second : 0U;
+                memcpy(r->buf.data() + (size_t)apid * stride + 0x18U, &data, 4U);
+            } else if (op == 0U && g_spmi_fault_mode == 0) {
+                uint32_t wdata = 0;
+                memcpy(&wdata, r->buf.data() + (size_t)apid * stride + 0x10U, 4U);
+                g_pmic_regs[(apid << 8) | target_reg] = (uint8_t)(wdata & 0xFFU);
+            }
+        }
+    } else if (r->pa == BALDUR_APPS_RSC_DRV2_PA) {
+        const uint32_t tcs = BALDUR_APPS_RSC_TCS_OFF;
+        if (rel == tcs + 0x24U && v == 0x01010000U) {
+            uint32_t en_mask = 0;
+            memcpy(&en_mask, r->buf.data() + tcs + 0x2CU, 4U);
+            for (uint32_t c = 0; c < 4U; ++c) {
+                if (!(en_mask & (1U << c))) continue;
+                uint32_t mid = 0, addr = 0, dat = 0;
+                memcpy(&mid,  r->buf.data() + tcs + 0x34U + c * 0x18U, 4U);
+                memcpy(&addr, r->buf.data() + tcs + 0x38U + c * 0x18U, 4U);
+                memcpy(&dat,  r->buf.data() + tcs + 0x3CU + c * 0x18U, 4U);
+                g_rsc_cmds.push_back({mid, addr, dat});
+                const uint32_t done_stat = 0x00010100U;
+                memcpy(r->buf.data() + tcs + 0x40U + c * 0x18U, &done_stat, 4U);
+            }
+            const uint32_t idle = 1U;
+            memcpy(r->buf.data() + tcs + 0x28U, &idle, 4U);
+        }
+    }
+}
+
+/* Unused subsystem link stubs */
+extern "C" {
+__attribute__((weak)) int native_ufs_part_find_ab(const char *, uint32_t *, uint64_t *, uint64_t *) { return 0; }
+__attribute__((weak)) int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) { return 0; }
+void baldur_cpufreq_schedule_start(void) {}
+int qcom_cmd_db_find(const uint8_t *, size_t, const char *, QcomRpmhResource *) { return QcomRpmhMissing; }
+int qcom_rpmh_level_index(const QcomRpmhResource *, uint32_t, uint32_t *) { return QcomRpmhNoLevel; }
+int baldur_gcc_52008_mmio_rmw(volatile uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t *, uint32_t *) { return 0; }
+int baldur_gcc_52010_mmio_rmw(volatile uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t *, uint32_t *) { return 0; }
+int wuji_geni_i2c_read_info(struct wuji_geni_i2c *) { return 0; }
+int wuji_geni_i2c_init(struct wuji_geni_i2c *) { return 0; }
+int wuji_geni_i2c_probe_addr(struct wuji_geni_i2c *, uint8_t) { return 0; }
+int wuji_geni_i2c_write(struct wuji_geni_i2c *, uint8_t, const uint8_t *, size_t) { return 0; }
+int wuji_geni_i2c_read(struct wuji_geni_i2c *, uint8_t, uint8_t *, size_t) { return 0; }
+int wuji_geni_i2c_write_read(struct wuji_geni_i2c *, uint8_t, const uint8_t *, size_t, uint8_t *, size_t) { return 0; }
+int wuji_fat16_mount(struct wuji_fat16_vol *, wuji_block_read_fn, void *, uint32_t, uint64_t, uint64_t) { return -1; }
+int wuji_fat16_read_file(struct wuji_fat16_vol *, const char *, void *, size_t, size_t *) { return -1; }
+bool wuji_wifi_fw_map_name(const char *, char *, size_t) { return false; }
+bool wuji_fat_map_qca_bt_fw(const char *, char *, size_t) { return false; }
+int wuji_fat_bt_read_file(struct wuji_fat16_vol *, const char *, void *, size_t, size_t *) { return -1; }
+}
+
+#include "baldur_power_mgr_instrumented.inc"
+
+/* Reference SM8850P / PMK8850 PON Gen3 + XBL SMEM Item 403 classifier verifying
+ * warm/hard/WDOG/UVLO/PS_HOLD decoding across valid & malformed records. */
+enum PonReasonMask : uint32_t {
+    PON_RSN_INVALID  = 0U,
+    PON_RSN_KPDPWR   = 1U << 0,
+    PON_RSN_PS_HOLD  = 1U << 1,
+    PON_RSN_WARM     = 1U << 2,
+    PON_RSN_HARD     = 1U << 3,
+    PON_RSN_WDOG     = 1U << 4,
+    PON_RSN_UVLO     = 1U << 5,
+    PON_RSN_OVERTEMP = 1U << 6,
+};
+
+/* XBL SMEM Item 403 64-bit layout on Kaanapali/PMK8850:
+ *   lo[15:0]  = signature / version (0x504F = "OP"/"PO" or 0x0001..0x0003)
+ *   lo[23:16] = pon_on_reason (bit7=KPDPWR, bit5=USB_CHG, bit1=HARD_RESET, bit0=SMPL)
+ *   lo[31:24] = warm_reset_reason1 (bit7=KPDPWR, bit6=RESIN, bit2=PMIC_WDOG, bit1=PS_HOLD, bit0=SOFT)
+ *   hi[7:0]   = fault_reason1 (bit7=AVDD_RB, bit6=UVLO, bit5=OVLO, bit2=GP_FAULT0)
+ *   hi[15:8]  = fault_reason2 (bit7=OTST3, bit3=PBS_WDOG)
+ *   hi[23:16] = s3_reset_reason (bit7=KPDPWR_AND_RESIN, bit6=PBS_NACK, bit4=WDOG_BITE)
+ *   hi[31:24] = poff_reason1 (bit7=KPDPWR, bit1=PS_HOLD) */
+static uint32_t decode_smem403_reason(uint32_t lo, uint32_t hi, uint32_t sz) {
+    if (sz < 8U) return PON_RSN_INVALID;
+    const uint16_t magic = (uint16_t)(lo & 0xFFFFU);
+    if (magic != 0x504FU && (magic == 0U || magic > 3U)) return PON_RSN_INVALID;
+    const uint8_t on_rsn   = (uint8_t)((lo >> 16) & 0xFFU);
+    const uint8_t warm_rsn = (uint8_t)((lo >> 24) & 0xFFU);
+    const uint8_t fault1   = (uint8_t)(hi & 0xFFU);
+    const uint8_t fault2   = (uint8_t)((hi >> 8) & 0xFFU);
+    const uint8_t s3_rsn   = (uint8_t)((hi >> 16) & 0xFFU);
+    const uint8_t poff_rsn = (uint8_t)((hi >> 24) & 0xFFU);
+    uint32_t mask = 0U;
+    if (on_rsn & 0x80U) mask |= PON_RSN_KPDPWR;
+    if (warm_rsn != 0U) mask |= PON_RSN_WARM;
+    if ((on_rsn & 0x02U) || (s3_rsn & 0x80U) || (!warm_rsn && (poff_rsn & 0x02U)))
+        mask |= PON_RSN_HARD;
+    if ((warm_rsn & 0x02U) || (poff_rsn & 0x02U)) mask |= PON_RSN_PS_HOLD;
+    if ((warm_rsn & 0x04U) || (fault2 & 0x08U) || (s3_rsn & 0x10U)) mask |= PON_RSN_WDOG;
+    if (fault1 & 0x40U) mask |= PON_RSN_UVLO;
+    if (fault2 & 0x80U) mask |= PON_RSN_OVERTEMP;
+    return mask;
+}
+
+static void put32(std::vector<uint8_t> &b, size_t off, uint32_t v) {
+    assert(off + 4U <= b.size());
+    memcpy(b.data() + off, &v, 4U);
+}
+static void put16(std::vector<uint8_t> &b, size_t off, uint16_t v) {
+    assert(off + 2U <= b.size());
+    memcpy(b.data() + off, &v, 2U);
+}
+
+static void build_global_smem(std::vector<uint8_t> &smem, uint32_t toc_magic, uint32_t prt_magic,
+                              uint16_t canary, uint16_t item_id, uint32_t payload_sz,
+                              const uint8_t *payload, uint32_t raw_size_override = 0) {
+    std::fill(smem.begin(), smem.end(), 0);
+    const uint32_t total = (uint32_t)smem.size();
+    const uint32_t pt_off = total - 4096U;
+    put32(smem, pt_off + 0U, toc_magic);
+    put32(smem, pt_off + 4U, 1U);
+    put32(smem, pt_off + 8U, 1U); /* 1 entry */
+    const uint32_t part_off = 0x1000U;
+    const uint32_t part_sz  = 0x4000U;
+    put32(smem, pt_off + 32U, part_off);
+    put32(smem, pt_off + 36U, part_sz);
+    put16(smem, pt_off + 44U, QCOM_SMEM_HOST_GLOBAL);
+    put16(smem, pt_off + 46U, QCOM_SMEM_HOST_GLOBAL);
+    put32(smem, pt_off + 48U, 32U);
+
+    put32(smem, part_off + 0U, prt_magic);
+    put16(smem, part_off + 4U, QCOM_SMEM_HOST_GLOBAL);
+    put16(smem, part_off + 6U, QCOM_SMEM_HOST_GLOBAL);
+    put32(smem, part_off + 8U, part_sz);
+    const uint32_t padded = (payload_sz + 7U) & ~7U;
+    put32(smem, part_off + 12U, 32U + 16U + padded); /* offset_free_uncached */
+    put32(smem, part_off + 16U, part_sz);            /* offset_free_cached */
+
+    const uint32_t hdr = part_off + 32U;
+    put16(smem, hdr + 0U, canary);
+    put16(smem, hdr + 2U, item_id);
+    put32(smem, hdr + 4U, padded);
+    put32(smem, hdr + 8U, raw_size_override ? raw_size_override : (padded - payload_sz));
+    if (payload && payload_sz && hdr + 16U + payload_sz <= smem.size()) {
+        memcpy(smem.data() + hdr + 16U, payload, payload_sz);
+    }
+}
+
+static void reset_spmi_cache(void) {
+    unmapWin(gSpmiObsWin);
+    for (unsigned i = 0; i < 8U; ++i) gSpmiApidCacheVal[i] = -1;
+    gBootResetLogged = 0U;
+    memset(gBootResetReason, 0, sizeof(gBootResetReason));
+    g_spmi_fault_mode = 0;
+}
+
+static void test_spmi_v8_observer_and_bounds(MmioRegion &core, MmioRegion &cmap,
+                                             MmioRegion &own0, MmioRegion &own1) {
+    reset_spmi_cache();
+    g_pmic_regs.clear();
+
+    /* Configure SPMI v8: version 0x80020000, bus0_cnt = 64, bus1_cnt = 32 */
+    put32(core.buf, 0x00U, 0x80020000U);
+    put32(core.buf, 0x04U, 64U);
+    put32(core.buf, 0x08U, 32U);
+
+    /* APID 5 -> bus0 PPID 0x008 (PON_PBS), owned by EE2 (AOP/PBS, NOT EE0!)
+     * APID 9 -> bus0 PPID 0x013 (PON_HLOS), owned by EE1
+     * APID 12 -> bus0 PPID 0x071 (SDAM2), owned by EE0
+     * APID 70 -> bus1 PPID 0x198C (13-bit v8 PPID!), owned by EE0 */
+    put32(cmap.buf, 5U * 4U,  0x80000008U); put32(own0.buf, 5U * 4U,  2U);
+    put32(cmap.buf, 9U * 4U,  0x80000013U); put32(own0.buf, 9U * 4U,  1U);
+    put32(cmap.buf, 12U * 4U, 0x80000071U); put32(own0.buf, 12U * 4U, 0U);
+    put32(cmap.buf, 70U * 4U, 0x8000198CU); put32(own1.buf, (70U - 64U) * 4U, 0U);
+
+    g_pmic_regs[(5U << 8) | 0x04U] = 0x01U;
+    g_pmic_regs[(70U << 8) | 0x10U] = 0xA7U;
+
+    /* Invalid arguments */
+    uint8_t val = 0;
+    assert(baldur_spmi_read8(0U, 0x008U, 0x04U, nullptr) == -EINVAL);
+    assert(baldur_spmi_read8(2U, 0x008U, 0x04U, &val) == -EINVAL);
+    assert(baldur_spmi_read8(0U, 0x2000U, 0x04U, &val) == -EINVAL);
+    assert(baldur_spmi_read8(0U, 0x999U, 0x04U, &val) == -ENOENT);
+
+    /* Non-EE0 PON_PBS channel MUST succeed via read-only v8 Observer, but fail write with -EACCES! */
+    assert(baldur_spmi_read8(0U, 0x008U, 0x04U, &val) == 0 && val == 0x01U);
+    assert(baldur_spmi_write8(0U, 0x008U, 0x04U, 0x55U) == -EACCES);
+
+    /* Bus 1 13-bit v8 PPID (0x198C) lookup + EE0 write + Observer read */
+    assert(baldur_spmi_read8(1U, 0x198CU, 0x10U, &val) == 0 && val == 0xA7U);
+    assert(baldur_spmi_write8(1U, 0x198CU, 0x10U, 0x5CU) == 0);
+    assert(baldur_spmi_read8(1U, 0x198CU, 0x10U, &val) == 0 && val == 0x5CU);
+
+    /* SPMI fault bits (0xE -> -EIO) and timeout (-> -ETIMEDOUT) */
+    g_spmi_fault_mode = 1;
+    assert(baldur_spmi_read8(0U, 0x008U, 0x04U, &val) == -EIO);
+    g_spmi_fault_mode = 2;
+    assert(baldur_spmi_read8(0U, 0x008U, 0x04U, &val) == -ETIMEDOUT);
+    g_spmi_fault_mode = 0;
+
+    /* Out-of-range Observer APID check in legacy 0x1000 stride mode (4096 * 0x1000 >= 0x400000) */
+    reset_spmi_cache();
+    put32(core.buf, 0x00U, 0x02000000U); /* pre-v8 => 512 channels, stride 0x1000 */
+    gSpmiObsIsV8 = false;
+    gSpmiApidCacheBus[0] = 0U;
+    gSpmiApidCachePpid[0] = 0x123U;
+    gSpmiApidCacheVal[0] = 4096; /* 4096 * 0x1000 + 0x20 > 0x400000 */
+    assert(baldur_spmi_read8(0U, 0x123U, 0x04U, &val) == -ERANGE);
+    put32(core.buf, 0x00U, 0x80020000U);
+}
+
+static void test_smem_403_bounds_and_reset_reasons(MmioRegion &smem_reg) {
+    /* 1. Tight ASan heap buffer tests on qcom_smem_partition / qcom_smem_find directly */
+    {
+        std::vector<uint8_t> tight(32768, 0);
+        const uint8_t payload[8] = {0x4F, 0x50, 0x80, 0x02, 0x00, 0x00, 0x00, 0x02};
+        build_global_smem(tight, 0x434F5424U, 0x54525024U, 0xA5A5U, 403U, 8U, payload);
+        QcomSmem qs = { tight.data(), (uint32_t)tight.size() };
+        QcomSmemPartition part = {};
+        uint32_t off = 0, sz = 0;
+        assert(qcom_smem_partition(&qs, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemOk);
+        assert(qcom_smem_find(&qs, &part, 403U, &off, &sz) == QcomSmemOk && sz == 8U);
+
+        /* Bad $TOC magic -> QcomSmemNoTable */
+        build_global_smem(tight, 0xDEADBEEFU, 0x54525024U, 0xA5A5U, 403U, 8U, payload);
+        assert(qcom_smem_partition(&qs, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemNoTable);
+
+        /* Bad $PRT magic -> QcomSmemBadPartition */
+        build_global_smem(tight, 0x434F5424U, 0xBAD00000U, 0xA5A5U, 403U, 8U, payload);
+        assert(qcom_smem_partition(&qs, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemBadPartition);
+
+        /* Bad item canary -> QcomSmemCorrupt */
+        build_global_smem(tight, 0x434F5424U, 0x54525024U, 0x1234U, 403U, 8U, payload);
+        assert(qcom_smem_partition(&qs, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemOk);
+        assert(qcom_smem_find(&qs, &part, 403U, &off, &sz) == QcomSmemCorrupt);
+
+        /* Oversized padding_data > padded size -> QcomSmemCorrupt (no OOB read!) */
+        build_global_smem(tight, 0x434F5424U, 0x54525024U, 0xA5A5U, 403U, 8U, payload, 0x0000FFFFU);
+        assert(qcom_smem_find(&qs, &part, 403U, &off, &sz) == QcomSmemCorrupt);
+    }
+
+    /* 2. End-to-end baldur_log_boot_reset_reason_once + warm/hard/WDOG/UVLO/PS_HOLD decoding */
+    struct Case {
+        const char *name;
+        uint32_t lo, hi;
+        uint8_t sdam48;
+        uint32_t expect_mask;
+    } cases[] = {
+        { "cold_kpdpwr",   0x0080504FU, 0x00000000U, 0x02U, PON_RSN_KPDPWR },
+        { "warm_ps_hold",  0x0280504FU, 0x02000000U, 0x04U, PON_RSN_KPDPWR | PON_RSN_WARM | PON_RSN_PS_HOLD },
+        { "hard_ps_hold",  0x0082504FU, 0x02800000U, 0x06U, PON_RSN_KPDPWR | PON_RSN_HARD | PON_RSN_PS_HOLD },
+        { "wdog_bite",     0x0480504FU, 0x00100800U, 0x0CU, PON_RSN_KPDPWR | PON_RSN_WARM | PON_RSN_WDOG },
+        { "uvlo_brownout", 0x0080504FU, 0x00000040U, 0x10U, PON_RSN_KPDPWR | PON_RSN_UVLO },
+        { "overtemp_otst3",0x0080504FU, 0x00008000U, 0x12U, PON_RSN_KPDPWR | PON_RSN_OVERTEMP },
+    };
+
+    g_pmic_regs[(5U << 8) | 0x04U] = 0x01U; /* PON_PBS type = 0x01 */
+    g_pmic_regs[(5U << 8) | 0x05U] = 0x0EU;
+    g_pmic_regs[(9U << 8) | 0x04U] = 0x01U;
+    g_pmic_regs[(9U << 8) | 0x10U] = 0x80U;
+    g_pmic_regs[(12U << 8) | 0x04U] = 0x2EU;
+
+    for (const auto &c : cases) {
+        reset_spmi_cache();
+        g_pmic_regs[(12U << 8) | 0x48U] = c.sdam48;
+        uint8_t raw8[8];
+        memcpy(raw8, &c.lo, 4U);
+        memcpy(raw8 + 4, &c.hi, 4U);
+        build_global_smem(smem_reg.buf, 0x434F5424U, 0x54525024U, 0xA5A5U, 403U, 8U, raw8);
+
+        baldur_log_boot_reset_reason_once();
+        char out[256] = {};
+        size_t n = baldur_get_boot_reset_reason(out, sizeof(out));
+        assert(n > 0 && n < sizeof(out));
+        char expect_tag[64];
+        snprintf(expect_tag, sizeof(expect_tag), "smem403[global]=%08x_%08x", c.hi, c.lo);
+        assert(strstr(out, expect_tag) != nullptr);
+
+        uint32_t sm_lo = 0, sm_hi = 0, sm_sz = 0;
+        const char *sm_src = nullptr;
+        assert(readSmemPon403(&sm_lo, &sm_hi, &sm_sz, &sm_src));
+        assert(strcmp(sm_src, "global") == 0 && sm_lo == c.lo && sm_hi == c.hi && sm_sz == 8U);
+        assert(decode_smem403_reason(sm_lo, sm_hi, sm_sz) == c.expect_mask);
+
+        /* Truncation & null-pointer bounds checks on baldur_get_boot_reset_reason */
+        char tiny[8] = {};
+        assert(baldur_get_boot_reset_reason(nullptr, 16U) == 0U);
+        assert(baldur_get_boot_reset_reason(tiny, 0U) == 0U);
+        assert(baldur_get_boot_reset_reason(tiny, sizeof(tiny)) == n && tiny[7] == '\0');
+    }
+
+    /* Invalid SMEM 403 magic & truncated 4-byte item must decode to PON_RSN_INVALID */
+    assert(decode_smem403_reason(0x0280BEEFU, 0x02000000U, 8U) == PON_RSN_INVALID);
+    assert(decode_smem403_reason(0x0280504FU, 0x00000000U, 4U) == PON_RSN_INVALID);
+
+    /* Legacy TOC fallback at 0x40 + 403*16 with out-of-bounds overflow guard */
+    std::fill(smem_reg.buf.begin(), smem_reg.buf.end(), 0);
+    const uint32_t e = 0x40U + 403U * 16U;
+    put32(smem_reg.buf, e + 0U, 1U);
+    put32(smem_reg.buf, e + 4U, 0xFFFFFFFCU); /* off + sz wraps 32-bit, must be caught by uint64_t check! */
+    put32(smem_reg.buf, e + 8U, 8U);
+    uint32_t lo = 0, hi = 0, sz = 0;
+    const char *src = nullptr;
+    assert(!readSmemPon403(&lo, &hi, &sz, &src) && strcmp(src, "none") == 0);
+}
+
+static void populate_cmd_db(std::vector<uint8_t> &db) {
+    std::fill(db.begin(), db.end(), 0);
+    static const struct { const char *name; uint32_t addr; } entries[] = {
+        { "L1D_E0",  0x30100U }, { "L11B_E0", 0x30200U }, { "L3D_E0",  0x30300U },
+        { "L3I_E0",  0x30400U }, { "L12B_E0", 0x30500U }, { "L15B_E0", 0x30600U },
+        { "L3K_E1",  0x40100U }, { "L6K_E1",  0x40200U }, { "L10B_E0", 0x40300U },
+        { "L7B_E0",  0x40400U }, { "L6B_E0",  0x40500U }, { "L18B_E0", 0x40600U },
+        { "L16B_E0", 0x40700U }, { "divclk1", 0x50100U },
+    };
+    const uint32_t cnt = (uint32_t)(sizeof(entries) / sizeof(entries[0]));
+    put32(db, 0x04U, 0x0C0330DBU);
+    put32(db, 0x08U, 0x00000001U); /* slv=1, hoff=0 */
+    put32(db, 0x0CU, cnt << 16);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        char key[8] = {};
+        for (size_t k = 0; k < 8 && entries[i].name[k]; ++k) key[k] = entries[i].name[k];
+        memcpy(db.data() + 0x90U + i * 0x18U, key, 8U);
+        put32(db, 0x90U + i * 0x18U + 0x10U, entries[i].addr);
+    }
+}
+
+static void test_protected_vrm_rail_blocklist(MmioRegion &db, MmioRegion &rsc) {
+    populate_cmd_db(db.buf);
+    std::fill(rsc.buf.begin(), rsc.buf.end(), 0);
+    put32(rsc.buf, 0x00U, 0x00030000U); /* RSC major v3 */
+    put32(rsc.buf, BALDUR_APPS_RSC_TCS_OFF + 0x28U, 1U); /* TCS idle */
+
+    static const struct { const char *pri; const char *alt; uint32_t addr; } blocked[6] = {
+        { "L1D_E0",  "ldod1",  0x30100U },
+        { "L11B_E0", "ldob11", 0x30200U },
+        { "L3D_E0",  "ldod3",  0x30300U },
+        { "L3I_E0",  "ldoi3",  0x30400U },
+        { "L12B_E0", "ldob12", 0x30500U },
+        { "L15B_E0", "ldob15", 0x30600U },
+    };
+
+    for (const auto &b : blocked) {
+        /* enable=true MUST vote normally (3 commands: mode, mv, en=1) */
+        g_rsc_cmds.clear();
+        assert(baldur_rpmh_vote_vrm(b.pri, b.alt, 1800U, 7U, true) == 0);
+        assert(g_rsc_cmds.size() == 3U);
+        assert(g_rsc_cmds[2].addr == b.addr + 4U && g_rsc_cmds[2].data == 1U);
+
+        /* enable=false via primary name, alt_name, or null pair MUST be blocked (0 RSC writes!) */
+        g_rsc_cmds.clear();
+        assert(baldur_rpmh_vote_vrm(b.pri, b.alt, 0U, 0U, false) == 0);
+        assert(baldur_rpmh_vote_vrm(b.pri, nullptr, 0U, 0U, false) == 0);
+        assert(baldur_rpmh_vote_vrm("NONEXIST", b.alt, 0U, 0U, false) == 0);
+        assert(baldur_rpmh_vote_vrm(nullptr, b.alt, 0U, 0U, false) == 0);
+        assert(g_rsc_cmds.empty());
+    }
+
+    /* Non-blocklisted rail (L3K_E1) MUST still emit addr+4 = 0 on enable=false */
+    g_rsc_cmds.clear();
+    assert(baldur_rpmh_vote_vrm("L3K_E1", "ldok3", 0U, 0U, false) == 0);
+    assert(g_rsc_cmds.size() == 1U && g_rsc_cmds[0].addr == 0x40104U && g_rsc_cmds[0].data == 0U);
+
+    /* Rear camera power-off disables private rails (L10B, L7B, L6B + divclk1) while
+     * NEVER sending enable=0 to shared critical L11B_E0, L3I_E0, or L1D_E0! */
+    g_rsc_cmds.clear();
+    assert(baldur_rpmh_vote_camera_rails(true, false) == 0);
+    for (const auto &cmd : g_rsc_cmds) {
+        for (const auto &b : blocked) {
+            assert(!(cmd.addr == b.addr + 4U && cmd.data == 0U));
+        }
+    }
+    assert(g_rsc_cmds.size() == 4U); /* L10B_E0, L7B_E0, L6B_E0, divclk1 only */
+}
+
+int main(void) {
+    MmioRegion core{BALDUR_SPMI_CORE_PA,     std::vector<uint8_t>(0x3000U, 0)};
+    MmioRegion cmap{BALDUR_SPMI_CHNL_MAP_PA, std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion own0{BALDUR_SPMI_OWNER0_PA,   std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion own1{BALDUR_SPMI_OWNER1_PA,   std::vector<uint8_t>(0x8000U, 0)};
+    MmioRegion obs {BALDUR_SPMI_OBSRVR_PA,   std::vector<uint8_t>(0x400000U, 0)};
+    MmioRegion chn {BALDUR_SPMI_CHNLS_PA,    std::vector<uint8_t>(0x400000U, 0)};
+    MmioRegion smem{BALDUR_SMEM_PA,          std::vector<uint8_t>(BALDUR_SMEM_SIZE, 0)};
+    MmioRegion db  {BALDUR_CMD_DB_PA,        std::vector<uint8_t>(BALDUR_CMD_DB_SIZE, 0)};
+    MmioRegion rsc {BALDUR_APPS_RSC_DRV2_PA, std::vector<uint8_t>(BALDUR_APPS_RSC_DRV2_SIZE, 0)};
+    g_regions = {&core, &cmap, &own0, &own1, &obs, &chn, &smem, &db, &rsc};
+
+    test_spmi_v8_observer_and_bounds(core, cmap, own0, own1);
+    test_smem_403_bounds_and_reset_reasons(smem);
+    test_protected_vrm_rail_blocklist(db, rsc);
+    puts("check-baldur-pon: all SPMI v8 Observer, SMEM 403 PON & VRM blocklist tests passed");
+    return 0;
+}
+'''
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sanitize", action="store_true", default=True,
+                        help="compile with ASan+UBSan (enabled by default)")
+    parser.add_argument("--no-sanitize", dest="sanitize", action="store_false")
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parents[1]
+    ipc_dir = root / "package" / "BaldurPlatformIpc"
+    pkg_dir = root / "package"
+    pwr_src = (ipc_dir / "BaldurPowerMgr.cpp").read_text(encoding="utf-8")
+
+    # Hook low-level rd32/wr32 to deterministic host MMIO emulator; strip Mach-O weak_import
+    old_rd = (
+        "inline uint32_t rd32(volatile uint8_t *b, uint32_t off)\n{\n"
+        "\tuint32_t v = *reinterpret_cast<volatile uint32_t *>(b + off);\n"
+        "\t__asm__ volatile(\"dsb ld\" ::: \"memory\");\n"
+        "\treturn v;\n}"
+    )
+    old_wr = (
+        "inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v)\n{\n"
+        "\t__asm__ volatile(\"dsb st\" ::: \"memory\");\n"
+        "\t*reinterpret_cast<volatile uint32_t *>(b + off) = v;\n"
+        "\t__asm__ volatile(\"dsb sy\" ::: \"memory\");\n}"
+    )
+    assert old_rd in pwr_src and old_wr in pwr_src, "unexpected rd32/wr32 signature in BaldurPowerMgr.cpp"
+    instrumented = (
+        pwr_src
+        .replace("__attribute__((weak_import))", "")
+        .replace(old_rd, "inline uint32_t rd32(volatile uint8_t *b, uint32_t off) { return host_mmio_rd32(b, off); }")
+        .replace(old_wr, "inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v) { host_mmio_wr32(b, off, v); }")
+    )
+
+    cc = shutil.which("clang") or shutil.which("gcc")
+    cxx = shutil.which("clang++") or shutil.which("g++")
+    if not cc or not cxx:
+        print("no host C/C++ compiler found", file=sys.stderr)
+        return 1
+
+    common_flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+    if args.sanitize:
+        common_flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        (td / "IOKit").mkdir()
+        (td / "pexpert").mkdir()
+        (td / "IOKit" / "IOLocks.h").write_text(IOKIT_LOCKS_H, encoding="utf-8")
+        (td / "IOKit" / "IOLib.h").write_text(IOKIT_LIB_H, encoding="utf-8")
+        (td / "IOKit" / "IODeviceMemory.h").write_text(IOKIT_DEVMEM_H, encoding="utf-8")
+        (td / "pexpert" / "pexpert.h").write_text(PEXPERT_H, encoding="utf-8")
+        (td / "baldur_power_mgr_instrumented.inc").write_text(instrumented, encoding="utf-8")
+        harness = td / "test_pon.cpp"
+        harness.write_text(HOST_HARNESS_CPP, encoding="utf-8")
+        smem_obj = td / "smem.o"
+        exe = td / "test_pon"
+
+        inc = [f"-I{td}", f"-I{ipc_dir}", f"-I{pkg_dir}"]
+        subprocess.run([cc, "-std=c11", *common_flags, *inc, "-c",
+                        str(ipc_dir / "BaldurQcomSmem.c"), "-o", str(smem_obj)], check=True)
+        subprocess.run([cxx, "-std=c++17", *common_flags, *inc,
+                        str(harness), str(smem_obj), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

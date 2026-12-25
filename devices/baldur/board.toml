@@ -437,7 +437,9 @@ kernel_args = [
   "audio=2",
   "usb=1",
   "dp=3",
-  "cam=1",
+  # R151: cam=1 disabled by default until CAMCC TITAN_TOP/CCI clock driver exists;
+  # unclocked CCI0/CCI2 MMIO and shared VRM rail shutdowns (L1D_E0/L11B_E0/L3D_E0/L3I_E0)
+  # can hang the NoC or drop active UFS/DSI/DP/Wi-Fi rails.
   "stderr-log=1",
   # Software scheduling ceiling. At 120 this build only supplied 85-88 callbacks/s.
   # The measured panel rate is 120 Hz, independently paced by the INTF counters.

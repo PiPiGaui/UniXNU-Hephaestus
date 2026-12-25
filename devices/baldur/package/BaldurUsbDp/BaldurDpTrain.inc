@@ -93,6 +93,25 @@
 		return false;
 	}
 
+	/* Strictly read-only, non-fatal post-training FEC/DSC/LTTPR diagnostic snapshot. */
+	void probePostTrainDiag()
+	{
+		if (!current() || !auxClocked() || receiver.revision < 0x14) return;
+		if (!receiver.fecValid) readFec(true);
+		if (!current() || !auxClocked()) return;
+		uint8_t fec90 = 0xff, fec120 = 0xff, fec280[3] = {0xff, 0xff, 0xff};
+		uint8_t dsc60[2] = {0xff, 0xff}, dsc20f = 0xff;
+		const uint32_t r90  = transfer(false, true, 0x090U, &fec90, 1U);
+		const uint32_t r120 = current() && auxClocked() ? transfer(false, true, 0x120U, &fec120, 1U) : (1U << 31);
+		const uint32_t r280 = current() && auxClocked() ? transfer(false, true, 0x280U, fec280, sizeof(fec280)) : (1U << 31);
+		const uint32_t r60  = current() && auxClocked() ? transfer(false, true, 0x060U, dsc60, sizeof(dsc60)) : (1U << 31);
+		const uint32_t r20f = current() && auxClocked() ? transfer(false, true, 0x20fU, &dsc20f, 1U) : (1U << 31);
+		baldur_boot_log("BALDUR-DP: post-train diag fec90=%02x/%x fec120=%02x/%x fec280=%02x,%02x,%02x/%x dsc60=%02x,%02x/%x dsc20f=%02x/%x\n",
+		                fec90, r90, fec120, r120, fec280[0], fec280[1], fec280[2], r280,
+		                dsc60[0], dsc60[1], r60, dsc20f, r20f);
+		probeLttprDiag("post-train");
+	}
+
 	bool train(bool reverse, unsigned lanes, unsigned rate, const char *&stage)
 	{
 		stage = "sink snapshot";
@@ -106,8 +125,13 @@
 		stage = "sink D0";
 		sinkChanged = true;
 		if (!put(0x600, (savedPower & ~7U) | 1U)) return false;
-		IOSleep(2);
-		if (!receiver.fecValid && receiver.revision >= 0x14 && current()) readFec(true);
+		IOSleep(30);
+		if (!current() || !auxClocked()) return false;
+		if (receiver.revision >= 0x14) {
+			if (!receiver.dscValid)
+				receiver.dscValid = dpcd(true, 0x60, receiver.dsc, 16) && receiver.dsc[0] != 0xff;
+			if (!receiver.fecValid || receiver.dscValid) readFec(true);
+		}
 		stage = "PHY/PLL clocks";
 		if (!phyLinkOn(reverse, lanes, rate) || !current() || !linkClocked()) return false;
 		stage = "mainlink";
@@ -144,6 +168,7 @@
 		wr32(link, 4, 0);
 		if (!put(0x102, 0)) return false;
 		IOSleep(2);
+		if (current() && linkClocked()) probePostTrainDiag();
 		return current() && linkClocked();
 	}
 
@@ -158,8 +183,7 @@
 	bool canScan() const
 	{
 		return current() && !__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) &&
-		       patClocked() && (rd32(cc, 0x9000U) & kPowerOn) &&
-		       !((rd32(cc, 0x80C4U) | rd32(cc, 0x8010U)) & kClockOff);
+		       dispAhbLive() && patClocked() && !(rd32(cc, 0x8010U) & kClockOff);
 	}
 
 	// The bootloader supplies PLL0 at 1596 MHz and MDP at 532 MHz.
@@ -319,7 +343,7 @@
 			event |= patAck(1U);
 			const uint32_t ready = rd32(link, 0x40U);
 			if (!(ready & 1U)) { sync = false; missing = 0; IOSleep(5); continue; }
-			if (!dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
+			if (!canScan() || !auxClocked() || !dpcd(true, 0x200, s, sizeof(s)) || !canScan() ||
 			    (s[2] & 0x77U) != 0x77U || (quad && (s[3] & 0x77U) != 0x77U) || !(s[4] & 1U)) {
 				baldur_boot_log("BALDUR-DP: handoff lost lane=%02x align=%02x rx=%02x\n", s[2], s[4], s[5]);
 				return false;
@@ -385,8 +409,9 @@
 			const uint32_t notices = st->serviceIrqs;
 			IOLockUnlock(st->lock);
 			if (now >= nextCheck || notices != irq) {
+				if (!canScan() || !auxClocked()) break;
 				uint8_t s[8] = {};
-				if (!dpcd(true, 0x200, s, sizeof(s)) || !current() ||
+				if (!dpcd(true, 0x200, s, sizeof(s)) || !current() || !canScan() ||
 				    (s[2] & 0x77U) != 0x77U || !(s[4] & 1U)) {
 					baldur_boot_log("BALDUR-DP: mirror lost lane=%02x align=%02x rx=%02x\n",
 					                s[2], s[4], s[5]);
@@ -462,14 +487,15 @@
 		unsigned flips = 0, irq = 0, misses = 0, reads = 0;
 		uint64_t nextCheck = 0, batchStart = dpMirror::nowUs(), latchUs = 0;
 		while (attached && canScan()) {
+			// The worker alone owns the active scanout. Sample DPU underrun
+			// windows outside st->lock; wait for two independent bad windows.
+			const bool feedLost = baldur_dpu_dp_feed_lost();
 			IOLockLock(st->lock);
 			if (!current() || !st->desktop || st->changing) {
 				IOLockUnlock(st->lock);
 				break;
 			}
-			// The worker alone owns the active scanout. Wait for two
-			// independent bad windows, including when the source is idle.
-			if (baldur_dpu_dp_feed_lost()) {
+			if (feedLost) {
 				st->starved[modeIndex] = true;
 				st->reconnect = true;
 				const bool restore = st->haveStable && desktopSupported(st,st->stableMode);
@@ -498,9 +524,10 @@
 			}
 			IOLockUnlock(st->lock);
 			if (check) {
+				if (!canScan() || !auxClocked()) break;
 				uint8_t s[8] = {};
 				const bool sampled = dpcd(true, 0x200, s, sizeof(s));
-				if (!current()) break;
+				if (!current() || !canScan()) break;
 				// Treat AUX, alignment and RX as a single health check.
 				// Pause flips during transient errors. HPD low cancels at once.
 				if (!sampled || (s[2] & 0x77U) != 0x77U ||
@@ -563,8 +590,9 @@
 			                         current() && st->canSwitch ? st->switchRequested : 0U;
 			if (request) { st->canSwitch = false; st->switchRequested = 0; }
 			IOLockUnlock(st->lock);
-			if (cancelled || !current() || !patClocked()) break;
-			if (scan && (!canScan() || __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE))) break;
+			if (cancelled || !current() || !patClocked() || !auxClocked() ||
+			    __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE)) break;
+			if ((scan || request) && !canScan()) break;
 			const bool flip = scan && tick > switchTick && (tick - switchTick) % 40U == 0U;
 			if (!request && !flip && seen == irq && !lost && tick && tick != 19 &&
 			    (tick + 1) % 100U && tick + 1 != limit && (!scan || tick != switchTick + 1U)) continue;
@@ -713,13 +741,30 @@
 			retry = controllerChanged && (!strcmp(stage, "clock recovery") || !strcmp(stage, "equalization"));
 			baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());
 		}
-		if (current() && sinkChanged) {
+		const bool standby = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0;
+		if (current() && sinkChanged && auxClocked()) {
+			const uint8_t awakePower = (st->sleepD3 && (savedPower & 7U) == 2U) ?
+			                           static_cast<uint8_t>((savedPower & ~7U) | 1U) : savedPower;
+			const uint8_t targetPower = (st->sleepD3 && standby) ?
+			                            static_cast<uint8_t>((savedPower & ~7U) | 2U) : awakePower;
 			(void)put(0x102, 0);
 			(void)dpcd(false, 0x103, savedConfig + 3, lanes);
 			(void)dpcd(false, 0x100, savedConfig, 2);
 			(void)dpcd(false, 0x107, savedConfig + 7, 2);
 			if (caps[13] & 1) (void)put(0x10a, savedAssr);
-			(void)put(0x600, savedPower);
+			(void)put(0x600, targetPower);
+		} else if (!current() && sinkChanged && st->sleepD3 && standby && auxClocked()) {
+			IOLockLock(st->lock);
+			const bool plugged = st->alt.connected;
+			IOLockUnlock(st->lock);
+			if (plugged && auxClocked()) {
+				uint8_t zero = 0U;
+				uint8_t d3 = static_cast<uint8_t>((savedPower & ~7U) | 2U);
+				(void)transfer(false, false, 0x102U, &zero, 1U, true);
+				const uint32_t d3Rc = auxClocked() ?
+				                      transfer(false, false, 0x600U, &d3, 1U, true) : (1U << 31);
+				baldur_boot_log("BALDUR-DP: standby sink D3=%02x rc=%08x\n", d3, d3Rc);
+			}
 		}
 		/* R39: a link-local reset left the next TPS1 stuck. Follow
 		 * msm_dp_ctrl_off_link / Iceland s3_down: disable mainlink, pulse
@@ -729,9 +774,11 @@
 				wr32(link, 4, 0);
 				wr32(link, 0, rd32(link, 0) & ~1U);
 			}
-			wr32(dp, kDpSwReset, oldReset | 1U);
-			IOSleep(1);
-			wr32(dp, kDpSwReset, oldReset & ~1U);
+			if (auxClocked()) {
+				wr32(dp, kDpSwReset, oldReset | 1U);
+				IOSleep(1);
+				if (auxClocked()) wr32(dp, kDpSwReset, oldReset & ~1U);
+			}
 		}
 		restorePattern();
 		if (controllerChanged && linkClocked()) {
