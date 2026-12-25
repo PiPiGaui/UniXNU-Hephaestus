@@ -40,6 +40,7 @@
 static int requestPlane(unsigned mode);
 @interface DesktopProbe : NSObject
 @property unsigned control;
+@property CGDirectDisplayID panelID;
 @property(strong) NSWindow *window;
 @property(strong) CALayer *card;
 @end
@@ -52,9 +53,19 @@ static int requestPlane(unsigned mode);
     if (!start) start = t;
     double elapsed = t - start;
     if (elapsed >= 1.0 && self.control) {
+        // The display may have changed during warm-up. Never send a panel
+        // request based on the display link of an unrelated external screen.
+        const CGDirectDisplayID did =
+            [self.window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (!self.panelID || did != self.panelID || !CGDisplayIsOnline(did) ||
+            !CGDisplayIsBuiltin(did) || CGDisplayIsAsleep(did)) {
+            fprintf(stderr,"panel target changed before control=%u\n",self.control);
+            [link invalidate];
+            std::exit(3);
+        }
         const unsigned action = self.control;
         self.control = 0;
-        if (requestPlane(action)) { [link invalidate]; [NSApp terminate:nil]; return; }
+        if (requestPlane(action)) { [link invalidate]; std::exit(3); }
     }
     if (elapsed > 1.0 && prev && count < 2500) delta[count++] = (t-prev)*1000;
     prev = t;
@@ -79,6 +90,23 @@ static int requestPlane(unsigned mode);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     NSScreen *screen = NSScreen.mainScreen;
+    // Only primary-panel swaps can consume the short-lived plane/IRQ
+    // request. The key window can live on DP in an extended desktop.
+    if (self.control) {
+        screen = nil;
+        for (NSScreen *candidate in NSScreen.screens) {
+            const CGDirectDisplayID did =
+                [candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if (did && CGDisplayIsBuiltin(did) && CGDisplayIsOnline(did) &&
+                !CGDisplayIsAsleep(did)) {
+                screen = candidate;
+                self.panelID = did;
+                break;
+            }
+        }
+        if (!screen) { fprintf(stderr,"no active built-in panel\n"); return 1; }
+        printf("panel target=%u builtin=1 control=%u\n",self.panelID,self.control);
+    }
     if (!screen) return 1;
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,760,420)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
@@ -88,7 +116,12 @@ static int requestPlane(unsigned mode);
     self.window.backgroundColor = NSColor.clearColor;
     self.window.level = NSFloatingWindowLevel;
     self.window.contentView.wantsLayer = YES;
-    [self.window center];
+    if (self.control) {
+        NSRect bounds = screen.visibleFrame;
+        [self.window setFrameOrigin:NSMakePoint(NSMidX(bounds)-380,NSMidY(bounds)-210)];
+    } else {
+        [self.window center];
+    }
     self.card = [CALayer layer];
     self.card.frame = CGRectMake(0,0,360,228);
     self.card.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.16 blue:0.30 alpha:0.95].CGColor;
@@ -110,7 +143,13 @@ static int requestPlane(unsigned mode);
     }
     printf("screen maxHz=%ld scale=%.1f\n", long(screen.maximumFramesPerSecond),screen.backingScaleFactor);
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 11*NSEC_PER_SEC), dispatch_get_main_queue(), ^{[NSApp terminate:nil];});
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 11*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.panelID) {
+            fprintf(stderr,"panel probe timed out\n");
+            std::exit(3);
+        }
+        [NSApp terminate:nil];
+    });
     [NSApp run];
     return count ? 0 : 3;
 }

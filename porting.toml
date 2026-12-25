@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R149 observed two unexpected boot transitions on R145. Both display processes now use the compatibility driver. Eight trials showed no gain from panel IRQ waits. The independent control tool now targets the built-in screen. See records/2026-12-25-r149.md.",
   "R148 requires a preceding matched marker for complete DP timing batches. In eight dual 120 moves/s trials on R145, serial and shared maintenance plus copy measured 85.21 and 85.09 external confirmations/s. No new underruns. Serial remains the default. See records/2026-12-25-r148.md.",
   "R147 groups external confirmation gaps by preceding GPU policy and primary retirement observations. The standalone probe ran on R145. Twelve 4K120 tests recorded 6485 flips without new underruns. Long gaps occurred both within and above the GPU cap. See records/2026-12-25-r147.md.",
   "R146 validates active gap totals, missing values and complete batch coverage for R145 delivery markers. Tested on R140 logs, synthetic rows and 3598 active gaps from 30 complete R145 batches. See records/2026-12-25-r146.md.",

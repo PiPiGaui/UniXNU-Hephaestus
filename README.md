@@ -25,7 +25,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R145 已完整回读并正常重启](records/2026-12-25-r145.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。4K120 下只移动外屏测试窗时，外屏平均每秒确认 105.67 次换帧，内屏同时以每秒 60 次为目标移窗时为 87.80 次。八轮未记录欠载，仍有掉帧。此前重启及唤醒黑屏仍在排查。
+**最近一次真机验证**　R145 在原生 Metal 下完成 36 轮双屏测试，随后出现两次意外重启。[R149 复查](records/2026-12-25-r149.md)确认内核未变，两个显示进程已回到兼容驱动。内屏和 4K120 扩展桌面均可用。兼容模式下八轮移窗对照中，内屏轮询和中断等待分别测得每秒 93.84 和 86.92 次外屏换帧确认。保留轮询，重启和快速拖窗掉帧仍在排查。
 
 - **双屏高负载**　[R148](records/2026-12-25-r148.md) 两屏均以每秒 120 次为目标移窗。串行与分担缓存维护及复制分别为每秒 85.21 和 85.09 次外屏确认，保留串行。
 - **换帧前的负载**　[R147](records/2026-12-25-r147.md) 在 R145 上完成 12 轮独立测量。双屏高负载下，GPU 请求在上限内和超过上限时都出现了长间隔。
@@ -262,9 +262,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R148 的实测索引与早期移植结果</summary>
+<summary>R38 至 R149 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R149 启动记录与内屏等待](records/2026-12-25-r149.md)。兼容桌面对照与内屏诊断窗口修正。
 
 [R148 双屏高负载](records/2026-12-25-r148.md)。比较两阶段协作与串行，修正完整批次判定。
 
@@ -518,7 +520,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R145 passed full readback and rebooted](records/2026-12-25-r145.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. The driver confirmed 105.67 external flips/s with only the external test window moving and 87.80 with a second window requesting 60 moves/s on the internal screen. Frames still slip despite zero underruns in eight runs. Earlier restarts and wake failures remain under investigation.
+**Last device test**　R145 completed 36 dual-screen trials with NativeMetal. Two unexpected restarts followed. [R149](records/2026-12-25-r149.md) confirmed the same kernel and both display clients running the compatibility driver. The panel and 4K120 extended desktop work together. In eight fallback trials, polling and interrupt waits on the panel yielded 93.84 and 86.92 external flip confirmations/s respectively. Polling remains the default. Restarts and dropped frames remain under investigation.
 
 - [R148](records/2026-12-25-r148.md) compared serial and shared cache maintenance and copying at 120 requested moves/s per screen. The driver confirmed 85.21 and 85.09 external flips/s respectively. Serial remains the default.
 - [R147](records/2026-12-25-r147.md) compared the GPU governor and internal display activity before each external flip. Under dual-screen load, long gaps occurred both within and above the GPU request cap.
