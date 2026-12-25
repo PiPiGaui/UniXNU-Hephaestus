@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R147 groups external confirmation gaps by preceding GPU policy and primary retirement observations. The standalone probe ran on R145. Twelve 4K120 tests recorded 6485 flips without new underruns. Long gaps occurred both within and above the GPU cap. See records/2026-12-25-r147.md.",
   "R146 validates active gap totals, missing values and complete batch coverage for R145 delivery markers. Tested on R140 logs, synthetic rows and 3598 active gaps from 30 complete R145 batches. See records/2026-12-25-r146.md.",
   "R145 splits the external copy-to-validation gap at parent completion. Both sanitizer passes covered 14 groups. Kernel built and signed image checked across six builds. Verified boot_b readback, NativeMetal and dual displays. Eight 4K120 trials recorded 4643 external flips with zero underruns. At 60 internal and 120 external move requests per second, the mean time from callback return to validation was 5.53 ms. See records/2026-12-25-r145.md.",
   "R144 aligns external cadence, copy and release markers by timestamp. Fourteen markers on one continuous R140 stream put the two desktop log entries 33 to 57 microseconds apart. No change to scanout. See records/2026-12-25-r144.md.",

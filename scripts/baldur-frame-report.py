@@ -4,6 +4,7 @@
 
 Run panel-window or external-window with --steps. Add --event-cpu for
 thread times, or --latch-timing for external confirmation intervals only.
+Use --latch-load for the prior governor decision and panel retirement context.
 For the internal display, supply --rotation from BALDUR_ROTATE_TRACE=1
 on the same boot and during the same test. Add BALDUR_ROTATE_CARD=1 for R84 default panel-window
 edge samples. Use --iomfb separately for a ktrace trace -f S0x3180
@@ -378,12 +379,78 @@ def dp_clock_report(path, begin, bounds):
               f" to_notify_us={release//1000} to_next_confirm_ms={lo/1e6:.3f}..{hi/1e6:.3f}")
 
 
+def latch_load_report(lines, edges, begin, end, bounds, failed):
+    """Stratify the following gap using only the last poll that saw the old count."""
+    first = int(one(lines, "latch-load ")["first_read_end"])
+    mode = one(lines, "window id=")
+    hz = float(mode["hz"])
+    if first <= 0 or mode.get("source") != "active-mode" or not 0 < hz <= 1000:
+        raise ValueError("load comparison requires a timed active mode")
+    period = 1e9 / hz
+    labels = [None] * len(bounds)
+    prior = None
+    for edge in edges:
+        read, stamp, demand, cap, panel, changed = (
+            edge[k] for k in ("read_end", "stamp_us", "demand", "cap", "panel", "changed"))
+        if (not first <= read or not edge["lo"] <= read <= edge["hi"] or
+                not 0 < stamp*1000 <= read or min(demand, cap, panel) < 0 or
+                (changed and not first < changed <= read)):
+            raise ValueError("invalid load snapshot")
+        if prior and (read <= prior["read_end"] or stamp < prior["stamp_us"] or
+                      panel < prior["panel"] or
+                      (panel == prior["panel"] and changed != prior["changed"]) or
+                      (panel > prior["panel"] and changed <= prior["read_end"])):
+            raise ValueError("inconsistent load history")
+        prior = edge
+        if edge["after"] != edge["before"]+1 or not begin < edge["after"] <= end:
+            continue
+        # Use the latest possible edge for the conservative age test. This
+        # describes a published decision, not a measured hardware frequency.
+        if not cap or not demand:
+            gpu = "unknown"
+        elif edge["hi"] - stamp*1000 > period:
+            gpu = "stale"
+        else:
+            gpu = "above" if demand > cap else "within"
+        # This clock belongs to the observation of a primary retirement,
+        # not to a physical scanout. Avoid inferring activity from a new read.
+        if changed and read - changed <= period:
+            state = "recent"
+        elif read - first >= period:
+            state = "quiet"
+        else:
+            state = "unknown"
+        labels[edge["after"]-begin-1] = gpu, state
+    if failed:
+        print("latch-load-gaps unavailable=read-failure")
+        return
+    groups = {}
+    for i, (start, stop) in enumerate(zip(labels, labels[1:])):
+        if start is None or stop is None:
+            continue
+        lo, hi = bounds[i]
+        next_lo, next_hi = bounds[i+1]
+        counts = groups.setdefault(start, [0, 0, 0, 0, 0])
+        counts[0] += 1
+        for j, threshold in ((1, 1.5*period), (3, 2.5*period)):
+            counts[j] += next_lo - hi >= threshold
+            counts[j+1] += next_hi - lo >= threshold
+    n = sum(v[0] for v in groups.values())
+    print(f"latch-load-gaps n={n} excluded={max(0, len(bounds)-1)-n}")
+    for (gpu, panel), (count, a, b, c, d) in sorted(groups.items()):
+        print(f"latch-load-group gpu={gpu} panel={panel} n={count} ge1.5={a}..{b} ge2.5={c}..{d}")
+
+
 def latch_report(lines, begin, end, steps=None, clock_log=None):
     """Bound adjacent counter publications. A jump shares one observation window."""
     info = one(lines, "latch-trace ")
     first, last, reads, failed, widest, count = [
         int(info[k]) for k in ("first", "last", "reads", "failed", "widest_ns", "edges")]
-    edges = samples(lines, "latch-edge ", "before after lo hi")
+    load = any(line.startswith("latch-load ") for line in lines)
+    edges = samples(lines, "latch-edge ", "before after lo hi",
+                    "read_end stamp_us demand cap panel changed")
+    if any(("read_end" in edge) != load for edge in edges):
+        raise ValueError("incomplete latch load samples")
     if (one(lines, "window id=")["builtin"] != "0" or
             not 0 <= first <= begin <= end <= last or not 0 <= count < reads or
             end-begin > 121_000 or  # --steps is limited to 120 s at up to 1000 Hz
@@ -410,6 +477,8 @@ def latch_report(lines, begin, end, steps=None, clock_log=None):
     widths = [hi-lo for lo, hi in bounds]
     print(f"latch-observed n={len(bounds)} reads={reads} failed={failed} jumps={jumps}"
           f" widest_read_ms={widest/1e6:.3f} widest_edge_ms={max(widths, default=0)/1e6:.3f}")
+    if load:
+        latch_load_report(lines, edges, begin, end, bounds, failed)
     if clock_log:
         dp_clock_report(clock_log, begin, bounds)
     if len(bounds) < 2:
@@ -500,7 +569,7 @@ def report(path, rotation, markers=None, profile=None, clock_log=None):
             one(lines, "window focus_same=")["focus_same"] != "1" or
             one(lines, "window calls=")["valid"] != "1" or display["valid"] != "1"):
         raise ValueError("missing steps, invalid counters or foreground changed")
-    has_trace = any(line.startswith(("latch-trace ", "latch-edge ")) for line in lines)
+    has_trace = any(line.startswith(("latch-trace ", "latch-edge ", "latch-load ")) for line in lines)
     if has_trace or any(line.startswith("window-dp ") for line in lines):
         limits = one(lines, "window-dp ")
         begin, end = int(limits["begin"]), int(limits["end"])
