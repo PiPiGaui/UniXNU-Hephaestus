@@ -1625,12 +1625,10 @@ baldur_dpu_ext_zc_map(uint64_t cookie, uint64_t base_off,
 		return false;
 	}
 
-	const uint64_t paFirst = pages[0];
-	const uint64_t paMid   = pages[page_count / 2U];
-	const uint64_t paLast  = pages[page_count - 1U];
+	const uint64_t paHash = baldur_dpu_zc_hash_pages(pages, page_count);
 	bool hit = false;
 	const int slot = baldur_dpu_zc_lookup_or_pick(&gDpu.zc, cookie, base_off, page_count,
-	                                              paFirst, paMid, paLast, &hit);
+	                                              paHash, &hit);
 	if (slot < 0) {
 		gDpu.zcFallbacks++;
 		IOLockUnlock(l);
@@ -1661,7 +1659,7 @@ baldur_dpu_ext_zc_map(uint64_t cookie, uint64_t base_off,
 		gDpu.zcTlbi++;
 	}
 	if (!baldur_dpu_zc_commit(&gDpu.zc, slot, cookie, base_off, page_count,
-	                          paFirst, paMid, paLast, iova)) {
+	                          paHash, iova)) {
 		gDpu.zcFallbacks++;
 		IOLockUnlock(l);
 		return false;
@@ -1712,12 +1710,13 @@ baldur_dpu_ext_smmu_format(char *buf, size_t cap)
 	if (!buf || cap < 32U) return 0U;
 	const uint32_t fsr = (gDpu.extSmmuLive && gDpu.cbVa) ? rd(gDpu.cbVa, 0x58U) : 0U;
 	int n = snprintf(buf, cap,
-	    "mode=%d live=%u cb=%u old_cb=%u smr=%u fsr=%08x faults=%u zc_hits=%llu zc_misses=%llu zc_evict=%llu zc_tlbi=%llu zc_flips=%llu zc_fallback=%llu shown=%d pending=%d",
+	    "mode=%d live=%u cb=%u old_cb=%u smr=%u fsr=%08x faults=%u zc_hits=%llu zc_misses=%llu zc_evict=%llu zc_same=%llu zc_tlbi=%llu zc_flips=%llu zc_fallback=%llu shown=%d pending=%d",
 	    __atomic_load_n(&gDpu.extSmmuMode, __ATOMIC_ACQUIRE),
 	    (unsigned)__atomic_load_n(&gDpu.extSmmuLive, __ATOMIC_ACQUIRE),
 	    gDpu.newBank, gDpu.oldBank, gDpu.smrIdx, fsr, gDpu.faults,
 	    (unsigned long long)gDpu.zc.hits, (unsigned long long)gDpu.zc.misses,
-	    (unsigned long long)gDpu.zc.evictions, (unsigned long long)gDpu.zcTlbi,
+	    (unsigned long long)gDpu.zc.evictions, (unsigned long long)gDpu.zc.same_slot_rejects,
+	    (unsigned long long)gDpu.zcTlbi,
 	    (unsigned long long)gDpu.zcFlips, (unsigned long long)gDpu.zcFallbacks,
 	    gDpu.zc.shown_slot, gDpu.zc.pending_slot);
 	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;

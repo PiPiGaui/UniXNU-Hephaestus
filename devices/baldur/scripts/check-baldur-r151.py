@@ -688,34 +688,55 @@ int main(void) {
     }
     assert(submits > 5000U && vblanks > 5000U);
 
-    /* 6. 4-slot external DP zero-copy LRU cache: steady-state 3-buffer swapchain + 50,000-event fuzzing */
+    /* 6. 4-slot external DP zero-copy LRU cache: full-page hash, same-slot rejection & 50,000-event fuzzing */
     struct baldur_dpu_zc_cache zc;
     baldur_dpu_zc_init(&zc);
     assert(baldur_dpu_zc_active_count(&zc) == 0U);
+    /* Verify full-page hash detects ANY interior lower-half page mutation (not just first/mid/last) */
+    uint64_t hpages[64];
+    for (uint32_t i = 0U; i < 64U; ++i) hpages[i] = 0x900000000ULL + (uint64_t)i * 0x1000ULL;
+    const uint64_t h0 = baldur_dpu_zc_hash_pages(hpages, 64U);
+    assert(h0 != 0ULL && h0 == baldur_dpu_zc_hash_pages(hpages, 64U));
+    hpages[48] += 0x100000ULL; /* mutate lower-half interior page */
+    const uint64_t h1 = baldur_dpu_zc_hash_pages(hpages, 64U);
+    assert(h1 != 0ULL && h1 != h0);
     /* Steady-state 3-buffer swapchain (1,000 frames): exactly 3 misses + 997 hits + 0 evictions */
     for (unsigned fr = 0U; fr < 1000U; ++fr) {
         const unsigned b = fr % 3U;
         const uint64_t cookie = 0x100000ULL + b;
-        const uint64_t p0 = 0x900000000ULL + (uint64_t)b * 0x2000000ULL;
+        const uint64_t phash = 0xA000000000000001ULL + b;
         bool hit = false;
-        int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit);
+        int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, phash, &hit);
         assert(slot >= 0 && slot < (int)BALDUR_DPU_SLOTS);
+        assert(slot != zc.shown_slot);
         if (fr < 3U) assert(!hit);
         else assert(hit);
         const uint32_t iova = BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
-        assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, iova));
+        assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, phash, iova));
         assert(baldur_dpu_zc_active_count(&zc) >= 1U);
         /* Double-pending before latch must be rejected */
         bool hit2 = false;
-        assert(baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit2) == -1);
+        assert(baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, phash, &hit2) == -1);
         (void)baldur_dpu_zc_on_latched(&zc, slot);
         assert(zc.shown_slot == slot && zc.pending_slot == -1);
     }
-    assert(zc.misses == 3ULL && zc.hits == 997ULL && zc.evictions == 0ULL);
+    assert(zc.misses == 3ULL && zc.hits == 997ULL && zc.evictions == 0ULL && zc.same_slot_rejects == 0ULL);
+
+    /* R157: Re-submitting the exact shown_slot surface must be rejected (-1 -> static fallback) */
+    {
+        const int curShown = zc.shown_slot;
+        const uint64_t curCookie = zc.slots[curShown].cookie;
+        const uint64_t curHash   = zc.slots[curShown].pa_hash;
+        bool sameHit = false;
+        assert(baldur_dpu_zc_lookup_or_pick(&zc, curCookie, 0ULL, 8100U, curHash, &sameHit) == -1);
+        assert(!sameHit && zc.same_slot_rejects == 1ULL);
+        assert(!baldur_dpu_zc_commit(&zc, curShown, curCookie, 0ULL, 8100U, curHash,
+                                     BALDUR_DPU_SLOT_BASE + (uint32_t)curShown * BALDUR_DPU_SLOT_BYTES));
+    }
 
     /* Non-hit commit targeting shown_slot must be rejected */
     assert(!baldur_dpu_zc_commit(&zc, zc.shown_slot, 0x999999ULL, 0ULL, 8100U,
-                                 0xA00000000ULL, 0xA01000000ULL, 0xA01FA0000ULL,
+                                 0xBEEFCAFE00000001ULL,
                                  BALDUR_DPU_SLOT_BASE + (uint32_t)zc.shown_slot * BALDUR_DPU_SLOT_BYTES));
 
     /* 50,000-event 6-buffer thrashing + static fallback + cancel + invalidate fuzzing */
@@ -727,13 +748,18 @@ int main(void) {
         if (act < 6U && zc.pending_slot < 0) {
             const unsigned b = (zrng >> 8) % 6U;
             const uint64_t cookie = 0x200000ULL + b;
-            const uint64_t p0 = 0x920000000ULL + (uint64_t)b * 0x2000000ULL;
+            const uint64_t phash  = 0xB000000000000001ULL + b;
             bool hit = false;
-            int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit);
+            int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, phash, &hit);
+            if (slot < 0) {
+                /* Same-slot rejection against shown_slot -> static fallback cleanly switches off it */
+                assert(!hit);
+                continue;
+            }
             assert(slot >= 0 && slot < (int)BALDUR_DPU_SLOTS);
-            if (!hit) assert(slot != zc.shown_slot && slot != zc.pending_slot);
+            assert(slot != zc.shown_slot && slot != zc.pending_slot);
             const uint32_t iova = BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
-            assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, iova));
+            assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, phash, iova));
         } else if (act == 6U && zc.pending_slot >= 0) {
             int p = zc.pending_slot;
             (void)baldur_dpu_zc_on_latched(&zc, p);
@@ -748,9 +774,94 @@ int main(void) {
             baldur_dpu_zc_invalidate_all(&zc);
         }
     }
-    assert(zc.hits > 1000ULL && zc.evictions > 1000ULL);
-    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu)\n",
-           submits, vblanks, (unsigned long long)zc.hits, (unsigned long long)zc.evictions);
+    assert(zc.hits > 1000ULL && zc.evictions > 1000ULL && zc.same_slot_rejects > 100ULL);
+    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu same_rej=%llu)\n",
+           submits, vblanks, (unsigned long long)zc.hits, (unsigned long long)zc.evictions,
+           (unsigned long long)zc.same_slot_rejects);
+    return 0;
+}
+"""
+
+AUDIO_GPR_TEST = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "wuji_audio_gpr_proto.h"
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int main(void) {
+    uint8_t pkt[WUJI_GPR_MAX_PACKET];
+    struct wuji_gpr_packet dec;
+
+    /* 1. PRM HW_MACRO / HW_DCODEC vote (0x08001032) & TX_CORE_MCLK (0x30C) */
+    uint32_t n = wuji_ar_prm_vote(pkt, sizeof(pkt), WUJI_GPR_PORT_PRM, 11U, WUJI_AR_HW_MACRO, 1);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    assert(dec.src_port == WUJI_GPR_PORT_PRM && dec.dst_port == WUJI_AR_PRM_IID);
+    assert(dec.opcode == WUJI_AR_OP_PRM_REQUEST && dec.token == 11U);
+    assert(rd32(dec.payload + 16U + 4U) == 0x08001032U);
+    assert(rd32(dec.payload + 16U + 16U) == WUJI_AR_HW_MACRO);
+
+    n = wuji_ar_prm_clock(pkt, sizeof(pkt), WUJI_GPR_PORT_PRM, 12U,
+                          WUJI_AR_CLK_ID_TX_CORE_MCLK, WUJI_AR_TX_CORE_MCLK_HZ, WUJI_AR_CLK_ATTR_COUPLE_NO);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    assert(dec.opcode == WUJI_AR_OP_PRM_REQUEST);
+    assert(rd32(dec.payload + 16U + 20U) == WUJI_AR_CLK_ID_TX_CORE_MCLK);
+    assert(rd32(dec.payload + 16U + 24U) == WUJI_AR_TX_CORE_MCLK_HZ);
+
+    /* 2. Mic CODEC_DMA_SOURCE BE & capture stream FE builders (dual 2ch & mono 1ch) */
+    const struct wuji_ar_format f2 = { 48000U, 16U, 2U };
+    const struct wuji_ar_format f1 = { 48000U, 16U, 1U };
+    n = wuji_ar_open_mic_device(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 13U);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    assert(dec.opcode == WUJI_AR_OP_GRAPH_OPEN && dec.dst_port == WUJI_AR_APM_IID);
+
+    n = wuji_ar_config_mic_device(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 14U, &f2, 0x3U);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    assert(dec.opcode == WUJI_AR_OP_SET_CFG);
+    assert(wuji_ar_config_mic_device(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 14U, &f1, 0U) == 0U);
+
+    n = wuji_ar_open_capture_stream(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 15U);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    n = wuji_ar_config_capture_stream(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 16U, &f2);
+    assert(n > WUJI_GPR_HEADER_BYTES && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+
+    /* 3. wuji_ar_read() -> AR_OP_READ targeting CAP_SHMEM (0x6024) */
+    const uint64_t micAddr = wuji_ar_encode_dsp_addr(WUJI_AR_MIC_DMA_PA_DEFAULT);
+    n = wuji_ar_read(pkt, sizeof(pkt), WUJI_GPR_PORT_APM, 5U, micAddr, 0xBEEF0001U, 7680U);
+    assert(n == WUJI_GPR_HEADER_BYTES + 32U && wuji_gpr_decode(pkt, n, &dec) == WUJI_GPR_OK);
+    assert(dec.dst_port == WUJI_AR_IID_CAP_SHMEM && dec.opcode == WUJI_AR_OP_READ && dec.token == 5U);
+    assert(rd32(dec.payload + 8U) == 0xBEEF0001U && rd32(dec.payload + 12U) == 7680U);
+
+    /* 4. R157 critical bugfix: READ_DONE must set offset=0 even with nonzero timestamp_lsw at d+20! */
+    uint8_t rdDonePayload[28];
+    memset(rdDonePayload, 0, sizeof(rdDonePayload));
+    uint32_t words[7] = {
+        0U,                                   /* status = OK */
+        (uint32_t)(micAddr & 0xFFFFFFFFULL),  /* addr lo */
+        (uint32_t)(micAddr >> 32),            /* addr hi */
+        0xBEEF0001U,                          /* handle */
+        7680U,                                /* data_bytes */
+        0xDEADBEEFU,                          /* timestamp_lsw (MUST NOT become offset!) */
+        0x00001234U,                          /* timestamp_msw */
+    };
+    memcpy(rdDonePayload, words, sizeof(words));
+    struct wuji_gpr_packet rp = {
+        .dst_domain = WUJI_GPR_DOMAIN_APPS, .src_domain = WUJI_GPR_DOMAIN_ADSP,
+        .src_port = WUJI_AR_IID_CAP_SHMEM, .dst_port = WUJI_GPR_PORT_APM,
+        .token = 5U, .opcode = WUJI_AR_OP_READ_DONE
+    };
+    n = wuji_gpr_encode(pkt, sizeof(pkt), &rp, rdDonePayload, sizeof(rdDonePayload));
+    assert(n > WUJI_GPR_HEADER_BYTES);
+    struct wuji_ar_answer ans;
+    assert(wuji_ar_parse(pkt, n, &ans) == WUJI_AR_ANS_READ_DONE);
+    assert(ans.status == 0U && ans.handle == 0xBEEF0001U && ans.data_bytes == 7680U);
+    assert(ans.address == micAddr && ans.offset == 0U);
+
+    puts("PASS AUDIO GPR Capture (PRM HW_MACRO/DCODEC/TX_MCLK, CODEC_DMA_TX3, AR_OP_READ, READ_DONE offset==0)");
     return 0;
 }
 """
@@ -813,7 +924,7 @@ def main():
     # 4. GPUSS R67 smoothing + CPU-proxy smoothing + TSENS5 DDR (95/98/101 C)
     run_test("gpuss", "cc", "-std=gnu11", [], san, stdin_src=gpuss_source())
 
-    # 5. DPU13 SMMU SID 0x0800 + zero-conflict cursor + 3-buffer flip state machine
+    # 5. DPU13 SMMU SID 0x0800 + zero-conflict cursor + 3-buffer flip state machine + ZC full-page hash
     with tempfile.TemporaryDirectory(prefix="baldur-dpu13-") as td:
         main_c = Path(td) / "test_dpu13.c"
         main_c.write_text(DPU13_TEST, encoding="utf-8")
@@ -821,6 +932,16 @@ def main():
             "dpu13", "cc", "-std=gnu11",
             [str(ROOT / "package/BaldurDpuDisplay/BaldurDpuProto.c"), str(main_c)],
             [*san, "-I", str(ROOT / "package"), "-I", str(ROOT / "package/BaldurDpuDisplay")],
+        )
+
+    # 6. AudioReach GPR capture builders + READ_DONE offset==0 fix
+    with tempfile.TemporaryDirectory(prefix="baldur-audio-gpr-") as td:
+        main_c = Path(td) / "test_audio_gpr.c"
+        main_c.write_text(AUDIO_GPR_TEST, encoding="utf-8")
+        run_test(
+            "audio_gpr", "cc", "-std=gnu11",
+            [str(ROOT / "package/BaldurAudio/wuji_audio_gpr_proto.c"), str(main_c)],
+            [*san, "-I", str(ROOT / "package/BaldurAudio")],
         )
 
 

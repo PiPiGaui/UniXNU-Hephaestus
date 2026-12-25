@@ -135,28 +135,43 @@ int      wuji_gpr_spf_timeout(struct wuji_gpr_spf_probe *s);
 #define WUJI_AR_MOD_PCM_ENC            0x07001004U
 #define WUJI_AR_MOD_PCM_DEC            0x07001005U
 #define WUJI_AR_MOD_I2S_SINK           0x0700100AU
+#define WUJI_AR_MOD_CODEC_DMA_SOURCE   0x07001024U
 
 /* Subgraph & Instance IDs */
 #define WUJI_AR_SG_PLAY                0x4001U
+#define WUJI_AR_SG_CAPTURE             0x4003U
 #define WUJI_AR_SG_SPEAKER             0x4005U
+#define WUJI_AR_SG_MIC                 0x4007U
 #define WUJI_AR_IID_PLAY_SHMEM         0x6001U
 #define WUJI_AR_IID_PLAY_DEC           0x6002U
 #define WUJI_AR_IID_PLAY_CNV           0x6003U
+#define WUJI_AR_IID_CAP_CNV            0x6022U
+#define WUJI_AR_IID_CAP_ENC            0x6023U
+#define WUJI_AR_IID_CAP_SHMEM          0x6024U
 #define WUJI_AR_IID_SPEAKER_I2S        0x6051U
+#define WUJI_AR_IID_MIC_DMA            0x6070U
 
 /* Verified Wuji Primary MI2S RX SD1 Parameters (QRD_acdb_cal.acdb POOL[0x19E510]) */
 #define WUJI_AR_LPAIF_TYPE_LPAIF       0U
+#define WUJI_AR_LPAIF_TYPE_RXTX        1U /* LPASS RXTX CODEC DMA (WCD9395 TX_CODEC_DMA_TX_3) */
 #define WUJI_AR_I2S_INTF_PRIMARY       0U /* I2S_PRIMARY (NOT Secondary!) */
 #define WUJI_AR_I2S_SD_LINE_SD1        2U /* I2S_SD1 = Main TLMM GPIO 124 */
 #define WUJI_AR_WS_SRC_INTERNAL        1U /* ADSP drives BCLK + WS */
+#define WUJI_AR_CODEC_DMA_TX3          4U /* TX_CODEC_DMA_TX_3 */
 
-/* PRM Clock ID for Primary MI2S Internal Bit Clock */
+/* PRM Clock & HW Core IDs */
+#define WUJI_AR_CLK_ID_TX_CORE_MCLK    0x030CU    /* LPASS TX macro core MCLK (19.2 MHz) */
+#define WUJI_AR_TX_CORE_MCLK_HZ        19200000U
 #define WUJI_AR_CLK_ID_PRI_MI2S_IBIT   0x1000U
 #define WUJI_AR_PRI_MI2S_IBIT_HZ       3072000U /* 48 kHz * 2 ch * 32-bit = 64fs */
 #define WUJI_AR_CLK_ATTR_NO_COUPLE     0U
+#define WUJI_AR_CLK_ATTR_COUPLE_NO     1U
+#define WUJI_AR_HW_MACRO               1U /* PRM hardware core: LPASS macro */
+#define WUJI_AR_HW_DCODEC              2U /* PRM hardware core: digital codec / SoundWire */
 
 /* Audio DMA Ring Region (conflict-free low 32-bit DDR on Wuji SM8850) */
 #define WUJI_AR_DMA_PA_DEFAULT         0xD0000000ULL
+#define WUJI_AR_MIC_DMA_PA_DEFAULT     0xD0010000ULL /* 64 KiB dedicated capture ring */
 #define WUJI_AR_DMA_SIZE               65536U /* 64 KiB */
 #define WUJI_AR_ADSP_SID_STREAM_IDX    1ULL   /* qcom,smmu-sid-mask 0x0F -> 0x1001 & 0xF = 1 */
 
@@ -198,9 +213,26 @@ uint32_t wuji_ar_mem_unmap(uint8_t *out, uint32_t capacity,
 uint32_t wuji_ar_write(uint8_t *out, uint32_t capacity,
                        uint32_t port, uint32_t token,
                        uint64_t dsp_addr, uint32_t handle, uint32_t bytes);
+uint32_t wuji_ar_read(uint8_t *out, uint32_t capacity,
+                      uint32_t port, uint32_t token,
+                      uint64_t dsp_addr, uint32_t handle, uint32_t bytes);
+uint32_t wuji_ar_open_mic_device(uint8_t *out, uint32_t capacity,
+                                 uint32_t port, uint32_t token);
+uint32_t wuji_ar_config_mic_device(uint8_t *out, uint32_t capacity,
+                                   uint32_t port, uint32_t token,
+                                   const struct wuji_ar_format *hw_fmt,
+                                   uint32_t channel_mask);
+uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity,
+                                     uint32_t port, uint32_t token);
+uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity,
+                                       uint32_t port, uint32_t token,
+                                       const struct wuji_ar_format *cap_fmt);
 uint32_t wuji_ar_prm_clock(uint8_t *out, uint32_t capacity,
                            uint32_t port, uint32_t token,
                            uint32_t clock_id, uint32_t hz, uint32_t attribute);
+uint32_t wuji_ar_prm_vote(uint8_t *out, uint32_t capacity,
+                          uint32_t port, uint32_t token,
+                          uint32_t hw_core, int enable);
 
 enum wuji_ar_answer_kind {
 	WUJI_AR_ANS_BAD             = -1,

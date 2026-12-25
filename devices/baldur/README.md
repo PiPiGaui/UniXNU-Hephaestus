@@ -1,12 +1,12 @@
-# UniXNU-Hephaestus · baldur
+# UniXNU-baldur
 
 **Lenovo Legion Tab Y700 Gen 5** · TB323FU · `baldur` · macOS 27.3
 
-[简体中文](#简体中文) · [English](#english) · [项目首页](https://github.com/PiPiGaui/UniXNU-Hephaestus) · [温控面板](#hephaestus-thermal) · [PD 旁路](#pd-快充自动旁路) · [构建](#配置与构建) · [开发清单](TODO.md) · [实测记录](records/) · [硬件档案](porting.toml)
+[简体中文](#简体中文) · [English](#english) · [项目首页](https://github.com/PiPiGaui/UniXNU-baldur) · [温控面板](#hephaestus-thermal) · [PD 旁路](#pd-快充自动旁路) · [构建](#配置与构建) · [开发清单](TODO.md) · [实测记录](records/) · [硬件档案](porting.toml)
 
 ## 简体中文
 
-UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目，由 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发和维护。设备树、内核配置和驱动使用板名 `baldur`。
+UniXNU-baldur 是联想拯救者 Y700 五代的 macOS 实验性移植项目，由 [PiPiGaui](https://github.com/PiPiGaui) 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 开发和维护。设备树、内核配置和驱动使用板名 `baldur`。
 
 当前版本支持横屏桌面、原生多点触控与 USB-C 外接显示。默认启动项支持显示器热插拔，长边接口输出 DisplayPort 信号时，短边接口可同时连接 USB 键盘和鼠标。
 
@@ -25,8 +25,9 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R156](records/2026-12-25-r156.md) 已通过在线 `boot_b` 更新部署至 Y700（内层 UUID `E7F167E1-4641-303B-A182-55002CF953C7`，**16 KiB 逻辑页 `VM16K` 主线合入**）：实证 `hw.pagesize=16384`、`hw.memsize=13941866496`（约 `13.0 GiB`）、双 GPU 驱动（NativeMetal V2 与 `m2v`）零改动兼容、`r154_va39_stress 2.00 GiB` 零错字零泄漏；亮屏 `< 95 °C` CoreMark 1T 创 **`31,809.15` iter/s**、8T 飙升至 **`186,599.80` iter/s（`+11.4%`，刷新历史最高纪录）**，`check151 bench` 4K 合成器达 **`727.96 gpu_fps`**；**`AW88461` 原厂 ACF `v0.0.0.1` 校准（`acf=74/74`）已获用户听音确认根治音量忽大忽小**；外屏 4K120 零拷贝延后 `relbuf` 将 `latch_us` 压降 **`−75%`**（`~7.04 ms → 1.50–2.10 ms`，`6,775` 次零拷贝翻页 `0` 故障 `0` 欠载）并消除弹窗透底，残余极短暂下半屏闪烁已切回无闪烁 `mode=1` 并转入 R157 根治。
+**最近一次真机验证**　[R157](records/2026-12-25-r157.md) 已通过在线 `boot_b` 更新部署至 Y700（内层 UUID `397EB112-4637-3A4B-8AB2-404103804B9C`，VM16K 16 KiB 逻辑页）：**首启一次打通 WCD9395 双模拟麦克风（`AMIC1 + AMIC4`）全双工录音并获用户实测确认可用**（SoundWire `swr2` + LPASS TX Macro 10 对降噪滤波校准 + AudioReach `TX_CODEC_DMA_TX_3`，与双 `AW88461` `acf=74/74` 扬声器全双工并行，1 kHz 隔空回采 FFT 实证精准 `48,000.0 Hz`、`+70.50 dB` 声学跃升、SNR `+56.50 dB`）；ADSP 与 Wi-Fi 冷启串行化首启零超时（ADSP `896 ms` `wq=0`，Wi-Fi 与蓝牙同启就绪）；外屏 4K120 零拷贝 `mode=2` 合入全页物理哈希与同槽拒绝后完成 `5,044` 次零拷贝翻页（`0` 故障 `0` 欠载），用户仍见偶发闪一下，已如实切回无闪烁 `mode=1` 转入 R158 继续根治。
 
+- **WCD9395 双模拟麦克风全双工录音与 ADSP/Wi-Fi 串行化（真机已验）**　[R157](records/2026-12-25-r157.md) 通过 7 套主机验证并在线双回读部署至 Y700（内层 UUID `397EB112-4637-3A4B-8AB2-404103804B9C`）：首启一次打通 `AMIC1+AMIC4` 双模拟麦（`48,000.0 Hz`、1 kHz 声学回采 `+70.50 dB`、用户确认可用）与 ADSP/Wi-Fi/蓝牙零抢跑冷启（`896 ms`、`acf=74/74`）；外屏 `mode=2` 累计 `5,044` 次零拷贝翻页 `0` 故障 `0` 欠载，但仍存偶发闪帧，保持无闪烁 `mode=1` 转入 R158。
 - **16 KiB 逻辑页（`VM16K`）主线、`AW88461` 校准与零拷贝延后回收（真机已验）**　[R156](records/2026-12-25-r156.md) 通过 7 套主机验证并在线双回读部署至 Y700（内层 UUID `E7F167E1-4641-303B-A182-55002CF953C7`）：落地 `hw.pagesize=16384` 与 13 GiB 内存采纳、CoreMark 8T **`186,599.80`（`+11.4%`）** / 1T **`31,809.15`** 新高、`AW88461` `acf=74/74` 根治音量抽吸，以及外屏 4K120 零拷贝 `latch_us −75%`（`mode=2` 残余极短暂下半屏闪烁与第 1 启偶发 ADSP/WCN 抢跑转入 R157 根治）。
 - **DPU 13 `SID 0x0800` 运行时接管与 4K120 硬件零拷贝（真机已验）**　[R155](records/2026-12-25-r155.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `5C77A22E-7057-37A4-9CF3-67371798175E`）：实证运行时 `CB76←CB2` 接管/回滚零故障、`CoreMark 1T 31,796.50` 新高、`5,160` 次 4K120 零拷贝直扫（`copyUs −78.4%`、`120.04 Hz`、`dp_under=0`），并定位 `mode=2` 提前 `relbuf` 闪烁与 `AW88461` `acf=0/0` 音量波动转入 R156 随 16 KiB 逻辑页一并修复。
 - **39-bit GPU VA、95 °C 全速温控与 R150 NativeMetal V2 桌面实测（真机已验）**　[R154](records/2026-12-25-r154.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`）：实证 39-bit GPU VA 单进程 `2.0–3.0 GiB` 零错字零泄漏、`95 °C` 全速温控（`hw.baldur_thermal_limit_c` 运行时 `95→70→95` 可调）、DPU 13 `SID 0x0800` 实时普查与 R150 `full150` NativeMetal V2 桌面（`1507.51 FP32 GFLOPS / 51.68 GB/s`、PG27UCDM 4K120 `120.00 Hz` 零欠载、B 站 `WindowServer 17.3% / WebKit.GPU 2.2%` 零报错）。
@@ -518,7 +519,7 @@ R42 在 PG27UCDM 上显示了独立 DPU 色卡，9 次换址成功，关闭外�
 
 ## English
 
-Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](https://github.com/UniXNU/UniXNU) port of macOS 27.3 (`26C5035r`) to the Lenovo Legion Tab Y700 Gen 5. The board name in the source tree is `baldur`.
+UniXNU-baldur is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](https://github.com/UniXNU/UniXNU) port of macOS 27.3 (`26C5035r`) to the Lenovo Legion Tab Y700 Gen 5. The board name in the source tree is `baldur`.
 
 > [!WARNING]
 > The tested TB323FU uses Android’s `userdata` partition for macOS. Installing this single-OS layout erases existing user data. Check your own partition map and back up your device. System images and vendor firmware are not included.
@@ -530,15 +531,16 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 | Subsystem | Verified behavior | Limitations |
 | --- | --- | --- |
 | Tablet | 3040 × 1904 landscape desktop, GPU rotation, brightness, five simultaneous touches, scrolling, pinch and three-finger gestures | Hardware VSync, automatic DPU plane assignment and compressed scanout |
-| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge, Bluetooth cold-boot Session 1 BLE discovery, ADSP AudioReach + dual AW882xx speaker playback | Bluetooth pairing/reconnect, microphone recording, sleep and wake |
+| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge, Bluetooth cold-boot Session 1 BLE discovery, ADSP AudioReach + dual AW88461 speakers (`acf=74/74`) and WCD9395 dual analog microphones (`AMIC1+AMIC4`) full-duplex | Bluetooth pairing/reconnect, sleep and wake |
 | Displays | Plug a USB-C monitor into the long edge after login. Arrange displays in System Settings. Direct extension has worked at 1440p120 and 4K120 with 2× HiDPI | A monitor attached at boot has triggered an I/O timeout. Mode changes can fall back. The tested 4K120 link used 6 bits per channel |
 | Graphics | WindowServer and the rotation service ran on the experimental NativeMetal driver. The previous backend remains available | App compatibility, fast window movement and sustained frame pacing |
 | Power | XNU Edge scheduling across two clusters, adjustable CPU and GPU thresholds, battery telemetry and opt-in PD charging control | GPU policy still uses CPU temperatures by default. Other chargers and sustained loads need testing |
 
 ### Display and charging measurements
 
-**Last device test**　[R156](records/2026-12-25-r156.md) is deployed online via double-readback `boot_b` update on TB323FU (inner UUID `E7F167E1-4641-303B-A182-55002CF953C7`, **16 KiB logical pages `VM16K` mainline**): verifies `hw.pagesize=16384`, `13.0 GiB` RAM (`326,656` outside pages adopted), zero-change compatibility with both GPU drivers (`full150` NativeMetal V2 & `m2v`), `check151 verify` & `2.00 GiB` `r154_va39_stress` (`0` mismatches/faults/leaks), new all-time awake `< 95 °C` CoreMark highs (**1T `31,809.15`** / **8T `186,599.80` `+11.4%`**), `AW88461` `v0.0.0.1` factory calibration (`acf=74/74`, user-confirmed volume pumping fixed), and `mode=2` deferred `relbuf` (`latch_us −75%`, `6,775` zero-copy flips, `0` faults/underruns, popup bleed-through cured; brief residual lower-half flash reverted to flicker-free `mode=1` for R157).
+**Last device test**　[R157](records/2026-12-25-r157.md) is deployed online via double-readback `boot_b` update on TB323FU (inner UUID `397EB112-4637-3A4B-8AB2-404103804B9C`, VM16K): brings up **WCD9395 dual analog microphone capture (`AMIC1+AMIC4`)** full-duplex alongside `AW88461` speakers (`acf=74/74`) on boot 1 (SoundWire `swr2` + LPASS TX Macro 10-pair tuning + AudioReach `TX_CODEC_DMA_TX_3`, exact `48,000.0 Hz`, 1 kHz acoustic FFT `+70.50 dB` jump / `+56.50 dB` SNR, **user-confirmed microphone OK**); serializes ADSP cold-boot ahead of WCN/Wi-Fi (`896 ms`, `wq=0`, Wi-Fi/BT ready on boot 1); hardens `mode=2` zero-copy with full-page 64-bit hash and `shown_slot` rejection (`5,044` flips, `0` faults/underruns; occasional flash still observed so live desktop stays on flicker-free `mode=1` for R158).
 
+- [R157](records/2026-12-25-r157.md) passes 7 host checks and deploys live on TB323FU: brings up full-duplex WCD9395 dual analog mic capture (`AMIC1+AMIC4`, `48,000.0 Hz`, `+70.50 dB` 1 kHz acoustic FFT, user-confirmed OK), serializes ADSP/Wi-Fi cold-boot (`896 ms`, `wq=0`, `acf=74/74`), and hardens `mode=2` zero-copy (`5,044` flips, `0` faults/underruns; occasional flash kept on flicker-free `mode=1` for R158).
 - [R156](records/2026-12-25-r156.md) passes 7 host checks and deploys live on TB323FU: promotes 16 KiB logical pages (`VM16K`, `hw.pagesize=16384`), sets new CoreMark highs (`1T 31,809.15` / `8T 186,599.80` `+11.4%`), fixes `AW88461` volume pumping (`acf=74/74`), and cuts `mode=2` `latch_us` by `−75%` (residual brief lower-half flash and transient boot-1 ADSP/WCN race queued for R157).
 - [R155](records/2026-12-25-r155.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies runtime DPU 13 `SID 0x0800` `CB76<-CB2` takeover/revert, CoreMark 1T `31,796.50` high, `5,160` 4K120 zero-copy flips (`copyUs −78.4%`, `dp_under=0`), and isolates `mode=2` premature `relbuf` flicker plus `AW88461` `acf=0/0` pumping for R156 alongside 16 KiB logical pages.
 - [R154](records/2026-12-25-r154.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies 39-bit GPU VA (`8 GiB/app`, `3.00 GiB` live stress), `< 95 °C` thermal ceiling (`hw.baldur_thermal_limit_c` runtime `95→70→95`), DPU 13 `SID 0x0800` census, and R150 `full150` NativeMetal V2 desktop (`1507.51 FP32 GFLOPS / 51.68 GB/s`, 4K120 `120.00 Hz` `dp_under=0`, smooth Bilibili at `17.3%` WindowServer / `2.2%` WebKit.GPU CPU).
@@ -635,6 +637,6 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Building and testing
 
-This is the device tree. See [the full repository](https://github.com/PiPiGaui/UniXNU-Hephaestus) for the framework and [the board instructions](#配置与构建) for the standalone layout. Use Python 3.11 or later and explicitly select `macos-27.3-26C5035r`. The iPadOS profile uses a different partition and has no verified device boot. See [R55](records/2026-12-24-r55.md) and [R65b](records/2026-12-24-r65.md) for the NativeMetal and Edge build options.
+This is the device tree (`device/baldur`, default branch for UniXNU catalog discovery). See [the full framework branch (`main`)](https://github.com/PiPiGaui/UniXNU-baldur/tree/main) and [the board instructions](#配置与构建) for the standalone layout. Use Python 3.11 or later and explicitly select `macos-27.3-26C5035r`. The iPadOS profile uses a different partition and has no verified device boot. See [R55](records/2026-12-24-r55.md) and [R65b](records/2026-12-24-r65.md) for the NativeMetal and Edge build options.
 
 [Device configuration](board.toml) · [Firmware list](proprietary-files.txt) · [Test notes](records/) · [Open work](TODO.md)

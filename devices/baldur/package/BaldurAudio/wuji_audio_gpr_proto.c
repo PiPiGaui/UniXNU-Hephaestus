@@ -225,13 +225,18 @@ wuji_gpr_spf_timeout(struct wuji_gpr_spf_probe *s)
 #define AR_PARAM_FRAME_FACTOR     0x08001018U
 #define AR_PARAM_I2S_INTF         0x08001019U
 #define AR_PARAM_PRM_CLK_CFG      0x0800102CU
+#define AR_PARAM_PRM_HW_CORE_CFG  0x08001032U
+#define AR_PARAM_CODEC_DMA_INTF   0x08001063U
+#define AR_PARAM_HW_EP_POWER_MODE 0x08001176U
 #define AR_CONTAINER_GC           0x0B001001U
 #define AR_MEDIA_PCM              0x09001000U
 #define AR_PERF_LOW_LATENCY       2U
 #define AR_DIR_TX                 1U
 #define AR_DIR_RX                 2U
 #define AR_SCENARIO_PLAYBACK      1U
+#define AR_SCENARIO_RECORD        2U
 #define AR_POS_STREAM             1U
+#define AR_POS_GLOBAL_DEV         4U
 #define AR_DOMAIN_ADSP            2U
 #define AR_STACK_BYTES            8192U
 #define AR_OUT_PORT               1U
@@ -646,6 +651,107 @@ wuji_ar_write(uint8_t *out, uint32_t capacity,
 }
 
 uint32_t
+wuji_ar_read(uint8_t *out, uint32_t capacity,
+             uint32_t port, uint32_t token,
+             uint64_t dsp_addr, uint32_t handle, uint32_t bytes)
+{
+	struct ar_writer w;
+	w_begin(&w, out, capacity, port, WUJI_AR_IID_CAP_SHMEM, token, WUJI_AR_OP_READ);
+	w_put32(&w, (uint32_t)(dsp_addr & 0xFFFFFFFFULL));
+	w_put32(&w, (uint32_t)(dsp_addr >> 32));
+	w_put32(&w, handle);
+	w_put32(&w, bytes);
+	w_put32(&w, 0U); w_put32(&w, 0U); w_put32(&w, 0U); w_put32(&w, 0U); /* no metadata */
+	return w_finish(&w);
+}
+
+uint32_t
+wuji_ar_open_mic_device(uint8_t *out, uint32_t capacity,
+                        uint32_t port, uint32_t token)
+{
+	static const struct ar_sg_spec   sg = { WUJI_AR_SG_MIC, AR_PERF_LOW_LATENCY, AR_DIR_TX, AR_SCENARIO_RECORD };
+	static const struct ar_cont_spec c  = { WUJI_AR_SG_MIC, AR_POS_GLOBAL_DEV };
+	static const struct ar_mod_spec  m[] = {
+		{ WUJI_AR_MOD_CODEC_DMA_SOURCE, WUJI_AR_IID_MIC_DMA, 0U, 1U },
+	};
+	return ar_build_graph_open(out, capacity, port, token, &sg, &c, m, 1U, NULL, 0U);
+}
+
+uint32_t
+wuji_ar_config_mic_device(uint8_t *out, uint32_t capacity,
+                          uint32_t port, uint32_t token,
+                          const struct wuji_ar_format *hw_fmt,
+                          uint32_t channel_mask)
+{
+	if (!fmt_valid(hw_fmt) || channel_mask == 0U) {
+		return 0U;
+	}
+	struct ar_writer w;
+	w_begin(&w, out, capacity, port, WUJI_AR_APM_IID, token, WUJI_AR_OP_SET_CFG);
+	uint32_t cmd = w_cmd_start(&w);
+
+	uint32_t at = w_param_begin(&w, WUJI_AR_IID_MIC_DMA, AR_PARAM_HW_EP_MF);
+	w_put32(&w, hw_fmt->rate);
+	w_put16(&w, hw_fmt->bits);
+	w_put16(&w, hw_fmt->channels);
+	w_put32(&w, 1U); /* DATA_FORMAT_FIXED_POINT */
+	w_param_end(&w, at);
+
+	at = w_param_begin(&w, WUJI_AR_IID_MIC_DMA, AR_PARAM_FRAME_FACTOR);
+	w_put32(&w, 1U);
+	w_param_end(&w, at);
+
+	at = w_param_begin(&w, WUJI_AR_IID_MIC_DMA, AR_PARAM_CODEC_DMA_INTF);
+	w_put32(&w, WUJI_AR_LPAIF_TYPE_RXTX);
+	w_put32(&w, WUJI_AR_CODEC_DMA_TX3);
+	w_put32(&w, channel_mask);
+	w_param_end(&w, at);
+
+	at = w_param_begin(&w, WUJI_AR_IID_MIC_DMA, AR_PARAM_HW_EP_POWER_MODE);
+	w_put32(&w, 0U);
+	w_param_end(&w, at);
+
+	w_cmd_end(&w, cmd);
+	return w_finish(&w);
+}
+
+uint32_t
+wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity,
+                            uint32_t port, uint32_t token)
+{
+	static const struct ar_sg_spec   sg = { WUJI_AR_SG_CAPTURE, AR_PERF_LOW_LATENCY, AR_DIR_TX, AR_SCENARIO_RECORD };
+	static const struct ar_cont_spec c  = { WUJI_AR_SG_CAPTURE, AR_POS_GLOBAL_DEV };
+	static const struct ar_mod_spec  m[] = {
+		{ WUJI_AR_MOD_PCM_CNV,  WUJI_AR_IID_CAP_CNV,   1U, 1U },
+		{ WUJI_AR_MOD_PCM_ENC,  WUJI_AR_IID_CAP_ENC,   1U, 1U },
+		{ WUJI_AR_MOD_RD_SHMEM, WUJI_AR_IID_CAP_SHMEM, 1U, 0U },
+	};
+	static const struct ar_link_spec l[] = {
+		{ WUJI_AR_IID_MIC_DMA, WUJI_AR_IID_CAP_CNV },
+		{ WUJI_AR_IID_CAP_CNV, WUJI_AR_IID_CAP_ENC },
+		{ WUJI_AR_IID_CAP_ENC, WUJI_AR_IID_CAP_SHMEM },
+	};
+	return ar_build_graph_open(out, capacity, port, token, &sg, &c, m, 3U, l, 3U);
+}
+
+uint32_t
+wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity,
+                              uint32_t port, uint32_t token,
+                              const struct wuji_ar_format *cap_fmt)
+{
+	if (!fmt_valid(cap_fmt)) {
+		return 0U;
+	}
+	struct ar_writer w;
+	w_begin(&w, out, capacity, port, WUJI_AR_APM_IID, token, WUJI_AR_OP_SET_CFG);
+	uint32_t cmd = w_cmd_start(&w);
+	w_pcm_output(&w, WUJI_AR_IID_CAP_CNV, cap_fmt, AR_INTERLEAVED);
+	w_pcm_output(&w, WUJI_AR_IID_CAP_ENC, cap_fmt, AR_INTERLEAVED);
+	w_cmd_end(&w, cmd);
+	return w_finish(&w);
+}
+
+uint32_t
 wuji_ar_prm_clock(uint8_t *out, uint32_t capacity,
                   uint32_t port, uint32_t token,
                   uint32_t clock_id, uint32_t hz, uint32_t attribute)
@@ -663,6 +769,22 @@ wuji_ar_prm_clock(uint8_t *out, uint32_t capacity,
 		w_put32(&w, 0U); /* default clock root */
 	}
 	/* Exact size: PRM does not pad clock request parameters */
+	w_set32(&w, at + 8U, w.n - at - AR_PARAM_HEADER);
+	w_cmd_end(&w, cmd);
+	return w_finish(&w);
+}
+
+uint32_t
+wuji_ar_prm_vote(uint8_t *out, uint32_t capacity,
+                 uint32_t port, uint32_t token,
+                 uint32_t hw_core, int enable)
+{
+	struct ar_writer w;
+	w_begin(&w, out, capacity, port, WUJI_AR_PRM_IID, token,
+	        enable ? WUJI_AR_OP_PRM_REQUEST : WUJI_AR_OP_PRM_RELEASE);
+	uint32_t cmd = w_cmd_start(&w);
+	uint32_t at = w_param_begin(&w, WUJI_AR_PRM_IID, AR_PARAM_PRM_HW_CORE_CFG);
+	w_put32(&w, hw_core);
 	w_set32(&w, at + 8U, w.n - at - AR_PARAM_HEADER);
 	w_cmd_end(&w, cmd);
 	return w_finish(&w);
@@ -715,7 +837,9 @@ wuji_ar_parse(const uint8_t *in, uint32_t length, struct wuji_ar_answer *a)
 		a->address    = (uint64_t)get32_le(d + 4U) | ((uint64_t)get32_le(d + 8U) << 32);
 		a->handle     = get32_le(d + 12U);
 		a->data_bytes = get32_le(d + 16U);
-		a->offset     = (p.payload_bytes >= 24U) ? get32_le(d + 20U) : 0U;
+		/* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: d+20/d+24 are timestamp_lsw/msw,
+		 * NOT byte offset; captured PCM always begins at buffer offset 0. */
+		a->offset     = 0U;
 		return WUJI_AR_ANS_READ_DONE;
 	default:
 		return WUJI_AR_ANS_UNKNOWN;

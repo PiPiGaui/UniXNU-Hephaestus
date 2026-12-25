@@ -45,6 +45,7 @@ def main() -> None:
         (src_dir / "wuji_audio_gpr_proto.c", True, ["-Oz"]),
         (src_dir / "wuji_aw88480_proto.c", True, ["-Oz"]),
         (src_dir / "BaldurAudioGlue.cpp", False, ["-Oz"]),
+        (src_dir / "BaldurMicHw.cpp", False, ["-Oz"]),
         (src_dir / "wuji_adsp_pas.cpp", False, ["-Oz"]),
         (src_dir / "wuji_aw88480.cpp", False, ["-Oz"]),
         (src_dir / "wuji_audio_service.cpp", False, ["-Oz"]),

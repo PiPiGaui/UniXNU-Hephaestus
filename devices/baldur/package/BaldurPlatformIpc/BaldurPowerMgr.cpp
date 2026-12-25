@@ -75,10 +75,11 @@ static const RailSpec kPcie0PhyRails[2] = {
 };
 
 /* Verified from baldur-audio.dtsi (AW882xx + WCD9395) */
-static const RailSpec kAudioRails[3] = {
+static const RailSpec kAudioRails[4] = {
 	{ "L12B_E0", "ldob12", 1800U, 7U }, /* AW882xx VDDIO + Panel VDDIO */
 	{ "L15B_E0", "ldob15", 1800U, 7U }, /* WCD9395 buck/rxtx/io */
 	{ "L1G_E0",  "ldog1",  1200U, 7U }, /* WCD9395 PX */
+	{ "B1B_E0",  "bob1",      0U, 7U }, /* WCD9395 vdd-mic-bias (mode + enable only) */
 };
 
 /* Verified from baldur-usb.dtsi (M31 eUSB2 + QMP USB3-DP + PMIH0108 repeater) */
@@ -130,6 +131,7 @@ static uint8_t  gSpmiApidCacheBus[8]  = {};
 static uint32_t gWcnOwners = 0U;
 static uint32_t gWcnRailMask = 0U;
 static uint32_t gIpcStarted = 0U;
+static volatile uint32_t gAdspBootState = 0U;
 
 struct I2cBusState {
 	IOLock              *lock;
@@ -473,6 +475,12 @@ bool voteOneVrm(volatile uint8_t *db, volatile uint8_t *rsc,
 		return false;
 	}
 	if (enable) {
+		if (mv == 0U) {
+			/* Buck-boost / fixed rails (e.g. B1B_E0 vreg_bob1): mode + enable only. */
+			const uint32_t addrs[2] = { addr + 8U, addr + 4U };
+			const uint32_t datas[2] = { mode, 1U };
+			return rscSendActive(rsc, addrs, datas, 2U);
+		}
 		const uint32_t addrs[3] = { addr + 8U, addr + 0U, addr + 4U };
 		const uint32_t datas[3] = { mode, mv, 1U };
 		return rscSendActive(rsc, addrs, datas, 3U);
@@ -1036,11 +1044,23 @@ baldur_rpmh_mdp_boost(bool enable)
 	return ok;
 }
 
+extern "C" uint32_t
+baldur_adsp_boot_state(void)
+{
+	return __atomic_load_n(&gAdspBootState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void
+baldur_adsp_set_boot_state(uint32_t state)
+{
+	__atomic_store_n(&gAdspBootState, state, __ATOMIC_RELEASE);
+}
+
 extern "C" int
 baldur_rpmh_vote_audio_rails(uint32_t *mask_out)
 {
 	uint32_t mask = 0U;
-	for (size_t i = 0; i < 3U; ++i) {
+	for (size_t i = 0; i < 4U; ++i) {
 		if (baldur_rpmh_vote_vrm(kAudioRails[i].name, kAudioRails[i].alt_name,
 		                         kAudioRails[i].mv, kAudioRails[i].mode, true) == 0) {
 			mask |= (1U << i);
