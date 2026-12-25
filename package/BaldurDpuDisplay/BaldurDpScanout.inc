@@ -322,6 +322,32 @@ void dpExtIrqDisarm()
 	}
 }
 
+bool dpLatchSegEnabled()
+{
+	static int cached = -1;
+	int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (v < 0) {
+		unsigned mode = 1U;
+		(void)PE_parse_boot_argn("tb-dp-latch-seg", &mode, sizeof(mode));
+		v = mode != 0U ? 1 : 0;
+		__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+	}
+	return v != 0;
+}
+
+static uint32_t latchSleepUs(uint32_t line, uint32_t vt, uint32_t ht, uint32_t pclkKhz,
+                             bool fcRolled, unsigned &wrapRetries)
+{
+	if (fcRolled && wrapRetries < 2U) {
+		++wrapRetries;
+		return 0U;
+	}
+	wrapRetries = 0U;
+	if (!vt || !ht || !pclkKhz || line >= vt) return 1000U;
+	const uint64_t remUs = (uint64_t(vt - line) * uint64_t(ht) * 1000ULL) / uint64_t(pclkKhz);
+	return remUs > 1800ULL ? 1000U : 200U;
+}
+
 bool latched(uintptr_t b, unsigned slot, uint32_t first)
 {
 	uint32_t fc = first, pending = 0, addr = 0, right = 0;
@@ -330,6 +356,9 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 	const char *why = "sleep";
 	const bool useIrq = __atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U &&
 	                    !__atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE);
+	const bool segmented = !useIrq && dpLatchSegEnabled() && state.running &&
+	                       state.plan.t.refresh_hz >= 100U && state.plan.t.pclk_khz &&
+	                       state.plan.vt() && state.plan.ht();
 	uint64_t limitTicks = 0ULL, stepTicks = 0ULL;
 	if (useIrq) {
 		uint64_t budgetTicks = 0ULL;
@@ -339,48 +368,74 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 		uint64_t stepNs = 1000000000ULL / hz + 2000000ULL;
 		if (stepNs > 20000000ULL) stepNs = 20000000ULL;
 		nanoseconds_to_absolutetime(stepNs, &stepTicks);
+	} else if (segmented) {
+		clock_interval_to_deadline(75U, kMillisecondScale, &limitTicks);
 	}
-	unsigned settlePolls = 0U;
-	for (unsigned i = 0; i < 75; ++i) {
-		if (!useIrq || settlePolls != 0U ||
-		    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
-		    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE)) {
-			if (settlePolls != 0U) --settlePolls;
-			IOSleep(1);
-		} else {
-			const uint64_t now = mach_absolute_time();
-			if (now >= limitTicks) break;
-			const uint32_t seq = __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE);
-			uint64_t deadline = now + stepTicks;
-			if (deadline > limitTicks) deadline = limitTicks;
-			if (assert_wait_deadline(reinterpret_cast<event_t>(&gIrq.extVblSeq),
-			                         THREAD_UNINT, deadline) == THREAD_WAITING) {
-				if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
-				    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) ||
-				    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
-				    __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE) != seq ||
-				    (!rd(b, ctl + BALDUR_DPU_CTL_FLUSH) && rd(b, frame) != first)) {
-					clear_wait(current_thread(), THREAD_AWAKENED);
-					settlePolls = 2U;
-				} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
-					settlePolls = 2U;
+	unsigned settlePolls = 0U, wrapRetries = 0U;
+	for (unsigned i = 0; segmented ? true : (i < 75U); ++i) {
+		if (!segmented) {
+			if (!useIrq || settlePolls != 0U ||
+			    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE)) {
+				if (settlePolls != 0U) --settlePolls;
+				IOSleep(1);
+			} else {
+				const uint64_t now = mach_absolute_time();
+				if (now >= limitTicks) break;
+				const uint32_t seq = __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE);
+				uint64_t deadline = now + stepTicks;
+				if (deadline > limitTicks) deadline = limitTicks;
+				if (assert_wait_deadline(reinterpret_cast<event_t>(&gIrq.extVblSeq),
+				                         THREAD_UNINT, deadline) == THREAD_WAITING) {
+					if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) ||
+					    __atomic_load_n(&gIrq.stats.storm_tripped, __ATOMIC_ACQUIRE) ||
+					    !__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) ||
+					    __atomic_load_n(&gIrq.extVblSeq, __ATOMIC_ACQUIRE) != seq ||
+					    (!rd(b, ctl + BALDUR_DPU_CTL_FLUSH) && rd(b, frame) != first)) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+						settlePolls = 2U;
+					} else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
+						settlePolls = 2U;
+					}
 				}
 			}
 		}
 		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) { why = "sleep"; break; }
 		pending = rd(b, ctl + BALDUR_DPU_CTL_FLUSH);
 		fc = rd(b, frame);
-		if (pending) { why = "flush"; continue; }
-		if (fc == first) { why = "frame"; continue; }
-		if (!active(b)) { why = "route"; break; }
-		if (!panelReady()) { why = "panel"; break; }
-		addr = rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR);
-		if (state.split) right = rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR);
-		if (addr == target && (!state.split || right == target)) {
-			ok = true;
+		if (pending) {
+			why = "flush";
+		} else if (fc == first) {
+			why = "frame";
+		} else if (!active(b)) {
+			why = "route";
 			break;
+		} else if (!panelReady()) {
+			why = "panel";
+			break;
+		} else {
+			addr = rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR);
+			if (state.split) right = rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR);
+			if (addr == target && (!state.split || right == target)) {
+				ok = true;
+				break;
+			}
+			why = "address";
 		}
-		why = "address";
+		if (!segmented) continue;
+		if (mach_absolute_time() >= limitTicks) break;
+		const uint32_t line = rd(b, out + BALDUR_DPU_INTF_LINE_COUNT);
+		const uint32_t fc2 = rd(b, frame);
+		const uint32_t sleepUs = latchSleepUs(line, state.plan.vt(), state.plan.ht(),
+		                                      state.plan.t.pclk_khz, fc2 != fc, wrapRetries);
+		if (!sleepUs) continue;
+		uint64_t stepDl = 0ULL;
+		clock_interval_to_deadline(sleepUs, kMicrosecondScale, &stepDl);
+		if (stepDl > limitTicks) stepDl = limitTicks;
+		if (assert_wait_deadline(reinterpret_cast<event_t>(&state.latches),
+		                         THREAD_UNINT, stepDl) == THREAD_WAITING) {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 	}
 	const bool under = ok && sampleUnderrun(b);
 	if (ok) {

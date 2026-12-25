@@ -48,6 +48,7 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)
     __attribute__((weak_import));
 extern "C" int wuji_ufs_lun4_capacity(uint64_t *blocks_out, uint32_t *block_bytes_out);
 extern "C" int wuji_ufs_lun4_read(uint64_t lba, uint32_t count, void *dst);
+extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
 extern "C" __attribute__((format(printf, 1, 2))) void wuji_boot_log(const char *fmt, ...);
 
 /* Shared CAS lock words owned jointly with BaldurPlatformIpc & BaldurAudioGlue */
@@ -557,14 +558,24 @@ mountModemFat16(struct wuji_fat16_vol *vol)
 	for (unsigned attempt = 0U; attempt <= 124U; ++attempt) {
 		rc = wuji_ufs_lun4_capacity(&blocks, &blkBytes);
 		if (rc == 0 && blocks > 0ULL && blkBytes == WUJI_UFS_BLOCK_BYTES) {
-			uint32_t wifiArg = 0U;
-			const bool stagger = (PE_parse_boot_argn("wuji-wifi", &wifiArg, sizeof(wifiArg)) != 0 && wifiArg != 0U);
-			wuji_boot_log("wuji: adsp: lun4-ok waited=%us blks=%llu stagger=%ums\r\n",
-			              waitedMs / 1000U, (unsigned long long)blocks, stagger ? 3000U : 0U);
-			if (stagger) {
-				/* Let Wi-Fi finish its initial 7.5 MB amss20.bin LUN4 read without contention */
-				IOSleep(3000);
+			uint32_t wujiWifiArg = 0U, wifiArg = 0U, staggerMaxMs = 3000U;
+			const bool hasWujiWifi = (PE_parse_boot_argn("wuji-wifi", &wujiWifiArg, sizeof(wujiWifiArg)) != 0 && wujiWifiArg != 0U);
+			const bool hasWifi     = (PE_parse_boot_argn("wifi", &wifiArg, sizeof(wifiArg)) != 0 && wifiArg != 0U);
+			const bool wifiOn      = hasWujiWifi || hasWifi;
+			if (PE_parse_boot_argn("adsp-stagger-ms", &staggerMaxMs, sizeof(staggerMaxMs)) != 0) {
+				if (staggerMaxMs > 15000U) staggerMaxMs = 15000U;
 			}
+			const uint32_t minWifiMs = wifiOn ? (staggerMaxMs < 2500U ? staggerMaxMs : 2500U) : 0U;
+			uint32_t sleptMs = 0U;
+			while (sleptMs < staggerMaxMs) {
+				const bool gpuDone = (!baldur_a840_ready || baldur_a840_ready() != 0);
+				if (gpuDone && sleptMs >= minWifiMs) break;
+				IOSleep(100);
+				sleptMs += 100U;
+			}
+			wuji_boot_log("wuji: adsp: lun4-ok waited=%us blks=%llu stagger=%ums (gpu=%d wifi=%u)\r\n",
+			              waitedMs / 1000U, (unsigned long long)blocks, sleptMs,
+			              baldur_a840_ready ? baldur_a840_ready() : -1, wifiOn ? 1U : 0U);
 			break;
 		}
 		if (attempt == 124U) {
@@ -1410,8 +1421,8 @@ coldBootAdsp(AdspRuntime *rt)
 	releaseSplitImage(adspImg); /* ADSP authenticated: release metadata page cleanly */
 	setStage(rt, WUJI_ADSP_STATE_STARTED);
 
-	/* Step 6c: Wait up to 6 s for SMP2P slave-kernel READY (bit 1) or FATAL (bit 0) */
-	const bool gotState = waitUntil(rt, 6000U, [rt]() {
+	/* Step 6c: Wait up to 10 s for SMP2P slave-kernel READY (bit 1) or FATAL (bit 0) */
+	const bool gotState = waitUntil(rt, 10000U, [rt]() {
 		serviceSmp2p(rt);
 		return (rt->slaveBits & (WUJI_ADSP_SMP2P_READY | WUJI_ADSP_SMP2P_FATAL)) != 0U;
 	});

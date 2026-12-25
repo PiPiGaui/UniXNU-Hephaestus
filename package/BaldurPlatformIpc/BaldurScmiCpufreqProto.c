@@ -736,12 +736,18 @@ wuji_cpufreq_gov_step(struct wuji_cpufreq_gov *g,
 #ifdef KERNEL
 extern void baldur_cpufreq_wake_now(void);
 
-static uint32_t g_baldur_cpu_joint_policy;
+static uint32_t g_baldur_cpu_joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
 
 uint32_t
 baldur_cpu_joint_policy_get(void)
 {
 	return __atomic_load_n(&g_baldur_cpu_joint_policy, __ATOMIC_ACQUIRE);
+}
+
+void
+baldur_cpu_joint_policy_set(uint32_t value)
+{
+	__atomic_store_n(&g_baldur_cpu_joint_policy, value & WUJI_CPU_JOINT_MASK, __ATOMIC_RELEASE);
 }
 
 static int

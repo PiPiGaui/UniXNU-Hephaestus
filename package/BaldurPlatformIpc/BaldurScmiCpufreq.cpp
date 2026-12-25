@@ -265,6 +265,10 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		}
 
 		wuji_cpufreq_gov_init(&gCf.gov, mode, gCf.domains, gCf.numDomains);
+		uint32_t jointBoot = WUJI_CPU_JOINT_PER_CLUSTER_T1;
+		if (PE_parse_boot_argn("baldur-cpu-joint", &jointBoot, sizeof(jointBoot))) {
+			baldur_cpu_joint_policy_set(jointBoot);
+		}
 		uint32_t legacyBoost = 0;
 		PE_parse_boot_argn("tb-cpu-r27", &legacyBoost, sizeof(legacyBoost));
 		gCf.gov.legacy_boost = legacyBoost == 1U;

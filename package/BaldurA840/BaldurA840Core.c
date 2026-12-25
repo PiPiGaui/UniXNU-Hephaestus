@@ -2123,7 +2123,10 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 static vm_offset_t gpu_pool_va;
 static uint64_t gpu_pool_pa, gpu_pool_bytes;
 static bool gpu_pool_carved;
-#define GPU_MAX_BOS       4096u
+#ifndef BALDUR_GPU_MAX_BOS
+#define BALDUR_GPU_MAX_BOS 8192u
+#endif
+#define GPU_MAX_BOS       BALDUR_GPU_MAX_BOS
 /* The permanent bring-up block is a prefix. Each live or preparing BO
  * can split the remaining free space at most once. */
 #define GPU_POOL_EXTENTS  (GPU_MAX_BOS + 1u)
@@ -2216,7 +2219,7 @@ baldur_a840_pool_reserve(void)
 	uint32_t pool_mb = 1024u;
 	(void)PE_parse_boot_argn("baldur-a840-pool-mb", &pool_mb, sizeof(pool_mb));
 	if (pool_mb < 16u) pool_mb = 16u;
-	if (pool_mb > 1024u) pool_mb = 1024u;
+	if (pool_mb > 1536u) pool_mb = 1536u;
 	const uint64_t want_max = (uint64_t)pool_mb << 20;
 	const uint64_t want_min = MIN(want_max, GPU_POOL_MIN);
 	for (uint64_t want = want_max; want >= want_min; want /= 2) {
@@ -2499,17 +2502,20 @@ LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 struct gpu_bo {
 	bool used, preparing; /* Preparing slots are private to the allocator. */
 	int client;
-	uint32_t gen, perm, leases;
+	uint32_t gen, perm, leases, map_pins;
 	uint64_t off, bytes, iova;
 	uint64_t *pages;
 	void *ref;
 	bool readonly;
 	bool scanout; /* Presenter device memory, never wired or CPU cache-maintained. */
+	bool owned_paged; /* Kernel-owned non-contiguous BO allocated after pool exhaustion. */
 	uint32_t meta_len;
 	char meta[64];
 	uint32_t map_seq;
 };
 static struct gpu_bo gpu_bos[GPU_MAX_BOS];
+static uint64_t gpu_paged_allocs, gpu_paged_bytes, gpu_paged_fail;
+static uint32_t gpu_paged_live;
 
 static void
 gpu_bo_release(struct gpu_bo *b)
@@ -2522,22 +2528,34 @@ gpu_bo_release(struct gpu_bo *b)
 		/* Never return pages to XNU VM or pool when SMMU TLBSYNC timed out:
 		 * stale GPU TLB DMA would corrupt newly reallocated physical pages. */
 		const uint64_t q = __atomic_add_fetch(&gpu_stat_tlb_quarantined, 1ull, __ATOMIC_RELAXED);
-		printf("[BALDUR-A840] QUARANTINE #%llu: retaining %llu bytes (iova=%#llx import=%u) after TLB sync timeout\n",
+		printf("[BALDUR-A840] QUARANTINE #%llu: retaining %llu bytes (iova=%#llx import=%u paged=%u) after TLB sync timeout\n",
 		    (unsigned long long)q, (unsigned long long)b->bytes, (unsigned long long)b->iova,
-		    b->pages ? 1u : 0u);
+		    (b->pages && !b->owned_paged) ? 1u : 0u, b->owned_paged ? 1u : 0u);
+		if (b->owned_paged) {
+			if (gpu_paged_live) gpu_paged_live--;
+			gpu_paged_bytes = gpu_paged_bytes >= b->bytes ? gpu_paged_bytes - b->bytes : 0;
+		}
 		b->pages = NULL;
 		b->ref = NULL;
+		b->owned_paged = false;
+		b->map_pins = 0;
 		b->used = false;
 		return;
 	}
 	if (b->pages) {
 		baldur_a840_io_free_data(b->pages, (uint32_t)(b->bytes >> 12) * sizeof(uint64_t));
 		baldur_a840_release_ref(b->ref, b->scanout);
+		if (b->owned_paged) {
+			if (gpu_paged_live) gpu_paged_live--;
+			gpu_paged_bytes = gpu_paged_bytes >= b->bytes ? gpu_paged_bytes - b->bytes : 0;
+		}
 	} else {
 		gpu_pool_free(b->off, b->bytes);
 	}
 	b->pages = NULL;
 	b->ref = NULL;
+	b->owned_paged = false;
+	b->map_pins = 0;
 	b->used = false;
 }
 
@@ -3157,8 +3175,17 @@ gpu_pool_read SYSCTL_HANDLER_ARGS
 	if (!lck_mtx_try_lock(&gpu_lock)) return EBUSY;
 	memcpy(stats, gpu_clear_stats, sizeof(stats));
 	const uint64_t failed = gpu_clear_failed, cancelled = gpu_clear_cancelled;
+	uint64_t pool_free = 0, pool_max = 0;
+	for (unsigned e = 0; e < gpu_next; e++) {
+		pool_free += gpu_ext_len[e];
+		if (gpu_ext_len[e] > pool_max) pool_max = gpu_ext_len[e];
+	}
+	const uint64_t paged_allocs = gpu_paged_allocs;
+	const uint32_t paged_live = gpu_paged_live;
+	const uint64_t paged_bytes = gpu_paged_bytes;
+	const uint64_t paged_fail = gpu_paged_fail;
 	lck_mtx_unlock(&gpu_lock);
-	char text[960];
+	char text[1152];
 	int n = snprintf(text, sizeof(text), "carved=%u pool_bytes=%llu failed=%llu cancelled=%llu tlb_quarantined=%llu",
 	    (unsigned)gpu_pool_carved, (unsigned long long)gpu_pool_bytes,
 	    (unsigned long long)failed, (unsigned long long)cancelled,
@@ -3177,6 +3204,13 @@ gpu_pool_read SYSCTL_HANDLER_ARGS
 		if (n < 0 || (size_t)n >= sizeof(text) - used) return EOVERFLOW;
 		used += (size_t)n;
 	}
+	n = snprintf(text + used, sizeof(text) - used,
+	    " pool_free=%llu pool_max=%llu paged_allocs=%llu paged_live=%u paged_bytes=%llu paged_fail=%llu",
+	    (unsigned long long)pool_free, (unsigned long long)pool_max,
+	    (unsigned long long)paged_allocs, paged_live,
+	    (unsigned long long)paged_bytes, (unsigned long long)paged_fail);
+	if (n < 0 || (size_t)n >= sizeof(text) - used) return EOVERFLOW;
+	used += (size_t)n;
 	return SYSCTL_OUT(req, text, used + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_pool, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -3271,6 +3305,59 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 	return err;
 }
 
+bool
+baldur_a840_bo_has_slot(void)
+{
+	lck_mtx_lock(&gpu_lock);
+	const unsigned i = gpu_bo_free_slot();
+	lck_mtx_unlock(&gpu_lock);
+	return i < GPU_MAX_BOS;
+}
+
+void
+baldur_a840_bo_paged_fail(void)
+{
+	lck_mtx_lock(&gpu_lock);
+	gpu_paged_fail++;
+	lck_mtx_unlock(&gpu_lock);
+}
+
+int
+baldur_a840_bo_alloc_paged(int client, uint64_t *pages, uint32_t n, void *ref, uint64_t *handle)
+{
+	if (client < 0 || client >= (int)GPU_MAX_CLIENTS || !pages || !ref || !handle ||
+	    !n || n > (256u << 20) >> 12) {
+		return EINVAL;
+	}
+	int err = ENOMEM;
+	lck_mtx_lock(&gpu_lock);
+	if (!gpu_client_open_locked(client)) {
+		lck_mtx_unlock(&gpu_lock);
+		return ENXIO;
+	}
+	const unsigned i = gpu_bo_free_slot();
+	if (i < GPU_MAX_BOS) {
+		struct gpu_bo *b = &gpu_bos[i];
+		const uint64_t bytes = (uint64_t)n << 12;
+		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen,
+			              .bytes = bytes, .pages = pages, .ref = ref,
+			              .owned_paged = true };
+		*handle = ((uint64_t)b->gen << 32) | (i + 1);
+		gpu_paged_allocs++;
+		gpu_paged_live++;
+		gpu_paged_bytes += bytes;
+		gpu_clients[client].allocs++;
+		if (gpu_paged_allocs <= 4u) {
+			printf("[BALDUR-A840]: paged BO #%llu c=%d bytes=%llu KiB live=%u (%llu MiB)\n",
+			    (unsigned long long)gpu_paged_allocs, client, (unsigned long long)(bytes >> 10),
+			    gpu_paged_live, (unsigned long long)(gpu_paged_bytes >> 20));
+		}
+		err = 0;
+	}
+	lck_mtx_unlock(&gpu_lock);
+	return err;
+}
+
 int
 baldur_a840_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 {
@@ -3329,7 +3416,7 @@ baldur_a840_bo_free(int client, uint64_t handle)
 			lck_mtx_unlock(&gpu_lock);
 			return EINVAL;
 		}
-		if (b->leases) {
+		if (b->leases || b->map_pins) {
 			lck_mtx_unlock(&gpu_lock);
 			return EBUSY;
 		}
@@ -3365,7 +3452,7 @@ baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, ui
 	int err = 0;
 	lck_mtx_lock(&gpu_lock);
 	struct gpu_bo *b = gpu_bo_get(client, handle);
-	if (!gpu_client_open_locked(client) || !b || b->pages || (delta < 0 && !b->leases)) {
+	if (!gpu_client_open_locked(client) || !b || (b->pages && !b->owned_paged) || (delta < 0 && !b->leases)) {
 		err = EINVAL;
 	} else {
 		b->leases += (uint32_t)delta;
@@ -3387,7 +3474,7 @@ baldur_a840_bo_unmap_lease(int client, uint64_t handle, uint32_t expected_token,
 	lck_mtx_lock(&gpu_lock);
 	struct gpu_bo *b = gpu_bo_get(client, handle);
 	const uint32_t actual = b ? (uint32_t)(b - gpu_bos) + 1u : 0u;
-	if (!gpu_client_open_locked(client) || !b || b->pages || !b->leases || actual != expected_token) {
+	if (!gpu_client_open_locked(client) || !b || (b->pages && !b->owned_paged) || !b->leases || actual != expected_token) {
 		err = EINVAL;
 	} else {
 		b->leases--;
@@ -3435,7 +3522,7 @@ baldur_a840_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes
 	lck_mtx_lock(&gpu_lock);
 	if (gpu_client_open_locked(client) && token >= 1 && token <= GPU_MAX_BOS) {
 		struct gpu_bo *b = &gpu_bos[token - 1];
-		if (b->used && b->client == client && b->leases) {
+		if (b->used && b->client == client && b->leases && !b->pages) {
 			*pa = gpu_pool_pa + b->off;
 			*bytes = b->bytes;
 			err = 0;
@@ -3443,6 +3530,70 @@ baldur_a840_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes
 	}
 	lck_mtx_unlock(&gpu_lock);
 	return err;
+}
+
+int
+baldur_a840_token_begin(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **backing)
+{
+	if (client < 0 || client >= (int)GPU_MAX_CLIENTS || !pa || !bytes || !backing) {
+		return EINVAL;
+	}
+	int err = EINVAL;
+	lck_mtx_lock(&gpu_lock);
+	if (gpu_client_open_locked(client) && token >= 1 && token <= GPU_MAX_BOS) {
+		struct gpu_bo *b = &gpu_bos[token - 1];
+		if (b->used && b->client == client && b->leases) {
+			if (!b->pages) {
+				b->map_pins++;
+				*pa = gpu_pool_pa + b->off;
+				*bytes = b->bytes;
+				*backing = NULL;
+				err = 0;
+			} else if (b->owned_paged && b->ref) {
+				b->map_pins++;
+				*pa = 0;
+				*bytes = b->bytes;
+				*backing = b->ref;
+				err = 0;
+			}
+		}
+	}
+	lck_mtx_unlock(&gpu_lock);
+	return err;
+}
+
+void
+baldur_a840_token_end(int client, uint32_t token, bool *still_leased)
+{
+	bool leased = false;
+	if (client >= 0 && client < (int)GPU_MAX_CLIENTS && token >= 1 && token <= GPU_MAX_BOS) {
+		lck_mtx_lock(&gpu_lock);
+		struct gpu_bo *b = &gpu_bos[token - 1];
+		if (b->used && b->client == client) {
+			if (b->map_pins) b->map_pins--;
+			leased = b->leases != 0 && gpu_client_open_locked(client);
+		}
+		lck_mtx_unlock(&gpu_lock);
+	}
+	if (still_leased) *still_leased = leased;
+}
+
+void
+baldur_a840_flush_pages(const uint64_t *pages, uint32_t n)
+{
+	if (!pages || !n) return;
+	uint32_t i = 0;
+	while (i < n) {
+		const uint64_t run_pa = pages[i];
+		uint32_t j = i + 1u;
+		while (j < n && pages[j] == pages[j - 1u] + 0x1000ull &&
+		       (uint64_t)(j - i) < (16u << 10)) {
+			j++;
+		}
+		flush_dcache64((addr64_t)run_pa, (unsigned)((uint64_t)(j - i) << 12), TRUE);
+		i = j;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 int
@@ -3535,7 +3686,7 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_dcvs_follow, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 #define GPU_BW_POLICY_DDR_DECOUPLE (1u << 1)
 #define GPU_BW_POLICY_EXT_DP_FLOOR (1u << 2)
 #define GPU_BW_POLICY_MASK         0x7u
-static uint32_t gpu_bw_policy;
+static uint32_t gpu_bw_policy = GPU_BW_POLICY_MASK;
 
 static int
 gpu_bw_policy_control SYSCTL_HANDLER_ARGS
@@ -3632,7 +3783,7 @@ gpu_stale_handle(int client, const struct baldur_a840_ib *rec, unsigned i, unsig
 	if (at) {
 		snprintf(now, sizeof(now), "handle %llx (%s) %llx+%llx of client %d, mapped at fence %u",
 		    (unsigned long long)(((uint64_t)at->gen << 32) | (uint64_t)(at - gpu_bos + 1)),
-		    at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
+		    at->owned_paged ? "paged" : at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
 		    at->client, at->map_seq);
 	} else {
 		snprintf(now, sizeof(now), "no buffer");
@@ -3723,7 +3874,7 @@ gpu_note_writes(int client, uint32_t seq, const void *accesses, unsigned count, 
 		    (uint64_t)a.offset_pages + pages > (b->bytes >> 12)) return;
 		if (!(a.pages_and_flags & 0x80000000u)) continue;
 		if (b->readonly || !(b->perm & 2u)) return;
-		if (!b->pages) continue;
+		if (!b->pages || b->owned_paged) continue;
 		if (!observe) {
 			s->ranges[s->n++] = a;
 			continue;
@@ -3767,7 +3918,7 @@ gpu_frame_job(uint32_t seq, const uint32_t *pfns, unsigned count, unsigned *budg
 		const struct baldur_a840_access *a = &s->ranges[j];
 		const struct gpu_bo *b = gpu_bo_get(s->client, a->handle);
 		const unsigned pages = a->pages_and_flags & 0x3fffffffu;
-		if (!b || !b->pages || !b->iova || b->readonly || !(b->perm & 2u) ||
+		if (!b || !b->pages || b->owned_paged || !b->iova || b->readonly || !(b->perm & 2u) ||
 		    (uint64_t)a->offset_pages + pages > (b->bytes >> 12) || pages > *budget) return 0;
 		*budget -= pages;
 		const uint64_t *pa = b->pages + a->offset_pages;
@@ -3976,6 +4127,10 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 			const vm_offset_t fv = gpu_pool_map(off, 4);
 			first = fv ? *(const volatile uint32_t *)fv : 0;
 			gpu_pool_unmap(fv, off, 4);
+		} else if (!i && b->owned_paged && b->ref) {
+			const uint64_t ib_off = rec.iova - b->iova;
+			const uint64_t ib_pa = b->pages[ib_off >> 12] + (ib_off & 0xfffu);
+			first = baldur_a840_read_paged_u32(b->ref, ib_off, ib_pa);
 		}
 		ib[i] = rec.iova;
 		dw[i] = (uint32_t)(rec.bytes / 4);
@@ -3983,7 +4138,7 @@ baldur_a840_submit_traced(int client, const void *records, unsigned n, uint64_t 
 	if (!err && gpu_flush_all()) {
 		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->pages && b->iova && !b->scanout) {
+			if (b->used && b->client == client && b->pages && !b->owned_paged && b->iova && !b->scanout) {
 				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
 					flush_dcache64((addr64_t)b->pages[k], 0x1000, TRUE);
 				}
@@ -4688,7 +4843,7 @@ baldur_a840_cap_mhz(void)
  * generation keeps a stale sample from authorizing a new session. */
 #define GPUSS_ALL 0x7ffu
 static uint32_t gpuss_request;
-static uint32_t gpuss_smooth_enabled;
+static uint32_t gpuss_smooth_enabled = 1u;
 struct gpuss_sample {
 	uint64_t stamp_us;
 	uint32_t request, valid, full;
@@ -5274,6 +5429,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t read_gpuss = 0;
 	if (PE_parse_boot_argn("tb-gpu-tsens", &read_gpuss, sizeof(read_gpuss)) && read_gpuss == 1)
 		__atomic_store_n(&gpuss_request, 2u, __ATOMIC_RELEASE);
+	uint32_t bw_boot = GPU_BW_POLICY_MASK;
+	if (PE_parse_boot_argn("baldur-bw-policy", &bw_boot, sizeof(bw_boot)))
+		__atomic_store_n(&gpu_bw_policy, bw_boot & GPU_BW_POLICY_MASK, __ATOMIC_RELEASE);
+	uint32_t smooth_boot = 1u;
+	if (PE_parse_boot_argn("baldur-gpu-smooth", &smooth_boot, sizeof(smooth_boot)))
+		__atomic_store_n(&gpuss_smooth_enabled, smooth_boot ? 1u : 0u, __ATOMIC_RELEASE);
 	gpu_thermal_sample(&thermal, top);
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
