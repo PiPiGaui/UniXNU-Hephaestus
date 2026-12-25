@@ -779,6 +779,8 @@ volatile uint32_t *gScanoutCtl;
 uint32_t gScanoutCounter[2];
 bool gScanoutCounterValid;
 bool gScanoutFresh;
+uint32_t gScanoutCycle; // Last awake epoch observed on the primary display gate.
+extern "C" uint32_t baldur_dpu_panel_epoch(void);
 bool gScanoutMapTried;
 bool gScanoutDisabled;
 unsigned gScanoutMisses;
@@ -829,7 +831,7 @@ struct GopTiming {
     unsigned retired, gaps[6];
     unsigned intfStep[2][4], idleGaps, unsampled;
     unsigned fast, votes, edges, raced, timeout, unavailable, polled, switches;
-    unsigned rechecked, rejoined;
+    unsigned rechecked, rejoined, cycleChanges, sleepSkips, missedEdges;
     unsigned vigChecks, vigBlocked, vigAdmits, vigSkip, vigCross, vigMatch, vigMismatch;
     uint32_t vigMask, vigAddr[4], vigEpoch;
     GopDuration vigTime;
@@ -876,7 +878,7 @@ void scanoutVblank()
     thread_wakeup(reinterpret_cast<event_t>(&gPacingSeq));
 }
 
-void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start)
+void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start, uint32_t epoch)
 {
     const uint32_t seq = __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE);
     if (!baldur_dpu_pacing_vote(&scanoutVblank)) {
@@ -889,7 +891,8 @@ void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start)
     // or the ISR can run before this thread is registered on the wait queue.
     if (assert_wait_deadline(reinterpret_cast<event_t>(&gPacingSeq), THREAD_UNINT,
                              start + gPacingWaitTicks) == THREAD_WAITING) {
-        if (__atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != seq ||
+        if (epoch != baldur_dpu_panel_epoch() ||
+            __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != seq ||
             scanoutWord(ctl, kIntfFrameCounter[0]) != gScanoutCounter[0] ||
             scanoutWord(ctl, kIntfFrameCounter[1]) != gScanoutCounter[1]) {
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -947,7 +950,6 @@ static void readScanoutPair(volatile uint32_t *ctl, uint32_t &left, uint32_t &ri
 
 // One primary display gate publishes the last observation. Readers sample
 // RAM only. A zero stamp invalidates the pair during publication or a miss.
-extern "C" uint32_t baldur_dpu_panel_epoch(void);
 static uint64_t gScanoutStamp, gScanoutPair;
 static uint32_t gScanoutEpoch;
 static void publishScanout(uint64_t stamp, uint32_t epoch)
@@ -1002,6 +1004,16 @@ static void observeScanout(uint32_t epoch, uint32_t left, uint32_t right, uint32
 
 static bool prepareScanout(uint64_t start, uint32_t epoch)
 {
+    // A sleeping panel has no useful edge. Never spend the miss budget
+    // here or keep an exhausted wait policy across the next power cycle.
+    // The caller still completes the request using the ordinary fallback.
+    if (!epoch) return true;
+    if (epoch != gScanoutCycle) {
+        if (gScanoutCycle) ++gTiming.cycleChanges;
+        gScanoutCycle = epoch;
+        gScanoutCounterValid = gScanoutDisabled = false;
+        gScanoutMisses = gPacingBackoff = 0;
+    }
     if (gScanoutDisabled) return true;
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) return true;   /* no window: keep the previous behaviour rather than fail a swap */
@@ -1012,6 +1024,7 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
     const bool observe = baldur_dpu_vig_window(start, epoch);
     if (gPacingBackoff) --gPacingBackoff;
     for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
+        if (epoch != baldur_dpu_panel_epoch()) return true;
         uint32_t left, right;
         readScanoutPair(ctl, left, right);
         const bool moved = left != gScanoutCounter[0] || right != gScanoutCounter[1];
@@ -1030,7 +1043,7 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
             gScanoutCounter[1] = right;
             gScanoutCounterValid = true;
         } else if (!poll && canVote && !moved) {
-            waitScanoutVblank(ctl, start);
+            waitScanoutVblank(ctl, start, epoch);
             continue; // Always verify both counters and CTL after the wake.
         }
         if (gPacingActive && mach_absolute_time() - start >= gScanoutBudgetTicks) break;
@@ -1040,6 +1053,8 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
     /* The counters did not move. Take the frame anyway: a dropped swap shows up as a stutter,
      * while refusing here would stop the compositor entirely. If that keeps happening the wait
      * is not describing this display, so stop paying for it. */
+    if (epoch != baldur_dpu_panel_epoch()) return true;
+    ++gTiming.missedEdges;
     gScanoutCounter[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
     gScanoutCounter[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
     if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
@@ -1053,8 +1068,10 @@ extern "C" bool native_legacy_prepare_scanout(void)
     const bool ok = prepareScanout(start, epoch);
     const uint64_t stamp = mach_absolute_time();
     gTiming.wait.add(stamp - start);
-    gScanoutFresh = gScanoutCounterValid && !gScanoutDisabled;
-    publishScanout(gScanoutFresh && !gScanoutMisses ? stamp : 0, epoch);
+    const bool awake = epoch && epoch == baldur_dpu_panel_epoch();
+    if (!awake) ++gTiming.sleepSkips;
+    gScanoutFresh = awake && gScanoutCounterValid && !gScanoutDisabled && !gScanoutMisses;
+    publishScanout(gScanoutFresh ? stamp : 0, epoch);
     return ok;
 }
 
@@ -1636,7 +1653,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
 {
     __atomic_fetch_add(&gPanelSwaps, 1ULL, __ATOMIC_RELAXED);
     static uint64_t window, last;
-    static uint32_t prevIntf[2];
+    static uint32_t prevIntf[2], prevCycle;
     static bool prevFresh;
     const uint64_t now = mach_absolute_time();
     if (validated && validated <= now) gTiming.swap.add(now - validated);
@@ -1649,7 +1666,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
         // A slow GPU completion for an already queued frame stays visible.
         if (gap > 100000 && validated > last && GopDuration::us(validated - last) > 100000) {
             ++gTiming.idleGaps;
-        } else if (!prevFresh || !gScanoutFresh) {
+        } else if (!prevFresh || !gScanoutFresh || prevCycle != gScanoutCycle) {
             ++gTiming.unsampled;
         } else {
             for (unsigned i = 0; i < 2; ++i) {
@@ -1661,6 +1678,7 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
     prevIntf[0] = gScanoutCounter[0];
     prevIntf[1] = gScanoutCounter[1];
     prevFresh = gScanoutFresh;
+    prevCycle = gScanoutCycle;
     gScanoutFresh = false;
     last = now;
     ++gTiming.retired;
@@ -1694,6 +1712,10 @@ extern "C" void baldur_gop_swap_timing(uint64_t validated, unsigned hz, bool cli
            t.intfStep[0][0], t.intfStep[0][1], t.intfStep[0][2], t.intfStep[0][3],
            t.intfStep[1][0], t.intfStep[1][1], t.intfStep[1][2], t.intfStep[1][3],
            t.idleGaps, t.unsampled, t.rechecked, t.rejoined);
+    if (t.cycleChanges || t.sleepSkips || t.missedEdges) {
+        printf("BALDUR GopDisplay: panel epoch=%u changes=%u sleep_skips=%u edge_misses=%u\n",
+               gScanoutCycle, t.cycleChanges, t.sleepSkips, t.missedEdges);
+    }
     if (t.vigChecks) {
         printf("BALDUR GopDisplay: vig checks=%u blocked=%u admits=%u skip=%u cross=%u match=%u mismatch=%u "
                "saved_epoch=%u bad=%x programmed=%x/%x current=%x/%x probe_us=%u:%llu/%llu\n",
