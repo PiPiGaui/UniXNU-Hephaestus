@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R114 keeps prior plans and retries RGB8 transfer unit calculation at higher link capacity, retries extended capability reads and accounts for slow final frames. Host checks only. See records/2026-12-25-r114.md.",
   "R113 restores a timed-out external mode once and rejects stale requests across HPD or a later change. Kernel built and 24 host cases passed, tablet pending. See records/2026-12-25-r113.md.",
   "R112 bounds delayed split desktop handoff by the active timing and confirms scan position before switching. Host replay passed. Kernel built, untested on device. See records/2026-12-25-r112.md.",
   "R111 keeps the exact active timing during nominal mode deduplication, requests fresh PHY initialization on lane changes and checks TPS4. Kernel built, host replay only. See records/2026-12-25-r111.md.",

@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **通用外屏时序**　[R114](devices/baldur/records/2026-12-25-r114.md) 保留原先可用的方案，按通道能力重算传输单元。历史显示器样本的档数未变。内核已编译，未部署。
 - **外屏恢复**　[R113](devices/baldur/records/2026-12-25-r113.md) 系统切换超时后仅恢复一次原档，撤销过期请求。24 个场景回放通过，待实机验证。
 - **外屏切换**　[R112](devices/baldur/records/2026-12-25-r112.md) 按实际行周期计算高刷双路桌面的重试窗口。内核和模拟回放通过，待实机重复直切。
 - **外屏选档**　[R111](devices/baldur/records/2026-12-25-r111.md) 保留实际接通的时序，首档需要四通道时重新初始化。内核已编译，待实测。
@@ -173,6 +174,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R114](devices/baldur/records/2026-12-25-r114.md) preserves existing RGB8 plans and considers higher link capacity for the same advertised timing. Built and tested on the host.
 - [R113](devices/baldur/records/2026-12-25-r113.md) recovers a timed-out external mode once and rejects obsolete requests. Host tests passed, tablet verification pending.
 - [R112](devices/baldur/records/2026-12-25-r112.md) checks the scan position before a delayed split desktop handoff. Built and replayed on the host only.
 - [R111](devices/baldur/records/2026-12-25-r111.md) keeps the actual trained timing and checks lane and training capabilities. Kernel built, hardware validation pending.
