@@ -1,6 +1,6 @@
 # Y700 五代适配待办
 
-**当前状态 · 2026-12-25**　真机已更新至 [R145](records/2026-12-25-r145.md)。首次使用 R121 原生插件，随后出现两次意外重启。[R149](records/2026-12-25-r149.md) 确认当前为兼容驱动，内屏及 4K120 扩展桌面可用。R133 的两次整机重启原因待查。另确认兼容会话一次 WindowServer 崩溃。R145 保留 R134 和 R138 的修正，双屏快速移窗仍未达到每秒 120 次换帧。R137 已完成原生独立进程验证，未并入系统。[R130 真机记录](records/2026-12-25-r130.md) 包含双进程原生桌面、应用回归和双路内屏测量。[R131 外屏实测](records/2026-12-25-r131.md) 记录真实拖窗掉帧。R84 黑屏后已人工重启恢复，根因待查。R127 时间戳修正已随 R133 上机，以下各版按实测条件分别记录。
+**当前状态 · 2026-12-25**　真机已更新至 [R152](records/2026-12-25-r152.md)（内层内核 UUID `920E0406-EAFB-3633-B6BF-BE58B173930E`，兼容桌面驱动），完成 [R150](records/2026-12-25-r150.md) 独立原生探针 60 进程 ABBA/BAAB 实测、[R151](records/2026-12-25-r151.md) 上机核验与 R152 修复：PG27UCDM 4K120 外屏 AUX 提速 616× 并一次锁定（`36,478+` 锁存 `dp_under=0`），8 轮双屏 4K120 ABBA/BAAB 实证联合调度 `7/1/1` 将内屏交换提升 +5.42%、应用 1% low 提升 +24.31%、`miss_16.67ms` 降 −86.67%（外屏锁存率持平），蓝牙首会话冷启动零超时，R151 已实机听见双扬声器音乐播放。实机同时捕获到双屏+重型网页触发 `1024 MiB` GPU 显存池碎片耗尽（`bo_alloc ENOMEM free=19/1024 MiB`）与 ADSP 冷启动错峰参数未匹配 `wifi=3`，转入 R153 优先修复。R145/R133 意外重启与 R84 黑屏继续跟踪（`BaldurBootResetReason` 已上线取证）。
 
 **[R60](records/2026-12-24-r60.md) 已在纯 NativeMetal 会话中接入 4K120 扩展桌面，用户确认画面正常。仅外屏动画实测约 120 次换址/秒，双屏同时动画约 108 次/秒。下列版本按日期保留历史结果。**
 
@@ -10,16 +10,19 @@
 
 **R52 已在 PG27UCDM 的系统设置中选到原生 3840 × 2160、60 Hz 扩展桌面，用户确认显示正常，动画约 53.0 次换址/秒。4K120 仍为纯蓝。带屏启动出现过 I/O 读超时，暂时请先启动第 2 项、进入桌面后接屏。R51 已在 PG27UCDM 上确认 1080p 扩展桌面。120 Hz 连续动画两轮约 109.2 和 110.1 次换址/秒，60 Hz 约 51.5 次。R50 能跨屏拖动系统设置并切换 60 / 120 Hz。R48 已在 PG27UCDM 上确认 4K120 棋盘。R47 已确认 1440p60 桌面和 1080p120 输入。用户确认 1440p 更清晰、颜色与键鼠正常，显示器在 120 Hz 实测时显示 120。** 最近核对于 2026-12-24，TB323FU，SM8850P，macOS 27.3。常用项使用原生横屏 3040 × 1904 和多点触控。R57 起常用项与日志项都支持外屏接入。以下每项分别记录完成的范围和还需要通过的测试。
 
+## R152 · 2026-12-25 DP AUX 修复、音频音量映射与双屏 4K120 联合调度实机验证
+
+- [R152](records/2026-12-25-r152.md) 已完成完整 3 属性 AVB2 签名 `boot.img`（`a0499ee6`，内层 UUID `920E0406-EAFB-3633-B6BF-BE58B173930E`，`UNXNFAT1` 余量 `704,076` B）并在 Y700 实机部署验证：修复 R151 在 SM8850P 实机暴露的 `DP_AUX_TRANS_CTRL` bit 9 不自清零卡顿（LTTPR AUX `530 ms → 0.86 ms`，4K120 HBR3×4 `21.86 ms` 一次锁定，`36,478+` 锁存 `dp_under=0`）与音频 `initVolPct=40%` 双重衰减偏小问题（调至 `88%` 且 `-2%/octave`）。
+- 8 轮双屏 4K120 ABBA+BAAB（默认 `0/0/0` vs 联合调度 `7/1/1`，测毕已恢复 `0/0/0`）：内屏交换 `91.34 → 96.30 /s`（+5.42%）、`app_low1` `63.32 → 78.71`（+24.31%）、`app_p99` `13.13 → 10.72 ms`（−18.32%）、`miss_16.67ms` `3.75 → 0.50`（−86.67%）、`demand_over_cap` −62.48%、`busy` −14.82%，正反序一致；外屏锁存率持平（`83.88` vs `83.59 Hz`）。同步捕获 DPU13 Phase-0 实机普查（`VIG0/1 current=fc800000`、`SID 0x0800 SMR1 S2CR=2 CB2 S1_BYP`）。
+- 本轮新暴露两项真机问题转入 R153 优先修复：① 重型网页+双屏 4K120 吃满 `1024 MiB` 连续 GPU 显存池（`bo_alloc ENOMEM free=19/1024 MiB max=8 MiB`、`WebKit.GPU` `Failed to allocate MTLTexture` 飙至 82% CPU）；② EDL 冷启下 `wuji_adsp_pas.cpp` 仅检查 `wuji-wifi` 未命中 `wifi=3` 致 ADSP 启动竞态超时（R152 `88%` 音量待 R153 修好错峰后复验）。
+
 ## R151 · 2026-12-25 静默重启加固、显示同步、4K120、联合调频与全外设修复
 
-- [R151](records/2026-12-25-r151.md) 已完成全量内核、AVB2 签名 `boot.img`（`35445c2a`，内层内核 UUID `F2A9E933-9916-32D3-974A-C86EAD284679`，`UNXNFAT1` 余量 `707,202` B）及 `BaldurAudio.driver` / `Hephaestus Thermal.app` / `baldur-metal-check` 编译签名，**尚未部署或实机验证**（平板仍运行 R145 内核与 R149 兼容桌面）。
-- 覆盖范围：PON/SMEM 复位原因发布（`IOResources.BaldurBootResetReason`）与 SPMI/VRM 保护、移除默认 `cam=1` 并门控未验证 CCI 写入；A840 UC 生命周期屏障、`smmu_unmap` TLB 隔离、HFI 休眠重武装、DCVS 熔断、GPUSS 平滑与 DDR 联合带宽 sysctl（默认关）；显示时钟门控、休眠唤醒与背光对齐、DPU 13 硬件 VSync/双屏 4K120 试验开关及 `RGhA` 半幅拷贝；USB/DP PHY 互斥屏障、冷启动错峰、AUX 重试、只读 DSC/FEC/LTTPR 诊断、PD 旁路边界与 SoCCP 恢复；分簇联合调频（默认关）与 XNU Edge 修正；音频、Wi-Fi 25 s GARP 保活、蓝牙、触控/手写笔与 USB 自适应轮询，全部新增策略均提供可回退开关。
-- 主机通过全部 7 套验证：`check-baldur-dp.py --sanitize`（14/14）、`check-baldur-pool.py`（ASan+UBSan 与 TSan）、`check-baldur-r151.py --sanitize`（4/4）、`check-baldur-pon.py --sanitize`、`check-baldur-frame-report.py`（8/8）及 M4 Max `baldur-metal-check` `verify`+`bench`。待平板 SSH 恢复后先免重启验证 R150，再在确认物理拔除长边外屏（`BaldurDPHPD=No`、`DPModeCount=0`）后经在线 `boot_b` 通道更新并实测 R151。
+- [R151](records/2026-12-25-r151.md) 已在 Y700 实机上机验证（内层 UUID `F2A9E933-9916-32D3-974A-C86EAD284679`）：实证 `IOResources.BaldurBootResetReason` 发布、蓝牙第 1 会话零超时上线、ADSP AudioReach + 双 AW882xx 播放音乐有声、TSENS5 ch11 DDR 实时读温（`46.7–56.4 °C`）、触控/手写笔 `displayUUID` 配对与 `check151 verify/bench`；同时暴露 DP AUX `GO` 位不自清与音频音量双重衰减两项实机缺陷，均已由 [R152](records/2026-12-25-r152.md) 修正。
 
 ## R150 · 2026-12-25 NativeMetal 缓存维护、视觉修复、同步与独立探针
 
-- [R150](records/2026-12-25-r150.md) 已实现、编译为 arm64e 4096 字节页签名包并通过主机验证，**尚未部署或实机验证**（平板仍运行 R145 内核与 R149 兼容桌面）。新增 `--owned-cache`（自有 WC BO 仅 `dsb sy`，导入 BO 全量保留 `dc cvac/civac`）、`--visual-fixes`（A840 CS `branchstack <= 64` 与非 WindowServer 直接 IOSurface 写入退休后 `dc civac`）和 `--sync-fastpath`（持锁 `BO_FREE` 解锁外移与后台回收、无导入根快路径、提交队列内联接管与双屏槽位）。
-- 主机通过 `verify_schemas.py`、ASan/UBSan `pm4_a8xx_test` / `pm4_a740_test`、Rust 123/123、ObjC++ 54 项正反芯片对照零回归（A840 50/54、A740 53/54，与 `base150` 完全一致）及 R139 12/12 矩阵。待平板 SSH 恢复后，先以独立进程执行 `base150`/`full150` ABBA + BAAB 实测与逐像素校验，不直接替换桌面驱动。
+- [R150](records/2026-12-25-r150.md) 已在 Y700 实机（R145 内核，免重启独立进程）完成 **60 进程 ABBA+BAAB** 与 `rotate-ab` 实测（未替换桌面驱动）：全部 0 像素失配、`7,471` 次提交 `issued==retired`、`dp_under +0`。`shared-rw` **−19.62%**（`748.33 → 0.00 MiB` clean）、`layers` **−2.29%**、`rt-private` **−1.50%**（`workerToSchedule −38.1%`）、`nocopy-rw` 退休后直通 IOSurface `dc civac 30.00 MiB (60/60)`、`rotate-ab depth=3` **−1.5%**（`48.74 GB/s`）；`textures12`（+1.11%）与 `buffers`（+3.44%）存在小幅回退如实保留，两项回退环境变量均实机验通。
 
 ## R149 · 2026-12-25 启动会话与内屏控制
 

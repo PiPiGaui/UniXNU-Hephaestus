@@ -708,9 +708,12 @@ struct AuxProbe {
 			wr32(aux, kDpPhyIntClear, 0U);
 			wr32(aux, kDpAuxTrans, 0x200U | (i2c ? (read ? 0x500U : 0xd00U) : 0U));
 			uint32_t intr = 0;
+			/* SM8850 DPTX DP_AUX_TRANS_CTRL bit 9 (GO) does not self-clear
+			 * until software writes 0 below; break as soon as any AUX reply
+			 * interrupt latches instead of waiting for GO to clear. */
 			for (unsigned i = 0; i < 250U && (current() || allowStandby) && auxClocked(); ++i) {
 				intr |= status();
-				if (intr && !(rd32(aux, kDpAuxTrans) & 0x200U)) break;
+				if (intr) break;
 				if (i < 20U) IODelay(10);
 				else IOSleep(1);
 			}
