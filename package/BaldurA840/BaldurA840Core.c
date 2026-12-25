@@ -1735,11 +1735,18 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 			return EIO;
 		}
 	}
-	vm_offset_t mem = ml_io_map_unmappable((vm_offset_t)mem_pa,
-	    (vm_size_t)((win_size + 0xfff) & ~0xfffull), VM_WIMG_WCOMB);
-	if (!mem) {
+	const uint64_t lead = mem_pa & (uint64_t)PAGE_MASK;
+	const uint64_t map_base = mem_pa - lead;
+	const vm_size_t map_sz = (vm_size_t)((lead + win_size + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK);
+	/* Use Device/IO mapping when aligning down across a 4 KiB carveout boundary
+	 * (e.g. GPU_ZAP_PA=0x9959A000 adjacent to ipa_gsi_region under VM16K) so
+	 * the CPU never issues speculative reads into the preceding 4 KiB pages. */
+	const unsigned int wimg = lead ? VM_WIMG_IO : VM_WIMG_WCOMB;
+	vm_offset_t map_va = ml_io_map_unmappable((vm_offset_t)map_base, map_sz, wimg);
+	if (!map_va) {
 		return ENOMEM;
 	}
+	vm_offset_t mem = map_va + (vm_offset_t)lead;
 	uint64_t reloc_base = reloc ? min : mem_pa;
 	int err = 0;
 	for (unsigned i = 0; i < phnum; i++) {
@@ -1753,14 +1760,52 @@ baldur_pas_load_auth_blob(const uint8_t *blob, uint64_t fsize, unsigned pas, uin
 			break;
 		}
 		if (ph[i].p_filesz) {
-			memcpy((void *)(mem + off), blob + ph[i].p_offset, ph[i].p_filesz);
+			if (lead) {
+				volatile uint8_t *dst = (volatile uint8_t *)(mem + off);
+				const uint8_t *src = blob + ph[i].p_offset;
+				uint64_t n = ph[i].p_filesz, k = 0;
+				while (k < n && ((((uintptr_t)(dst + k)) & 3u) || n - k < 4u)) {
+					dst[k] = src[k];
+					k++;
+				}
+				while (k + 4u <= n) {
+					uint32_t w;
+					memcpy(&w, src + k, sizeof(w));
+					*(volatile uint32_t *)(dst + k) = w;
+					k += 4u;
+				}
+				while (k < n) {
+					dst[k] = src[k];
+					k++;
+				}
+			} else {
+				memcpy((void *)(mem + off), blob + ph[i].p_offset, ph[i].p_filesz);
+			}
 		}
 		if (ph[i].p_memsz > ph[i].p_filesz) {
-			bzero((void *)(mem + off + ph[i].p_filesz), ph[i].p_memsz - ph[i].p_filesz);
+			const uint64_t zlen = ph[i].p_memsz - ph[i].p_filesz;
+			if (lead) {
+				volatile uint8_t *dst = (volatile uint8_t *)(mem + off + ph[i].p_filesz);
+				uint64_t k = 0;
+				while (k < zlen && ((((uintptr_t)(dst + k)) & 3u) || zlen - k < 4u)) {
+					dst[k] = 0;
+					k++;
+				}
+				while (k + 4u <= zlen) {
+					*(volatile uint32_t *)(dst + k) = 0;
+					k += 4u;
+				}
+				while (k < zlen) {
+					dst[k] = 0;
+					k++;
+				}
+			} else {
+				bzero((void *)(mem + off + ph[i].p_filesz), zlen);
+			}
 		}
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	ml_io_unmap(mem, (vm_size_t)((win_size + 0xfff) & ~0xfffull));
+	ml_io_unmap(map_va, map_sz);
 	if (err) {
 		return err;
 	}
@@ -2154,9 +2199,9 @@ gpu_pool_map(uint64_t off, uint64_t len)
 	if (!gpu_pool_carved) {
 		return gpu_pool_va + (vm_offset_t)off;
 	}
-	uint64_t lead = off & 0xfff;
+	uint64_t lead = (gpu_pool_pa + off) & (uint64_t)PAGE_MASK;
 	vm_offset_t va = ml_io_map_unmappable((vm_offset_t)(gpu_pool_pa + off - lead),
-	    (vm_size_t)((lead + len + 0xfff) & ~0xfffull), VM_WIMG_WCOMB);
+	    (vm_size_t)((lead + len + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK), VM_WIMG_WCOMB);
 	return va ? va + (vm_offset_t)lead : 0;
 }
 
@@ -2164,8 +2209,9 @@ static void
 gpu_pool_unmap(vm_offset_t va, uint64_t off, uint64_t len)
 {
 	if (gpu_pool_carved && va) {
-		uint64_t lead = off & 0xfff;
-		ml_io_unmap(va - (vm_offset_t)lead, (vm_size_t)((lead + len + 0xfff) & ~0xfffull));
+		uint64_t lead = (gpu_pool_pa + off) & (uint64_t)PAGE_MASK;
+		ml_io_unmap(va - (vm_offset_t)lead,
+		    (vm_size_t)((lead + len + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK));
 	}
 }
 
@@ -2314,7 +2360,8 @@ gpu_pool_free(uint64_t off, uint64_t bytes)
 static vm_offset_t
 gpu_pool_take(uint64_t bytes, uint64_t *pa)
 {
-	uint64_t off = gpu_pool_alloc(bytes, 0x1000);
+	const uint64_t alloc_bytes = (bytes + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	uint64_t off = gpu_pool_alloc(alloc_bytes, (uint64_t)PAGE_SIZE);
 	if (off == ~0ull) {
 		return 0;
 	}
@@ -2505,7 +2552,7 @@ struct gpu_bo {
 	bool used, preparing; /* Preparing slots are private to the allocator. */
 	int client;
 	uint32_t gen, perm, leases, map_pins;
-	uint64_t off, bytes, iova;
+	uint64_t off, bytes, pool_bytes, iova;
 	uint64_t *pages;
 	void *ref;
 	bool readonly;
@@ -2552,7 +2599,7 @@ gpu_bo_release(struct gpu_bo *b)
 			gpu_paged_bytes = gpu_paged_bytes >= b->bytes ? gpu_paged_bytes - b->bytes : 0;
 		}
 	} else {
-		gpu_pool_free(b->off, b->bytes);
+		gpu_pool_free(b->off, b->pool_bytes ? b->pool_bytes : b->bytes);
 	}
 	b->pages = NULL;
 	b->ref = NULL;
@@ -3260,7 +3307,12 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 		return ENXIO;
 	}
 	const unsigned i = gpu_bo_free_slot();
-	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
+	/* Keep pool BOs isolated on VM PAGE_SIZE boundaries (16 KiB under VM16K, 4 KiB
+	 * under 4K) so distinct GPU clients never share a userspace-mappable VM page,
+	 * while preserving exact 4 KiB-granular b->bytes for 4 KiB GPU SMMU tables. */
+	const uint64_t pool_bytes = (bytes + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	const uint32_t pool_align_log2 = align_log2 < (uint32_t)PAGE_SHIFT ? (uint32_t)PAGE_SHIFT : align_log2;
+	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(pool_bytes, 1ull << pool_align_log2) : ~0ull;
 	if (off != ~0ull) {
 		struct gpu_bo *b = &gpu_bos[i];
 		/* Keep small allocations and temporary carveout mappings serialized.
@@ -3276,7 +3328,7 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 			lck_mtx_unlock(&gpu_lock);
 		}
 		const uint64_t start = mach_absolute_time();
-		const bool cleared = gpu_pool_zero(off, bytes);
+		const bool cleared = gpu_pool_zero(off, pool_bytes);
 		const uint64_t done = mach_absolute_time();
 		uint64_t relock = 0;
 		if (split) {
@@ -3289,17 +3341,17 @@ baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 		if (!cleared || !gpu_client_open_locked(client) || gpu_clients[client].epoch != epoch) {
 			if (cleared) gpu_clear_cancelled++;
 			else gpu_clear_failed++;
-			gpu_pool_free(off, bytes);
+			gpu_pool_free(off, pool_bytes);
 			lck_mtx_unlock(&gpu_lock);
 			return cleared ? ENXIO : ENOMEM;
 		}
 		struct gpu_clear_stat *stat = &gpu_clear_stats[bucket];
 		stat->count++;
-		stat->bytes += bytes;
+		stat->bytes += pool_bytes;
 		stat->ticks += done - start;
 		stat->relock_ticks += relock;
 		if (submitted != gpu_seqno) stat->overlapped++;
-		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen, .off = off, .bytes = bytes };
+		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen, .off = off, .bytes = bytes, .pool_bytes = pool_bytes };
 		*handle = ((uint64_t)b->gen << 32) | (i + 1);
 		err = 0;
 		gpu_clients[client].allocs++;

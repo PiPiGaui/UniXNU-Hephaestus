@@ -556,6 +556,7 @@
 			bool isZc = false;
 			unsigned notices = 0;
 			uint32_t slot = 0, zcIova = 0, zcStride = 0;
+			uint64_t frameSeq = 0ULL;
 			int zcSlot = -1;
 			IOMemoryDescriptor *zcMem = nullptr;
 			IOLockLock(st->lock);
@@ -567,6 +568,7 @@
 				notices = st->serviceIrqs;
 				pending = st->queued;
 				slot = st->backSlot;
+				frameSeq = st->queuedSeq;
 				isZc = st->pendingZc;
 				zcIova = st->pendingZcIova;
 				zcStride = st->pendingZcStride;
@@ -622,6 +624,7 @@
 				retireMem->complete(kIODirectionOut);
 				retireMem->release();
 			}
+			__atomic_store_n(&st->latchedSeq, frameSeq, __ATOMIC_RELEASE);
 			baldur_external_latched(&video().t);
 			if (!(++flips % 120U)) {
 				baldur_boot_log("BALDUR-DP: independent flips=%u last120_ms=%llu latch_us=%u\n",
@@ -638,6 +641,7 @@
 		while (st->writing) IOLockSleep(st->lock, &st->queued, THREAD_UNINT);
 		st->deskBase = 0;
 		st->queued = false;
+		__atomic_store_n(&st->latchedSeq, st->nextFrameSeq, __ATOMIC_RELEASE);
 		IOLockUnlock(st->lock);
 		baldur_external_latched(nullptr);
 		baldur_boot_log("BALDUR-DP: independent end gen=%u flips=%u rx=%u\n", generation, flips, reads);

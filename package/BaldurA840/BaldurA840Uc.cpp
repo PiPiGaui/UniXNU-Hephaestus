@@ -54,9 +54,11 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
  * are padding inside the reserved splash aperture, before the first DP slot.
  * Do not round any other descriptor, subrange or arbitrary host allocation. */
 static constexpr uint64_t kPanelBytes = uint64_t(BALDUR_PANEL_STRIDE) * BALDUR_PANEL_HEIGHT;
-static constexpr uint64_t kPanelSpan = (kPanelBytes + 4095) & ~4095ULL;
-static_assert(kPanelSpan <= BALDUR_SPLASH_FB_SIZE && BALDUR_SPLASH_FB_PA + kPanelSpan <= 0xfdf00000ULL,
-    "panel import must stay inside splash memory below the DP slots");
+static constexpr uint64_t kPanelSpan4 = (kPanelBytes + 4095) & ~4095ULL;
+static constexpr uint64_t kPanelSpan16 = (kPanelBytes + 16383) & ~16383ULL;
+static_assert(kPanelSpan4 <= kPanelSpan16 && kPanelSpan16 <= BALDUR_SPLASH_FB_SIZE &&
+    BALDUR_SPLASH_FB_PA + kPanelSpan16 <= 0xfde20000ULL,
+    "panel import must stay inside splash memory strictly below cursor/DP slots");
 
 #if BALDUR_A840_GOP_PRESENTER
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
@@ -83,8 +85,8 @@ baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, 
 		return kIOReturnSuccess;
 	}
 	const bool padded = panelTail && address == base && length == kPanelBytes &&
-	    memory->getLength() == kPanelBytes && bytes == kPanelSpan &&
-	    kPanelSpan != kPanelBytes;
+	    memory->getLength() == kPanelBytes &&
+	    (bytes == kPanelSpan4 || bytes == kPanelSpan16) && bytes != kPanelBytes;
 	if (owner != current_task() || address < base || (base & 0xfff) ||
 	    length > memory->getLength() || (!padded && bytes > length - (address - base))) {
 		memory->release();
@@ -104,7 +106,8 @@ baldur_find_scanout(IOMemoryDescriptor *memory, task_t owner, uint64_t address, 
 static bool
 baldur_import_pages(IOMemoryDescriptor *md, IOByteCount offset, bool panelTail, uint64_t *pages, uint32_t n)
 {
-	if (!n || !pages || (panelTail && (offset || ((uint64_t)n << 12) != kPanelSpan))) return false;
+	const uint64_t totalBytes = (uint64_t)n << 12;
+	if (!n || !pages || (panelTail && (offset || (totalBytes != kPanelSpan4 && totalBytes != kPanelSpan16)))) return false;
 	for (uint32_t i = 0; i < n;) {
 		const IOByteCount pos = (IOByteCount)i << 12;
 		if (offset > UINT64_MAX - pos) return false;
@@ -561,7 +564,7 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 			    static_cast<IOOptionBits>(kIODirectionInOut) |
 			        static_cast<IOOptionBits>(kIOMemoryMapperNone),
 			    static_cast<mach_vm_size_t>(a.bytes),
-			    (limit - 1ull) & ~UINT64_C(4095));
+			    (limit - 1ull) & ~static_cast<uint64_t>(PAGE_MASK));
 			if (desc == nullptr) {
 				/* Retry unconstrained allocation; every physical page is explicitly
 				 * verified below against the 36-bit SMMU output limit. */
@@ -1036,9 +1039,9 @@ baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa)
 	if (!bytes || !pa) {
 		return 0;
 	}
-	const uint64_t allocBytes = (bytes + 4095ull) & ~4095ull;
-	/* Keep below XNU k27 vm_map_kernel_max_simple_mappable_size (2 GiB - 4 KiB) and within 36-bit SMMU OAS. */
-	if (allocBytes == 0 || allocBytes >= ((UINT64_C(2) << 30) - 4096ull)) {
+	const uint64_t allocBytes = (bytes + static_cast<uint64_t>(PAGE_MASK)) & ~static_cast<uint64_t>(PAGE_MASK);
+	/* Keep below XNU k27 vm_map_kernel_max_simple_mappable_size (2 GiB - PAGE_SIZE) and within 36-bit SMMU OAS. */
+	if (allocBytes == 0 || allocBytes >= ((UINT64_C(2) << 30) - static_cast<uint64_t>(PAGE_SIZE))) {
 		return 0;
 	}
 	const uint64_t limit = UINT64_C(1) << 36;
@@ -1048,7 +1051,7 @@ baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa)
 	        static_cast<IOOptionBits>(kIOMemoryMapperNone) |
 	        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
 	    static_cast<mach_vm_size_t>(allocBytes),
-	    (limit - 1ull) & ~UINT64_C(4095));
+	    (limit - 1ull) & ~static_cast<uint64_t>(PAGE_MASK));
 	if (desc == nullptr) {
 		return 0;
 	}

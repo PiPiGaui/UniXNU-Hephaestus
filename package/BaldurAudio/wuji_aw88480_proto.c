@@ -129,24 +129,40 @@ wuji_aw88480_build_i2sctrl1(uint32_t rate_hz, uint16_t slot_bits)
 	return (uint16_t)((1U << 10) | ((fs & 0x3U) << 6) | ((bck & 0x3U) << 4) | (sr & 0xFU));
 }
 
-/* --- Pure ACF v1.0.0.0 Parser (Zero Blobs in Git) --- */
-#define ACF_HDR_SIZE        80U
-#define ACF_HDR_DDT_NUM_OFF 0x38U
-#define ACF_HDR_OFF_OFF     0x3CU
-#define ACF_DDE_SIZE        96U
-#define ACF_DDE_PROF_OFF    0x08U
-#define ACF_DDE_PROF_LEN    32U
-#define ACF_DDE_DEVIDX_OFF  0x28U
-#define ACF_DDE_CHIPID_OFF  0x34U
-#define ACF_DDE_SIZE_OFF    0x38U
-#define ACF_DDE_DATA_OFF    0x3CU
-#define ACF_BIN_HDR_SIZE    60U
-#define ACF_BIN_DTYPE_OFF   0x08U
-#define ACF_BIN_VLEN_OFF    0x2CU
-#define ACF_BIN_VADDR_OFF   0x30U
-#define ACF_BIN_REGNUM_OFF  0x34U
-#define ACF_DTYPE_REG       0x0000U
-#define ACF_DTYPE_MULTIBIN  0x2000U
+/* --- Pure ACF v0.0.0.1 (64B DDE, TB323FU AW88461) & v1.0.0.0 (96B DDE) Parser --- */
+#define ACF_HDR_SIZE           80U
+#define ACF_HDR_DDT_NUM_OFF    0x38U
+#define ACF_HDR_OFF_OFF        0x3CU
+#define ACF_HDR_VER_OFF        0x40U
+#define ACF_HDR_VER_0_0_0_1    0x00000001U
+#define ACF_DDE_V0_SIZE        64U
+#define ACF_DDE_V0_TYPE_OFF    0x00U
+#define ACF_DDE_V0_DEVIDX_OFF  0x14U
+#define ACF_DDE_V0_PROF_OFF    0x1AU
+#define ACF_DDE_V0_DTYPE_OFF   0x1CU
+#define ACF_DDE_V0_SIZE_OFF    0x20U
+#define ACF_DDE_V0_DATA_OFF    0x24U
+#define ACF_DDE_V0_TYPE_DEVID  2U
+#define ACF_DDE_V0_PROF_MUSIC  0U
+#define ACF_DDE_V0_DTYPE_REG   4U
+#define ACF_BIN_V0_HDR_SIZE    64U
+#define ACF_BIN_V0_REGNUM_OFF  0x3CU
+#define ACF_DDE_SIZE           96U
+#define ACF_DDE_PROF_OFF       0x08U
+#define ACF_DDE_PROF_LEN       32U
+#define ACF_DDE_DEVIDX_OFF     0x28U
+#define ACF_DDE_CHIPID_OFF     0x34U
+#define ACF_DDE_SIZE_OFF       0x38U
+#define ACF_DDE_DATA_OFF       0x3CU
+#define ACF_BIN_HDR_SIZE       60U
+#define ACF_BIN_DTYPE_OFF      0x08U
+#define ACF_BIN_REGLEN_OFF     0x20U
+#define ACF_BIN_DATALEN_OFF    0x24U
+#define ACF_BIN_VLEN_OFF       0x2CU
+#define ACF_BIN_VADDR_OFF      0x30U
+#define ACF_BIN_REGNUM_OFF     0x34U
+#define ACF_DTYPE_REG          0x0000U
+#define ACF_DTYPE_MULTIBIN     0x2000U
 
 static bool
 profile_name_is_music(const uint8_t *name, size_t cap)
@@ -195,8 +211,45 @@ extract_reg_subbin(const uint8_t *sub, size_t sub_len, struct wuji_aw88480_acf_p
 	for (uint32_t i = 0U; i < pairs; ++i) {
 		uint16_t reg = rd_le16(p + i * 4U);
 		uint16_t val = rd_le16(p + i * 4U + 2U);
-		/* Never allow an ACF register entry to hit ID/soft-reset reg 0x00 or > 0xFF */
-		if (reg == WUJI_AW88480_REG_ID || reg > 0xFFU) {
+		/* Never allow an ACF register entry to hit ID/soft-reset reg 0x00 or AW_REG_NONE (0xFF) */
+		if (reg == WUJI_AW88480_REG_ID || reg >= 0xFFU) {
+			continue;
+		}
+		out->regs[count].reg = reg;
+		out->regs[count].val = val;
+		count++;
+	}
+	if (count == 0U) {
+		return WUJI_AWPA_ERR_BADFMT;
+	}
+	out->reg_count = count;
+	return 0;
+}
+
+static int
+extract_reg_subbin_v0(const uint8_t *sub, size_t sub_len, struct wuji_aw88480_acf_profile *out)
+{
+	if (sub_len < ACF_BIN_V0_HDR_SIZE) {
+		return WUJI_AWPA_ERR_BADFMT;
+	}
+	uint32_t dtype    = rd_le32(sub + ACF_BIN_DTYPE_OFF);
+	uint32_t reg_len  = rd_le32(sub + ACF_BIN_REGLEN_OFF);
+	uint32_t data_len = rd_le32(sub + ACF_BIN_DATALEN_OFF);
+	uint32_t reg_num  = rd_le32(sub + ACF_BIN_V0_REGNUM_OFF);
+	if (dtype != ACF_DTYPE_REG || reg_len != 2U || data_len != 2U) {
+		return WUJI_AWPA_ERR_BADFMT;
+	}
+	if (reg_num == 0U || reg_num > WUJI_AW88480_ACF_MAX_REGS ||
+	    (size_t)reg_num * 4U > sub_len - ACF_BIN_V0_HDR_SIZE) {
+		return WUJI_AWPA_ERR_BADFMT;
+	}
+
+	const uint8_t *p = sub + ACF_BIN_V0_HDR_SIZE;
+	uint32_t count = 0U;
+	for (uint32_t i = 0U; i < reg_num; ++i) {
+		uint16_t reg = rd_le16(p + i * 4U);
+		uint16_t val = rd_le16(p + i * 4U + 2U);
+		if (reg == WUJI_AW88480_REG_ID || reg >= 0xFFU) {
 			continue;
 		}
 		out->regs[count].reg = reg;
@@ -222,9 +275,42 @@ wuji_aw88480_acf_extract_music(const uint8_t *blob, size_t blob_len,
 
 	uint32_t ddt_num = rd_le32(blob + ACF_HDR_DDT_NUM_OFF);
 	uint32_t hdr_off = rd_le32(blob + ACF_HDR_OFF_OFF);
+	uint32_t hdr_ver = rd_le32(blob + ACF_HDR_VER_OFF);
 	if (ddt_num == 0U || ddt_num > 32U || hdr_off < ACF_HDR_SIZE || hdr_off > blob_len) {
 		return WUJI_AWPA_ERR_BADFMT;
 	}
+
+	if (hdr_ver == ACF_HDR_VER_0_0_0_1) {
+		size_t table_bytes = (size_t)ddt_num * ACF_DDE_V0_SIZE;
+		if (table_bytes > blob_len - hdr_off) {
+			return WUJI_AWPA_ERR_BADFMT;
+		}
+		for (uint32_t i = 0U; i < ddt_num; ++i) {
+			const uint8_t *dde = blob + hdr_off + (size_t)i * ACF_DDE_V0_SIZE;
+			uint32_t dde_type  = rd_le32(dde + ACF_DDE_V0_TYPE_OFF);
+			uint16_t d_idx     = rd_le16(dde + ACF_DDE_V0_DEVIDX_OFF);
+			uint16_t d_prof    = rd_le16(dde + ACF_DDE_V0_PROF_OFF);
+			uint32_t d_type    = rd_le32(dde + ACF_DDE_V0_DTYPE_OFF);
+			uint32_t data_sz   = rd_le32(dde + ACF_DDE_V0_SIZE_OFF);
+			uint32_t data_off  = rd_le32(dde + ACF_DDE_V0_DATA_OFF);
+
+			if (dde_type != ACF_DDE_V0_TYPE_DEVID ||
+			    (uint32_t)d_idx != dev_index ||
+			    d_prof != ACF_DDE_V0_PROF_MUSIC ||
+			    d_type != ACF_DDE_V0_DTYPE_REG) {
+				continue;
+			}
+			if (data_off > blob_len || data_sz < ACF_BIN_V0_HDR_SIZE ||
+			    data_sz > blob_len - data_off) {
+				return WUJI_AWPA_ERR_BADFMT;
+			}
+			out->chip_id   = WUJI_AW88480_CHIP_ID;
+			out->dev_index = dev_index;
+			return extract_reg_subbin_v0(blob + data_off, data_sz, out);
+		}
+		return WUJI_AWPA_ERR_NODEV;
+	}
+
 	size_t table_bytes = (size_t)ddt_num * ACF_DDE_SIZE;
 	if (table_bytes > blob_len - hdr_off) {
 		return WUJI_AWPA_ERR_BADFMT;

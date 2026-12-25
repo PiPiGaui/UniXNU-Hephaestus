@@ -1252,7 +1252,7 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	gDpu.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIODirectionInOut),
-	    totalBytes, 0x000000FFFFFFF000ULL);
+	    totalBytes, ((UINT64_C(1) << 36) - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK));
 	if (!gDpu.ptBuf || gDpu.ptBuf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 		baldur_apps_smmu_unlock();
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:pt-alloc");
@@ -1426,7 +1426,7 @@ extSmmuTakeoverLocked(void)
 		gDpu.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		    kernel_task,
 		    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIODirectionInOut),
-		    totalBytes, 0x000000FFFFFFF000ULL);
+		    totalBytes, ((UINT64_C(1) << 36) - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK));
 		if (!gDpu.ptBuf || gDpu.ptBuf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 			if (gDpu.ptBuf) { gDpu.ptBuf->release(); gDpu.ptBuf = nullptr; }
 			baldur_apps_smmu_unlock();

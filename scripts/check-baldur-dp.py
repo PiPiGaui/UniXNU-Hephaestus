@@ -580,12 +580,19 @@ static void checkReplug(DpState s) {
 // IOMFB can free queued requests while completing a different swap.
 // Simulate the parent accepting a new request at exactly the old address.
 struct OriginalLegacySwapRequest {};
+static uint64_t mockLatchedSeq = 0;
+extern "C" uint64_t baldur_dp_external_latched_seq(void) { return mockLatchedSeq; }
 struct QueueBase { virtual void clear_up_swap_queue_gated()=0; };
 struct Queue : QueueBase {
     bool tbExternal=true, tbExtConnected=true, tbExtDraining=false;
     using Request=OriginalLegacySwapRequest;
     Request entries[8]{};
-    const Request *validated[8]{}, *tbExtHead=nullptr;
+    const Request *validated[8]{}, *tbExtHead=nullptr, *tbExtHeldZc=nullptr;
+    uint64_t tbExtHeldZcCopy=0, tbExtWaitLatchSeq=0;
+    bool tbExtLastWasZc=false;
+    unsigned completeCalls=0;
+    const void *lastReleased=nullptr;
+    bool trackReleaseOnly=false;
     @ticket@
     TbExtTicket tbExtTickets[8]{};
     // The test clock has 24 ticks per microsecond, not a nanosecond timebase.
@@ -620,6 +627,12 @@ struct Queue : QueueBase {
         validated[0]=entries;
     }
     void native_legacy_parent_complete_current_swap(Queue *) {
+        ++completeCalls;
+        lastReleased=tbExtReleaseFor;
+        if(trackReleaseOnly) {
+            if(clearOnReturn)clear_up_swap_queue_gated();
+            return;
+        }
         const bool visible=tbExtConnected && !tbExtDraining;
         if(clearOnReturn)clear_up_swap_queue_gated();
         assert(pendingSwapTime==(visible?25:0) && pendingSwapAbsTime==(visible?12:0));
@@ -766,6 +779,63 @@ static void checkQueue() {
     batch.account(100520,100530);
     assert(p.parts.missing==1 && p.parts.paired+p.parts.missing==p.gapSamples);
     puts("PASS copy-to-validation partition, 120/121 boundary, callback invalidation and epoch");
+    // R156: Zero-copy deferred relbuf — never release swap N before hardware latches swap N+1.
+    {
+        Queue zc;
+        zc.clearOnReturn=false;
+        zc.trackReleaseOnly=true;
+        mockLatchedSeq=0;
+        // Frame 0 queued as zero-copy -> held in current, zero premature relbuf!
+        zc.validated[0]=&zc.entries[0];
+        zc.tbExtHead=&zc.entries[0];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastCopy=100;
+        zc.tbExtLastWasZc=true;
+        zc.tbExtWaitLatchSeq=1;
+        assert(zc.tbExtComplete(&zc.entries[0]));
+        assert(zc.tbExtHeldZc==&zc.entries[0] && zc.completeCalls==0 && zc.lastReleased==nullptr);
+        // Frame 0 latches (seq=1); Frame 1 queued as zero-copy (seq=2) -> must wait for seq>=2!
+        mockLatchedSeq=1;
+        zc.validated[1]=&zc.entries[1];
+        zc.tbExtHead=&zc.entries[1];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastCopy=200;
+        zc.tbExtLastWasZc=true;
+        zc.tbExtWaitLatchSeq=2;
+        assert(!zc.tbExtCanRetireHeldZc());
+        assert(!zc.tbExtComplete(&zc.entries[1]));
+        assert(zc.tbExtHeldZc==&zc.entries[0] && zc.completeCalls==0);
+        // Hardware latches Frame 1 (seq=2) -> Frame 0 relbuf fires, Frame 1 now held!
+        mockLatchedSeq=2;
+        assert(zc.tbExtCanRetireHeldZc());
+        assert(zc.tbExtComplete(&zc.entries[1]));
+        assert(zc.completeCalls==1 && zc.lastReleased==&zc.entries[0]);
+        assert(zc.tbExtHeldZc==&zc.entries[1]);
+        // Switch mode=2 -> mode=1 (Frame 2 is static copy, seq=3) -> waits for seq=3, then retires both!
+        zc.validated[2]=&zc.entries[2];
+        zc.tbExtHead=&zc.entries[2];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastCopy=300;
+        zc.tbExtLastWasZc=false;
+        zc.tbExtWaitLatchSeq=3;
+        assert(!zc.tbExtCanRetireHeldZc() && !zc.tbExtComplete(&zc.entries[2]));
+        assert(zc.completeCalls==1);
+        mockLatchedSeq=3;
+        assert(zc.tbExtComplete(&zc.entries[2]));
+        assert(zc.completeCalls==3 && zc.lastReleased==&zc.entries[2] && zc.tbExtHeldZc==nullptr);
+        // Reentrant clear_up_swap_queue_gated while zero-copy swap is held must retire cleanly without recursion.
+        zc.validated[3]=&zc.entries[3];
+        zc.tbExtHead=&zc.entries[3];
+        zc.tbExtStage=Queue::TbExtStage::Copied;
+        zc.tbExtLastWasZc=true;
+        zc.tbExtWaitLatchSeq=4;
+        assert(zc.tbExtComplete(&zc.entries[3]) && zc.tbExtHeldZc==&zc.entries[3]);
+        zc.clearOnReturn=true;
+        const unsigned before=zc.completeCalls;
+        zc.clear_up_swap_queue_gated();
+        assert(zc.tbExtHeldZc==nullptr && zc.completeCalls==before+1 && zc.lastReleased==nullptr);
+    }
+    puts("PASS R156 zero-copy deferred relbuf, mode=2->1 transition and reentrant clear");
 }
 
 // Replay the SoCCP handoff with the board's real GLINK encoder and parser.

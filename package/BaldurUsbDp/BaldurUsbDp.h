@@ -101,6 +101,8 @@ __attribute__((weak_import))
 bool baldur_dp_external_flush(const void *src, unsigned bytes, unsigned *helper_bytes, bool *canceled);
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t);
 bool baldur_dp_external_present_zc(void *, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t);
+uint64_t baldur_dp_external_submit_seq(void);
+uint64_t baldur_dp_external_latched_seq(void);
 bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *);
 bool baldur_dp_external_blit(uint32_t, uint32_t, int (*)(volatile void *, uint64_t, uint64_t, uint32_t, uint32_t, void *), void *);
 bool baldur_external_attach(void);
