@@ -15,14 +15,27 @@ bool tbExtFirstRetry;
 // A head gets at most six additional short intervals, after the usual
 // 200 us first retry. Stop early on slow or repeatedly delayed wakes.
 struct TbExtPace {
+    // Absolute workloop ticks. A slot interrupt or VSync can wake us
+    // early, but must not replace a pending retry with a later deadline.
+    uint64_t due;
     unsigned left;
     void arm(bool exactWriter, int32_t pending, unsigned hz, bool enabled) {
+        due=0;
         left=exactWriter && pending==1 && hz>=100 && enabled ? 6U : 0U;
     }
     bool sooner(uint64_t elapsed) {
         if(!left || elapsed>=1200U){left=0;return false;}
         --left;
         return true;
+    }
+    uint64_t deadline(uint64_t now,uint64_t elapsed,bool first,unsigned &shortRetries) {
+        if(due>now)return due;
+        const bool early=!first && sooner(elapsed);
+        if(early)++shortRetries;
+        uint64_t delta=0;
+        nanoseconds_to_absolutetime(first?200000ULL:early?150000ULL:500000ULL,&delta);
+        due=now+delta;
+        return due;
     }
 };
 TbExtPace tbExtPace;
@@ -175,6 +188,9 @@ struct TbExtTicket {
     uintptr_t surface;
     uint32_t ready, src[4], dst[4];
     bool scaled;
+    uint64_t acceptedAt(const TbExtTicket *previous,uint64_t now) const {
+        return previous && previous->accepted && sameLayer(*previous) ? previous->accepted : now;
+    }
     bool sameLayer(const TbExtTicket &t) const {
         // ready may advance between validation and the first attempt.
         return surface==t.surface && scaled==t.scaled &&
@@ -259,7 +275,7 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
                    slot->sameLayer(ticket) && tbExtSource.matches(f);
         }
         const auto *previous=tbExtTicket(request);
-        ticket.accepted=previous && previous->accepted ? previous->accepted : nowUs();
+        ticket.accepted=ticket.acceptedAt(previous,nowUs());
         addValidated(request);
         if(auto *slot=tbExtTicket(request)) {
             *slot=ticket;
@@ -661,23 +677,25 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
         if(tbExtNext && tbExtNext<wake)wake=tbExtNext;
         const auto *head=pendingSwapRequest();
         if(tbExtConnected && !tbExtDrainPending && head && isValidated(head)) {
-            uint64_t delay=0;
-            // New head: consume on a fresh workloop turn. The slot can
-            // stay busy across a blank, so don't spin while waiting for it.
-            const bool slot=tbExtStage==TbExtStage::Flushed;
-            const bool busy=slot || tbExtStage==TbExtStage::Copied;
-            // A released slot wakes us immediately. Keep a bounded timer
-            // retry as well, including during a failed mode change.
-            if(head==tbExtHead && slot && tbExtWake)delay=tbExtInterval/2;
-            else {
-                const bool fence=head==tbExtHead && tbExtStage==TbExtStage::Fence;
-                const bool first=fence && tbExtFirstRetry;
-                const bool early=fence && !first && tbExtPace.left && tbExtPace.sooner(nowUs()-tbExtFenceStart);
-                if(early)++tbExtPerf.shortRetries;
+            const bool same=head==tbExtHead;
+            uint64_t retry=0;
+            if(same && tbExtStage==TbExtStage::Fence) {
+                // Check retirement on every wake. Consume a short retry only
+                // when scheduling a new deadline for the same pending writer.
+                const uint64_t elapsed=tbExtPace.left?nowUs()-tbExtFenceStart:0;
+                retry=tbExtPace.deadline(mach_absolute_time(),elapsed,tbExtFirstRetry,
+                                         tbExtPerf.shortRetries);
                 tbExtFirstRetry=false;
-                nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:first?200000ULL:early?150000ULL:500000ULL,&delay);
+            } else {
+                // A released slot wakes us immediately. Keep the existing
+                // fallback poll, and give a new head a fresh workloop turn.
+                const bool slot=tbExtStage==TbExtStage::Flushed;
+                const bool busy=slot || tbExtStage==TbExtStage::Copied;
+                uint64_t delay=0;
+                if(same && slot && tbExtWake)delay=tbExtInterval/2;
+                else nanoseconds_to_absolutetime(!same?1000ULL:busy?900000ULL:500000ULL,&delay);
+                retry=mach_absolute_time()+delay;
             }
-            const uint64_t retry=mach_absolute_time()+delay;
             if(retry<wake)wake=retry;
         }
     } else tbExtNext=0;

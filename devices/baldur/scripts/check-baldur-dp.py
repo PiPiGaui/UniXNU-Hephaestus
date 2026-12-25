@@ -491,7 +491,10 @@ struct Queue : QueueBase {
     using Request=OriginalLegacySwapRequest;
     Request entries[8]{};
     const Request *validated[8]{}, *tbExtHead=nullptr;
-    struct Ticket { uintptr_t surface; } tbExtTickets[8]{};
+    @ticket@
+    TbExtTicket tbExtTickets[8]{};
+    // The test clock has 24 ticks per microsecond, not a nanosecond timebase.
+    static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *out){*out=n*24/1000;}
     struct { uintptr_t memory; } tbExtSource{};
     enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped } tbExtStage{};
     uint64_t tbExtSince=0, tbExtSlotStart=0, tbExtFenceStart=0;
@@ -512,7 +515,7 @@ struct Queue : QueueBase {
         if(!tbExternal)return;
         assert(!tbExtHead && tbExtStage==TbExtStage::New && !tbExtTarget && !tbExtFirstRetry);
         assert(!tbExtSource.memory && !tbExtSince && !tbExtSlotStart && !tbExtFenceStart);
-        assert(!tbExtPace.left && !tbExtLastCopy);
+        assert(!tbExtPace.left && !tbExtPace.due && !tbExtLastCopy);
         for(unsigned i=0;i<8;++i)assert(!validated[i] && !tbExtTickets[i].surface);
         validated[0]=entries;
     }
@@ -528,7 +531,7 @@ struct Queue : QueueBase {
     void fill(TbExtStage stage) {
         for(unsigned i=0;i<8;++i){validated[i]=entries+i;tbExtTickets[i].surface=i+1;}
         tbExtHead=entries; tbExtStage=stage; tbExtFirstRetry=true;
-        tbExtPace.arm(true,1,120,true);tbExtLastCopy=42;
+        tbExtPace.arm(true,1,120,true);tbExtPace.due=1234;tbExtLastCopy=42;
         tbExtSource.memory=tbExtSince=tbExtSlotStart=tbExtFenceStart=tbExtTarget=42;
     }
 };
@@ -542,6 +545,41 @@ static void checkQueue() {
         }
     pace.arm(true,1,120,true);
     assert(pace.sooner(1199) && !pace.sooner(1200) && !pace.left);
+    for(bool enabled : {false,true}) {
+        unsigned shortRetries=0;
+        const uint64_t start=123456;
+        pace.arm(true,1,120,enabled);
+        assert(pace.deadline(start,0,true,shortRetries)==start+200*24);
+        for(unsigned us : {10U,30U,100U,199U}) {
+            assert(pace.deadline(start+us*24,us,false,shortRetries)==start+200*24);
+            assert(!shortRetries && pace.left==(enabled?6U:0U));
+        }
+        unsigned next=200;
+        for(unsigned i=0;i<7;++i) {
+            const bool fast=enabled && i<6;
+            const unsigned due=next+(fast?150:500);
+            assert(pace.deadline(start+next*24,next,false,shortRetries)==start+due*24);
+            assert(pace.deadline(start+due*24-1,due-1,false,shortRetries)==start+due*24);
+            assert(shortRetries==(enabled?(i<6?i+1:6U):0U));
+            next=due;
+        }
+        pace.arm(true,1,120,enabled);
+        assert(!pace.due);
+        shortRetries=0;
+        assert(pace.deadline(start,0,true,shortRetries)==start+200*24);
+        assert(pace.deadline(start+1200*24,1200,false,shortRetries)==start+1700*24);
+        assert(!shortRetries && !pace.left);
+    }
+    Queue::TbExtTicket old{};
+    old.accepted=42;old.surface=9;old.src[2]=1920;
+    auto newTicket=old;
+    newTicket.ready=1;
+    assert(newTicket.acceptedAt(&old,87)==42 && newTicket.acceptedAt(nullptr,87)==87);
+    newTicket.surface=10;assert(newTicket.acceptedAt(&old,87)==87);
+    newTicket=old;newTicket.src[2]=1280;assert(newTicket.acceptedAt(&old,87)==87);
+    newTicket=old;newTicket.dst[3]=720;assert(newTicket.acceptedAt(&old,87)==87);
+    newTicket=old;newTicket.scaled=true;assert(newTicket.acceptedAt(&old,87)==87);
+    puts("PASS early slot/VSync wakeups, absolute retry budget and same-address layer changes");
     puts("PASS single-writer retry budget, deadline and default mode");
     for(unsigned phase=0;phase<6;++phase)for(bool ext:{false,true}) {
         Queue q;
@@ -743,6 +781,7 @@ def main():
         "if(unplugDuringCopy){unplugDuringCopy=false; ++st->generation;}"))
     text = text.replace("@epoch@", gop[epoch:gop.index('extern "C" bool baldur_gop_external_wake(', epoch)])
     text = text.replace("@latched@", gop[latched:gop.index('extern "C" uint64_t baldur_gop_external_phase(', latched)])
+    text = text.replace("@ticket@", swap[swap.index("struct TbExtTicket {"):swap.index("TbExtTicket tbExtTickets[")])
     text = text.replace("@pace@", swap[swap.index("struct TbExtPace {"):swap.index("uint64_t tbExtLastCopy;")])
     text = text.replace("@poll@", swap[poll:swap.index("void tbExtTick(", poll)])
     first = swap.index("void tbExtForgetPending()")
