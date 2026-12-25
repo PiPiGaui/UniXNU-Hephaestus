@@ -108,7 +108,7 @@ void tbExtHotplug()
     const bool up = baldur_dp_is_ready();
     if (up == tbExtConnected) return;
     if (up) {
-        if (!tbExtDiscover()) return;
+        if (tbExtDraining || tbExtDrainPending || !tbExtDiscover()) return;
         tbExtConnected = true;
         tbExtAnnounce(true);
         if (!tbExtChildStarted) {
@@ -135,7 +135,10 @@ IOReturn tbExtSelect(uint32_t colorID, uint32_t timingID)
     if (colorID != 200U || idx >= tbExtCount) return kIOReturnBadArgument;
     if (!tbExtConnected) return kIOReturnOffline;
     if (idx == tbExtSelected) return kIOReturnSuccess;
+    if (tbExtDraining) return kIOReturnBusy;
     tbExtDrain();
+    if (tbExtDrainPending) return kIOReturnBusy;
+    if (!tbExtConnected) return kIOReturnOffline;
     if (!baldur_dp_set_mode(&tbExtModes[idx], false)) return kIOReturnNotReady;
     tbExtDimensions(idx);
     tbExtAnnounce(true);

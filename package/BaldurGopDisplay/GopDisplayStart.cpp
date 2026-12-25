@@ -136,7 +136,7 @@ Fn legacyEntry(unsigned slot)
     return (Fn)(uintptr_t)entry;
 }
 
-/* Slots copied from this backend's own compiled table. The 25 legacy methods
+/* Slots copied from this backend's own compiled table. The legacy methods
  * are the family's virtuals it overrides; the six base slots are the
  * platform-subclass role - start() is the only caller of startDisplay() and
  * startHardware(), stop()/free() release the boot mapping, registerService()
@@ -351,6 +351,12 @@ extern "C" void native_legacy_parent_complete_current_swap(void *display)
 {
     typedef void (*Fn)(void *);
     legacyEntry<Fn>(416)(display);
+}
+
+extern "C" void native_legacy_parent_clear_swap_queue(void *display)
+{
+    typedef void (*Fn)(void *);
+    legacyEntry<Fn>(471)(display);
 }
 
 extern "C" void native_legacy_parent_display_dimensions(void *display, uint32_t *width, uint32_t *height)

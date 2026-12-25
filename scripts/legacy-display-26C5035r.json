@@ -1957,6 +1957,7 @@
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
   "cancelSwapsAfterTimeout": 470,
+  "clear_up_swap_queue_gated": 471,
   "setNotifyTagMaskGated": 318,
   "factoryPortal": 361,
   "executeFactoryConfigurations": 362,
@@ -1986,6 +1987,7 @@
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
   "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
+  "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
   "create_default_fb_surface": "void create_default_fb_surface()",
   "setNotifyTagMaskGated": "IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0",
   "factoryPortal": "IOReturn factoryPortal(void *,task_t)=0",
@@ -2022,6 +2024,7 @@
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
+  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc",
   "_native_legacy_hotplug_notify": "0xfffffe000ac2e954"
  },
  "checks": [
@@ -2851,10 +2854,6 @@
   ],
   "cancelSwapsAfterTimeout": [
    "opaque470_169538",
-   "Ev"
-  ],
-  "opaque471": [
-   "opaque471_150913",
    "Ev"
   ],
   "opaque472": [

@@ -416,7 +416,73 @@ static void checkLinks() {
     printf("PASS RGB8 transport, no RGB6 substitution, dock and duplicate preference\n");
 }
 
+// IOMFB can free queued requests while completing a different swap.
+// Simulate the parent accepting a new request at exactly the old address.
+struct OriginalLegacySwapRequest {};
+struct QueueBase { virtual void clear_up_swap_queue_gated()=0; };
+struct Queue : QueueBase {
+    bool tbExternal=true, tbExtConnected=true, tbExtDraining=false;
+    using Request=OriginalLegacySwapRequest;
+    Request entries[8]{};
+    const Request *validated[8]{}, *tbExtHead=nullptr;
+    struct Ticket { uintptr_t surface; } tbExtTickets[8]{};
+    struct { uintptr_t memory; } tbExtSource{};
+    enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped } tbExtStage{};
+    uint64_t tbExtSince=0, tbExtSlotStart=0, tbExtFenceStart=0;
+    unsigned tbExtTarget=0, parentCalls=0, tbExtFrames=0;
+    bool tbExtFirstRetry=false;
+    uint64_t pendingSwapTime=0, pendingSwapAbsTime=0;
+    const void *tbExtReleaseFor=nullptr;
+    struct { unsigned wanted; } tbExtSignals{};
+    bool vsyncWanted() { return true; }
+    bool activateOnlyPendingSwap(const Request *) { return true; }
+    uint64_t mach_absolute_time() { return 12; }
+    uint64_t mach_continuous_time() { return 25; }
+    void removeValidated(const Request *r) { for(auto &v:validated)if(v==r)v=nullptr; }
+    void native_legacy_parent_clear_swap_queue(Queue *) {
+        ++parentCalls;
+        if(!tbExternal)return;
+        assert(!tbExtHead && tbExtStage==TbExtStage::New && !tbExtTarget && !tbExtFirstRetry);
+        assert(!tbExtSource.memory && !tbExtSince && !tbExtSlotStart && !tbExtFenceStart);
+        for(unsigned i=0;i<8;++i)assert(!validated[i] && !tbExtTickets[i].surface);
+        validated[0]=entries;
+    }
+    void native_legacy_parent_complete_current_swap(Queue *) {
+        const bool visible=tbExtConnected && !tbExtDraining;
+        clear_up_swap_queue_gated();
+        assert(pendingSwapTime==(visible?25:0) && pendingSwapAbsTime==(visible?12:0));
+        assert(tbExtReleaseFor==(visible?entries:nullptr));
+    }
+    #define IOLog(...) ((void)0)
+    @cleanup@
+    #undef IOLog
+    void fill(TbExtStage stage) {
+        for(unsigned i=0;i<8;++i){validated[i]=entries+i;tbExtTickets[i].surface=i+1;}
+        tbExtHead=entries; tbExtStage=stage; tbExtFirstRetry=true;
+        tbExtSource.memory=tbExtSince=tbExtSlotStart=tbExtFenceStart=tbExtTarget=42;
+    }
+};
+static void checkQueue() {
+    for(unsigned phase=0;phase<6;++phase)for(bool ext:{false,true}) {
+        Queue q;
+        q.tbExternal=ext;
+        q.fill(Queue::TbExtStage(phase));
+        q.clear_up_swap_queue_gated();
+        assert(q.parentCalls==1 && q.validated[0]==q.entries);
+        if(!ext)assert(q.tbExtHead==q.entries && q.validated[7] && q.tbExtTarget==42);
+    }
+    for(bool up:{false,true})for(bool drain:{false,true}) {
+        Queue q;
+        q.fill(Queue::TbExtStage::Copied);
+        q.tbExtConnected=up; q.tbExtDraining=drain;
+        assert(q.tbExtComplete(q.entries) && q.parentCalls==1 && q.validated[0]==q.entries);
+        assert(!q.tbExtReleaseFor && !q.pendingSwapTime && !q.pendingSwapAbsTime);
+    }
+    puts("PASS pending queue cancellation, reentrant reuse and completion timestamps");
+}
+
 int main(int argc,char **argv) {
+    checkQueue();
     checkCut(); checkAux(); checkStop(); checkLinks();
     using namespace baldurVideo;
     // Reduced blanking DTD and CTA VIC 97, both 3840 x 2160 at nominal 60 Hz.
@@ -501,6 +567,9 @@ def main():
     start = train.index("const unsigned lead = video().y();")
     end = train.index("if (!cold) disablePattern();", start)
     text = HOST.replace("@window@", train[start:end])
+    swap = (DP.parent / "BaldurGopDisplay/BaldurExtSwap.inc").read_text()
+    first = swap.index("void tbExtForgetPending()")
+    text = text.replace("@cleanup@", swap[first:swap.index("void tbExtSubmit()", first)])
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
     pos = scan.index("const bool slow = state.plan.t.refresh_hz")
     aux = train.index("bool dpcd(bool read,")
