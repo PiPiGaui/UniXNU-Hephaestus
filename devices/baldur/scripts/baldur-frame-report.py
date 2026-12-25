@@ -155,8 +155,16 @@ def window_dvfs(lines, display):
         times, means = (row[k].split("/") for k in ("cpu_read_us", "cpu_mean_mhz"))
         if len(times) != 2 or len(means) != 2:
             raise ValueError("expected two CPU clusters")
-        for cluster, time, mhz in zip(("6c", "2p"), times, means):
+        tracking = ("cpu_cmp_us", "cpu_target_mhz", "cpu_below_us")
+        pairs = [row.get(k, "--/--").split("/") for k in tracking]
+        if any(len(pair) != 2 for pair in pairs):
+            raise ValueError("expected two CPU vote intervals")
+        for d, (cluster, time, mhz) in enumerate(zip(("6c", "2p"), times, means)):
+            compared, target, below = (pair[d] for pair in pairs)
+            have_compare = (compared, target, below) != ("--", "--", "--")
             if time == mhz == "--":
+                if have_compare:
+                    raise ValueError("CPU vote interval without a readback")
                 continue
             us = int(time)
             if not 0 <= us <= dt + 1 or (not us and mhz != "--"):
@@ -167,6 +175,13 @@ def window_dvfs(lines, display):
                     raise ValueError("invalid CPU read average")
                 parts.append(f"cpu_{cluster}_mean_mhz={avg:.2f}")
             parts.append(f"cpu_{cluster}_coverage_pct={100*min(us, dt)/dt:.2f}")
+            if have_compare:
+                known, requested, low = int(compared), float(target), int(below)
+                if not (0 < known <= us and 0 < requested < float("inf") and 0 <= low <= known):
+                    raise ValueError("inconsistent CPU vote interval")
+                parts.extend((f"cpu_{cluster}_target_mhz={requested:.2f}",
+                              f"cpu_{cluster}_compared_us={known}",
+                              f"cpu_{cluster}_below_target_pct={100*low/known:.2f}"))
     if parts:
         print("window-residency", *parts)
 

@@ -21,6 +21,7 @@ void baldur_a840_kick_touch(void) __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
 bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
                                uint32_t valid[2], int32_t *dc, uint32_t *tier);
+bool baldur_cpu_vote_snapshot(uint64_t at, uint64_t voteUs[2], uint64_t voteMHzUs[2], uint64_t belowUs[2]);
 uint64_t baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
                                  uint64_t mhzUs[2], uint64_t topUs[2]);
 }
@@ -62,7 +63,8 @@ struct BaldurCpuFreqState {
 	volatile uint32_t   govRunning;
 	volatile uint32_t   govRerun;
 	uint64_t            lastTouchKickAbs;
-	uint64_t            sampleAt, reportAt;
+	uint64_t            sampleAt, reportAt, readAtUs;
+	bool                haveVote[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t            lastIdle[WUJI_CPUFREQ_NUM_CPUS];
 	uint16_t            busy[WUJI_SCMI_MAX_DOMAINS];
 	uint32_t            peak[WUJI_SCMI_MAX_DOMAINS];
@@ -90,6 +92,7 @@ static uint32_t gCpuThermalSample = (uint16_t)WUJI_TSENS_INVALID_DC;
  * An unavailable or unrecognised readback stays zero, even after FC_SET. */
 static uint64_t gCpuFreqAt, gCpuFreqMHz, gCpuFreqReads;
 static uint64_t gCpuReadUs[2], gCpuMHzUs[2], gCpuTopUs[2];
+static uint64_t gCpuVoteUs[2], gCpuVoteMHzUs[2], gCpuBelowUs[2];
 /* Published under gCpuFreqAt alongside the readbacks. The live thermal
  * word above can advance before the current FC_SET transactions finish. */
 static uint32_t gCpuFreqThermal, gCpuValid[2];
@@ -280,6 +283,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 					gCf.gov.cur_idx[d] = top;
 					dom->cur_idx = top;
 					dom->cur_mhz = dom->opp_mhz[top];
+					gCf.haveVote[d] = true;
 				} else gCf.gov.set_err++;
 			}
 		}
@@ -342,7 +346,17 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	absolutetime_to_nanoseconds(dt, &ns);
 	auto &w = gCf.window;
 	const bool asleep = (tflags & WUJI_THERM_SCREEN_OFF) != 0U;
-	const bool collect = gCf.gov.mode == 3U && !asleep && !gCf.wasAsleep && ns >= 2000000ULL;
+	/* FC_GET is sampled on every callback, even when the busy estimator
+	 * reuses its last value for an early touch kick. Use the same absolute
+	 * microsecond endpoints as cpu_tsens_us, never the idle sample origin. */
+	uint64_t sampleNs = 0;
+	absolutetime_to_nanoseconds(sample, &sampleNs);
+	const uint64_t readAtUs = sampleNs / 1000ULL;
+	const uint64_t elapsedUs = gCf.readAtUs && readAtUs > gCf.readAtUs ?
+	    readAtUs - gCf.readAtUs : 0ULL;
+	gCf.readAtUs = asleep || !gCf.gov.mode ? 0ULL : readAtUs;
+	const bool track = elapsedUs && !asleep && !gCf.wasAsleep && gCf.gov.mode;
+	const bool collect = track && gCf.gov.mode == 3U;
 	if (asleep && !gCf.wasAsleep) {
 		w = {};
 		gCf.peak[0] = gCf.peak[1] = 0;
@@ -374,7 +388,6 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	__atomic_store_n(&gCpuThermalSample, thermal, __ATOMIC_RELEASE);
 	/* Weight the readbacks by time so the 8 ms polls do not double the
 	 * contribution of an interactive interval to the six-second report. */
-	const uint64_t elapsedUs = ns / 1000ULL;
 	if (collect) {
 		++w.samples;
 		if (gCf.gov.held_cooling) ++w.heldCooling;
@@ -387,9 +400,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	static_assert(WUJI_SCMI_MAX_DOMAINS == 2, "Baldur has two CPU domains");
 	uint64_t freqMHz = 0;
 	static uint32_t getCount[WUJI_SCMI_MAX_DOMAINS];
-	/* The same accepted intervals as the existing six-second report, but
-	 * without resetting its history at report and sleep boundaries. */
+	/* Cumulative samples for every active mode, independent of logging. */
 	static uint64_t readUs[2], mhzUs[2], topUs[2];
+	static uint64_t voteUs[2], voteMHzUs[2], belowUs[2];
 	for (uint32_t d = 0U; d < gCf.numDomains; d++) {
 		if (gCf.domains[d].opp_count == 0U) continue;
 		// Only report observed firmware levels. A successful write is a request.
@@ -406,6 +419,16 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 					w.readUs[d] += elapsedUs;
 					w.mhzUs[d] += dom.opp_mhz[i] * elapsedUs;
 					if (i == gCf.gov.max_idx[d]) w.topUs[d] += elapsedUs;
+				}
+				if (track) {
+					/* Compare the level we just read with the last successful
+					 * request, before issuing the new vote. A lower reading
+					 * is not by itself evidence of thermal throttling. */
+					if (gCf.haveVote[d] && dom.cur_mhz) {
+						voteUs[d] += elapsedUs;
+						voteMHzUs[d] += dom.cur_mhz * elapsedUs;
+						if (dom.opp_mhz[i] < dom.cur_mhz) belowUs[d] += elapsedUs;
+					}
 					readUs[d] += elapsedUs;
 					mhzUs[d] += dom.opp_mhz[i] * elapsedUs;
 					if (i == gCf.gov.max_idx[d]) topUs[d] += elapsedUs;
@@ -422,6 +445,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 				gCf.gov.cur_idx[d] = wi;
 				gCf.domains[d].cur_idx = wi;
 				gCf.domains[d].cur_mhz = gCf.domains[d].opp_mhz[wi];
+				gCf.haveVote[d] = true;
 				gCf.gov.set_ok++;
 			} else {
 				gCf.gov.set_err++;
@@ -442,6 +466,9 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		__atomic_store_n(&gCpuReadUs[d], readUs[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuMHzUs[d], mhzUs[d], __ATOMIC_RELEASE);
 		__atomic_store_n(&gCpuTopUs[d], topUs[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuVoteUs[d], voteUs[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuVoteMHzUs[d], voteMHzUs[d], __ATOMIC_RELEASE);
+		__atomic_store_n(&gCpuBelowUs[d], belowUs[d], __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&gCpuFreqAt, sample, __ATOMIC_RELEASE);
 
@@ -496,6 +523,25 @@ baldur_cpu_freq_snapshot(uint64_t *at, uint64_t *reads, uint64_t readUs[2],
 	*at = stamp;
 	*reads = count;
 	return mhz;
+}
+
+extern "C" bool
+baldur_cpu_vote_snapshot(uint64_t at, uint64_t voteUs[2], uint64_t voteMHzUs[2], uint64_t belowUs[2])
+{
+	if (!at || at != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) return false;
+	uint64_t times[2], targets[2], below[2];
+	for (unsigned d = 0; d < 2; ++d) {
+		times[d] = __atomic_load_n(&gCpuVoteUs[d], __ATOMIC_ACQUIRE);
+		targets[d] = __atomic_load_n(&gCpuVoteMHzUs[d], __ATOMIC_ACQUIRE);
+		below[d] = __atomic_load_n(&gCpuBelowUs[d], __ATOMIC_ACQUIRE);
+	}
+	if (at != __atomic_load_n(&gCpuFreqAt, __ATOMIC_ACQUIRE)) return false;
+	for (unsigned d = 0; d < 2; ++d) {
+		voteUs[d] = times[d];
+		voteMHzUs[d] = targets[d];
+		belowUs[d] = below[d];
+	}
+	return true;
 }
 
 /* Extend a successful frequency snapshot without changing its ABI.
