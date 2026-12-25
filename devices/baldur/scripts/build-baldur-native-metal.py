@@ -209,6 +209,8 @@ def main():
                         help="check VM permissions for no-copy textures of unspecified usage")
     parser.add_argument("--block-region", action="store_true",
                         help="copy a linear compressed texture level without overwriting other mips")
+    parser.add_argument("--direct-index", action="store_true",
+                        help="index direct access records on misses in large Metal batches")
     parser.add_argument("--ws-timeline", action="store_true",
                         help="record main-thread spans during the WindowServer CPU sample")
     parser.add_argument("--ws-work", action="store_true",
@@ -258,6 +260,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-nocopy-usage.patch", cwd=src)
     if args.block_region:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-block-region.patch", cwd=src)
+    if args.direct_index:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-direct-index.patch", cwd=src)
     if args.ws_timeline or args.ws_work:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-timeline.patch", cwd=src)
     if args.ws_work:

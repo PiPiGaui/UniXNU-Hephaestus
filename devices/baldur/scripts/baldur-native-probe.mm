@@ -28,11 +28,12 @@ static int nativeLayout(id<MTLTexture> tex) {
 }
 
 // Exercise rasterization and CPU readback without creating a layer or presenting.
-enum class Scene { Squares, Strips, Layers, Textures12, Buffers, Private };
+enum class Scene { Squares, Strips, Layers, Textures12, Views12, Buffers, Private };
 static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
                   Scene scene = Scene::Squares, unsigned widePasses = 156) {
     const bool buffers = scene == Scene::Buffers;
-    const bool wide = scene == Scene::Textures12;
+    const bool views = scene == Scene::Views12;
+    const bool wide = views || scene == Scene::Textures12;
     const bool layers = wide || scene == Scene::Layers;
     const bool offscreen = scene == Scene::Private;
     const bool strips = scene != Scene::Squares && !offscreen;
@@ -172,7 +173,22 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
         }
         printf("stage=buffers tables=%u passes=%u draws=%u\n",tableCount,passes,draws);
     }
+    // Same workload as textures12. One imported buffer supplies 192
+    // disjoint, 16 KiB-aligned views so each bind carries a physical range.
+    constexpr size_t tileBytes = 64 * 64 * 4;
     id<MTLTexture> inputs[pool] = {};
+    id<MTLBuffer> storage = nil;
+    if (views) {
+        void *base = nullptr;
+        if (posix_memalign(&base, tileBytes, tileBytes*pool) != 0)
+            return baldurNativeError(27, "views-allocation");
+        NSData *owner = [NSData dataWithBytesNoCopy:base length:tileBytes*pool freeWhenDone:YES];
+        if (!owner) return baldurNativeError(27, "views-owner");
+        storage = [gpu newBufferWithBytesNoCopy:base length:tileBytes*pool
+                         options:MTLResourceStorageModeShared
+                     deallocator:^(void *, NSUInteger) { (void)owner; }];
+        if (!storage || storage.contents != base) return baldurNativeError(27, "views-import");
+    }
     if (layers) {
         td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                width:64 height:64 mipmapped:NO];
@@ -180,13 +196,16 @@ static int render(id<MTLDevice> gpu, unsigned w, unsigned h, unsigned frames,
         td.usage = MTLTextureUsageShaderRead;
         std::vector<uint32_t> tile(64*64);
         for (unsigned t = 0; t < count; ++t) {
-            inputs[t] = [gpu newTextureWithDescriptor:td];
+            inputs[t] = views ? [storage newTextureWithDescriptor:td offset:t*tileBytes bytesPerRow:64*4]
+                              : [gpu newTextureWithDescriptor:td];
+            if (views && inputs[t].buffer != storage) return baldurNativeError(27, "views-parent");
             if (!inputs[t]) return baldurNativeError(27, "layer-input");
             for (unsigned y = 0; y < 64; ++y) for (unsigned x = 0; x < 64; ++x)
                 tile[y*64+x] = 0xff000000u | ((t+1)<<16) | ((128+y)<<8) | (1+x);
             [inputs[t] replaceRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0
                            withBytes:tile.data() bytesPerRow:64*4];
         }
+        if (views) printf("backing=nocopy bytes=%zu views=%u\n",tileBytes*pool,count);
         printf("stage=layers textures=%u passes=%u draws=%u samples=%u\n",count,passes,draws,wide ? 12 : 2);
     }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -793,7 +812,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [bc7|bc7-offset|bc7-mips|draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [bc7|bc7-offset|bc7-mips|draw|strips|layers|rt-private|rt-panel|buffers|views12|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -818,6 +837,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[2], "strips")) rc = render(gpu,384,264,120,Scene::Strips);
             else if (!strcmp(argv[2], "layers")) rc = render(gpu,512,184,120,Scene::Layers);
             else if (!strcmp(argv[2], "buffers")) rc = render(gpu,512,360,120,Scene::Buffers);
+            else if (!strcmp(argv[2], "views12")) rc = render(gpu,512,432,120,Scene::Views12);
             else if (!strcmp(argv[2], "textures12")) rc = render(gpu,512,432,120,Scene::Textures12);
             // Only the pass boundaries vary. Draw order, inputs, output, load
             // actions after the first clear and submission count stay fixed.
