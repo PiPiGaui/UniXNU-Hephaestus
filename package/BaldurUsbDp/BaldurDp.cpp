@@ -148,7 +148,7 @@ struct DpState {
 	// Only the serial DP worker builds or retires this catalog. A
 	// modeset and its rollback always address the same frozen entries.
 	uint32_t planGeneration;
-	unsigned extraCount;
+	unsigned extraCount, preferredCount;
 	baldurVideo::Mode extra[BALDUR_DP_MAX_MODES];
 	const baldurVideo::Mode &plan(unsigned index) const {
 		return index < baldurVideo::Count ? baldurVideo::modes[index] : extra[index - baldurVideo::Count];
@@ -362,7 +362,7 @@ struct AuxProbe {
 	void readReceiver()
 	{
 		uint8_t ext[16] = {};
-		const bool hasExt = (caps[14] & 0x80U) && !transfer(false, true, 0x2200U, ext, sizeof(ext)) &&
+		const bool hasExt = (caps[14] & 0x80U) && dpcd(true, 0x2200U, ext, sizeof(ext)) &&
 		    ext[0] >= caps[0] && ext[0] <= 0x22U &&
 		    (ext[1] == 6 || ext[1] == 10 || ext[1] == 20 || ext[1] == 30) &&
 		    ((ext[2] & 31) == 1 || (ext[2] & 31) == 2 || (ext[2] & 31) == 4);
@@ -698,9 +698,19 @@ void parseEdidModes(DpState *st)
 	// this worker can parse a fresh EDID after the last scan has stopped.
 	const uint32_t gen = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
 	if (st->desktop && st->modeCount && gen != st->planGeneration) {
-		st->extraCount = 0;
-		for (unsigned i = 0; i < st->modeCount; ++i)
-			if (dpPlan::build(st->modes[i], st->extra[st->extraCount])) ++st->extraCount;
+		// Keep every established plan in EDID order ahead of timings
+		// that only fit a larger link. This preserves both the mode IDs
+		// and the preferred timing when nominal refresh rates coincide.
+		st->extraCount = st->preferredCount = 0;
+		for (unsigned i = 0; i < st->modeCount; ++i) {
+			baldurVideo::Mode plan;
+			bool wider = false;
+			if (!dpPlan::build(st->modes[i], plan, wider)) continue;
+			const unsigned pos = wider ? st->extraCount : st->preferredCount++;
+			for (unsigned j = st->extraCount; j > pos; --j) st->extra[j] = st->extra[j-1];
+			st->extra[pos] = plan;
+			++st->extraCount;
+		}
 		memset(st->starved,0,sizeof(st->starved));
 		st->haveStable = st->reconnect = false;
 		st->planGeneration = gen;
@@ -829,7 +839,10 @@ void dpWorkerThread(void *arg, wait_result_t)
 						}
 					};
 					for (unsigned id : baldurVideo::DesktopModes) consider(id);
-					for (unsigned i = 0; i < st->extraCount; ++i) consider(baldurVideo::Count+i);
+					for (unsigned i = 0; i < st->preferredCount; ++i) consider(baldurVideo::Count+i);
+					if (best == ~0U)
+						for (unsigned i = st->preferredCount; i < st->extraCount; ++i)
+							consider(baldurVideo::Count+i);
 					if (best != ~0U) {
 						st->videoMode = best;
 						// The initial PHY setup used two lanes. Release it before

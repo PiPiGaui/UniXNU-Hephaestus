@@ -284,7 +284,7 @@ static bool transport(baldurVideo::Mode &v)
 	return best != ~0ULL;
 }
 
-static bool build(const BaldurDpTiming &t, baldurVideo::Mode &v)
+static bool build(const BaldurDpTiming &t, baldurVideo::Mode &v, bool &wider)
 {
 	using namespace baldurVideo;
 	if (t.width < 640U || t.width > 3840U || (t.width & 15U) || t.height < 480U ||
@@ -295,14 +295,25 @@ static bool build(const BaldurDpTiming &t, baldurVideo::Mode &v)
 	v.t = t;
 	v.planeWidth = v.imageWidth = t.width;
 	v.bpp = 4;
+	if (v.ht() > 8192U || v.vt() > 8192U || v.vt()-t.height < 18U) return false;
+
+	// A link can fit the raw payload but have no valid transfer unit
+	// (at least one stuffing symbol, lane grouping, FIFO delay). Try
+	// higher RGB8 capacity only for that case, before touching the PHY.
 	v.link = t.pclk_khz >= 720000U ? Mode::QuadHbr3 :
 	         (t.width > 2560U || t.pclk_khz >= 360000U) ? Mode::QuadHbr2 : Mode::DualHbr2;
-	if (v.ht() > 8192U || v.vt() > 8192U || v.vt()-t.height < 18U ||
-	    !fraction(t.pclk_khz, v.wide() ? 2700000U : 1350000U, v.m, v.n) ||
-	    !fraction(t.pclk_khz, 27000U*v.rate(), v.mvid, v.nvid)) return false;
-	const unsigned factor = 65535U / (v.mvid > v.nvid ? v.mvid : v.nvid);
-	v.mvid *= factor;
-	v.nvid *= factor;
-	return v.valid(v.slotBytes()) && transport(v);
+	wider = false;
+	for (;;) {
+		if (!fraction(t.pclk_khz, v.wide() ? 2700000U : 1350000U, v.m, v.n) ||
+		    !fraction(t.pclk_khz, 27000U*v.rate(), v.mvid, v.nvid)) return false;
+		const unsigned factor = 65535U / (v.mvid > v.nvid ? v.mvid : v.nvid);
+		v.mvid *= factor;
+		v.nvid *= factor;
+		if (!v.valid(v.slotBytes())) return false;
+		if (transport(v)) return true;
+		if (v.link == Mode::QuadHbr3) return false;
+		v.link = v.link == Mode::DualHbr2 ? Mode::QuadHbr2 : Mode::QuadHbr3;
+		wider = true;
+	}
 }
 } // namespace dpPlan

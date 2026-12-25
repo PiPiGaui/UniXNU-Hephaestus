@@ -475,7 +475,11 @@ baldur_dpu_dp_end(void)
 		// The DP worker pushes idle before normal teardown. Still unwind
 		// on loss of HPD or a failed first latch, while PIXEL0 is available.
 		// Give a late frame its final chance while video edges still exist.
-		for (unsigned i = 0; i < 40 && rd(b, ctl + BALDUR_DPU_CTL_FLUSH); ++i)
+		// A 23.976 Hz frame can finish after the 40 ms sample. Allow
+		// another observation after the last counter change, even on
+		// wrap. Never accept a live enable bit or a pending flush.
+		const bool slow = state.plan.t.refresh_hz <= 25U;
+		for (unsigned i = 0; i < (slow ? 50U : 40U) && rd(b, ctl + BALDUR_DPU_CTL_FLUSH); ++i)
 			IOSleep(1);
 		wr(b, out + BALDUR_DPU_INTF_TIMING_EN, 0U);
 		// TIMING_EN is shadowed. Wait for both the live DPU13 enable bit
@@ -483,7 +487,7 @@ baldur_dpu_dp_end(void)
 		uint32_t fc = rd(b, frame);
 		uint32_t status = 0;
 		bool stopped = false;
-		for (unsigned i = 0; i < 3; ++i) {
+		for (unsigned i = 0; i < (slow ? 4U : 3U); ++i) {
 			IOSleep(20);
 			const uint32_t next = rd(b, frame);
 			status = rd(b, out + BALDUR_DPU_INTF_STATUS);

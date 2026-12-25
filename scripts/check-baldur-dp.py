@@ -34,11 +34,22 @@ struct Probe {
     unsigned modeIndex, directRequest=0;
     const baldurVideo::Mode &video() const { return st->plan(modeIndex); }
     uint8_t caps[16]{}, extended[16]{};
-    int transfer(bool, bool, unsigned reg, uint8_t *out, unsigned n) {
-        assert(reg==0x2200 && n==16); memcpy(out,extended,16); return 0;
+    unsigned failures=0, tries=0, loss=0;
+    bool timeout=false;
+    bool current() const { return !loss || tries<loss; }
+    void IOSleep(unsigned ms) { assert(ms==2); }
+    unsigned transfer(bool i2c, bool read, unsigned reg, uint8_t *out, unsigned n) {
+        assert(!i2c && read && n==16 && current());
+        if (reg==0x60) return 1U<<31;
+        assert(reg==0x2200);
+        ++tries;
+        if (timeout) return 1U<<31;
+        if (tries<=failures) return 1U;
+        memcpy(out,extended,16);
+        return 0;
     }
     void readFec(bool) {}
-    bool dpcd(bool,unsigned,uint8_t*,unsigned) { return false; }
+    @transfer@
     @receiver@
     @read@
 };
@@ -268,8 +279,145 @@ static void checkModeset(DpState input) {
     printf("PASS %u modeset timeout, completion, recovery, replacement and HPD cases\n",cases);
 }
 
+static void checkAux() {
+    unsigned cases=0;
+    for (bool wide : {false,true}) for (unsigned i=0;i<11;++i) {
+        Probe p{};
+        p.quad=wide;
+        p.caps[0]=0x12; p.caps[1]=20; p.caps[2]=4; p.caps[14]=0x80;
+        p.extended[0]=0x14; p.extended[1]=30; p.extended[2]=4; p.extended[3]=0x80;
+        unsigned attempts=1;
+        bool valid=true;
+        switch(i) {
+            case 0: p.caps[14]=0; attempts=0; valid=false; break;
+            case 1: break;
+            case 2: p.failures=1; attempts=2; break;
+            case 3: p.failures=3; attempts=4; break;
+            case 4: p.failures=4; attempts=4; valid=false; break;
+            case 5: p.timeout=true; valid=false; break;
+            case 6: p.failures=3; p.loss=1; valid=false; break;
+            case 7: p.extended[0]=0x11; valid=false; break;
+            case 8: p.extended[1]=0xff; valid=false; break;
+            case 9: p.extended[2]=3; valid=false; break;
+            case 10: p.extended[1]=20; break;
+        }
+        p.readReceiver();
+        assert(p.tries==attempts && p.dualHbr2 && p.receiver.extended==valid);
+        assert(p.receiver.rate==(valid?p.extended[1]:20));
+        assert(p.caps[0]==(valid && wide?0x14:0x12));
+        ++cases;
+    }
+    printf("PASS %u extended DPCD reads and failures\n",cases);
+}
+
+// The last video edge can change the frame counter as timing stops.
+struct Stop {
+    struct { baldurVideo::Mode plan; } state{};
+    enum { ctl=0, out=0, b=0, BALDUR_DPU_CTL_FLUSH=1, BALDUR_DPU_INTF_TIMING_EN,
+           BALDUR_DPU_INTF_STATUS, frame };
+    unsigned now=0, at=0, edge=0, flush=0;
+    bool live=true, stuck=false, enabled=false;
+    void IOSleep(unsigned ms) { now+=ms*1000; }
+    void wr(unsigned,unsigned reg,unsigned v) {
+        assert(reg==BALDUR_DPU_INTF_TIMING_EN && !v && live);
+        at=now; live=false;
+    }
+    uint32_t rd(unsigned,unsigned reg) const {
+        if (reg==BALDUR_DPU_CTL_FLUSH) return now<flush;
+        bool active=live || now-at<edge;
+        if (reg==frame) return active?~0U:0;
+        if (reg==BALDUR_DPU_INTF_STATUS) return active || stuck;
+        assert(reg==BALDUR_DPU_INTF_TIMING_EN);
+        return active || enabled;
+    }
+    bool run(unsigned hz,unsigned when) {
+        edge=when;
+        state.plan.t.refresh_hz=hz;
+        unsigned pending=0;
+        @stop@
+        return stopped && !pending;
+    }
+};
+
+static void checkStop() {
+    unsigned cases=0;
+    for (unsigned hz:{24U,25U,26U,30U,60U,120U,240U}) {
+        unsigned longest=(2000000U+2*hz-2)/(2*hz-1); // rounded nominal Hz
+        for (unsigned edge=1;edge<=longest;++edge) {
+            Stop s;
+            assert(s.run(hz,edge));
+            assert(s.now<=((hz<=25)?80000U:60000U));
+            ++cases;
+        }
+        Stop flush;
+        flush.flush=longest;
+        assert(flush.run(hz,1) && flush.at>=longest);
+        Stop stuck; stuck.stuck=true; assert(!stuck.run(hz,1));
+        Stop enabled; enabled.enabled=true; assert(!enabled.run(hz,1));
+        Stop pending; pending.flush=~0U; assert(!pending.run(hz,1));
+        Stop late; assert(!late.run(hz,hz<=25?60001:40001));
+    }
+    printf("PASS %u last-edge phases and stalled register checks\n",cases);
+}
+
+static void checkLinks() {
+    using namespace baldurVideo;
+    struct Row { unsigned w,h,hb,vb,khz,rate,tu,delay; };
+    for (const Row r: { Row{1920,1080,160,109,356000,20,52,39},
+                        Row{2560,1440,160,19,355000,20,59,41},
+                        Row{2560,1440,80,142,710000,30,36,20},
+                        Row{3840,2160,80,109,711700,30,46,29} }) {
+        BaldurDpTiming t{};
+        dpEdid::Modes list{&t,1,0};
+        list.add(r.khz,r.w,r.h,r.hb,32,32,r.vb,3,5,1);
+        bool wider=false;
+        Mode v{};
+        assert(list.count==1 && dpPlan::build(t,v,wider) && wider);
+        assert(v.matches(t) && v.rate()==r.rate && v.depth()==8 && v.splitDesktop());
+        assert(v.valid(v.slotBytes()) && v.tuMinusOne+1==r.tu && (v.boundary>>16)==r.delay);
+        DpState s=makeState();
+        s.extraCount=1; s.extra[0]=v;
+        s.receiver.revision=0x14; s.receiver.rate=r.rate; s.receiver.lanes=4;
+        s.quadTps4=true;
+        assert(desktopSupported(&s,Count));
+        s.quadTps4=false;
+        assert(desktopSupported(&s,Count)==(r.rate==20));
+        s.quadTps4=true; s.alt.pin_assign=4;
+        assert(!desktopSupported(&s,Count));
+        s.alt.pin_assign=3; s.receiver.lanes=2;
+        assert(!desktopSupported(&s,Count));
+        ++t.h_sync_width; --t.h_back_porch;
+        assert(!dpPlan::build(t,v,wider));
+    }
+    Mode v{};
+    bool wider=false;
+    BaldurDpTiming top{};
+    dpEdid::Modes list{&top,1,0};
+    list.add(1067750,3840,2160,80,32,32,110,3,5,1);
+    assert(list.count==1 && !dpPlan::build(top,v,wider));
+    for (unsigned id:DesktopModes) assert(!dpPlan::build(modes[id].t,v,wider));
+
+    // Two 144 Hz DTDs. The first requires more capacity. The second
+    // previously worked on two lanes and must retain its index.
+    uint8_t edid[128]={0,255,255,255,255,255,255,0};
+    edid[18]=1; edid[19]=4;
+    const uint8_t a[]={0x10,0x8b,0x80,160,0x70,0x38,109,0x40,32,32,0x35,0,0,0,0,0,0,0x1a};
+    memcpy(edid+54,a,18); memcpy(edid+72,a,18);
+    edid[72]=0x60; edid[73]=0x86; edid[78]=68; checksum(edid);
+    DpState s=makeState();
+    assert(!probeOnce(&s,edid,128,true));
+    assert(s.preferredCount==1 && s.extraCount==2 && s.videoMode==Count);
+    assert(snapshot(s,Count)==1 && rows[0].pclk_khz==344000 && rows[0].refresh_hz==144);
+    assert(snapshot(s,Count+1)==1 && rows[0].pclk_khz==356000 && rows[0].refresh_hz==144);
+    memset(edid+72,0,18); checksum(edid);
+    s=makeState();
+    assert(probeOnce(&s,edid,128,true) && s.videoMode==Count);
+    assert(!probeOnce(&s,edid,128,true) && snapshot(s,Count)==1);
+    printf("PASS RGB8 transport, no RGB6 substitution, dock and duplicate preference\n");
+}
+
 int main(int argc,char **argv) {
-    checkCut();
+    checkCut(); checkAux(); checkStop(); checkLinks();
     using namespace baldurVideo;
     // Reduced blanking DTD and CTA VIC 97, both 3840 x 2160 at nominal 60 Hz.
     uint8_t edid[256]={0,255,255,255,255,255,255,0};
@@ -353,7 +501,12 @@ def main():
     start = train.index("const unsigned lead = video().y();")
     end = train.index("if (!cold) disablePattern();", start)
     text = HOST.replace("@window@", train[start:end])
+    scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
+    pos = scan.index("const bool slow = state.plan.t.refresh_hz")
+    aux = train.index("bool dpcd(bool read,")
     for name, snippet in {
+        "transfer": train[aux:train.index("bool put(", aux)],
+        "stop": scan[pos:scan.index("if (!stopped || pending)", pos)],
         "state": section("struct DpRxCaps {", "// A single call") + section("struct DpState {", "// The lower BootShim"),
         "filter": section("static bool desktopSupported(", "DpState *volatile gDp"),
         "parse": section("void parseEdidModes(", "// Called with the DP lock"),
