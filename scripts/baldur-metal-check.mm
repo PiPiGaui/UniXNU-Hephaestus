@@ -966,7 +966,11 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         break;
     }
     if (!target || !std::isfinite(hz) || hz<=0 || hz>1000) return 2;
-    if (pace && pace > hz + .5) return 2;
+    // --pace controls AppKit position requests only. A mouse can produce
+    // more events than display refreshes. Measure coalescing without changing
+    // the active mode, or counting these requests as displayed frames.
+    if (pace && pace > hz + .5)
+        printf("window oversubscribed=1 mode_hz=%.3f request_hz=%u\n",hz,pace);
     if (pace) hz = pace;
     const NSRect frame = target.frame;
     auto convert = [&](NSRect r) {
