@@ -596,12 +596,15 @@ struct Queue : QueueBase {
     unsigned tbExtTarget=0, parentCalls=0, tbExtFrames=0;
     bool tbExtFirstRetry=false;
     @pace@
-    uint64_t tbExtLastCopy=0;
+    uint64_t tbExtLastCopy=0, clockUs=100;
+    uint32_t tbExtStreamEpoch=7;
+    bool clearOnReturn=true, activate=true;
+    uint64_t nowUs() { return clockUs++; }
     uint64_t pendingSwapTime=0, pendingSwapAbsTime=0;
     const void *tbExtReleaseFor=nullptr;
     struct { unsigned wanted; } tbExtSignals{};
     bool vsyncWanted() { return true; }
-    bool activateOnlyPendingSwap(const Request *) { return true; }
+    bool activateOnlyPendingSwap(const Request *) { return activate; }
     uint64_t mach_absolute_time() { return 12; }
     uint64_t mach_continuous_time() { return 25; }
     void removeValidated(const Request *r) { for(auto &v:validated)if(v==r)v=nullptr; }
@@ -611,22 +614,34 @@ struct Queue : QueueBase {
         assert(!tbExtHead && tbExtStage==TbExtStage::New && !tbExtTarget && !tbExtFirstRetry);
         assert(!tbExtSource.memory && !tbExtSince && !tbExtSlotStart && !tbExtFenceStart);
         assert(!tbExtPace.left && !tbExtPace.due && !tbExtLastCopy);
+        assert(!tbExtDelivery.copied && !tbExtDelivery.returned);
         for(unsigned i=0;i<8;++i)assert(!validated[i] && !tbExtTickets[i].surface);
         validated[0]=entries;
     }
     void native_legacy_parent_complete_current_swap(Queue *) {
         const bool visible=tbExtConnected && !tbExtDraining;
-        clear_up_swap_queue_gated();
+        if(clearOnReturn)clear_up_swap_queue_gated();
         assert(pendingSwapTime==(visible?25:0) && pendingSwapAbsTime==(visible?12:0));
         assert(tbExtReleaseFor==(visible?entries:nullptr));
     }
     #define IOLog(...) ((void)0)
     @cleanup@
+    @perf@
+    TbExtPerf tbExtPerf{};
+    void account(uint64_t accepted,uint64_t done) {
+        TbExtTicket t{};
+        auto *ticket=&t;
+        ticket->accepted=accepted;
+        tbExtSince=done-1;
+        auto &timing=tbExtPerf;
+        @account@
+    }
     #undef IOLog
     void fill(TbExtStage stage) {
         for(unsigned i=0;i<8;++i){validated[i]=entries+i;tbExtTickets[i].surface=i+1;}
         tbExtHead=entries; tbExtStage=stage; tbExtFirstRetry=true;
         tbExtPace.arm(true,1,120,true);tbExtPace.due=1234;tbExtLastCopy=42;
+        tbExtDelivery={42,0,0,tbExtStreamEpoch};
         tbExtSource.memory=tbExtSince=tbExtSlotStart=tbExtFenceStart=tbExtTarget=42;
     }
 };
@@ -690,8 +705,66 @@ static void checkQueue() {
         q.tbExtConnected=up; q.tbExtDraining=drain;
         assert(q.tbExtComplete(q.entries) && q.parentCalls==1 && q.validated[0]==q.entries);
         assert(!q.tbExtReleaseFor && !q.pendingSwapTime && !q.pendingSwapAbsTime);
+        assert(!q.tbExtDelivery.copied && !q.tbExtDelivery.returned);
     }
     puts("PASS pending queue cancellation, reentrant reuse and completion timestamps");
+    Queue q;
+    q.fill(Queue::TbExtStage::Copied);
+    q.clearOnReturn=false;
+    q.activate=false;
+    assert(!q.tbExtComplete(q.entries) && !q.tbExtDelivery.returned && q.clockUs==100);
+    q.activate=true;
+    assert(q.tbExtComplete(q.entries));
+    const auto &d=q.tbExtDelivery;
+    assert(d.copied==42 && d.entered==100 && d.returned==101 && d.epoch==7);
+    Queue::TbExtGapParts g{};
+    for(unsigned at : {42U, 76U, 100U, 101U, 202U, 100042U})g.add(d,7,42,at);
+    assert(g.paired==6 && !g.missing && g.beforeReturn==3);
+    assert(g.beforeUs==34+4*58 && g.parentUs==3 && g.afterUs==101+99941);
+    assert(g.maxParentUs==1 && g.maxAfterUs==99941);
+    auto test=d;
+    test.entered=test.returned=0;
+    test.finish(42,8,90,150);
+    test.finish(41,7,90,150);
+    test.finish(42,7,40,150);
+    test.finish(42,7,90,89);
+    assert(!test.returned);
+    g.add(test,7,42,150);
+    g.add(d,8,42,150);
+    g.add(d,7,41,150);
+    g.add(d,7,42,41);
+    g.add(d,7,42,100043);
+    assert(g.missing==5 && g.paired==6);
+    test.finish(42,7,90,150);
+    Queue::TbExtGapParts overlap{};
+    for(unsigned at=42;at<=100042;at++)overlap.add(test,7,42,at);
+    assert(overlap.paired==100001 && !overlap.missing && overlap.beforeReturn==108);
+    assert(overlap.beforeUs+overlap.parentUs+overlap.afterUs==5000050000ULL);
+    assert(overlap.maxParentUs==60 && overlap.maxAfterUs==99892);
+    Queue batch;
+    batch.tbExtFrames=118;
+    batch.account(90,100); // No previous copy.
+    batch.tbExtDelivery.finish(100,7,102,107);
+    batch.account(112,125); // 120 closes the old totals, keeping its own boundary.
+    assert(batch.tbExtFrames==120 && batch.tbExtPerf.parts.paired==0);
+    assert(batch.tbExtLastCopy==125 && batch.tbExtDelivery.copied==125);
+    batch.tbExtDelivery.finish(125,7,130,150);
+    batch.account(140,200); // First new gap ends inside the previous callback.
+    const auto &p=batch.tbExtPerf;
+    assert(p.gapSamples==1 && p.gapUs==15 && p.parts.beforeReturn==1);
+    assert(p.parts.beforeUs==5 && p.parts.parentUs==10 && !p.parts.afterUs);
+    batch.tbExtDelivery.finish(200,7,202,209);
+    batch.account(225,300);
+    assert(p.parts.paired==2 && p.gapUs==40 && p.parts.afterUs==16);
+    assert(p.gapUs==p.parts.beforeUs+p.parts.parentUs+p.parts.afterUs);
+    batch.account(299,400); // Overlap is not a zero-length active gap.
+    batch.account(100401,100500);
+    assert(p.overlap==1 && p.idle==1 && p.gapSamples==2);
+    batch.tbExtDelivery.finish(100500,7,100505,100510);
+    ++batch.tbExtStreamEpoch;
+    batch.account(100520,100530);
+    assert(p.parts.missing==1 && p.parts.paired+p.parts.missing==p.gapSamples);
+    puts("PASS copy-to-validation partition, 120/121 boundary, callback invalidation and epoch");
 }
 
 // Replay the SoCCP handoff with the board's real GLINK encoder and parser.
@@ -888,6 +961,9 @@ def main():
     text = text.replace("@poll@", swap[poll:swap.index("void tbExtTick(", poll)])
     first = swap.index("void tbExtForgetPending()")
     text = text.replace("@cleanup@", swap[first:swap.index("void tbExtSubmit()", first)])
+    text = text.replace("@perf@", swap[swap.index("struct TbExtPerf {"):swap.index("TbExtPerf tbExtPerf;")])
+    start = swap.index("if(ticket->accepted && ticket->accepted<=tbExtSince)")
+    text = text.replace("@account@", swap[start:swap.index("        } else if(nowUs()-tbExtSince", start)])
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
     usb = (DP / "BaldurUsb.cpp").read_text()
     text = text.replace("@handshake@", usb[usb.index("bool soccpIndex("):usb.index("void soccpFindRx(")])

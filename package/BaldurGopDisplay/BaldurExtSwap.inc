@@ -39,9 +39,46 @@ struct TbExtPace {
     }
 };
 TbExtPace tbExtPace;
+// Split the existing copy-to-validation gap at the parent completion call.
+// These timestamps belong to one copied head, never to an IOSurface pointer.
+// Queue clearing during the callback must invalidate the old observation.
+struct TbExtDelivery {
+    uint64_t copied, entered, returned;
+    uint32_t epoch;
+    void finish(uint64_t copy, uint32_t stream, uint64_t start, uint64_t end) {
+        if(copy && copied==copy && epoch==stream && copy<=start && start<=end) {
+            entered=start;
+            returned=end;
+        }
+    }
+};
+TbExtDelivery tbExtDelivery;
+struct TbExtGapParts {
+    unsigned paired, missing, beforeReturn;
+    uint64_t beforeUs, parentUs, afterUs, maxParentUs, maxAfterUs;
+    void add(const TbExtDelivery &d, uint32_t stream, uint64_t copy, uint64_t accepted) {
+        if(!copy || d.copied!=copy || d.epoch!=stream || !d.returned ||
+           d.entered<copy || d.returned<d.entered || accepted<copy || accepted-copy>100000U) {
+            ++missing;
+            return;
+        }
+        // Validation can precede activation or reenter completion. Only
+        // account time up to validation, without overlapping the next head.
+        const uint64_t enter=d.entered<accepted?d.entered:accepted;
+        const uint64_t leave=d.returned<accepted?d.returned:accepted;
+        ++paired;
+        if(accepted<d.returned)++beforeReturn;
+        beforeUs+=enter-copy;
+        parentUs+=leave-enter;
+        afterUs+=accepted-leave;
+        if(leave-enter>maxParentUs)maxParentUs=leave-enter;
+        if(accepted-leave>maxAfterUs)maxAfterUs=accepted-leave;
+    }
+};
 uint64_t tbExtLastCopy;
 uint32_t tbExtTarget;
 struct TbExtPerf {
+    TbExtGapParts parts;
     uint64_t flushUs, copyUs, headUs;
     unsigned flushJobs, flushShared, flushCanceled, flushHelperKiB, flushMax;
     unsigned physical, physPages, physRanges, physFallback;
@@ -443,7 +480,7 @@ void tbExtForgetPending() {
     tbExtSource={};
     tbExtStage=TbExtStage::New;
     tbExtTarget=0;
-    tbExtPace={};tbExtLastCopy=0;
+    tbExtPace={};tbExtLastCopy=0;tbExtDelivery={};
     tbExtSince=tbExtSlotStart=tbExtFenceStart=0;
     tbExtFirstRetry=false;
 }
@@ -462,7 +499,10 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     pendingSwapTime=report?mach_continuous_time():0;
     if(report && vsyncWanted())++tbExtSignals.wanted;
     tbExtReleaseFor=report?request:nullptr;
+    const uint64_t copied=report?tbExtLastCopy:0;
+    const uint64_t entered=copied?nowUs():0;
     native_legacy_parent_complete_current_swap(this);
+    if(copied)tbExtDelivery.finish(copied,tbExtStreamEpoch,entered,nowUs());
     tbExtReleaseFor=nullptr;
     pendingSwapTime=pendingSwapAbsTime=0;
     if(report && tbExtFrames && !(tbExtFrames%120U)) {
@@ -524,11 +564,13 @@ void tbExtSubmit() {
                     if(gap>100000U)++timing.idle;
                     else {
                         timing.gapUs+=gap;++timing.gapSamples;
+                        timing.parts.add(tbExtDelivery,tbExtStreamEpoch,tbExtLastCopy,ticket->accepted);
                         if(gap>timing.gapMax)timing.gapMax=gap;
                     }
                 }
             }
             tbExtLastCopy=done;
+            tbExtDelivery={done,0,0,tbExtStreamEpoch};
             if(++tbExtFrames==1 || tbExtFrames==120)
                 IOLog("BALDUR-EXTDISP: %ux%u@%u copied=%u blank=%u retries=%u drops=%u\n",
                       tbExtWidth,tbExtHeight,tbExtHz,tbExtFrames,!f.memory?1u:0u,tbExtRetries,tbExtDrops);
@@ -550,6 +592,10 @@ void tbExtSubmit() {
                     IOLog("BALDUR-EXTDISP: pinned=%u frames=%u pages=%u ranges=%u fallback=%u avg_us=%u\n",
                           tbExtFrames,p.physical,p.physPages,p.physRanges,p.physFallback,
                           p.physical?unsigned(p.physUs/p.physical):0U);
+                const auto &g=p.parts;
+                IOLog("BALDUR-EXTDISP: delivery=%u paired=%u missing=%u early=%u before_us=%llu parent_us=%llu after_us=%llu parent_max=%llu after_max=%llu\n",
+                      tbExtFrames,g.paired,g.missing,g.beforeReturn,g.beforeUs,g.parentUs,g.afterUs,
+                      g.maxParentUs,g.maxAfterUs);
                 if(p.samples)
                     IOLog("BALDUR-EXTDISP: fences=%u samples=%u trim=%u writer=%u clear=%u unknown=%u busy=%u hit=%u miss=%u fail=%u avg_us=%u max_us=%u\n",
                           tbExtFrames,p.samples,p.trimmed,p.writer,p.clear,p.unknown,p.contended,
