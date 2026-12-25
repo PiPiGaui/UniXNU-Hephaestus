@@ -631,11 +631,103 @@ static int maskChain(id<MTLDevice> gpu, unsigned tiles, bool fixed=false, bool i
     return failures?37:0;
 }
 
+// Exercise metal blits rather than a shader decoder. BC7 has a 16-byte
+// payload per 4x4 block. Every check includes untouched blocks and padding.
+static int bc7(id<MTLDevice> gpu, bool byteOffset) {
+    if (!gpu.supportsBCTextureCompression) return baldurNativeError(30,"bc7-unsupported");
+    // Offset 1 and an interior non-block extent are NativeMetal regression
+    // inputs. Do not send these extension cases to other Metal implementations.
+    if (byteOffset && (object_getClass(gpu) != objc_lookUpClass("NMV2MetalDevice") ||
+                       ![gpu.name containsString:@"Adreno 840"]))
+        return baldurNativeError(31,"bc7-offset-requires-nmv2-a840");
+
+    id<MTLCommandQueue> queue = [gpu newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm width:32 height:16 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    if (!queue || !td) return baldurNativeError(32,"bc7-queue");
+    for (unsigned pass=0; pass<4; ++pass) @autoreleasepool {
+        const bool rect = (pass & 1) != 0, padded = (pass & 2) != 0;
+        const unsigned offset = byteOffset ? 1 : (padded ? 256 : 0);
+        const unsigned pitch = padded ? 256 : (rect ? 64 : 128);
+        const unsigned rows = rect ? 2 : 4;
+        const unsigned width = rect ? (byteOffset ? 10 : 12) : 32;
+        const unsigned height = rect ? (byteOffset ? 6 : 8) : 16;
+        const unsigned span = pitch * rows;
+        const unsigned total = offset + span + 64;
+        const unsigned srcX = rect ? 2 : 0, srcY = rect ? 1 : 0;
+        const unsigned dstX = rect ? 4 : 2, dstY = rect ? 2 : 1;
+        const unsigned blocks = (width+3)/4;
+        std::vector<uint8_t> src(total,0xea), expected(total,0x69);
+        std::vector<uint8_t> a(512,0x39), b(512,0x87), actual(512);
+        id<MTLTexture> ta = [gpu newTextureWithDescriptor:td];
+        id<MTLTexture> tb = [gpu newTextureWithDescriptor:td];
+        id<MTLBuffer> up = [gpu newBufferWithLength:total options:MTLResourceStorageModeShared];
+        id<MTLBuffer> down = [gpu newBufferWithLength:total options:MTLResourceStorageModeShared];
+        if (!ta || !tb || !up.contents || !down.contents) return baldurNativeError(33,"bc7-allocation");
+        const MTLRegion full = MTLRegionMake2D(0,0,32,16);
+        [ta replaceRegion:full mipmapLevel:0 withBytes:a.data() bytesPerRow:128];
+        [tb replaceRegion:full mipmapLevel:0 withBytes:b.data() bytesPerRow:128];
+        memset(down.contents,0x69,total);
+        for (unsigned row=0;row<rows;++row) {
+            const unsigned start = offset+row*pitch;
+            for (unsigned i=0;i<blocks*16;++i)
+                src[start+i] = uint8_t(i*7+row*29+pass*31+3);
+            memcpy(expected.data()+start,src.data()+start,blocks*16);
+            memcpy(a.data()+(srcY+row)*128+srcX*16,src.data()+start,blocks*16);
+        }
+        memcpy(up.contents,src.data(),total);
+        const unsigned x = rect ? srcX : 1, y = rect ? srcY : 1;
+        for (unsigned row=0;row<2;++row)
+            memcpy(b.data()+(dstY+row)*128+dstX*16,a.data()+(y+row)*128+x*16,rect ? 48 : 64);
+
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        if (!blit) return baldurNativeError(34,"bc7-encoder");
+        const MTLSize size = MTLSizeMake(width,height,1);
+        const MTLOrigin origin = MTLOriginMake(srcX*4,srcY*4,0);
+        [blit copyFromBuffer:up sourceOffset:offset sourceBytesPerRow:pitch sourceBytesPerImage:span
+                  sourceSize:size toTexture:ta destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+        [blit copyFromTexture:ta sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x*4,y*4,0)
+                   sourceSize:(rect ? size : MTLSizeMake(16,8,1)) toTexture:tb destinationSlice:0
+             destinationLevel:0 destinationOrigin:MTLOriginMake(dstX*4,dstY*4,0)];
+        [blit copyFromTexture:ta sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                     toBuffer:down destinationOffset:offset destinationBytesPerRow:pitch destinationBytesPerImage:span];
+        [blit endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted || cmd.error)
+            return baldurNativeError(35,"bc7-command",cmd.error.localizedDescription.UTF8String);
+
+        auto equal = [&](const char *part, const void *ptr, const std::vector<uint8_t> &want) {
+            const auto *got = static_cast<const uint8_t *>(ptr);
+            for (size_t i=0; i<want.size(); ++i) if (got[i]!=want[i]) {
+                fprintf(stderr,"bc7 pass=%u part=%s byte=%zu expected=%u got=%u\n",
+                        pass,part,i,unsigned(want[i]),unsigned(got[i]));
+                return false;
+            }
+            return true;
+        };
+        bool ok = equal("upload",up.contents,src);
+        ok &= equal("download",down.contents,expected);
+        [ta getBytes:actual.data() bytesPerRow:128 fromRegion:full mipmapLevel:0];
+        ok &= equal("texture-A",actual.data(),a);
+        std::fill(actual.begin(),actual.end(),0u);
+        [tb getBytes:actual.data() bytesPerRow:128 fromRegion:full mipmapLevel:0];
+        ok &= equal("texture-B",actual.data(),b);
+        if (!ok) return baldurNativeError(36,"bc7-data");
+        printf("bc7 offset=%u pitch=%u size=%ux%u blocks=%ux%u checked=%u\n",
+               offset,pitch,width,height,blocks,rows,total*2+1024);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [bc7|bc7-offset|draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -647,6 +739,8 @@ int main(int argc, char **argv) {
             if (!gpu) return baldurNativeError(8,"device");
             int rc;
             if (argc == 2) rc = probe(gpu);
+            else if (!strcmp(argv[2], "bc7")) rc = bc7(gpu,false);
+            else if (!strcmp(argv[2], "bc7-offset")) rc = bc7(gpu,true);
             else if (!strcmp(argv[2], "mask")) rc = maskChain(gpu,63);
             else if (!strcmp(argv[2], "mask62")) rc = maskChain(gpu,62);
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);

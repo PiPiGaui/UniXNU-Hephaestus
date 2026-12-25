@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R117 adds byte-checked BC7 transfers to the standalone probe. Host system Metal passed aligned cases. Native mock packets were inspected, A840 data pending. See records/2026-12-25-r117.md.",
   "R116 combines the R114 kernel and unchanged R108 native plugin. All 1024 blocks across four local images were checked. The tablet has not booted this candidate. See records/2026-12-25-r116.md.",
   "R115 adds a device-only Metal diagnostic and separate startup markers. Host discovery, fault simulation and rotation checks passed, device tests pending. See records/2026-12-25-r115.md.",
   "R114 keeps prior plans and retries RGB8 transfer unit calculation at higher link capacity, retries extended capability reads and accounts for slow final frames. Host checks only. See records/2026-12-25-r114.md.",

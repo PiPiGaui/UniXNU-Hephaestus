@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **纹理复制**　[R117](devices/baldur/records/2026-12-25-r117.md) 新增 BC7 上传、局部复制与下载校验。构建机整块测试通过，A840 非对齐数据待实测。
 - **本地候选**　[R116](devices/baldur/records/2026-12-25-r116.md) 采用 R114 内核，保留 R109 的原生插件、启动菜单与回退入口。四版逐块核验通过，尚未部署。
 
 - **桌面**　[原生 Metal 试验](devices/baldur/records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](devices/baldur/records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
@@ -177,6 +178,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R117](devices/baldur/records/2026-12-25-r117.md) checks BC7 uploads, subregions, downloads and padding. Aligned host cases passed. A840 data verification is pending.
 - [R116](devices/baldur/records/2026-12-25-r116.md) uses the R114 kernel with the same native plugin and boot menu as R109. Four images passed offline checks. Device validation is pending.
 - [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
 - [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
