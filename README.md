@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R140 已完整回读并正常重启](records/2026-12-25-r140.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。16 轮双屏移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
 
+- **外屏换帧间隔**　[R142](records/2026-12-25-r142.md) 在 4K120 两窗同时移动测试中，约 36.7% 的相邻确认间隔达到 12.5 毫秒，掉帧仍待解决。
 - **窗口移动计时**　[R141](records/2026-12-25-r141.md) 在 R140 上配对了 227 次移动通知的经过时间与线程 CPU 时间，尚未复现启动时的长帧。
 - **外屏复制协作**　[R140](records/2026-12-25-r140.md) 双屏同时移窗时，外屏从每秒 85.34 次锁存变为 86.96 次。反序测试差异很小，保留串行默认值。
 - **纹理回收测试**　[R139](records/2026-12-25-r139.md) 构建机按 A840 和 A740 的实际布局分别校验回收与恢复，36 组通过。未修改平板驱动。
@@ -255,9 +256,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R141 的实测索引与早期移植结果</summary>
+<summary>R38 至 R142 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R142 外屏确认间隔](records/2026-12-25-r142.md)。报告相邻确认的上下界和期间完成的移窗调用。
 
 [R141 窗口移动计时](records/2026-12-25-r141.md)。比较主线程耗时、请求频率和外屏实际锁存。
 
@@ -499,6 +502,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R140 passed full readback and rebooted](records/2026-12-25-r140.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in 16 dual-screen runs. Earlier restarts and wake failures remain under investigation.
 
+- [R142](records/2026-12-25-r142.md) measured external flip confirmation intervals on R140. With both test windows moving at 4K120 output, 36.7% reached 12.5 ms.
 - [R141](records/2026-12-25-r141.md) pairs AppKit event latency with thread CPU time on the R140 desktop. Startup stalls remain under investigation.
 - [R140](records/2026-12-25-r140.md) measured 85.34 external latches per second with serial copies and 86.96 with parallel copies. The gain nearly disappeared in reverse order. Serial remains the default.
 - [R139](records/2026-12-25-r139.md) checks purge and restore on two simulated GPU families across three builds. No tablet change.
