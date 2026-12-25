@@ -991,7 +991,24 @@ static void watchWindowDisplay(CGDirectDisplayID, CGDisplayChangeSummaryFlags, v
 
 struct LatchTrace {
     struct Edge { uint64_t before, after, lo, hi; };
+    // A snapshot from the last read that still showed the OLD DP count.
+    // The governor is sampled separately and may be many milliseconds old.
+    struct Load { uint64_t readEnd, stampUs, demand, cap, panel, changed; };
     std::vector<Edge> edges;
+    std::vector<Load> loads;
+    Load previous{};
+    bool trackLoad = false;
+    uint64_t firstReadEnd = 0;
+    static bool number(const char *text, const char *name, uint64_t &value) {
+        const char *key = strstr(text,name);
+        if (!key) return false;
+        key += strlen(name);
+        if (*key<'0' || *key>'9') return false;
+        errno = 0;
+        char *end = nullptr;
+        value = strtoull(key,&end,10);
+        return !errno && (!*end || *end==' ');
+    }
     std::atomic<bool> stop{false};
     std::thread worker;
     uint64_t first = 0, last = 0, prior = 0, widest = 0;
@@ -1007,26 +1024,42 @@ struct LatchTrace {
             ++failed;
             return;
         }
-        const char *key = strstr(text," dp_latches=");
-        if (!key || key[12]<'0' || key[12]>'9') { ++failed; return; }
-        char *end = nullptr;
-        errno = 0;
-        const uint64_t count = strtoull(key+12,&end,10);
-        if (errno || (*end && *end!=' ')) { ++failed; return; }
-        if (!a || b<a || (reads && (a<prior || count<last))) { valid=false; return; }
-        if (!reads) first=count;
+        uint64_t count = 0;
+        Load current{};
+        if (!number(text," dp_latches=",count) ||
+            (trackLoad && (!number(text," stamp_us=",current.stampUs) ||
+             !number(text," gpu_demand_mhz=",current.demand) ||
+             !number(text," gpu_cap_mhz=",current.cap) ||
+             !number(text," panel_swaps=",current.panel)))) {
+            ++failed;
+            return;
+        }
+        if (!a || b<a || (reads && (a<prior || count<last ||
+            (trackLoad && (a<previous.readEnd || current.panel<previous.panel ||
+                           current.stampUs<previous.stampUs))))) { valid=false; return; }
+        if (!reads) { first=count; firstReadEnd=b; }
         else {
             widest=std::max(widest,b-prior);
-            if (count>last) edges.push_back({last,count,prior,b});
+            if (count>last) {
+                edges.push_back({last,count,prior,b});
+                if (trackLoad) loads.push_back(previous);
+            }
+        }
+        if (trackLoad) {
+            current.readEnd=b;
+            current.changed=(reads && current.panel!=previous.panel) ? b : previous.changed;
+            previous=current;
         }
         last=count;
         prior=a;
         ++reads;
     }
-    bool start(unsigned seconds) {
+    bool start(unsigned seconds, bool load) {
         if (CGDisplayRegisterReconfigurationCallback(watchWindowDisplay,nullptr)!=kCGErrorSuccess)
             return false;
         edges.reserve((seconds+2)*256);
+        trackLoad=load;
+        if (trackLoad) loads.reserve(edges.capacity());
         worker=std::thread([this] {
             while (!stop.load()) {
                 sample();
@@ -1045,8 +1078,17 @@ struct LatchTrace {
     void emit() const {
         printf("latch-trace first=%llu last=%llu reads=%u failed=%u widest_ns=%llu edges=%zu\n",
                first,last,reads,failed,widest,edges.size());
-        for (const auto &q : edges)
-            printf("latch-edge before=%llu after=%llu lo=%llu hi=%llu\n",q.before,q.after,q.lo,q.hi);
+        if (trackLoad) printf("latch-load first_read_end=%llu\n",firstReadEnd);
+        for (size_t i=0; i<edges.size(); ++i) {
+            const auto &q=edges[i];
+            printf("latch-edge before=%llu after=%llu lo=%llu hi=%llu",q.before,q.after,q.lo,q.hi);
+            if (trackLoad) {
+                const auto &v=loads[i];
+                printf(" read_end=%llu stamp_us=%llu demand=%llu cap=%llu panel=%llu changed=%llu",
+                       v.readEnd,v.stampUs,v.demand,v.cap,v.panel,v.changed);
+            }
+            printf("\n");
+        }
     }
 };
 
@@ -1058,7 +1100,7 @@ static int64_t eventThreadNs() {
 
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
                       NSRect cover, NSRect region, const char *material, bool over, bool steps,
-                      bool checkSession, NSSize size, bool webkit, bool eventCPU, bool latchTiming) {
+                      bool checkSession, NSSize size, bool webkit, bool eventCPU, bool latchTiming, bool latchLoad) {
     if (checkSession && desktopSession(0)) return 75;
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6+(webkit ? 10 : 0))*NSEC_PER_SEC),
@@ -1209,7 +1251,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
     LatchTrace trace;
-    if (latchTiming && !trace.start(seconds)) return 4;
+    if (latchTiming && !trace.start(seconds,latchLoad)) return 4;
     const WindowClock startClock = steps ? windowClock() : WindowClock{};
     const double begin=ms(),end=begin+(seconds+1)*1000.;
     double next=begin,last=0;
@@ -2113,7 +2155,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             // effect in front so its source changes during movement.
             const char *material = nullptr;
             bool over = false, steps = false, checkSession = false, webkit = false;
-            bool eventCPU = false, latchTiming = false;
+            bool eventCPU = false, latchTiming = false, latchLoad = false;
             NSSize size = NSZeroSize;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
@@ -2122,6 +2164,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
                 else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
                 else if (!latchTiming && !strcmp(argv[i],"--latch-timing")) latchTiming = true;
+                else if (!latchLoad && !strcmp(argv[i],"--latch-load")) latchLoad = true;
                 else if (!eventCPU && !strcmp(argv[i],"--event-cpu")) eventCPU = true;
                 else if (!webkit && !strcmp(argv[i],"--webkit")) webkit = true;
                 else if (!size.width && !strncmp(argv[i],"--size=",7)) {
@@ -2156,9 +2199,9 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
             if ((over && !material) || (material && NSIsEmptyRect(cover)) ||
                 (steps && seconds>120) || (eventCPU && !steps) ||
-                (latchTiming && (!steps || strcmp(argv[1],"external-window")))) return 2;
+                ((latchTiming || latchLoad) && (!steps || strcmp(argv[1],"external-window")))) return 2;
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
-                              cover,region,material,over,steps,checkSession,size,webkit,eventCPU,latchTiming);
+                              cover,region,material,over,steps,checkSession,size,webkit,eventCPU,latchTiming || latchLoad,latchLoad);
         }
         if (!strcmp(argv[1],"ext-pacing") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtPacing"),unsigned(argv[2][0]-'0'));
