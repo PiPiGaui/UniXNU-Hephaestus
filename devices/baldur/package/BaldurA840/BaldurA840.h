@@ -40,15 +40,23 @@ void baldur_a840_pool_reserve(void);
 int baldur_a840_bringup_sync(int target_level);
 uint32_t baldur_a840_input_bits(void);
 
+#define BALDUR_GPU_MAX_BOS 8192u
+
 int baldur_a840_open(void);
 void baldur_a840_close(int client);
 void baldur_a840_window(int client, uint64_t *start, uint64_t *size);
 int baldur_a840_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
+int baldur_a840_bo_alloc_paged(int client, uint64_t *pages, uint32_t n, void *ref, uint64_t *handle);
+void baldur_a840_bo_paged_fail(void);
+bool baldur_a840_bo_has_slot(void);
+void baldur_a840_flush_pages(const uint64_t *pages, uint32_t n);
 int baldur_a840_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
 int baldur_a840_bo_free(int client, uint64_t handle);
 int baldur_a840_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes, uint32_t *leases);
 int baldur_a840_bo_unmap_lease(int client, uint64_t handle, uint32_t expected_token, uint32_t *token, uint32_t *leases);
 int baldur_a840_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+int baldur_a840_token_begin(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **backing);
+void baldur_a840_token_end(int client, uint32_t token, bool *still_leased);
 int baldur_a840_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
 /* Inline wire records, possibly unaligned. The UserClient verifies the ABI layout. */
 struct baldur_a840_ib {
@@ -79,6 +87,7 @@ int baldur_a840_bo_import(int client, uint64_t *pages, uint32_t n, void *ref, bo
 void baldur_a840_release_ref(void *ref, bool scanout);
 void baldur_a840_io_free_data(void *ptr, uint32_t len);
 uint64_t baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa);
+uint32_t baldur_a840_read_paged_u32(void *ref, uint64_t off, uint64_t pa);
 
 #ifdef __cplusplus
 /* IOKit UserClient / AGXAccelerator hooks across BaldurA840Uc.cpp, BaldurA840Accel.cpp, BaldurA840Start.cpp */

@@ -23,13 +23,18 @@ HOST = r"""
 #define proc_selfname(buf,n) ((buf)[0]=0)
 #define kalloc_data(n,flags) malloc(n)
 #define kfree_data(p,n) free(p)
-static unsigned transferred, disposed;
+static unsigned transferred, disposed, refs_released;
 static void baldur_a840_io_free_data(void *p, uint32_t n) {
-    assert(n==sizeof(uint64_t) && *(uint64_t*)p==4096);
+    assert(n>=sizeof(uint64_t) && (n%sizeof(uint64_t))==0 && *(uint64_t*)p==4096);
     ++disposed;
     free(p);
 }
-#define baldur_a840_release_ref(r,s) ((void)0)
+static void baldur_a840_release_ref(void *r, bool s) {
+    if (r) {
+        assert(!s);
+        ++refs_released;
+    }
+}
 static int smmu_unmap_expect;
 static int smmu_unmap_fail;
 static unsigned smmu_unmap_calls;
@@ -220,39 +225,101 @@ static void fragments(void) {
 }
 static void quarantine(void) {
     /* Simulate an SMMU TLBSYNC timeout on unmap: pages must NOT return to pool or VM. */
-    uint64_t h_pool = 0, h_imp = 0;
+    uint64_t h_pool = 0, h_imp = 0, h_paged = 0;
     assert(!baldur_a840_bo_alloc(0, PAGE, 12, &h_pool));
     assert(!import_page(&h_imp));
+    uint64_t *pp = malloc(2 * sizeof(*pp));
+    assert(pp);
+    pp[0] = 4096; pp[1] = 8192;
+    assert(!baldur_a840_bo_alloc_paged(0, pp, 2, (void*)0xbeef, &h_paged));
+    ++transferred;
     const uint64_t before_q = gpu_stat_tlb_quarantined;
-    const unsigned before_disp = disposed;
+    const unsigned before_disp = disposed, before_refs = refs_released;
     smmu_unmap_expect = 1;
     smmu_unmap_fail = 1;
     smmu_unmap_calls = 0;
     pthread_mutex_lock(&gpu_lock);
     struct gpu_bo *bp = gpu_bo_get(0, h_pool);
     struct gpu_bo *bi = gpu_bo_get(1, h_imp);
-    assert(bp && bi);
+    struct gpu_bo *bg = gpu_bo_get(0, h_paged);
+    assert(bp && bi && bg && bg->owned_paged);
     uint64_t off_pool = bp->off;
     uint64_t *imp_pages = bi->pages;
+    uint64_t *paged_pages = bg->pages;
     bp->iova = 0x10000000ULL;
     bi->iova = 0x20000000ULL;
+    bg->iova = 0x30000000ULL;
     gpu_bo_release(bp);
     gpu_bo_release(bi);
-    assert(!gpu_bo_get(0, h_pool) && !gpu_bo_get(1, h_imp));
+    gpu_bo_release(bg);
+    assert(!gpu_bo_get(0, h_pool) && !gpu_bo_get(1, h_imp) && !gpu_bo_get(0, h_paged));
     pthread_mutex_unlock(&gpu_lock);
     smmu_unmap_expect = 0;
     smmu_unmap_fail = 0;
-    assert(smmu_unmap_calls == 2);
-    assert(gpu_stat_tlb_quarantined == before_q + 2);
-    assert(disposed == before_disp);
-    char qinfo[960];
+    assert(smmu_unmap_calls == 3);
+    assert(gpu_stat_tlb_quarantined == before_q + 3);
+    assert(disposed == before_disp && refs_released == before_refs);
+    assert(gpu_paged_live == 0 && gpu_paged_bytes == 0);
+    char qinfo[1152];
     assert(!gpu_pool_read(NULL,NULL,0,qinfo));
-    assert(strstr(qinfo,"tlb_quarantined=2"));
+    assert(strstr(qinfo,"tlb_quarantined=3"));
     /* Reclaim intentionally quarantined synthetic allocations so empty() & ASan stay clean. */
     gpu_pool_free(off_pool, PAGE);
     free(imp_pages);
-    ++disposed;
+    free(paged_pages);
+    disposed += 2;
     gpu_stat_tlb_quarantined = before_q;
+    empty();
+}
+static void paged_bo(void) {
+    /* Verify kernel-owned paged BO lifecycle, CPU map pinning, unmap race & stats. */
+    uint64_t h_imp = 0, h_paged = 0;
+    uint32_t tok = 0, leases = 0;
+    uint64_t pa = 99, bytes = 0;
+    void *backing = NULL;
+    assert(!import_page(&h_imp));
+    assert(baldur_a840_bo_lease(1, h_imp, 1, &tok, &bytes, &leases) == EINVAL);
+    drop(1, h_imp);
+
+    uint64_t *pages = malloc(4 * sizeof(*pages));
+    assert(pages);
+    for (unsigned k = 0; k < 4; ++k) pages[k] = 4096ULL * (k + 1);
+    const unsigned refs_before = refs_released;
+    assert(baldur_a840_bo_has_slot());
+    assert(!baldur_a840_bo_alloc_paged(0, pages, 4, (void*)0x1234, &h_paged));
+    ++transferred;
+    assert(gpu_paged_live == 1 && gpu_paged_bytes == 4 * PAGE);
+
+    assert(!baldur_a840_bo_lease(0, h_paged, 1, &tok, &bytes, &leases));
+    assert(tok >= 1 && tok <= GPU_MAX_BOS && bytes == 4 * PAGE && leases == 1);
+    assert(baldur_a840_token_phys(0, tok, &pa, &bytes) == EINVAL);
+    assert(!baldur_a840_token_begin(0, tok, &pa, &bytes, &backing));
+    assert(pa == 0 && bytes == 4 * PAGE && backing == (void*)0x1234);
+    assert(gpu_bos[tok - 1].map_pins == 1);
+    bool still = false;
+    baldur_a840_token_end(0, tok, &still);
+    assert(still && gpu_bos[tok - 1].map_pins == 0);
+
+    /* Simulate concurrent BoCpuUnmap while clientMemoryForType holds map_pins. */
+    assert(!baldur_a840_token_begin(0, tok, &pa, &bytes, &backing));
+    uint32_t utok = 0, uleases = 99;
+    assert(!baldur_a840_bo_unmap_lease(0, h_paged, tok, &utok, &uleases));
+    assert(utok == tok && uleases == 0);
+    assert(gpu_bos[tok - 1].map_pins == 1);
+    baldur_a840_token_end(0, tok, &still);
+    assert(!still && gpu_bos[tok - 1].map_pins == 0);
+
+    char pinfo[1152];
+    assert(!gpu_pool_read(NULL,NULL,0,pinfo));
+    assert(strstr(pinfo, "paged_allocs=1 paged_live=1 paged_bytes=16384 paged_fail=0"));
+    drop(0, h_paged);
+    assert(refs_released == refs_before + 1);
+    assert(gpu_paged_live == 0 && gpu_paged_bytes == 0);
+    baldur_a840_bo_paged_fail();
+    assert(!gpu_pool_read(NULL,NULL,0,pinfo));
+    assert(strstr(pinfo, "paged_allocs=1 paged_live=0 paged_bytes=0 paged_fail=1"));
+    gpu_paged_allocs = 0;
+    gpu_paged_fail = 0;
     empty();
 }
 enum { THREADS=8, RUNS=2048 };
@@ -289,7 +356,7 @@ int main(void) {
     uint64_t large;
     assert(!baldur_a840_bo_alloc(0,1u<<20,12,&large));
     drop(0,large);
-    char info[960];
+    char info[1152];
     pthread_mutex_lock(&gpu_lock);
     assert(gpu_pool_read(NULL,NULL,0,info)==EBUSY);
     pthread_mutex_unlock(&gpu_lock);
@@ -298,6 +365,7 @@ int main(void) {
     assert(strstr(info,"n1=1 bytes1=262144 zero_ns1=1 relock_ns1=1 overlap1=1 "));
     assert(strstr(info,"n2=1 bytes2=1048576 zero_ns2=1 relock_ns2=1 overlap2=0"));
     assert(strstr(info,"n3=3 bytes3=25178112 zero_ns3=3 relock_ns3=0 overlap3=0"));
+    paged_bo();
     quarantine();
     pthread_t th[THREADS];
     for (int i=0;i<THREADS;i++)
@@ -308,7 +376,7 @@ int main(void) {
     for (unsigned i=0;i<4;i++) total+=gpu_clear_stats[i].count;
     assert(total==THREADS*RUNS+11);
     free(pool);
-    puts("OK: 3 mapping faults, 4097 extents, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
+    puts("OK: 3 mapping faults, 8193 extents, paged BO, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
 }
 """
 
@@ -422,7 +490,9 @@ def source():
         part("int\nbaldur_a840_open("),
         part("static unsigned\ngpu_client_release_locked("),
         part("static unsigned gpu_bo_cursor;", "int\nbaldur_a840_bo_map("),
+        part("int\nbaldur_a840_bo_lease(", "int\nbaldur_a840_bo_import("),
         part("int\nbaldur_a840_bo_import("),
+        part("int\nbaldur_a840_token_phys(", "void\nbaldur_a840_flush_pages("),
         TEST,
     ))
 

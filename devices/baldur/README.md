@@ -25,8 +25,9 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R152](records/2026-12-25-r152.md) 已部署至 Y700（兼容桌面驱动），修复 R151 外屏 DP AUX 轮询卡顿（提速 616×，4K120 HBR3×4 一次锁定、`36,478+` 锁存零欠载）与音频双重衰减；8 轮双屏 4K120 ABBA+BAAB 实证联合调度 `7/1/1` 提升内屏交换 +5.42%、应用 1% low +24.31%、`miss_16.67ms` −86.67%（外屏锁存率持平 `83.88` vs `83.59 Hz`），蓝牙首会话冷启动零超时。同时捕获重型网页+双屏触发 `1024 MiB` GPU 显存池碎片耗尽与 ADSP 冷启动错峰参数未匹配 `wifi=3`，转入 R153 修复。
+**最近一次真机验证**　[R153](records/2026-12-25-r153.md) 已通过在线 `boot_b` 更新部署至 Y700（兼容桌面驱动），完整修复 R152 实机暴露的重型网页显存耗尽与 ADSP 冷启动错峰问题：新增 `8192` 槽位与非连续按页 GPU 显存回退（单/双客户端实测 `1.7–1.91 GiB` 零失配零泄漏，用户重型网页恢复正常打开且 `WebKit.GPU` CPU 由 `82%` 降至 `12–15%`）；ADSP 命中 `wifi=3` 错峰 `wq=0` 零超时，`AW88480` 实报 `vol=86% / att=109`（`+7.5 dB`）；默认启用联合调度 `7/1/1` 与外屏 `200 µs` 分段锁存，PG27UCDM 4K120 `21.28 ms` 一次锁定，`latch_us` 降至 `4318 / 4588 µs`，双屏内屏交换升至 `99.60 /s`（+9.04%，`dp_under=0`，`dp_per_s` 为 `81.06 Hz`）。
 
+- **GPU 按页显存回退、ADSP 错峰与联合调度默认化（真机已验）**　[R153](records/2026-12-25-r153.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`）：实证 `1.7–1.91 GiB` GPU 显存无错字零泄漏、`check151 bench` `1256.49 FP32 GFLOPS / 49.17 GB/s`、ADSP `wq=0` 与 `vol=86% / att=109`、外屏 4K120 `latch_us` −358 至 −831 µs 及重型网页恢复正常显示；同时定位兼容桌面 `WindowServer` 占 `85–94%` CPU 与默认 `70 °C` 温控墙将 GPU 压在 `1000 MHz`，转入 R154 推进 DPU13 硬件翻页与 NativeMetal 桌面验证。
 - **DP AUX / 音频修复与双屏 4K120 实测（真机已验）**　[R152](records/2026-12-25-r152.md) 修复 SM8850P `DP_AUX_TRANS_CTRL` `GO` 位不自清零导致的 300–550 ms/次卡顿与音频音量双重衰减（`40% → 88%`），明确 TB323FU 3 属性 AVB2 签名约束；实机完成 8 轮双屏 4K120 ABBA/BAAB（TSENS5 ch11 DDR 传感 `65.8–67.7 °C`）、蓝牙首会话、Wi-Fi 0 丢包与 DPU13 Phase-0 寄存器普查，并捕获 `1024 MiB` GPU 显存池耗尽瓶颈。
 - **内核稳定性与全外设上机（真机已验）**　[R151](records/2026-12-25-r151.md) 在 Y700 实机验证 `BaldurBootResetReason` 发布、蓝牙第 1 会话零超时、ADSP AudioReach + 双 AW882xx 外放音乐出声、TSENS5 DDR 传感与触控/手写笔 `displayUUID` 配对；暴露的 DP AUX 与音量问题已由 R152 修正。
 - **原生图形独立实测（真机独立进程已验，未替换桌面）**　[R150](records/2026-12-25-r150.md) 在 Y700 完成 60 进程 ABBA+BAAB 与 `rotate-ab` 实测（全部 0 像素失配、`7,471` 次提交 `issued==retired`）：`shared-rw` **−19.62%**、`layers` **−2.29%**、`rt-private` **−1.50%**（`workerToSchedule −38.1%`）、`nocopy-rw` 退休后直通 IOSurface `dc civac 30 MiB (60/60)`，`textures12`（+1.11%）与 `buffers`（+3.44%）轻微回退如实保留。
@@ -147,7 +148,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 | NativeMetal | 实验 | 系统桌面、计算及离屏绘制通过。Safari 出现过一次 Canvas 2D 读回异常，重启应用后未复现 |
 | CPU 与温控 | 部分可用 | 8 核运行，CPU 和 GPU 可分别设置降频起点。[11 路 GPU 测温](records/2026-12-24-r67.md)已验证，日常 GPU 策略仍参考 CPU 热点 |
 | 电池与 PD | 部分可用 | 可读电量、温度和电流。自动旁路默认关闭，通过限制电池充电电流维持小电流，尚未确认电池物理隔离。R67 接电后曾意外重启一次，原因待查 |
-| 蓝牙与音频 | 调试中 | 蓝牙控制器可识别，HCI 仍会超时。CoreAudio 已接入，扬声器播放和麦克风录音待验 |
+| 蓝牙与音频 | 部分可用 | R151–R153 连续实证蓝牙冷启动第 1 会话零超时上线并扫描发现附近设备（配对重连待测）；ADSP AudioReach + 双 AW882xx 功放已实机出声（R153 实报 `vol=86% / att=109`，麦克风录音待验） |
 | 视频与睡眠 | 待验证 | Iris 硬件编解码、整机休眠和唤醒后外设恢复尚未通过完整测试 |
 
 ### 源码导航
@@ -265,13 +266,17 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R151 的实测索引与早期移植结果</summary>
+<summary>R38 至 R153 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
 
-[R151 静默重启加固、显示同步、4K120、联合调频与外设修复](records/2026-12-25-r151.md)。已完成全量内核、AVB2 签名启动镜像、用户态组件编译与 7 套主机验证，尚未部署或实机验证。
+[R153 GPU 非连续按页 BO 显存回退、ADSP 冷启动错峰、外屏 200 µs 分段锁存与联合调度默认启用](records/2026-12-25-r153.md)。已通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700 实机验证。
 
-[R150 NativeMetal 缓存维护、视觉修复与同步](records/2026-12-25-r150.md)。已构建 arm64e 4096 字节页签名包并通过主机对照，尚未部署或实机验证。
+[R152 DP AUX 616× 修复、音频音量映射与双屏 4K120 联合调度 8 轮实测](records/2026-12-25-r152.md)。已完整 3 属性 AVB2 签名并在 Y700 实机验证。
+
+[R151 静默重启加固、显示同步、4K120、联合调频与外设修复](records/2026-12-25-r151.md)。已在 Y700 实机验证；暴露的 DP AUX 与音量问题已由 R152/R153 修正。
+
+[R150 NativeMetal 缓存维护、视觉修复与同步](records/2026-12-25-r150.md)。已在 Y700 实机完成 60 进程独立探针 ABBA+BAAB 验证（未替换桌面）。
 
 [R149 启动记录与内屏等待](records/2026-12-25-r149.md)。兼容桌面对照与内屏诊断窗口修正。
 
@@ -520,15 +525,16 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 | Subsystem | Verified behavior | Limitations |
 | --- | --- | --- |
 | Tablet | 3040 × 1904 landscape desktop, GPU rotation, brightness, five simultaneous touches, scrolling, pinch and three-finger gestures | Hardware VSync, automatic DPU plane assignment and compressed scanout |
-| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge | Bluetooth HCI timeouts, audio playback and recording, sleep and wake |
+| Connectivity | Wi-Fi, SSH, USB keyboards and mice on either port, external display alongside a USB hub on the short edge, Bluetooth cold-boot Session 1 BLE discovery, ADSP AudioReach + dual AW882xx speaker playback | Bluetooth pairing/reconnect, microphone recording, sleep and wake |
 | Displays | Plug a USB-C monitor into the long edge after login. Arrange displays in System Settings. Direct extension has worked at 1440p120 and 4K120 with 2× HiDPI | A monitor attached at boot has triggered an I/O timeout. Mode changes can fall back. The tested 4K120 link used 6 bits per channel |
 | Graphics | WindowServer and the rotation service ran on the experimental NativeMetal driver. The previous backend remains available | App compatibility, fast window movement and sustained frame pacing |
 | Power | XNU Edge scheduling across two clusters, adjustable CPU and GPU thresholds, battery telemetry and opt-in PD charging control | GPU policy still uses CPU temperatures by default. Other chargers and sustained loads need testing |
 
 ### Display and charging measurements
 
-**Last device test**　[R152](records/2026-12-25-r152.md) is deployed and running on TB323FU (compatibility desktop). Fixing the R151 SM8850 DP AUX GO-bit poll stall sped up LTTPR AUX 616× (`530 → 0.86 ms`) and locked 4K120 HBR3×4 on first try (`36,478+` latches, `0` underruns). Eight dual-4K120 ABBA/BAAB rounds comparing default `0/0/0` vs opt-in joint `7/1/1` raised panel swaps +5.42%, app 1% low +24.31%, and cut `miss_16.67ms` by 86.67% while external latch rate stayed flat (`83.88` vs `83.59 Hz`). Live Safari+4K120 browsing exposed fixed `1024 MiB` contiguous GPU pool exhaustion (`bo_alloc ENOMEM free=19/1024 MiB max=8 MiB`) and an ADSP cold-boot `wifi=3` stagger miss, queued for R153.
+**Last device test**　[R153](records/2026-12-25-r153.md) is deployed online via double-readback `boot_b` update on TB323FU (compatibility desktop, inner UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`), resolving all three R152 live bottlenecks: 8192-slot GPU non-contiguous paged BO fallback reached `1.7–1.91 GiB` live VRAM with `0` mismatches/`0` leaks (fixing heavy Safari webpage stalls; `WebKit.GPU` CPU `82% → 12–15%`), ADSP `wifi=3` stagger (`2500 ms`, `wq=0`) brought dual AW88480 speakers up at `vol=86% / att=109` (`+7.5 dB` vs R151), and default-on joint `7/1/1` + segmented `200 µs` DP latch locked 4K120 in `21.28 ms` (`latch_us` `4318 / 4588 µs`, dual-4K120 panel swaps `99.60 /s` +9.04%, `dp_under=0`, `dp_per_s` `81.06 Hz`).
 
+- [R153](records/2026-12-25-r153.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies `1.7–1.91 GiB` paged GPU VRAM, `check151 bench` (`1256.49 FP32 GFLOPS / 49.17 GB/s`), ADSP `wq=0` cold-boot + `vol=86% / att=109`, segmented `200 µs` DP latch, default joint `7/1/1`, and heavy webpage recovery; isolates remaining compat `WindowServer` CPU (`85–94%`) and `70 °C` thermal `1000 MHz` GPU cap for R154.
 - [R152](records/2026-12-25-r152.md) fixes the R151 DP AUX GO-bit stall and audio volume double-attenuation (`40% → 88%`), documents the TB323FU 3-property AVB2 signing requirement (`2368 B` VBMeta), verifies 8-round dual-4K120 ABBA/BAAB with live TSENS5 ch11 DDR sensing (`65.8–67.7 °C`), Bluetooth cold-boot Session 1, Wi-Fi 0% loss, DPU13 Phase-0 register census, and captures the `1024 MiB` GPU pool bottleneck.
 - [R151](records/2026-12-25-r151.md) verified `BaldurBootResetReason`, Bluetooth cold-boot Session 1 with zero HCI timeouts, audible ADSP AudioReach + dual AW882xx speaker playback, TSENS5 DDR readings, and Touch/Pen `displayUUID` pairing on the tablet; the two live regressions (DP AUX and low speaker volume) were addressed in R152.
 - [R150](records/2026-12-25-r150.md) completed standalone 60-process ABBA+BAAB and `rotate-ab` validation on the tablet (`0` pixel mismatches, `7,471` submits `issued==retired`, desktop unchanged): `shared-rw` **−19.62%**, `layers` **−2.29%**, `rt-private` **−1.50%** (`workerToSchedule −38.1%`), `nocopy-rw` `30.00 MiB` post-fence direct IOSurface `dc civac` (`60/60`); slight regressions on `textures12` (+1.11%) and `buffers` (+3.44%) noted honestly.

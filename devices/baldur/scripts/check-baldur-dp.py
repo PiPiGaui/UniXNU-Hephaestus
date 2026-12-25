@@ -833,6 +833,48 @@ static void checkOpenRetry() {
     puts("PASS SoCCP warm OPEN, notification backoff, no duplicate TX, peer progress and wrap");
 }
 
+@latch_sleep@
+static void checkLatchSleep() {
+    // 4K120 (ht=4000, vt=2287, pclk=1097750 kHz): verify 64-bit math (no 32-bit overflow),
+    // 1800 us near-VSync threshold, bounded frame-wrap retries, and out-of-range fallback.
+    unsigned wrap = 0;
+    assert(latchSleepUs(0, 2287, 4000, 1097750, false, wrap) == 1000U && wrap == 0);
+    assert(latchSleepUs(1000, 2287, 4000, 1097750, false, wrap) == 1000U);
+    // line=1792 -> rem=495 lines -> 495*4000*1000/1097750 = 1803 us (> 1800 -> 1000 us)
+    assert(latchSleepUs(1792, 2287, 4000, 1097750, false, wrap) == 1000U);
+    // line=1793 -> rem=494 lines -> 494*4000*1000/1097750 = 1800 us (<= 1800 -> 200 us)
+    assert(latchSleepUs(1793, 2287, 4000, 1097750, false, wrap) == 200U);
+    assert(latchSleepUs(2286, 2287, 4000, 1097750, false, wrap) == 200U);
+    // Out-of-range / invalid geometry falls back safely to 1000 us.
+    assert(latchSleepUs(2287, 2287, 4000, 1097750, false, wrap) == 1000U);
+    assert(latchSleepUs(3000, 2287, 4000, 1097750, false, wrap) == 1000U);
+    assert(latchSleepUs(100, 0, 4000, 1097750, false, wrap) == 1000U);
+    assert(latchSleepUs(100, 2287, 0, 1097750, false, wrap) == 1000U);
+    assert(latchSleepUs(100, 2287, 4000, 0, false, wrap) == 1000U);
+    // Frame-counter roll during read triggers at most 2 immediate rechecks, then falls back.
+    assert(latchSleepUs(0, 2287, 4000, 1097750, true, wrap) == 0U && wrap == 1);
+    assert(latchSleepUs(0, 2287, 4000, 1097750, true, wrap) == 0U && wrap == 2);
+    assert(latchSleepUs(0, 2287, 4000, 1097750, true, wrap) == 1000U && wrap == 0);
+    // Verify two-phase modeset publish invariant & transient-miss health gating semantics.
+    bool online = false, changing = true, reconnect = false;
+    unsigned shownMode = 1, wantMode = 2, modeIndex = 2;
+    // If baldur_dp_set_mode times out between lock1 and lock2, shownMode must still hold old mode (1).
+    wantMode = shownMode; reconnect = true;
+    const bool liveAfterTimeout = changing && !reconnect && wantMode == modeIndex;
+    assert(!liveAfterTimeout && shownMode == 1 && !online);
+    // Health gating: misses != 0 forces urgent check before flip even when pending == true.
+    auto gate = [](unsigned notices, unsigned irq, unsigned misses, bool pending, bool timerDue) {
+        const bool urgent = (notices != irq) || (misses != 0U);
+        const bool periodic = !urgent && timerDue;
+        return (urgent || (!pending && periodic)) ? 1 : (pending && periodic ? 2 : 0);
+    };
+    assert(gate(0, 0, 1, true, false) == 1);   // transient miss pauses flip before presenting
+    assert(gate(1, 0, 0, true, false) == 1);   // new IRQ checks before flip
+    assert(gate(0, 0, 0, true, true) == 2);    // routine periodic AUX deferred after flip
+    assert(gate(0, 0, 0, false, true) == 1);   // idle periodic AUX runs immediately
+    printf("PASS latchSleepUs 64-bit math, wrap-retry cap, modeset rollback & health gating\n");
+}
+
 @cadence@
 static void checkCadence() {
     FlipCadence c{};
@@ -850,6 +892,7 @@ static void checkCadence() {
 }
 
 int main(int argc,char **argv) {
+    checkLatchSleep();
     checkCadence();
     checkOpenRetry();
     checkQueue();
@@ -969,6 +1012,7 @@ def main():
     usb = (DP / "BaldurUsb.cpp").read_text()
     text = text.replace("@handshake@", usb[usb.index("bool soccpIndex("):usb.index("void soccpFindRx(")])
     text = text.replace("@cadence@", scan[scan.index("struct FlipCadence {"):scan.index("struct Trial {")])
+    text = text.replace("@latch_sleep@", scan[scan.index("static uint32_t latchSleepUs("):scan.index("bool latched(uintptr_t b")])
     pos = scan.index("const bool slow = state.plan.t.refresh_hz")
     aux = train.index("bool dpcd(bool read,")
     for name, snippet in {

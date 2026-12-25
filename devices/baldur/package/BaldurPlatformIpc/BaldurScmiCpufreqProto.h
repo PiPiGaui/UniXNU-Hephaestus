@@ -214,6 +214,7 @@ uint32_t wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domai
                                       uint32_t valid_mask, uint32_t hottest_bit);
 #ifdef KERNEL
 uint32_t baldur_cpu_joint_policy_get(void);
+void     baldur_cpu_joint_policy_set(uint32_t value);
 #endif
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],

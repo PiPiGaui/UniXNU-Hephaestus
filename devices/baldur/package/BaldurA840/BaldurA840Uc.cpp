@@ -39,6 +39,7 @@ static_assert(sizeof(baldur_a840_access) == sizeof(NativeAdrenoAbiSubmitAccessLe
     "A840 legacy access manifest layout mismatch");
 
 extern "C" void proc_selfname(char *, int);
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #ifndef BALDUR_A840_GOP_PRESENTER
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -130,7 +131,7 @@ baldur_import_pages(IOMemoryDescriptor *md, IOByteCount offset, bool panelTail, 
 #define BALDUR_GPU_TUNNEL         0x4e544e4cu  /* 'NTNL' */
 #define BALDUR_GPU_PROBE          0xffffffffu
 #define BALDUR_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16u * sizeof(NativeAdrenoAbiSubmitBuffer))
-#define BALDUR_GPU_TOKENS         4096u
+#define BALDUR_GPU_TOKENS         BALDUR_GPU_MAX_BOS
 #define BALDUR_MAX_BO_BYTES       (256ull << 20)
 
 static_assert(offsetof(NativeAdrenoAbiSubmit, buffers) == offsetof(NativeAdrenoAbiSubmitScoped, buffers),
@@ -174,6 +175,96 @@ baldur_a840_uc_legacy(void)
 		legacy = v != 0 ? 1 : 0;
 	}
 	return legacy != 0;
+}
+
+static bool
+baldur_a840_paged_bo_enabled(void)
+{
+	static int enabled = -1;
+	if (enabled < 0) {
+		int v = 1;
+		(void)PE_parse_boot_argn("baldur-a840-paged-bo", &v, sizeof(v));
+		enabled = v != 0 ? 1 : 0;
+	}
+	return enabled != 0;
+}
+
+/* Build a kIOMemoryTypePhysical64 view over a prepared non-contiguous kernel
+ * IOBufferMemoryDescriptor so clientMemoryForType maps all pages as WC via
+ * populateDevicePager + VM_WIMG_WCOMB (never inheriting kernel WB alias). */
+static IOMemoryDescriptor *
+baldur_build_phys_view(IOMemoryDescriptor *backing, uint64_t bytes)
+{
+	if (!backing || !bytes || (bytes & 0xfffu)) {
+		return nullptr;
+	}
+	uint32_t nSegs = 0;
+	uint64_t firstPa = 0, curPa = 0, curLen = 0, off = 0;
+	while (off < bytes) {
+		IOByteCount segLen = 0;
+		const uint64_t segPa = backing->getPhysicalSegment(static_cast<IOByteCount>(off),
+		    &segLen, kIOMemoryMapperNone);
+		if (!segPa || (segPa & 0xfffu) || segLen < 4096u) {
+			return nullptr;
+		}
+		uint64_t take = segLen;
+		if (take > bytes - off) take = bytes - off;
+		take &= ~0xfffull;
+		if (!take) {
+			return nullptr;
+		}
+		if (nSegs > 0 && curPa + curLen == segPa) {
+			curLen += take;
+		} else {
+			if (nSegs == 0) firstPa = segPa;
+			curPa = segPa;
+			curLen = take;
+			++nSegs;
+		}
+		off += take;
+	}
+	if (nSegs == 0) {
+		return nullptr;
+	}
+	if (nSegs == 1) {
+		return IOMemoryDescriptor::withPhysicalAddress(
+		    static_cast<IOPhysicalAddress>(firstPa), static_cast<IOByteCount>(bytes), kIODirectionInOut);
+	}
+	const size_t allocBytes = static_cast<size_t>(nSegs) * sizeof(IOAddressRange);
+	IOAddressRange *ranges = static_cast<IOAddressRange *>(IOMallocData(allocBytes));
+	if (!ranges) {
+		return nullptr;
+	}
+	uint32_t idx = 0;
+	off = 0;
+	while (off < bytes) {
+		IOByteCount segLen = 0;
+		const uint64_t segPa = backing->getPhysicalSegment(static_cast<IOByteCount>(off),
+		    &segLen, kIOMemoryMapperNone);
+		uint64_t take = segLen;
+		if (take > bytes - off) take = bytes - off;
+		take &= ~0xfffull;
+		if (!segPa || (segPa & 0xfffu) || !take) {
+			IOFreeData(ranges, allocBytes);
+			return nullptr;
+		}
+		if (idx > 0 && ranges[idx - 1].address + ranges[idx - 1].length == segPa) {
+			ranges[idx - 1].length += take;
+		} else {
+			if (idx >= nSegs) {
+				IOFreeData(ranges, allocBytes);
+				return nullptr;
+			}
+			ranges[idx].address = segPa;
+			ranges[idx].length = take;
+			++idx;
+		}
+		off += take;
+	}
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(
+	    ranges, idx, kIODirectionInOut, TASK_NULL);
+	IOFreeData(ranges, allocBytes);
+	return md;
 }
 
 class AGXDeviceUserClient : public IOUserClient {
@@ -339,8 +430,9 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		return kIOReturnNotReady;
 	}
 	uint64_t pa = 0, bytes = 0;
+	void *backing = nullptr;
 	if (type < 1 || type > BALDUR_GPU_TOKENS ||
-	    baldur_a840_token_phys(c, type, &pa, &bytes)) {
+	    baldur_a840_token_begin(c, type, &pa, &bytes, &backing)) {
 		leaveOp();
 		return kIOReturnBadArgument;
 	}
@@ -350,10 +442,14 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		md->retain();
 	}
 	IOLockUnlock(lock_);
+	IOMemoryDescriptor *installed = nullptr;
 	if (md == nullptr) {
-		IOMemoryDescriptor *created = IOMemoryDescriptor::withPhysicalAddress(
-		    (IOPhysicalAddress)pa, (IOByteCount)bytes, kIODirectionInOut);
+		IOMemoryDescriptor *created = backing != nullptr
+		    ? baldur_build_phys_view(static_cast<IOMemoryDescriptor *>(backing), bytes)
+		    : IOMemoryDescriptor::withPhysicalAddress(
+		          (IOPhysicalAddress)pa, (IOByteCount)bytes, kIODirectionInOut);
 		if (created == nullptr) {
+			baldur_a840_token_end(c, type, nullptr);
 			leaveOp();
 			return kIOReturnNoMemory;
 		}
@@ -361,24 +457,39 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		if (closing_ || views_ == nullptr) {
 			IOLockUnlock(lock_);
 			created->release();
+			baldur_a840_token_end(c, type, nullptr);
 			leaveOp();
 			return kIOReturnNotReady;
 		}
 		if (views_[type - 1] == nullptr) {
 			views_[type - 1] = created;
+			installed = created;
 			md = created;
 			md->retain();
+			IOLockUnlock(lock_);
 		} else {
 			md = views_[type - 1];
 			md->retain();
 			IOLockUnlock(lock_);
 			created->release();
-			*memory = md;
-			*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
-			leaveOp();
-			return kIOReturnSuccess;
 		}
-		IOLockUnlock(lock_);
+	}
+	bool stillLeased = false;
+	baldur_a840_token_end(c, type, &stillLeased);
+	if (!stillLeased) {
+		IOMemoryDescriptor *stale = nullptr;
+		if (installed != nullptr) {
+			IOLockLock(lock_);
+			if (views_ != nullptr && views_[type - 1] == installed) {
+				stale = views_[type - 1];
+				views_[type - 1] = nullptr;
+			}
+			IOLockUnlock(lock_);
+		}
+		releaseViewUnlocked(stale);
+		md->release();
+		leaveOp();
+		return kIOReturnBadArgument;
 	}
 	*memory = md;
 	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
@@ -441,6 +552,43 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 			return kIOReturnBadArgument;
 		}
 		int err = baldur_a840_bo_alloc(client, a.bytes, a.align_log2, &r.handle);
+		if (err == ENOMEM && a.contiguous == 0 && baldur_a840_paged_bo_enabled() &&
+		    baldur_a840_bo_has_slot()) {
+			const uint64_t limit = UINT64_C(1) << 36;
+			IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+			    kernel_task,
+			    static_cast<IOOptionBits>(kIODirectionInOut) |
+			        static_cast<IOOptionBits>(kIOMemoryMapperNone),
+			    static_cast<mach_vm_size_t>(a.bytes),
+			    (limit - 1ull) & ~UINT64_C(4095));
+			if (desc != nullptr) {
+				if (desc->prepare() == kIOReturnSuccess) {
+					const uint32_t n = (uint32_t)(a.bytes >> 12);
+					uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
+					bool ok = (pages != nullptr && desc->getLength() == a.bytes &&
+					    baldur_import_pages(desc, 0, false, pages, n));
+					for (uint32_t i = 0; ok && i < n; ++i) {
+						if (pages[i] >= limit) ok = false;
+					}
+					if (ok) {
+						if (void *kv = desc->getBytesNoCopy()) {
+							bzero(kv, static_cast<size_t>(a.bytes));
+						}
+						baldur_a840_flush_pages(pages, n);
+						err = baldur_a840_bo_alloc_paged(client, pages, n, desc, &r.handle);
+					}
+					if (err != 0) {
+						if (pages) IOFreeData(pages, n * sizeof(uint64_t));
+						baldur_a840_release_ref(desc, false);
+					}
+				} else {
+					desc->release();
+				}
+			}
+			if (err != 0) {
+				baldur_a840_bo_paged_fail();
+			}
+		}
 		memcpy(out, &r, sizeof(r));
 		return baldur_gpu_ret(err);
 	}
@@ -902,4 +1050,21 @@ baldur_a840_alloc_contig(uint64_t bytes, uint64_t *pa)
 	/* Permanently wired for the lifetime of the kernel GPU driver (mirrors KMA_PERMANENT). */
 	*pa = static_cast<uint64_t>(first);
 	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(virt));
+}
+
+extern "C" uint32_t
+baldur_a840_read_paged_u32(void *ref, uint64_t off, uint64_t pa)
+{
+	IOBufferMemoryDescriptor *desc = static_cast<IOBufferMemoryDescriptor *>(ref);
+	if (!desc || !pa || (off & 3ull) || off > desc->getLength() || desc->getLength() - off < 4ull) {
+		return 0;
+	}
+	const uint8_t *base = static_cast<const uint8_t *>(desc->getBytesNoCopy());
+	if (!base) {
+		return 0;
+	}
+	flush_dcache64(static_cast<addr64_t>(pa), 4u, TRUE);
+	const uint32_t val = *reinterpret_cast<const volatile uint32_t *>(base + off);
+	flush_dcache64(static_cast<addr64_t>(pa), 4u, TRUE);
+	return val;
 }

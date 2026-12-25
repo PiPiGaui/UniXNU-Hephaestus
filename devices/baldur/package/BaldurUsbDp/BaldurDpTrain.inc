@@ -463,87 +463,126 @@
 	// desktops. Retire the old slot only after the hardware latch.
 	void runDesktop()
 	{
+		const auto publishLocked = [&]() {
+			if (!video().splitDesktop() || video().t.refresh_hz <= 60U) {
+				st->haveStable = true;
+				st->stableMode = modeIndex;
+			}
+			st->shownMode = modeIndex;
+			st->deskBase = dpFrames->getVirtualAddress();
+			st->backSlot = 1;
+			st->changing = st->queued = false;
+			st->online = true;
+			wasOnline = true;
+		};
 		IOLockLock(st->lock);
-		if (!current() || !st->desktop || (st->changing && st->wantMode != modeIndex)) {
+		if (!current() || !st->desktop || st->reconnect ||
+		    (st->changing && st->wantMode != modeIndex)) {
 			IOLockUnlock(st->lock);
 			return;
 		}
-		if (!video().splitDesktop() || video().t.refresh_hz <= 60U) {
-			st->haveStable = true;
-			st->stableMode = modeIndex;
-		}
-		st->shownMode = modeIndex;
-		st->deskBase = dpFrames->getVirtualAddress();
-		st->backSlot = 1;
-		st->changing = st->queued = false;
-		st->online = true;
-		wasOnline = true;
-		IOLockWakeup(st->lock, &st->changing, false);
+		const bool modeset = st->changing;
+		if (!modeset) publishLocked();
 		IOLockUnlock(st->lock);
-		const bool attached = baldur_external_attach();
+		bool attached = baldur_external_attach();
 		if (attached) baldur_external_latched(&video().t);
+		if (modeset) {
+			IOLockLock(st->lock);
+			const bool live = attached && current() && st->desktop && st->changing &&
+			                  !st->reconnect && st->wantMode == modeIndex;
+			if (live) {
+				publishLocked();
+				IOLockWakeup(st->lock, &st->changing, false);
+			} else {
+				attached = false;
+			}
+			IOLockUnlock(st->lock);
+		}
 		baldur_boot_log("BALDUR-DP: independent gen=%u mode=%u attached=%u\n",
 		                generation, modeIndex, unsigned(attached));
 		unsigned flips = 0, irq = 0, misses = 0, reads = 0;
 		uint64_t nextCheck = 0, batchStart = dpMirror::nowUs(), latchUs = 0;
-		while (attached && canScan()) {
+		const auto checkHealth = [&](unsigned seenNotices) -> int {
+			if (!canScan() || !auxClocked()) return -1;
+			uint8_t s[8] = {};
+			const bool sampled = dpcd(true, 0x200, s, sizeof(s));
+			if (!current() || !canScan()) return -1;
+			// Treat AUX, alignment and RX as a single health check.
+			// Pause flips during transient errors. HPD low cancels at once.
+			if (!sampled || (s[2] & 0x77U) != 0x77U ||
+			    (quad && (s[3] & 0x77U) != 0x77U) || !(s[4] & 1U) || !(s[5] & 1U)) {
+				if (++misses == 3U) {
+					baldur_boot_log("BALDUR-DP: independent lost aux=%u lane=%02x align=%02x rx=%02x\n",
+					                unsigned(sampled), s[2], s[4], s[5]);
+					return -1;
+				}
+				IOSleep(50);
+				return 1;
+			}
+			++reads;
+			irq = seenNotices;
+			misses = 0;
+			nextCheck = dpMirror::nowUs() + 500000ULL;
+			return 0;
+		};
+		const auto handleFeedLost = [&]() -> bool {
 			// The worker alone owns the active scanout. Sample DPU underrun
 			// windows outside st->lock; wait for two independent bad windows.
-			const bool feedLost = baldur_dpu_dp_feed_lost();
+			if (!baldur_dpu_dp_feed_lost()) return false;
 			IOLockLock(st->lock);
 			if (!current() || !st->desktop || st->changing) {
 				IOLockUnlock(st->lock);
-				break;
+				return true;
 			}
-			if (feedLost) {
-				st->starved[modeIndex] = true;
-				st->reconnect = true;
-				const bool restore = st->haveStable && desktopSupported(st,st->stableMode);
-				if (restore) {
-					++st->changeID;
-					st->wantMode = st->stableMode;
-					st->changing = true;
-				} else {
-					st->desktop = false;
-				}
-				const unsigned target = restore ? st->wantMode : ~0U;
-				IOLockUnlock(st->lock);
-				baldur_boot_log("BALDUR-DP: persistent underrun gen=%u mode=%u restore=%u\n",
-				                generation,modeIndex,target);
-				break;
+			st->starved[modeIndex] = true;
+			st->reconnect = true;
+			const bool restore = st->haveStable && desktopSupported(st, st->stableMode);
+			if (restore) {
+				++st->changeID;
+				st->wantMode = st->stableMode;
+				st->changing = true;
+			} else {
+				st->desktop = false;
 			}
-			const unsigned notices = st->serviceIrqs;
-			const bool pending = st->queued;
-			const uint32_t slot = st->backSlot;
-			const uint64_t now = dpMirror::nowUs();
-			const bool check = now >= nextCheck || notices != irq;
-			if (!check && !pending) {
-				uint64_t dl = 0;
-				clock_interval_to_deadline(20U, NSEC_PER_MSEC, &dl);
-				IOLockSleepDeadline(st->lock, &st->queued, dl, THREAD_UNINT);
-			}
+			const unsigned target = restore ? st->wantMode : ~0U;
 			IOLockUnlock(st->lock);
-			if (check) {
-				if (!canScan() || !auxClocked()) break;
-				uint8_t s[8] = {};
-				const bool sampled = dpcd(true, 0x200, s, sizeof(s));
-				if (!current() || !canScan()) break;
-				// Treat AUX, alignment and RX as a single health check.
-				// Pause flips during transient errors. HPD low cancels at once.
-				if (!sampled || (s[2] & 0x77U) != 0x77U ||
-				    (quad && (s[3] & 0x77U) != 0x77U) || !(s[4] & 1U) || !(s[5] & 1U)) {
-					if (++misses == 3U) {
-						baldur_boot_log("BALDUR-DP: independent lost aux=%u lane=%02x align=%02x rx=%02x\n",
-						                unsigned(sampled), s[2], s[4], s[5]);
-						break;
-					}
-					IOSleep(50);
+			baldur_boot_log("BALDUR-DP: persistent underrun gen=%u mode=%u restore=%u\n",
+			                generation, modeIndex, target);
+			return true;
+		};
+		while (attached && canScan()) {
+			if (handleFeedLost()) break;
+			bool stop = false, pending = false, urgentCheck = false, periodicCheck = false, slept = false;
+			unsigned notices = 0;
+			uint32_t slot = 0;
+			IOLockLock(st->lock);
+			for (unsigned pass = 0; pass < 2U; ++pass) {
+				if (!current() || !st->desktop || st->changing) {
+					stop = true;
+					break;
+				}
+				notices = st->serviceIrqs;
+				pending = st->queued;
+				slot = st->backSlot;
+				const uint64_t now = dpMirror::nowUs();
+				urgentCheck = (notices != irq) || (misses != 0U);
+				periodicCheck = !urgentCheck && (now >= nextCheck);
+				if (pass == 0U && !pending && !urgentCheck && !periodicCheck) {
+					uint64_t dl = 0;
+					clock_interval_to_deadline(20U, NSEC_PER_MSEC, &dl);
+					IOLockSleepDeadline(st->lock, &st->queued, dl, THREAD_UNINT);
+					slept = true;
 					continue;
 				}
-				++reads;
-				irq = notices;
-				misses = 0;
-				nextCheck = now + 500000ULL;
+				break;
+			}
+			IOLockUnlock(st->lock);
+			if (stop) break;
+			if (slept && handleFeedLost()) break;
+			if (urgentCheck || (!pending && periodicCheck)) {
+				const int hc = checkHealth(notices);
+				if (hc < 0) break;
+				if (hc > 0) continue;
 			}
 			if (!pending) continue;
 			const uint64_t startUs = dpMirror::nowUs();
@@ -560,6 +599,9 @@
 				                flips, (unsigned long long)((shownUs - batchStart) / 1000U), unsigned(latchUs / 120U));
 				batchStart = shownUs;
 				latchUs = 0;
+			}
+			if (periodicCheck && current() && canScan()) {
+				if (checkHealth(notices) < 0) break;
 			}
 		}
 		IOLockLock(st->lock);
