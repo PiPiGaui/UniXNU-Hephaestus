@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Build with ARC, -I <UniXNU>/drivers/GopFramebuffer and Foundation, Metal, IOKit.
 // Run as root for the GOP hand-off. Both test directions use anonymous pages.
+// --test-device stops after Metal discovery and device name lookup.
+// BALDUR_ROTATE_STARTUP=fd3 sends startup markers to an inherited writable
+// regular file on descriptor 3. Driver diagnostics still use stderr.
 // BALDUR_ROTATE_STARTUP=1 marks Metal startup and summarizes the six test
 // warmups or up to 120 completed handoffs. Exit markers bracket local ARC
 // ownership and unmapping, not physical GPU retirement or process exit.
@@ -25,6 +28,8 @@
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdio.h>
@@ -407,19 +412,28 @@ struct RotationTrace {
 // Keep the startup breadcrumb independent of Foundation and stdio locks.
 // Diagnostic only. A missing line does not prove where the process stopped.
 struct StartupTrace {
-    static bool requested() {
-        static const bool value = [] {
+    static int descriptor() {
+        static const int value = [] {
             const char *flag = getenv("BALDUR_ROTATE_STARTUP");
-            return flag && !strcmp(flag, "1");
+            if (flag && !strcmp(flag, "fd3")) {
+                // Resolve once at entry. Never borrow a file opened later by Metal.
+                struct stat st{};
+                const int mode = fcntl(3, F_GETFL);
+                if (mode < 0 || (mode & O_ACCMODE) == O_RDONLY ||
+                    fstat(3, &st) || !S_ISREG(st.st_mode)) return -2;
+                return 3;
+            }
+            return flag && !strcmp(flag, "1") ? STDERR_FILENO : -1;
         }();
         return value;
     }
+    static bool requested() { return descriptor() >= 0; }
     bool enabled = requested();
     void mark(const char *stage) const {
         if (!enabled) return;
         char line[128];
         const int n = snprintf(line, sizeof line, "rotate: startup t=%llu stage=%s\n", now(), stage);
-        if (n > 0 && size_t(n) < sizeof line) (void)write(STDERR_FILENO, line, size_t(n));
+        if (n > 0 && size_t(n) < sizeof line) (void)write(descriptor(), line, size_t(n));
     }
 };
 
@@ -506,15 +520,15 @@ struct Rotator {
     ExitTrace releasing{"rotator-fields-releasing"};
     uint64_t serial = 0, imports = 0;
 
-    bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
-        kernel = chosen;
-        if (!validPlane(address, bytes, stride, H, W) || (vectorPitch(kernel) && (stride & 15))) return false;
+    bool discover(NSString * __strong &label) {
 #ifdef BALDUR_NATIVE_STANDALONE
         // Test one frontend in a fresh process, never replace the system driver.
         if (const char *path = getenv("BALDUR_NATIVE_BUNDLE")) {
             startup.mark("standalone-device");
             id<MTLDevice> native = nil;
-            if (baldurOpenNative([NSString stringWithUTF8String:path], &native)) return false;
+            auto mark = [](const char *stage) { StartupTrace{}.mark(stage); };
+            if (baldurOpenNative([NSString stringWithUTF8String:path], &native,
+                                 startup.enabled ? +mark : nullptr)) return false;
             device = native;
         } else
 #endif
@@ -524,7 +538,16 @@ struct Rotator {
         }
         startup.mark("device-return");
         if (!device) { fprintf(stderr, "rotate: no Metal device\n"); return false; }
-        NSString *name = device.name;
+        label = device.name;
+        startup.mark("device-label-return");
+        return true;
+    }
+
+    bool start(uint64_t address, uint64_t bytes, uint64_t stride, bool reverse, Kernel chosen) {
+        kernel = chosen;
+        if (!validPlane(address, bytes, stride, H, W) || (vectorPitch(kernel) && (stride & 15))) return false;
+        NSString *name = nil;
+        if (!discover(name)) return false;
         const char *deviceName = name.UTF8String;
         startup.mark("device-name");
         fprintf(stderr, "rotate: %s kernel=%s page=%d panel=%ux%u stride=%llu direction=%s\n",
@@ -1243,8 +1266,30 @@ int run(Kernel kernel, bool mirror) {
     return result;
 }
 
+int testDevice() {
+#ifndef BALDUR_NATIVE_STANDALONE
+    if (getenv("BALDUR_NATIVE_BUNDLE")) {
+        fprintf(stderr, "rotate: --test-device requires the standalone build for a bundle\n");
+        return 2;
+    }
+#endif
+    @autoreleasepool {
+        Rotator gpu;
+        NSString *label = nil;
+        if (!gpu.discover(label)) return 1;
+        const char *name = label.UTF8String;
+        gpu.startup.mark("device-name");
+        if (!name || !*name) return 1;
+        fprintf(stderr, "rotate: device-only name=%s\n", name);
+        gpu.startup.mark("device-log-return");
+    }
+    StartupTrace{}.mark("device-pool-return");
+    return 0;
+}
+
 int usage() {
     fprintf(stderr, "usage: baldur-rotate [--mirror|--test-mirror] [--scalar|--tile|--quad|--quad128]\n"
+                    "       baldur-rotate --test-device\n"
                     "       baldur-rotate (--test|--test-reverse) [--scalar|--tile|--quad|--quad128|--compare] [--depth=1|--depth=3]\n"
                     "       BALDUR_ROTATE=tile4 selects the vector tile; compare pairs it with tile in tests only.\n");
     return 2;
@@ -1252,9 +1297,21 @@ int usage() {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (StartupTrace::descriptor() == -2) {
+        fprintf(stderr, "rotate: fd3 requires a writable regular file on descriptor 3\n");
+        return 2;
+    }
     ExitTrace end{"main-return"};
     StartupTrace{}.mark("main-entry");
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--test-device")) {
+            @try {
+                return testDevice();
+            } @catch (NSException *e) {
+                fprintf(stderr, "rotate: device exception: %s\n", e.reason.UTF8String);
+                return 1;
+            }
+        }
         bool testing = false, reverse = false, compare = false, selected = false;
         bool mirror = false, testingMirror = false;
         unsigned depth = 0;
