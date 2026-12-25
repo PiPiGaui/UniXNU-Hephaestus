@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **直接缓冲视图**　[R137](records/2026-12-25-r137.md) 独立原生测试下，共享视图的编码和总耗时在 12 对中均缩短，6,048 帧像素检查通过。尚未用于系统合成。
 - **原生纹理对照**　[R136](records/2026-12-25-r136.md) 两种原生插件独立测试 6,048 帧，像素一致。共享视图编码有改善，普通纹理出现回退，保留实验开关。
 - **双屏实时采样**　[R135](records/2026-12-25-r135.md) 在 R133 兼容会话连续记录 145 秒。网页测试窗单独运动时外屏每秒锁存 112.08 次，双屏同时运动时为 91.18 次。
 - **长边通道恢复**　[R134](records/2026-12-25-r134.md) 记录 R133 重启后长边与电池的恢复过程。新内核仅在打开通道且未读队列停滞时补发通知，回放通过，尚未上机。两次非预期重启仍在排查。
@@ -250,9 +251,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R136 的实测索引与早期移植结果</summary>
+<summary>R38 至 R137 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R137 直接缓冲视图](records/2026-12-25-r137.md)。共享视图在 12 对中均改善，独立纹理没有稳定收益。
 
 [R136 纹理描述符快照](records/2026-12-25-r136.md)。仅共享视图有稳定编码收益，普通纹理回退，未切换桌面。
 
@@ -484,6 +487,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R137](records/2026-12-25-r137.md) reduces encoding time for pinned buffer views in isolated A840 tests. System compositor usage is unverified.
 - [R136](records/2026-12-25-r136.md) keeps descriptor snapshots opt-in after 6,048 checked frames showed mixed performance on the tablet.
 - [R135](records/2026-12-25-r135.md) adds live display and GPU snapshots. The R133 compatibility desktop averaged 112.08 external latches per second with WebKit movement alone and 91.18 with concurrent panel movement.
 - [R134](records/2026-12-25-r134.md) replays an unread SoCCP OPEN and retries the notification without duplicating the packet. Kernel built, pending device validation. Two unexpected R133 restarts remain under investigation.
