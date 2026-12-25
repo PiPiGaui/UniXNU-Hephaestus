@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **分级复制**　[R120](devices/baldur/records/2026-12-25-r120.md) 修正压缩纹理复制第 0 级时同时覆盖后续级别的问题。命令和读回分开验证，尚未部署。
 - **零拷贝纹理**　[R119](devices/baldur/records/2026-12-25-r119.md) 修复直接导入的可写纹理在用途未指定时丢失局部写入。构建机回归通过，待真机验证。
 - **内屏唤醒**　[R118](devices/baldur/records/2026-12-25-r118.md) 修正扫描等待在唤醒后仍保持停用的问题。内核已编译，尚未部署。
 - **纹理复制**　[R117](devices/baldur/records/2026-12-25-r117.md) 新增 BC7 上传、局部复制与下载校验。构建机整块测试通过，A840 非对齐数据待实测。
@@ -180,6 +181,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R120](devices/baldur/records/2026-12-25-r120.md) bounds linear compressed blits to the requested mip and slice. Host command and M4 data checks passed. Y700 testing is pending.
 - [R119](devices/baldur/records/2026-12-25-r119.md) fixes dropped writes to aligned, writable no-copy textures of unspecified usage. Host checks passed. Device testing is pending.
 - [R118](devices/baldur/records/2026-12-25-r118.md) restarts panel pacing on wake after repeated missed edges. The kernel passed host replay and awaits device testing.
 - [R117](devices/baldur/records/2026-12-25-r117.md) checks BC7 uploads, subregions, downloads and padding. Aligned host cases passed. A840 data verification is pending.
