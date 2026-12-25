@@ -362,9 +362,10 @@ def dp_clock_report(path, begin, bounds):
             raise ValueError("unconfirmed DP submission order or release")
         if series["delivery"]:
             values = delivery_parts(series, n, copy, notify)
-            # The first partial batch may include warm-up and a prior idle gap.
-            # Account only windows with the preceding cadence boundary in view.
-            if i >= 120:
+            # A lost leading cadence line can put the first usable anchor
+            # 120+ flips into the run. Require the preceding matched marker,
+            # not just enough elapsed flips to fit a batch.
+            if results and i >= 120:
                 parts.append(values)
         results.append((n, copy-stamp, notify-copy, lo-copy, hi-copy))
     if len(results) < 2:

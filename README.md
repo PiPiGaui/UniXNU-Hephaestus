@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R145 已完整回读并正常重启](devices/baldur/records/2026-12-25-r145.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。4K120 下只移动外屏测试窗时，外屏平均每秒确认 105.67 次换帧，内屏同时以每秒 60 次为目标移窗时为 87.80 次。八轮未记录欠载，仍有掉帧。此前重启及唤醒黑屏仍在排查。
 
+- **双屏高负载**　[R148](devices/baldur/records/2026-12-25-r148.md) 两屏均以每秒 120 次为目标移窗。串行与分担缓存维护及复制分别为每秒 85.21 和 85.09 次外屏确认，保留串行。
 - **换帧前的负载**　[R147](devices/baldur/records/2026-12-25-r147.md) 在 R145 上完成 12 轮独立测量。双屏高负载下，GPU 请求在上限内和超过上限时都出现了长间隔。
 - **分段数据校验**　[R146](devices/baldur/records/2026-12-25-r146.md) 已核对 R145 真机 30 个完整批次的 3,598 个有效间隔。
 - **等待下一帧的时间**　[R145](devices/baldur/records/2026-12-25-r145.md) 两屏分别以每秒 60 和 120 次的目标移窗时，系统完成回调平均占 0.020 毫秒，返回后至下一帧校验通过平均 5.53 毫秒。
@@ -208,6 +209,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R145 passed full readback and rebooted](devices/baldur/records/2026-12-25-r145.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. The driver confirmed 105.67 external flips/s with only the external test window moving and 87.80 with a second window requesting 60 moves/s on the internal screen. Frames still slip despite zero underruns in eight runs. Earlier restarts and wake failures remain under investigation.
 
+- [R148](devices/baldur/records/2026-12-25-r148.md) compared serial and shared cache maintenance and copying at 120 requested moves/s per screen. The driver confirmed 85.21 and 85.09 external flips/s respectively. Serial remains the default.
 - [R147](devices/baldur/records/2026-12-25-r147.md) compared the GPU governor and internal display activity before each external flip. Under dual-screen load, long gaps occurred both within and above the GPU request cap.
 - [R146](devices/baldur/records/2026-12-25-r146.md) checks delivery markers against active gap totals. The tool verified 3,598 active intervals across 30 complete batches on R145.
 - [R145](devices/baldur/records/2026-12-25-r145.md) separates time before, during and after parent completion. With a target of 60 internal and 120 external moves/s, the callback accounted for 0.020 ms on average. Another 5.53 ms elapsed from its return until the next successful validation.
