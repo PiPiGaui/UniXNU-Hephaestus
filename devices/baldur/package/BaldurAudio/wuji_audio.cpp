@@ -1469,7 +1469,7 @@ wuji_audio_start(void)
 	st->bootMode    = mode;
 	st->dmaPa       = WUJI_AR_DMA_PA_DEFAULT;
 	st->streamBits  = 16U;
-	st->initVolPct  = 88U;
+	st->initVolPct  = 82U;
 	st->apmSrcPort  = WUJI_GPR_PORT_APM; /* 1U: Kaanapali ADSP APM service port (patch 0076) */
 	st->prmSrcPort  = WUJI_GPR_PORT_PRM; /* 2U: Kaanapali ADSP PRM service port */
 	st->dataSrcPort = WUJI_GPR_PORT_APM; /* 1U default; override via audio-gpr-port=0x2001 */

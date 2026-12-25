@@ -264,10 +264,11 @@ bool allocSpi19DmaBuffers(BaldurTouchState *st)
     if (st->dmaTxVirt && st->dmaRxVirt) return true;
     const IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
                               static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    const uint64_t dmaMask = ~static_cast<uint64_t>(PAGE_MASK);
     st->dmaTxDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, opts, kGeniDmaBufSize, 0xFFFFFFFFFFFFF000ULL);
+        kernel_task, opts, kGeniDmaBufSize, dmaMask);
     st->dmaRxDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, opts, kGeniDmaBufSize, 0xFFFFFFFFFFFFF000ULL);
+        kernel_task, opts, kGeniDmaBufSize, dmaMask);
     if (!st->dmaTxDesc || !st->dmaRxDesc) return false;
     if (st->dmaTxDesc->prepare(kIODirectionInOut) != kIOReturnSuccess ||
         st->dmaRxDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {

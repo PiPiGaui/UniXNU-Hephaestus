@@ -20,13 +20,14 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 | 平台 | Snapdragon 8 Elite Gen 5 · SM8850P · 6 个 Oryon 核心 + 2 个 Prime 核心 |
 | 图形与显示 | Adreno 840 · DPU 13 · 双路 DSI · 横屏 3040 × 1904 |
 | 内存与存储 | 16 GB RAM，系统可见约 13 GiB · 512 GB UFS，实测 APFS Data 卷 430 GiB |
-| 系统 | macOS 27.3 `26C5035r` · XNU `12377.121.6` · 4 KiB CPU 页 |
+| 系统 | macOS 27.3 `26C5035r` · XNU `12377.121.6` · 16 KiB 逻辑页 / 4 KiB 硬件页（`VM16K`） |
 | 无线与输入 | WCN7860 · 联咏 NT36536 多点触控 · 双 USB-C |
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R155](devices/baldur/records/2026-12-25-r155.md) 已通过在线 `boot_b` 更新部署至 Y700（内层 UUID `5C77A22E-7057-37A4-9CF3-67371798175E`，R150 `full150` NativeMetal V2 桌面）：首次实证 DPU 13 `SID 0x0800` 运行时安全接管与无黑屏回滚（`CB76←CB2`，`faults=0`，息屏 `EIO` 守卫与活跃扫描 `2→0 EBUSY` 互锁全过）；亮屏 `< 95 °C` CoreMark 1T 创 **`31,796.50` iter/s** 历史新高（8T `167,480.81`）；PG27UCDM 4K120 在 `hw.baldur_dpu_ext_smmu=2` 下完成 **`5,160`** 次硬件零拷贝翻页（`dp_under=0 / faults=0`，ABBA `copyUs` 由 `~1,204 µs` 降至 **`~260 µs` `−78.4%`**，`120.04 Hz`）；同步定位并排入 R156 两项根治项（`mode=2` 提前 `relbuf` 闪烁已在 `mode=1` 归零；`AW88461` `acf=0/0` 音量抽吸根因查明为 `v0.0.0.1` 64 字节 DDE 解析缺失）。
+**最近一次真机验证**　[R156](devices/baldur/records/2026-12-25-r156.md) 已通过在线 `boot_b` 更新部署至 Y700（内层 UUID `E7F167E1-4641-303B-A182-55002CF953C7`，**16 KiB 逻辑页 `VM16K` 主线合入**）：实证 `hw.pagesize=16384`、`hw.memsize=13941866496`（约 `13.0 GiB`）、双 GPU 驱动（NativeMetal V2 与 `m2v`）零改动兼容、`r154_va39_stress 2.00 GiB` 零错字零泄漏；亮屏 `< 95 °C` CoreMark 1T 创 **`31,809.15` iter/s**、8T 飙升至 **`186,599.80` iter/s（`+11.4%`，刷新历史最高纪录）**，`check151 bench` 4K 合成器达 **`727.96 gpu_fps`**；**`AW88461` 原厂 ACF `v0.0.0.1` 校准（`acf=74/74`）已获用户听音确认根治音量忽大忽小**；外屏 4K120 零拷贝延后 `relbuf` 将 `latch_us` 压降 **`−75%`**（`~7.04 ms → 1.50–2.10 ms`，`6,775` 次零拷贝翻页 `0` 故障 `0` 欠载）并消除弹窗透底，残余极短暂下半屏闪烁已切回无闪烁 `mode=1` 并转入 R157 根治。
 
+- **16 KiB 逻辑页（`VM16K`）主线、`AW88461` 校准与零拷贝延后回收（真机已验）**　[R156](devices/baldur/records/2026-12-25-r156.md) 通过 7 套主机验证并在线双回读部署至 Y700（内层 UUID `E7F167E1-4641-303B-A182-55002CF953C7`）：落地 `hw.pagesize=16384` 与 13 GiB 内存采纳、CoreMark 8T **`186,599.80`（`+11.4%`）** / 1T **`31,809.15`** 新高、`AW88461` `acf=74/74` 根治音量抽吸，以及外屏 4K120 零拷贝 `latch_us −75%`（`mode=2` 残余极短暂下半屏闪烁与第 1 启偶发 ADSP/WCN 抢跑转入 R157 根治）。
 - **DPU 13 `SID 0x0800` 运行时接管与 4K120 硬件零拷贝（真机已验）**　[R155](devices/baldur/records/2026-12-25-r155.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `5C77A22E-7057-37A4-9CF3-67371798175E`）：实证运行时 `CB76←CB2` 接管/回滚零故障、`CoreMark 1T 31,796.50` 新高、`5,160` 次 4K120 零拷贝直扫（`copyUs −78.4%`、`120.04 Hz`、`dp_under=0`），并定位 `mode=2` 提前 `relbuf` 闪烁与 `AW88461` `acf=0/0` 音量波动转入 R156 随 16 KiB 逻辑页一并修复。
 - **39-bit GPU VA、95 °C 全速温控与 R150 NativeMetal V2 桌面实测（真机已验）**　[R154](devices/baldur/records/2026-12-25-r154.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`）：实证 39-bit GPU VA 单进程 `2.0–3.0 GiB` 零错字零泄漏、`95 °C` 全速温控（`hw.baldur_thermal_limit_c` 运行时 `95→70→95` 可调）、DPU 13 `SID 0x0800` 实时普查与 R150 `full150` NativeMetal V2 桌面（`1507.51 FP32 GFLOPS / 51.68 GB/s`、PG27UCDM 4K120 `120.00 Hz` 零欠载、B 站 `WindowServer 17.3% / WebKit.GPU 2.2%` 零报错）。
 - **GPU 按页显存回退、ADSP 错峰与联合调度默认化（真机已验）**　[R153](devices/baldur/records/2026-12-25-r153.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`）：实证 `1.7–1.91 GiB` GPU 显存无错字零泄漏、`check151 bench` `1256.49 FP32 GFLOPS / 49.17 GB/s`、ADSP `wq=0` 与 `vol=86% / att=109`、外屏 4K120 `latch_us` −358 至 −831 µs 及重型网页恢复正常显示；同时定位兼容桌面 `WindowServer` 占 `85–94%` CPU 与默认 `70 °C` 温控墙将 GPU 压在 `1000 MHz`，转入 R154 推进 DPU13 硬件翻页与 NativeMetal 桌面验证。
@@ -150,7 +151,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 | NativeMetal | 实验 | 系统桌面、计算及离屏绘制通过。Safari 出现过一次 Canvas 2D 读回异常，重启应用后未复现 |
 | CPU 与温控 | 部分可用 | 8 核运行，CPU 和 GPU 可分别设置降频起点。[11 路 GPU 测温](devices/baldur/records/2026-12-24-r67.md)已验证，日常 GPU 策略仍参考 CPU 热点 |
 | 电池与 PD | 部分可用 | 可读电量、温度和电流。自动旁路默认关闭，通过限制电池充电电流维持小电流，尚未确认电池物理隔离。R67 接电后曾意外重启一次，原因待查 |
-| 蓝牙与音频 | 部分可用 | R151–R153 连续实证蓝牙冷启动第 1 会话零超时上线并扫描发现附近设备（配对重连待测）；ADSP AudioReach + 双 AW882xx 功放已实机出声（R153 实报 `vol=86% / att=109`，麦克风录音待验） |
+| 蓝牙与音频 | 部分可用 | R151–R156 连续实证蓝牙冷启动第 1 会话零超时上线并扫描发现附近设备（配对重连待测）；ADSP AudioReach + 双 `AW88461` 功放 R156 加载原厂 `acf=74/74` 校准，用户确认外放音量稳定无抽吸（麦克风录音 R157 推进中） |
 | 视频与睡眠 | 待验证 | Iris 硬件编解码、整机休眠和唤醒后外设恢复尚未通过完整测试 |
 
 ### 源码导航
@@ -201,7 +202,7 @@ Hephaestus is [PiPiGaui](https://github.com/PiPiGaui)'s experimental [UniXNU](ht
 
 ### Test hardware and support
 
-The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 GB of RAM and 512 GB of UFS storage. XNU `12377.121.6` uses 4 KiB CPU pages.
+The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 GB of RAM and 512 GB of UFS storage. Starting with R156, XNU `12377.121.6` runs 16 KiB logical pages over 4 KiB hardware pages (`VM16K`).
 
 | Subsystem | Verified behavior | Limitations |
 | --- | --- | --- |
@@ -213,8 +214,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R155](devices/baldur/records/2026-12-25-r155.md) is deployed online via double-readback `boot_b` update on TB323FU (inner UUID `5C77A22E-7057-37A4-9CF3-67371798175E`, one-boot R150 `full150` NativeMetal V2): live-verifies runtime DPU 13 `SID 0x0800` SMMU takeover and flicker-free revert (`CB76<-CB2`, `0` faults, asleep `EIO` guard, `2→0 EBUSY` active-scanout interlock), hits a new project-high awake `< 95 °C` CoreMark 1T **`31,796.50` iter/s** (8T `167,480.81`), runs `5,160` PG27UCDM 4K120 zero-copy flips (`hw.baldur_dpu_ext_smmu=2`, matched ABBA `copyUs` `~1,204 → ~260 µs` **`−78.4%`**, `120.04 Hz`, `dp_under=0`), and root-causes two live findings queued for R156 (`mode=2` premature `relbuf` flicker cleared on `mode=1`; `AW88461` `acf=0/0` volume pumping from `v0.0.0.1` 64-byte DDE mismatch).
+**Last device test**　[R156](devices/baldur/records/2026-12-25-r156.md) is deployed online via double-readback `boot_b` update on TB323FU (inner UUID `E7F167E1-4641-303B-A182-55002CF953C7`, **16 KiB logical pages `VM16K` mainline**): verifies `hw.pagesize=16384`, `13.0 GiB` RAM (`326,656` outside pages adopted), zero-change compatibility with both GPU drivers (`full150` NativeMetal V2 & `m2v`), `check151 verify` & `2.00 GiB` `r154_va39_stress` (`0` mismatches/faults/leaks), new all-time awake `< 95 °C` CoreMark highs (**1T `31,809.15`** / **8T `186,599.80` `+11.4%`**), `AW88461` `v0.0.0.1` factory calibration (`acf=74/74`, user-confirmed volume pumping fixed), and `mode=2` deferred `relbuf` (`latch_us −75%`, `6,775` zero-copy flips, `0` faults/underruns, popup bleed-through cured; brief residual lower-half flash reverted to flicker-free `mode=1` for R157).
 
+- [R156](devices/baldur/records/2026-12-25-r156.md) passes 7 host checks and deploys live on TB323FU: promotes 16 KiB logical pages (`VM16K`, `hw.pagesize=16384`), sets new CoreMark highs (`1T 31,809.15` / `8T 186,599.80` `+11.4%`), fixes `AW88461` volume pumping (`acf=74/74`), and cuts `mode=2` `latch_us` by `−75%` (residual brief lower-half flash and transient boot-1 ADSP/WCN race queued for R157).
 - [R155](devices/baldur/records/2026-12-25-r155.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies runtime DPU 13 `SID 0x0800` `CB76<-CB2` takeover/revert, CoreMark 1T `31,796.50` high, `5,160` 4K120 zero-copy flips (`copyUs −78.4%`, `dp_under=0`), and isolates `mode=2` premature `relbuf` flicker plus `AW88461` `acf=0/0` pumping for R156 alongside 16 KiB logical pages.
 - [R154](devices/baldur/records/2026-12-25-r154.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies 39-bit GPU VA (`8 GiB/app`, `3.00 GiB` live stress), `< 95 °C` thermal ceiling (`hw.baldur_thermal_limit_c` runtime `95→70→95`), DPU 13 `SID 0x0800` census, and R150 `full150` NativeMetal V2 desktop (`1507.51 FP32 GFLOPS / 51.68 GB/s`, 4K120 `120.00 Hz` `dp_under=0`, smooth Bilibili at `17.3%` WindowServer / `2.2%` WebKit.GPU CPU).
 - [R153](devices/baldur/records/2026-12-25-r153.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies `1.7–1.91 GiB` paged GPU VRAM, `check151 bench` (`1256.49 FP32 GFLOPS / 49.17 GB/s`), ADSP `wq=0` cold-boot + `vol=86% / att=109`, segmented `200 µs` DP latch, default joint `7/1/1`, and heavy webpage recovery; isolates remaining compat `WindowServer` CPU (`85–94%`) and `70 °C` thermal `1000 MHz` GPU cap for R154.

@@ -373,6 +373,9 @@ archives = [
   "build-baldur-gop-display.py",
 ]
 
+[os_overrides."macos-27.3-26C5035r".kernel.prelink]
+extra_args = ["--page-size=16384"]
+
 [os_overrides."macos-27.3-26C5035r".userdata]
 target_partition = "userdata"
 first_lba = 5661480

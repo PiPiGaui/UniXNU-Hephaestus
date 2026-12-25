@@ -145,6 +145,8 @@ struct DpState {
 	unsigned switchRequested, videoMode;
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
+	uint64_t nextFrameSeq, queuedSeq;
+	volatile uint64_t latchedSeq;
 	bool pendingZc;
 	uint32_t pendingZcIova, pendingZcStride;
 	int pendingZcSlot;
@@ -1497,8 +1499,9 @@ extern "C" int baldur_dp_flush_pinned(const uint32_t *pages, unsigned count, uns
 	unsigned ranges = 0, run = 0;
 	for (unsigned i = 0; i < count; ++i) {
 		const uint32_t page = pages[i];
-		if (!page || (i && page <= pages[i-1]) || !pmap_valid_page(page) ||
-		    pmap_cache_attributes(page) != VM_WIMG_DEFAULT) return -1;
+		const ppnum_t vmPage = static_cast<ppnum_t>((uint64_t(page) << 12) >> PAGE_SHIFT);
+		if (!page || (i && page <= pages[i-1]) || !pmap_valid_page(vmPage) ||
+		    pmap_cache_attributes(vmPage) != VM_WIMG_DEFAULT) return -1;
 		if (!i || page != pages[i-1] + 1U || run == maxPages) {
 			if (++ranges > count/2) return -1;
 			run = 0;
@@ -1652,6 +1655,9 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 	st->writing = false;
 	const bool publish = copied && st->currentDesktop() && !st->reconnect &&
 	                     st->desktop && st->online && !st->changing;
+	if (publish) {
+		st->queuedSeq = ++st->nextFrameSeq;
+	}
 	st->queued = publish;
 	IOLockWakeup(st->lock, &st->queued, false);
 	IOLockUnlock(st->lock);
@@ -1769,6 +1775,7 @@ extern "C" bool baldur_dp_external_present_zc(void *memDesc, uint64_t base, uint
 		st->pendingZcStride = stride;
 		st->pendingZcSlot = zcSlot;
 		st->pendingZcMem = mem;
+		st->queuedSeq = ++st->nextFrameSeq;
 		st->queued = true;
 	}
 	IOLockWakeup(st->lock, &st->queued, false);
@@ -1781,4 +1788,20 @@ extern "C" bool baldur_dp_external_present_zc(void *memDesc, uint64_t base, uint
 		return false;
 	}
 	return true;
+}
+
+extern "C" uint64_t baldur_dp_external_submit_seq(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return 0ULL;
+	IOLockLock(st->lock);
+	const uint64_t seq = st->nextFrameSeq;
+	IOLockUnlock(st->lock);
+	return seq;
+}
+
+extern "C" uint64_t baldur_dp_external_latched_seq(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	return st ? __atomic_load_n(&st->latchedSeq, __ATOMIC_ACQUIRE) : 0ULL;
 }

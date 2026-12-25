@@ -375,7 +375,67 @@ int main(void) {
     assert(wuji_aw88480_hw_stop_amps(&hw) == 0);
     assert((m.regs[0][WUJI_AW88480_REG_SYSCTRL] & WUJI_AW88480_SYSCTRL_PWDN) != 0U);
 
-    puts("PASS AUDIO AW88480/0x2308 SmartPA (TB323FU pins, ext I2C4 routing, -6 dB safety clamp, start/mute/stop)");
+    /* R156: Synthetic AW_CFG_HDR_VER_0_0_0_1 (64B DDEs, TB323FU AW88461 PID 0x2308) parser + apply */
+    {
+        uint8_t acf[80 + 3 * 64 + 3 * (64 + 6 * 4)];
+        memset(acf, 0, sizeof(acf));
+        /* Header: ddt_num=3 @0x38, hdr_off=80 @0x3C, hdr_ver=0x00000001 @0x40 */
+        acf[0x38] = 3; acf[0x3C] = 80; acf[0x40] = 1;
+        const uint32_t sub_sz = 64 + 6 * 4;
+        const uint32_t sub_offs[3] = { 80 + 3 * 64, 80 + 3 * 64 + sub_sz, 80 + 3 * 64 + 2 * sub_sz };
+        const uint16_t dde_dev[3]  = { 0, 0, 1 };
+        const uint16_t dde_prof[3] = { 10 /* Voice - skip */, 0 /* Left Music */, 0 /* Right Music */ };
+        for (int i = 0; i < 3; ++i) {
+            uint8_t *d = acf + 80 + i * 64;
+            d[0] = 2; /* AW_DEV_TYPE_ID */
+            memcpy(d + 4, "aw88461", 7);
+            d[0x14] = (uint8_t)(dde_dev[i] & 0xFF); d[0x15] = (uint8_t)(dde_dev[i] >> 8);
+            d[0x1A] = (uint8_t)(dde_prof[i] & 0xFF); d[0x1B] = (uint8_t)(dde_prof[i] >> 8);
+            d[0x1C] = 4; /* ACF_SEC_TYPE_HDR_REG */
+            d[0x20] = (uint8_t)(sub_sz & 0xFF); d[0x21] = (uint8_t)(sub_sz >> 8);
+            d[0x24] = (uint8_t)(sub_offs[i] & 0xFF); d[0x25] = (uint8_t)(sub_offs[i] >> 8);
+            uint8_t *s = acf + sub_offs[i];
+            s[0x08] = 0; /* DATA_TYPE_REGISTER */
+            s[0x20] = 2; /* reg_byte_len */
+            s[0x24] = 2; /* data_byte_len */
+            s[0x3C] = 6; /* reg_num (5 valid + 0xFF sentinel) */
+            const uint16_t pairs[6][2] = {
+                { 0x04, 0xF240 },
+                { 0x05, 0xC00B },
+                { 0x08, (uint16_t)(i == 0 ? 0x1111 : (i == 1 ? 0x4550 : 0x4558)) },
+                { 0x5E, 0x0651 },
+                { 0x60, 0xCB12 },
+                { 0xFF, 0x0000 }, /* AW_REG_NONE sentinel - must be skipped! */
+            };
+            for (int j = 0; j < 6; ++j) {
+                s[64 + j * 4 + 0] = (uint8_t)(pairs[j][0] & 0xFF);
+                s[64 + j * 4 + 1] = (uint8_t)(pairs[j][0] >> 8);
+                s[64 + j * 4 + 2] = (uint8_t)(pairs[j][1] & 0xFF);
+                s[64 + j * 4 + 3] = (uint8_t)(pairs[j][1] >> 8);
+            }
+        }
+        struct wuji_aw88480_acf_profile pl, pr;
+        assert(wuji_aw88480_acf_extract_music(acf, sizeof(acf), 0U, &pl) == 0);
+        assert(wuji_aw88480_acf_extract_music(acf, sizeof(acf), 1U, &pr) == 0);
+        assert(pl.chip_id == WUJI_AW88480_CHIP_ID && pr.chip_id == WUJI_AW88480_CHIP_ID);
+        assert(pl.reg_count == 5U && pr.reg_count == 5U);
+        assert(pl.regs[2].reg == 0x08 && pl.regs[2].val == 0x4550);
+        assert(pr.regs[2].reg == 0x08 && pr.regs[2].val == 0x4558);
+
+        memset(&m, 0, sizeof(m));
+        m.regs[0][0xFF] = 0xBEEF; m.regs[1][0xFF] = 0xBEEF;
+        wuji_aw88480_hw_init_struct(&hw, &ops);
+        assert(wuji_aw88480_hw_bringup(&hw, false, acf, sizeof(acf), 32U) == 0);
+        assert(hw.left.acf_regs_applied == 5U && hw.right.acf_regs_applied == 5U);
+        assert(m.regs[0][0x08] == 0x4550 && m.regs[1][0x08] == 0x4558);
+        assert(m.regs[0][0x60] == 0xCB12 && m.regs[1][0x60] == 0xCB12);
+        assert(m.regs[0][0x5E] == 0x0651 && m.regs[1][0x5E] == 0x0651);
+        assert((m.regs[0][0x04] & (1U << 13)) == 0U); /* I2STXEN cleared */
+        assert((m.regs[0][0x04] & WUJI_AW88480_SYSCTRL_SAFE_OFF) == WUJI_AW88480_SYSCTRL_SAFE_OFF);
+        assert(m.regs[0][0xFF] == 0xBEEF && m.regs[1][0xFF] == 0xBEEF); /* sentinel never written */
+    }
+
+    puts("PASS AUDIO AW88480/0x2308 SmartPA (TB323FU pins, ext I2C4 routing, v0.0.0.1 ACF, -6 dB safety clamp, start/mute/stop)");
     return 0;
 }
 """

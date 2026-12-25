@@ -99,6 +99,9 @@ struct TbExtSignals {
 };
 TbExtSignals tbExtSignals={};
 const void *tbExtReleaseFor=nullptr;
+const OriginalLegacySwapRequest *tbExtHeldZc=nullptr;
+uint64_t tbExtHeldZcCopy=0, tbExtWaitLatchSeq=0;
+bool tbExtLastWasZc=false;
 enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
 TbExtStage tbExtStage;
 
@@ -458,7 +461,7 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         tbExtStage=TbExtStage::Flushed;
     }
     const uint64_t startUs=nowUs();
-    bool ok=false;
+    bool ok=false, usedZc=false;
     if(f.half) {
         const uint8_t *table=halfTable();
         if(table && &baldur_dp_external_blit) {
@@ -468,6 +471,7 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     } else {
         if(!ticket.scaled && &baldur_dp_external_present_zc) {
             ok=baldur_dp_external_present_zc(f.memory,f.base,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+            usedZc=ok;
         }
         if(!ok) {
             ok=ticket.scaled ?
@@ -476,6 +480,8 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         }
     }
     if(ok) {
+        tbExtLastWasZc=usedZc;
+        tbExtWaitLatchSeq=&baldur_dp_external_submit_seq ? baldur_dp_external_submit_seq() : 0ULL;
         tbExtPerf.copyUs+=nowUs()-startUs;
         if(tbExtSlotStart) {
             const unsigned waited=unsigned(startUs-tbExtSlotStart);
@@ -518,17 +524,68 @@ void tbExtForgetPending() {
     tbExtPace={};tbExtLastCopy=0;tbExtDelivery={};
     tbExtSince=tbExtSlotStart=tbExtFenceStart=0;
     tbExtFirstRetry=false;
+    tbExtLastWasZc=false;
+    tbExtWaitLatchSeq=0;
+}
+bool tbExtCanRetireHeldZc() const {
+    if(!tbExtHeldZc)return true;
+    if(tbExtDraining || !tbExtConnected || !tbExtWaitLatchSeq || !&baldur_dp_external_latched_seq)return true;
+    return baldur_dp_external_latched_seq()>=tbExtWaitLatchSeq;
+}
+void tbExtMaybeLogSignals(bool report) {
+    if(report && tbExtFrames && !(tbExtFrames%120U)) {
+        const auto &s=tbExtSignals;
+        IOLog("BALDUR-EXTDISP: notify=%u wanted=%u vsync=%u vsync_fail=%u relbuf=%u reports=%u clients=%u released=%u failed=%u rc=%x\n",
+              tbExtFrames,s.wanted,s.vsync,s.vsyncFailed,unsigned(tbExtRelbuf),s.reports,
+              s.clients,s.released,s.failed,s.error);
+        tbExtSignals={};
+    }
+}
+void tbExtRetireHeldZc(bool report) {
+    if(!tbExtHeldZc)return;
+    const auto *held=tbExtHeldZc;
+    const uint64_t copied=report?tbExtHeldZcCopy:0;
+    tbExtHeldZc=nullptr;
+    tbExtHeldZcCopy=0;
+    pendingSwapAbsTime=report?mach_absolute_time():0;
+    pendingSwapTime=report?mach_continuous_time():0;
+    if(report && vsyncWanted())++tbExtSignals.wanted;
+    tbExtReleaseFor=report?held:nullptr;
+    const uint64_t entered=copied?nowUs():0;
+    native_legacy_parent_complete_current_swap(this);
+    if(copied)tbExtDelivery.finish(copied,tbExtStreamEpoch,entered,nowUs());
+    tbExtReleaseFor=nullptr;
+    pendingSwapTime=pendingSwapAbsTime=0;
+    tbExtMaybeLogSignals(report);
 }
 void clear_up_swap_queue_gated() override {
-    if(tbExternal)tbExtForgetPending();
+    if(tbExternal) {
+        tbExtRetireHeldZc(false);
+        tbExtForgetPending();
+    }
     else tbPrimaryCancelAsync();
     native_legacy_parent_clear_swap_queue(this);
 }
 bool tbExtComplete(const OriginalLegacySwapRequest *request) {
+    if(tbExtHeldZc) {
+        if(!tbExtCanRetireHeldZc())return false;
+        tbExtRetireHeldZc(tbExtConnected && !tbExtDraining);
+    }
     if(!activateOnlyPendingSwap(request))return false;
     const bool report=tbExtConnected && !tbExtDraining && request==tbExtHead && tbExtStage==TbExtStage::Copied;
+    const bool holdZc=report && tbExtLastWasZc;
     removeValidated(request);
     tbExtHead=nullptr;
+    tbExtLastWasZc=false;
+    tbExtWaitLatchSeq=0;
+    if(holdZc) {
+        // Zero-copy DMA2/3 scans WindowServer's live IOSurface directly.
+        // Hold this swap in the current-swap slot and defer relbuf until
+        // hardware confirms latching the NEXT frame (or static fallback/drain).
+        tbExtHeldZc=request;
+        tbExtHeldZcCopy=tbExtLastCopy;
+        return true;
+    }
     // The source can be released after the synchronous copy. The DP worker
     // confirms the physical latch separately before recycling the old slot.
     pendingSwapAbsTime=report?mach_absolute_time():0;
@@ -541,13 +598,7 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     if(copied)tbExtDelivery.finish(copied,tbExtStreamEpoch,entered,nowUs());
     tbExtReleaseFor=nullptr;
     pendingSwapTime=pendingSwapAbsTime=0;
-    if(report && tbExtFrames && !(tbExtFrames%120U)) {
-        const auto &s=tbExtSignals;
-        IOLog("BALDUR-EXTDISP: notify=%u wanted=%u vsync=%u vsync_fail=%u relbuf=%u reports=%u clients=%u released=%u failed=%u rc=%x\n",
-              tbExtFrames,s.wanted,s.vsync,s.vsyncFailed,unsigned(tbExtRelbuf),s.reports,
-              s.clients,s.released,s.failed,s.error);
-        tbExtSignals={};
-    }
+    tbExtMaybeLogSignals(report);
     return true;
 }
 void tbExtSubmit() {
@@ -648,11 +699,13 @@ void tbExtSubmit() {
         if(tbExtStage==TbExtStage::Dropped && ++tbExtDrops<=3)
             IOLog("BALDUR-EXTDISP: withdrawing swap after %u us\n",unsigned(nowUs()-tbExtSince));
     }
+    if(tbExtHeldZc && tbExtStage==TbExtStage::Copied && !tbExtCanRetireHeldZc())return;
     if(!tbExtComplete(request))++tbExtPerf.activate;
 }
 void tbExtDrain() {
     if(!tbExternal || tbExtDraining)return;
     tbExtDraining=true;
+    tbExtRetireHeldZc(false);
     for(unsigned i=0;i<16;++i) {
         const auto *r=pendingSwapRequest();
         if(!r || !tbExtComplete(r))break;
@@ -799,7 +852,7 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
                 const bool slot=tbExtStage==TbExtStage::Flushed;
                 const bool busy=slot || tbExtStage==TbExtStage::Copied;
                 uint64_t delay=0;
-                if(same && slot && tbExtWake)delay=tbExtInterval/2;
+                if(same && busy && tbExtWake)delay=tbExtInterval/2;
                 else nanoseconds_to_absolutetime(!same?1000ULL:busy?900000ULL:500000ULL,&delay);
                 retry=mach_absolute_time()+delay;
             }

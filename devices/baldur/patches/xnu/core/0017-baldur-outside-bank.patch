@@ -5,14 +5,19 @@ each page. The existing lower VA bound still applies.
 
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -699,8 +699,13 @@
+@@ -699,8 +699,18 @@
  	if (high > gPhysBase) {
  		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
  	}
 -	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
 -	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
-+	/* Only the supported 4K, 8+5 GiB layout has been budgeted for the larger aperture. */
-+	const bool baldur_bank = wanted == 2 && PAGE_SHIFT == 12 &&
++	/* Supported 4K hardware granule (4K or VM16K logical pages), 8+5 GiB layout. */
++#if defined(BALDUR_VM16K) && BALDUR_VM16K
++	const bool baldur_page_ok = (ARM_PGSHIFT == 12 && PAGE_SHIFT == 14);
++#else
++	const bool baldur_page_ok = (PAGE_SHIFT == 12);
++#endif
++	const bool baldur_bank = wanted == 2 && baldur_page_ok &&
 +	    gDramBase == 0x8c0000000ULL && gDramSize == 0x340000000ULL &&
 +	    gPhysSize == 0x200000000ULL && gPhysBase >= 0x9fe000000ULL &&
 +	    gPhysBase <= 0xa00000000ULL;

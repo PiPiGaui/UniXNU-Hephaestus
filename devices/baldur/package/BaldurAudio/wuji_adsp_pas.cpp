@@ -663,8 +663,8 @@ releaseSplitImage(ModemSplitImage *img)
 		img->metaMap = nullptr;
 	}
 	if (img->metaWcSet && img->metaPhys != 0ULL) {
-		for (uint64_t off = 0ULL; off < img->metaAllocBytes; off += 4096ULL) {
-			pmap_set_cache_attributes((ppnum_t)((img->metaPhys + off) >> 12), VM_WIMG_USE_DEFAULT);
+		for (uint64_t off = 0ULL; off < img->metaAllocBytes; off += (uint64_t)PAGE_SIZE) {
+			pmap_set_cache_attributes((ppnum_t)((img->metaPhys + off) >> PAGE_SHIFT), VM_WIMG_USE_DEFAULT);
 		}
 		img->metaWcSet = false;
 	}
@@ -690,9 +690,9 @@ authenticateHeader(AdspRuntime *rt, struct wuji_fat16_vol *vol, ModemSplitImage 
 	if (metaBytes == 0ULL || metaBytes > 256ULL * 1024ULL) {
 		return -EINVAL;
 	}
-	/* 4 KiB page-aligned contiguous allocation below 40-bit PA (exact A830Zap.cpp pattern) */
-	const uint64_t allocBytes = (metaBytes + 4095ULL) & ~4095ULL;
-	constexpr uint64_t kMetaPhysMask = ((UINT64_C(1) << 40) - 1ULL) & ~0xFFFULL;
+	/* VM page-aligned contiguous allocation below 40-bit PA (4 KiB or VM16K safe). */
+	const uint64_t allocBytes = (metaBytes + (uint64_t)PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	const uint64_t kMetaPhysMask = ((UINT64_C(1) << 40) - 1ULL) & ~(uint64_t)PAGE_MASK;
 	img->meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		kernel_task,
 		(IOOptionBits)kIODirectionInOut |
@@ -731,8 +731,8 @@ authenticateHeader(AdspRuntime *rt, struct wuji_fat16_vol *vol, ModemSplitImage 
 		return -ENOMEM;
 	}
 	cleanToPoc(vaWb, (size_t)allocBytes);
-	for (uint64_t off = 0ULL; off < allocBytes; off += 4096ULL) {
-		pmap_set_cache_attributes((ppnum_t)((phys + off) >> 12), VM_WIMG_WCOMB);
+	for (uint64_t off = 0ULL; off < allocBytes; off += (uint64_t)PAGE_SIZE) {
+		pmap_set_cache_attributes((ppnum_t)((phys + off) >> PAGE_SHIFT), VM_WIMG_WCOMB);
 	}
 	img->metaWcSet = true;
 

@@ -58,6 +58,11 @@ static _Thread_local uint64_t clock_tick;
 #define SYSCTL_OUT(p,t,n) (memcpy(p,t,n),0)
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef uintptr_t vm_offset_t;
+#ifndef PAGE_SHIFT
+#define PAGE_SHIFT 12
+#endif
+#define PAGE_SIZE (1ULL << PAGE_SHIFT)
+#define PAGE_MASK (PAGE_SIZE - 1ULL)
 enum { PAGE = 4096, WINDOW = 4 << 20, POOL = 256 << 20 };
 static unsigned char *pool;
 static _Thread_local int fail, maps, unmaps, gate;
@@ -126,7 +131,8 @@ static void fault(void) {
         empty();
         fail=0;
         assert(!baldur_a840_bo_alloc(0,n,12,&h));
-        for (size_t i=0;i<n;i++) assert(pool[i]==0);
+        const size_t rounded = (n + PAGE_MASK) & ~PAGE_MASK;
+        for (size_t i=0;i<rounded;i++) assert(pool[i]==0);
         drop(0,h);
         empty();
     }
@@ -137,7 +143,8 @@ static void *allocate(void *arg) {
     struct request *r=arg;
     gate=1;
     r->result=baldur_a840_bo_alloc(0,r->bytes,12,&r->h);
-    assert(synced==r->bytes && maps==unmaps);
+    const uint64_t expected_sync = (r->bytes + PAGE_MASK) & ~PAGE_MASK;
+    assert(synced==expected_sync && maps==unmaps);
     return NULL;
 }
 static void race(int action) {
@@ -264,7 +271,7 @@ static void quarantine(void) {
     assert(!gpu_pool_read(NULL,NULL,0,qinfo));
     assert(strstr(qinfo,"tlb_quarantined=3"));
     /* Reclaim intentionally quarantined synthetic allocations so empty() & ASan stay clean. */
-    gpu_pool_free(off_pool, PAGE);
+    gpu_pool_free(off_pool, PAGE_SIZE);
     free(imp_pages);
     free(paged_pages);
     disposed += 2;
@@ -361,7 +368,8 @@ static void *stress(void *id) {
         assert(b && b->bytes==n && !b->preparing && !(b->off%((uint64_t)1<<align)));
         unsigned char *p=pool+b->off;
         pthread_mutex_unlock(&gpu_lock);
-        assert(synced==n && !p[0] && !p[n-1]);
+        const uint64_t expected_sync = (n + PAGE_MASK) & ~PAGE_MASK;
+        assert(synced==expected_sync && !p[0] && !p[expected_sync-1]);
         memset(p,1+c,n);
         drop(c,h);
     }
@@ -390,7 +398,9 @@ int main(void) {
     assert(strstr(info,"failed=3 cancelled=4 tlb_quarantined=0 n0=5 "));
     assert(strstr(info,"n1=1 bytes1=262144 zero_ns1=1 relock_ns1=1 overlap1=1 "));
     assert(strstr(info,"n2=1 bytes2=1048576 zero_ns2=1 relock_ns2=1 overlap2=0"));
-    assert(strstr(info,"n3=3 bytes3=25178112 zero_ns3=3 relock_ns3=0 overlap3=0"));
+    assert(strstr(info, PAGE_SHIFT == 14
+        ? "n3=3 bytes3=25214976 zero_ns3=3 relock_ns3=0 overlap3=0"
+        : "n3=3 bytes3=25178112 zero_ns3=3 relock_ns3=0 overlap3=0"));
     va_windows();
     paged_bo();
     quarantine();
@@ -402,8 +412,25 @@ int main(void) {
     uint64_t total=0;
     for (unsigned i=0;i<4;i++) total+=gpu_clear_stats[i].count;
     assert(total==THREADS*RUNS+11);
+    /* VM16K isolation check: 4 KiB logical BOs stay PAGE_SIZE isolated in pool
+     * while preserving exact 4 KiB b->bytes for 4 KiB GPU SMMU mappings. */
+    {
+        uint64_t ha=0, hb=0;
+        assert(!baldur_a840_bo_alloc(0, PAGE, 12, &ha));
+        assert(!baldur_a840_bo_alloc(1, PAGE, 12, &hb));
+        pthread_mutex_lock(&gpu_lock);
+        struct gpu_bo *ba = gpu_bo_get(0, ha), *bb = gpu_bo_get(1, hb);
+        assert(ba && bb && ba->bytes == PAGE && bb->bytes == PAGE);
+        assert(ba->pool_bytes == PAGE_SIZE && bb->pool_bytes == PAGE_SIZE);
+        assert((ba->off & PAGE_MASK) == 0 && (bb->off & PAGE_MASK) == 0);
+        assert(bb->off >= ba->off + PAGE_SIZE || ba->off >= bb->off + PAGE_SIZE);
+        pthread_mutex_unlock(&gpu_lock);
+        drop(0, ha);
+        drop(1, hb);
+        empty();
+    }
     free(pool);
-    puts("OK: 3 mapping faults, 16385 extents, 39-bit VA windows (48 clients), paged BO, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations");
+    printf("OK (PAGE_SHIFT=%d): 3 mapping faults, 16385 extents, 39-bit VA windows (48 clients), paged BO, TLB quarantine, 5 handoffs, slot saturation, 16384 concurrent allocations\n", (int)PAGE_SHIFT);
 }
 """
 
@@ -417,7 +444,7 @@ IMPORT = r"""
 using IOByteCount = uint64_t;
 constexpr int kIOMemoryMapperNone=1;
 constexpr uint64_t BALDUR_SPLASH_FB_PA=64ULL<<20;
-constexpr uint64_t kPanelBytes=7616ULL*3040, kPanelSpan=(kPanelBytes+4095)&~4095ULL;
+constexpr uint64_t kPanelBytes=7616ULL*3040, kPanelSpan4=(kPanelBytes+4095)&~4095ULL, kPanelSpan16=(kPanelBytes+16383)&~16383ULL;
 
 struct IOMemoryDescriptor {
     std::vector<uint64_t> addr;
@@ -468,26 +495,29 @@ int main() {
         m.addr[rng()%n]=i&1?0:0x1001;
         check(m,false,false);
     }
-    IOMemoryDescriptor p{std::vector<uint64_t>(kPanelSpan>>12),kPanelBytes,0};
-    for(unsigned i=0;i<p.addr.size();++i)p.addr[i]=BALDUR_SPLASH_FB_PA+4096ULL*i;
-    for(unsigned span:{1u,2u,512u,65536u}) {
-        p.maxRun=span;
-        check(p,true,true);
-        assert(p.calls==(p.addr.size()+span-1)/span);
-        check(p,false,false);
-        --p.limit;
-        check(p,true,false);
-        ++p.limit;
-        for(unsigned i:{0u,37u,(unsigned)p.addr.size()-1}){
-            p.addr[i]+=4096;
+    for(uint64_t panelSpan : {kPanelSpan4, kPanelSpan16}) {
+        IOMemoryDescriptor p{std::vector<uint64_t>(panelSpan>>12),kPanelBytes,0};
+        for(unsigned i=0;i<p.addr.size();++i)p.addr[i]=BALDUR_SPLASH_FB_PA+4096ULL*i;
+        const unsigned visiblePages = (unsigned)(kPanelSpan4 >> 12);
+        for(unsigned span:{1u,2u,512u,65536u}) {
+            p.maxRun=span;
+            check(p,true,true);
+            assert(p.calls==(visiblePages+span-1)/span);
+            check(p,false,false);
+            --p.limit;
             check(p,true,false);
-            p.addr[i]-=4096;
+            ++p.limit;
+            for(unsigned i:{0u,37u,visiblePages-1}){
+                p.addr[i]+=4096;
+                check(p,true,false);
+                p.addr[i]-=4096;
+            }
         }
+        p.base=4096;
+        check(p,true,false);
     }
-    p.base=4096;
-    check(p,true,false);
-    printf("contiguous and fragmented imports %u, panel tail %llu bytes OK\n",tests,
-           (unsigned long long)(kPanelSpan-kPanelBytes));
+    printf("contiguous and fragmented imports %u, panel tails %llu/%llu bytes OK\n",tests,
+           (unsigned long long)(kPanelSpan4-kPanelBytes),(unsigned long long)(kPanelSpan16-kPanelBytes));
 }
 """
 
@@ -530,10 +560,11 @@ def main():
     args = parser.parse_args()
     flags = ["-fsanitize="+args.sanitize, "-fno-sanitize-recover=all"] if args.sanitize else []
     with tempfile.TemporaryDirectory() as d:
-        binary = Path(d) / "pool"
-        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-pthread", *flags,
-                        "-x", "c", "-", "-o", binary], input=source(), text=True, check=True)
-        subprocess.run([binary], check=True)
+        for shift in (12, 14):
+            binary = Path(d) / f"pool_{shift}"
+            subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-pthread", f"-DPAGE_SHIFT={shift}", *flags,
+                            "-x", "c", "-", "-o", binary], input=source(), text=True, check=True)
+            subprocess.run([binary], check=True)
         binary = Path(d) / "imports"
         subprocess.run(["c++", "-std=c++17", "-O1", "-g", *flags,
                         "-x", "c++", "-", "-o", binary], input=import_source(), text=True, check=True)
