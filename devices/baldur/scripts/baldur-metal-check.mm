@@ -978,9 +978,15 @@ static LocalPage *showLocalPage(NSWindow *window) {
 
 static int desktopSession(unsigned seconds);
 
+static int64_t eventThreadNs() {
+    timespec t{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return -1;
+    return int64_t(t.tv_sec) * 1000000000LL + t.tv_nsec;
+}
+
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
                       NSRect cover, NSRect region, const char *material, bool over, bool steps,
-                      bool checkSession, NSSize size, bool webkit) {
+                      bool checkSession, NSSize size, bool webkit, bool eventCPU) {
     if (checkSession && desktopSession(0)) return 75;
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6+(webkit ? 10 : 0))*NSEC_PER_SEC),
@@ -1124,6 +1130,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
         unsigned calls = 0;
         int type = -1, subtype = -1;
         int cardX = 0, cardBottom = 0;
+        int64_t peakCpuNs = -1;
     };
     std::vector<Step> track;
     if (steps) track.reserve(size_t((seconds+1)*hz)+1);
@@ -1140,7 +1147,10 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
             untilDate:[NSDate dateWithTimeIntervalSinceNow:std::max(0.,next-ms())/1000.]
             inMode:NSDefaultRunLoopMode dequeue:YES];
         const double received = steps ? ms() : 0;
+        const bool measure = eventCPU && e && !track.empty();
+        const int64_t cpuBefore = measure ? eventThreadNs() : -1;
         if (e) [NSApp sendEvent:e];
+        const int64_t cpuAfter = measure ? eventThreadNs() : -1;
         const double now = ms();
         // Attribute every event-loop iteration to the preceding move.
         // Pump includes the requested sleep and any run-loop callbacks.
@@ -1154,6 +1164,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
                 q.peak = now-received;
                 q.peakBegin = received;
                 q.peakEnd = now;
+                // Pair only the CPU interval for this same event with its wall time.
+                q.peakCpuNs = cpuBefore >= 0 && cpuAfter >= cpuBefore ? cpuAfter-cpuBefore : -1;
                 q.type = int(e.type);
                 q.subtype = e.type == NSEventTypeAppKitDefined ? int(e.subtype) : -1;
             }
@@ -1212,7 +1224,12 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     printf("window calls=%u missed_deadlines=%u valid=%d\n",moved,skips,int(valid));
     distribution("window-loop",ticks,period);
     if (valid && !ticks.empty()) {
-        reportCounts("window-loop",displayCounts(first),displayCounts(finalCounts));
+        const DisplayCounts from = displayCounts(first), to = displayCounts(finalCounts);
+        reportCounts("window-loop",from,to);
+        // DPU batch IDs use the cumulative latch count. Bracket those batches
+        // with the exact delta snapshots, excluding process launch and warm-up.
+        if (steps && from.us && to.us > from.us && to.dp >= from.dp)
+            printf("window-dp begin=%lld end=%lld\n",from.dp,to.dp);
         const long long gpuUs=reportWindowGPU(first,finalCounts);
         if (steps) reportWindowClocks(startClock,stopClock);
         NSString *line = fenceSummary(firstFence,lastFence,true);
@@ -1223,12 +1240,15 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     }
     distribution("setFrameOrigin",moves,period);
     distribution("CATransaction",flushes,period);
-    for (const auto &q : track)
+    for (const auto &q : track) {
         printf("window-step start=%.0f move=%.0f flush=%.0f done=%.0f due=%.0f "
                "pump=%.0f send=%.0f calls=%u peak=%.0f type=%d subtype=%d "
-               "peak_begin=%.0f peak_end=%.0f card_x=%d card_bottom=%d\n",
+               "peak_begin=%.0f peak_end=%.0f card_x=%d card_bottom=%d",
                q.start*1e6,q.move*1e6,q.flush*1e6,q.done*1e6,q.due*1e6,
                q.pump*1e6,q.send*1e6,q.calls,q.peak*1e6,q.type,q.subtype,q.peakBegin*1e6,q.peakEnd*1e6,q.cardX,q.cardBottom);
+        if (eventCPU) printf(" peak_cpu_ns=%lld",static_cast<long long>(q.peakCpuNs));
+        putchar('\n');
+    }
     return valid && !ticks.empty() ? 0 : 3;
 }
 
@@ -2018,6 +2038,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             // effect in front so its source changes during movement.
             const char *material = nullptr;
             bool over = false, steps = false, checkSession = false, webkit = false;
+            bool eventCPU = false;
             NSSize size = NSZeroSize;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
@@ -2025,6 +2046,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
                 else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
+                else if (!eventCPU && !strcmp(argv[i],"--event-cpu")) eventCPU = true;
                 else if (!webkit && !strcmp(argv[i],"--webkit")) webkit = true;
                 else if (!size.width && !strncmp(argv[i],"--size=",7)) {
                     NSRect r;
@@ -2056,9 +2078,10 @@ int main(int argc, char **argv) { @autoreleasepool {
                     timed = true;
                 } else return 2;
             }
-            if ((over && !material) || (material && NSIsEmptyRect(cover)) || (steps && seconds>120)) return 2;
+            if ((over && !material) || (material && NSIsEmptyRect(cover)) ||
+                (steps && seconds>120) || (eventCPU && !steps)) return 2;
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
-                              cover,region,material,over,steps,checkSession,size,webkit);
+                              cover,region,material,over,steps,checkSession,size,webkit,eventCPU);
         }
         if (!strcmp(argv[1],"ext-pacing") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtPacing"),unsigned(argv[2][0]-'0'));
