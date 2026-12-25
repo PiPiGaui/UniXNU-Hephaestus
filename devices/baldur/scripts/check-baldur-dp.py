@@ -561,6 +561,71 @@ static void checkQueue() {
     puts("PASS pending queue cancellation, reentrant reuse and completion timestamps");
 }
 
+// Replay the SoCCP handoff with the board's real GLINK encoder and parser.
+// Ringing again must not rewrite an OPEN or advance the remote cursors.
+#include "../BaldurPlatformIpc/BaldurQcomGlink.h"
+@handshake@
+static void checkOpenRetry() {
+    uint32_t th=8,tt=8,rh=16,rt=0;
+    uint8_t tx[16384]={},rx[16384]={0,0,1,0,1,0,0,0, 1,0,1,0,1,0,0,0},storage[4096]={};
+    unsigned kicks=0;
+    QcomGlink g{};
+    qcom_glink_init(&g,{&th,&tt,tx,sizeof(tx)},{&rh,&rt,rx,sizeof(rx)},
+                     [](void *p){++*static_cast<unsigned *>(p);},&kicks);
+    th=8; // Drained bootloader TX FIFO at the peer cursor.
+    QcomGlinkClient cli{};
+    const char name[]="PMIC_RTR_SOCCP_APPS";
+    auto *c=qcom_glink_channel(&g,name,1024,4,storage,&cli,nullptr,0);
+    assert(c && qcom_glink_poll(&g)==2 && g.version_agreed);
+    assert(c->open_sent==2 && th==24 && kicks==1);
+    SoccpOpenRetry r{};
+    assert(!r.due(g,*c));
+    // The local policy defers OPEN for 50 ticks while the peer can initiate.
+    for (unsigned i=1;i<50;++i) {
+        assert(qcom_glink_poll(&g)==0 && c->open_sent==2 && !r.due(g,*c));
+    }
+    c->open_sent=0;
+    assert(qcom_glink_poll(&g)==0 && c->open_sent==1 && !c->up);
+    assert(th==56 && tt==8 && rh==rt && rt==16 && kicks==2 && g.tx_messages==3);
+    uint8_t saved[56]; memcpy(saved,tx,sizeof(saved));
+    assert(!r.due(g,*c));
+    for(unsigned i=1;i<=1650;++i) {
+        assert(qcom_glink_poll(&g)==0);
+        const bool due=r.due(g,*c);
+        assert(due==(i==50 || i==100 || i==150 || i==1650));
+        if (due) g.kick(g.kick_context); // mock the worker ringing IPCC
+    }
+    assert(!memcmp(saved,tx,sizeof(saved)) && th==56 && tt==8 && kicks==6 && g.tx_messages==3);
+    g.version_agreed=0;
+    for(unsigned i=0;i<64;++i) assert(!r.due(g,*c));
+    g.version_agreed=1;
+    for(unsigned i=0;i<50;++i) assert(!r.due(g,*c));
+    assert(r.due(g,*c));
+    for(unsigned i=1;i<50;++i) assert(!r.due(g,*c));
+    tt=th;
+    for(unsigned i=0;i<1600;++i) assert(!r.due(g,*c));
+    // Recreate an unread FIFO. Poll processes ACK + OPEN just before retry.
+    tt=8;
+    for(unsigned i=0;i<50;++i) assert(!r.due(g,*c));
+    const uint8_t ack[]={4,0,1,0,0,0,0,0,2,0,2,0,sizeof(name),0,0,0};
+    memcpy(rx+16,ack,sizeof(ack));memcpy(rx+32,name,sizeof(name));rh=56;
+    assert(qcom_glink_poll(&g)==2 && c->remote_open && c->open_acked && c->up);
+    for(unsigned i=0;i<64;++i) assert(!r.due(g,*c));
+    c->up=0;g.broken=1;
+    for(unsigned i=0;i<64;++i) assert(!r.due(g,*c));
+    g.broken=0;
+    for (uint32_t invalid : {3U,16384U}) {
+        tt=invalid;
+        for(unsigned i=0;i<64;++i) assert(!r.due(g,*c));
+    }
+    th=8;tt=16376;
+    for(unsigned i=0;i<50;++i) assert(!r.due(g,*c));
+    tt=0;
+    for(unsigned i=0;i<50;++i) assert(!r.due(g,*c));
+    assert(r.due(g,*c));
+    puts("PASS SoCCP warm OPEN, notification backoff, no duplicate TX, peer progress and wrap");
+}
+
 @cadence@
 static void checkCadence() {
     FlipCadence c{};
@@ -579,6 +644,7 @@ static void checkCadence() {
 
 int main(int argc,char **argv) {
     checkCadence();
+    checkOpenRetry();
     checkQueue();
     checkCut(); checkAux(); checkStop(); checkLinks();
     using namespace baldurVideo;
@@ -682,6 +748,8 @@ def main():
     first = swap.index("void tbExtForgetPending()")
     text = text.replace("@cleanup@", swap[first:swap.index("void tbExtSubmit()", first)])
     scan = (DP.parent / "BaldurDpuDisplay/BaldurDpScanout.inc").read_text()
+    usb = (DP / "BaldurUsb.cpp").read_text()
+    text = text.replace("@handshake@", usb[usb.index("bool soccpIndex("):usb.index("void soccpFindRx(")])
     text = text.replace("@cadence@", scan[scan.index("struct FlipCadence {"):scan.index("struct Trial {")])
     pos = scan.index("const bool slow = state.plan.t.refresh_hz")
     aux = train.index("bool dpcd(bool read,")
@@ -703,7 +771,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "check"
         opts = ["-fsanitize=address,undefined", "-g"] if args.sanitize else []
-        subprocess.run(["clang++", "-std=c++17", "-O1", *opts, "-I", DP, "-x", "c++", "-", "-o", out],
+        ipc = DP.parent / "BaldurPlatformIpc" / "BaldurQcomGlink.c"
+        obj = out.with_suffix(".o")
+        subprocess.run(["clang", "-std=c11", "-O1", *opts, "-c", ipc, "-o", obj], check=True)
+        subprocess.run(["clang++", "-std=c++17", "-O1", *opts, "-I", DP, obj, "-x", "c++", "-", "-o", out],
                        text=True, input=text, check=True)
         subprocess.run([out, *args.edid], check=True)
 
