@@ -77,7 +77,39 @@ struct FeedWindow {
         return lost;
     }
 };
+// Only count confirmed address changes on one live stream. The sampled
+// frame counter is observed at arm and at confirmation, not an edge IRQ.
+// Two or more observed frames can reflect idle content or a late poll.
+struct FlipCadence {
+    uint32_t last;
+    unsigned n, single, multiple, preArm, lateCheck, maxStep, discontinuity;
+    bool primed;
+    void record(uint32_t first, uint32_t confirmedFrame) {
+        if(primed) {
+            const uint32_t step=confirmedFrame-last;
+            const uint32_t before=first-last;
+            if(!step || step>120U || before>=step) ++discontinuity;
+            else {
+                if(step==1U) ++single;
+                else ++multiple;
+                if(before) ++preArm;
+                if(step-before>1U) ++lateCheck;
+                if(step>maxStep) maxStep=step;
+            }
+        }
+        last=confirmedFrame;
+        primed=true;
+        ++n;
+    }
+    void nextBatch() {
+        const uint32_t previous=last;
+        *this={};
+        last=previous;
+        primed=true;
+    }
+};
 struct Trial {
+    FlipCadence cadence;
     FeedWindow feed;
 	Word words[112];
 	baldurVideo::Mode plan;
@@ -268,6 +300,13 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 	if (ok) {
 		++state.latches;
 		__atomic_fetch_add(&confirmed, 1ULL, __ATOMIC_RELAXED);
+		auto &c=state.cadence;
+		c.record(first,fc);
+		if(c.n==120U) {
+			IOLog("BALDUR-DP: cadence=%u one=%u multi=%u pre_arm=%u late_check=%u max_step=%u discontinuity=%u\n",
+			      state.latches,c.single,c.multiple,c.preArm,c.lateCheck,c.maxStep,c.discontinuity);
+			c.nextBatch();
+		}
 	}
 	if (under) {
 		++state.underruns;

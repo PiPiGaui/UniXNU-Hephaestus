@@ -11,6 +11,22 @@ bool tbExtTicking, tbExtDraining, tbExtDrainPending, tbExtAdjusted;
 const OriginalLegacySwapRequest *tbExtHead;
 uint64_t tbExtSince, tbExtFenceStart, tbExtSlotStart;
 bool tbExtFirstRetry;
+// This is only a timer policy. Never infer retirement from elapsed time.
+// A head gets at most six additional short intervals, after the usual
+// 200 us first retry. Stop early on slow or repeatedly delayed wakes.
+struct TbExtPace {
+    unsigned left;
+    void arm(bool exactWriter, int32_t pending, unsigned hz, bool enabled) {
+        left=exactWriter && pending==1 && hz>=100 && enabled ? 6U : 0U;
+    }
+    bool sooner(uint64_t elapsed) {
+        if(!left || elapsed>=1200U){left=0;return false;}
+        --left;
+        return true;
+    }
+};
+TbExtPace tbExtPace;
+uint64_t tbExtLastCopy;
 uint32_t tbExtTarget;
 struct TbExtPerf {
     uint64_t flushUs, copyUs, headUs;
@@ -22,6 +38,8 @@ struct TbExtPerf {
     unsigned slotFrames, slotUs, slotMax;
     unsigned samples, sampleUs, sampleMax, contended, pagesHit, pagesMiss, pagesFailed;
     unsigned unknown, writer, clear, trimmed;
+    unsigned armed, shortRetries, overBudget, gapSamples, idle, overlap;
+    uint64_t gapUs, queueUs, gapMax, queueMax, headMax;
 };
 TbExtPerf tbExtPerf;
 // Completion counters close after the family's report for frame 120,
@@ -153,6 +171,7 @@ bool tbExtMode() const {
 // Keep the accepted geometry with each validated request, including across
 // retries. The family owns the surface. Never dereference its saved address.
 struct TbExtTicket {
+    uint64_t accepted;
     uintptr_t surface;
     uint32_t ready, src[4], dst[4];
     bool scaled;
@@ -239,6 +258,8 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
             return slot && tbExtStage!=TbExtStage::Dropped &&
                    slot->sameLayer(ticket) && tbExtSource.matches(f);
         }
+        const auto *previous=tbExtTicket(request);
+        ticket.accepted=previous && previous->accepted ? previous->accepted : nowUs();
         addValidated(request);
         if(auto *slot=tbExtTicket(request)) {
             *slot=ticket;
@@ -257,7 +278,7 @@ bool tbExtValidate(const OriginalLegacySwapRequest *request) {
     return false;
 }
 
-bool tbExtSnapshot(const TbExtFrame &f,uint32_t &submitted,uint32_t &retired) {
+bool tbExtSnapshot(const TbExtFrame &f,uint32_t &submitted,uint32_t &retired,bool &writer) {
     if(!&baldur_a840_frame_fences_enabled || !&baldur_a840_frame_fence ||
        !baldur_a840_frame_fences_enabled())return true;
     const uint64_t begin=nowUs();
@@ -276,7 +297,8 @@ bool tbExtSnapshot(const TbExtFrame &f,uint32_t &submitted,uint32_t &retired) {
     ++p.samples;p.sampleUs+=us;
     if(us>p.sampleMax)p.sampleMax=us;
     if(rc<0){++p.contended;return false;}
-    if(rc==1)++p.writer;
+    writer=rc==1;
+    if(writer)++p.writer;
     else if(rc==2)++p.clear;
     else ++p.unknown;
     if(submitted!=tail)++p.trimmed;
@@ -298,7 +320,11 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
             if(first) {
                 // A busy GPU lock leaves this head New. Once captured, even
                 // a conservative result is final. Poll only retirement.
-                if(!tbExtSnapshot(f,submitted,retired))return false;
+                bool writer=false;
+                if(!tbExtSnapshot(f,submitted,retired,writer))return false;
+                tbExtPace.arm(writer,int32_t(submitted-retired),tbExtHz,
+                              &baldur_dp_external_pacing && baldur_dp_external_pacing());
+                if(tbExtPace.left)++tbExtPerf.armed;
                 tbExtTarget=submitted;
                 tbExtStage=TbExtStage::Fence;
             }
@@ -401,6 +427,7 @@ void tbExtForgetPending() {
     tbExtSource={};
     tbExtStage=TbExtStage::New;
     tbExtTarget=0;
+    tbExtPace={};tbExtLastCopy=0;
     tbExtSince=tbExtSlotStart=tbExtFenceStart=0;
     tbExtFirstRetry=false;
 }
@@ -437,7 +464,7 @@ void tbExtSubmit() {
     if(!ticket){tbExtHead=nullptr;return;}
     if(request!=tbExtHead) {
         tbExtHead=request;tbExtSince=nowUs();tbExtStage=TbExtStage::New;
-        tbExtSlotStart=tbExtFenceStart=0;tbExtFirstRetry=false;
+        tbExtSlotStart=tbExtFenceStart=0;tbExtFirstRetry=false;tbExtPace={};
     }
     // A busy current-swap slot can defer completion after a successful copy.
     // In that case only retry activation, never copy this same head twice.
@@ -463,7 +490,29 @@ void tbExtSubmit() {
         if(!valid)tbExtStage=TbExtStage::Dropped;
         else if(tbExtCopy(f,*ticket)) {
             tbExtStage=TbExtStage::Copied;
-            tbExtPerf.headUs+=nowUs()-tbExtSince;
+            const uint64_t done=nowUs(), headUs=done-tbExtSince;
+            auto &timing=tbExtPerf;
+            timing.headUs+=headUs;
+            if(headUs>timing.headMax)timing.headMax=headUs;
+            if(headUs*1000U>tbExtPeriodNs())++timing.overBudget;
+            // Validation can precede the previous copy. Measure that overlap
+            // separately from time with no newly validated frame. Exclude
+            // gaps over 100 ms from the active gap mean and report their count.
+            if(ticket->accepted && ticket->accepted<=tbExtSince) {
+                const uint64_t queued=tbExtSince-ticket->accepted;
+                timing.queueUs+=queued;
+                if(queued>timing.queueMax)timing.queueMax=queued;
+                if(tbExtLastCopy && ticket->accepted<tbExtLastCopy)++timing.overlap;
+                else if(tbExtLastCopy) {
+                    const uint64_t gap=ticket->accepted-tbExtLastCopy;
+                    if(gap>100000U)++timing.idle;
+                    else {
+                        timing.gapUs+=gap;++timing.gapSamples;
+                        if(gap>timing.gapMax)timing.gapMax=gap;
+                    }
+                }
+            }
+            tbExtLastCopy=done;
             if(++tbExtFrames==1 || tbExtFrames==120)
                 IOLog("BALDUR-EXTDISP: %ux%u@%u copied=%u blank=%u retries=%u drops=%u\n",
                       tbExtWidth,tbExtHeight,tbExtHz,tbExtFrames,!f.memory?1u:0u,tbExtRetries,tbExtDrops);
@@ -472,6 +521,9 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u wake=%u phase=%u\n",
                       tbExtFrames,unsigned(p.headUs/120U),unsigned(p.flushUs/120U),unsigned(p.copyUs/120U),
                       p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops,p.wakes,p.phased);
+                IOLog("BALDUR-EXTDISP: pace=%u armed=%u short=%u over=%u head_max=%llu queue_avg=%llu queue_max=%llu gap_n=%u gap_avg=%llu gap_max=%llu overlap=%u idle=%u\n",
+                      tbExtFrames,p.armed,p.shortRetries,p.overBudget,p.headMax,p.queueUs/120U,
+                      p.queueMax,p.gapSamples,p.gapSamples?p.gapUs/p.gapSamples:0ULL,p.gapMax,p.overlap,p.idle);
                 IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u total_us=%u max_us=%u depth=%u unavailable=%u slot_frames=%u total_us=%u max_us=%u\n",
                       tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
                       p.slotFrames,p.slotUs,p.slotMax);
@@ -618,10 +670,12 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             // retry as well, including during a failed mode change.
             if(head==tbExtHead && slot && tbExtWake)delay=tbExtInterval/2;
             else {
-                // Only one early recheck when a single fence is outstanding.
-                const bool first=tbExtStage==TbExtStage::Fence && tbExtFirstRetry;
+                const bool fence=head==tbExtHead && tbExtStage==TbExtStage::Fence;
+                const bool first=fence && tbExtFirstRetry;
+                const bool early=fence && !first && tbExtPace.left && tbExtPace.sooner(nowUs()-tbExtFenceStart);
+                if(early)++tbExtPerf.shortRetries;
                 tbExtFirstRetry=false;
-                nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:first?200000ULL:500000ULL,&delay);
+                nanoseconds_to_absolutetime(head!=tbExtHead?1000ULL:busy?900000ULL:first?200000ULL:early?150000ULL:500000ULL,&delay);
             }
             const uint64_t retry=mach_absolute_time()+delay;
             if(retry<wake)wake=retry;
