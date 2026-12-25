@@ -627,8 +627,70 @@ int main(void) {
         }
     }
     assert(submits > 5000U && vblanks > 5000U);
-    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip (S2CR bypass->CB, L1[1..3], cursor aperture, %u submits / %u vblanks)\n",
-           submits, vblanks);
+
+    /* 6. 4-slot external DP zero-copy LRU cache: steady-state 3-buffer swapchain + 50,000-event fuzzing */
+    struct baldur_dpu_zc_cache zc;
+    baldur_dpu_zc_init(&zc);
+    assert(baldur_dpu_zc_active_count(&zc) == 0U);
+    /* Steady-state 3-buffer swapchain (1,000 frames): exactly 3 misses + 997 hits + 0 evictions */
+    for (unsigned fr = 0U; fr < 1000U; ++fr) {
+        const unsigned b = fr % 3U;
+        const uint64_t cookie = 0x100000ULL + b;
+        const uint64_t p0 = 0x900000000ULL + (uint64_t)b * 0x2000000ULL;
+        bool hit = false;
+        int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit);
+        assert(slot >= 0 && slot < (int)BALDUR_DPU_SLOTS);
+        if (fr < 3U) assert(!hit);
+        else assert(hit);
+        const uint32_t iova = BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
+        assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, iova));
+        assert(baldur_dpu_zc_active_count(&zc) >= 1U);
+        /* Double-pending before latch must be rejected */
+        bool hit2 = false;
+        assert(baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit2) == -1);
+        (void)baldur_dpu_zc_on_latched(&zc, slot);
+        assert(zc.shown_slot == slot && zc.pending_slot == -1);
+    }
+    assert(zc.misses == 3ULL && zc.hits == 997ULL && zc.evictions == 0ULL);
+
+    /* Non-hit commit targeting shown_slot must be rejected */
+    assert(!baldur_dpu_zc_commit(&zc, zc.shown_slot, 0x999999ULL, 0ULL, 8100U,
+                                 0xA00000000ULL, 0xA01000000ULL, 0xA01FA0000ULL,
+                                 BALDUR_DPU_SLOT_BASE + (uint32_t)zc.shown_slot * BALDUR_DPU_SLOT_BYTES));
+
+    /* 50,000-event 6-buffer thrashing + static fallback + cancel + invalidate fuzzing */
+    baldur_dpu_zc_init(&zc);
+    uint32_t zrng = 0x15515515U;
+    for (unsigned step = 0U; step < 50000U; ++step) {
+        zrng = zrng * 1664525U + 1013904223U;
+        const unsigned act = zrng % 10U;
+        if (act < 6U && zc.pending_slot < 0) {
+            const unsigned b = (zrng >> 8) % 6U;
+            const uint64_t cookie = 0x200000ULL + b;
+            const uint64_t p0 = 0x920000000ULL + (uint64_t)b * 0x2000000ULL;
+            bool hit = false;
+            int slot = baldur_dpu_zc_lookup_or_pick(&zc, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, &hit);
+            assert(slot >= 0 && slot < (int)BALDUR_DPU_SLOTS);
+            if (!hit) assert(slot != zc.shown_slot && slot != zc.pending_slot);
+            const uint32_t iova = BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
+            assert(baldur_dpu_zc_commit(&zc, slot, cookie, 0ULL, 8100U, p0, p0 + 0x1000000ULL, p0 + 0x1FA0000ULL, iova));
+        } else if (act == 6U && zc.pending_slot >= 0) {
+            int p = zc.pending_slot;
+            (void)baldur_dpu_zc_on_latched(&zc, p);
+            assert(zc.shown_slot == p && zc.pending_slot == -1);
+        } else if (act == 7U && zc.pending_slot >= 0) {
+            baldur_dpu_zc_cancel_pending(&zc);
+            assert(zc.pending_slot == -1);
+        } else if (act == 8U && zc.pending_slot < 0) {
+            (void)baldur_dpu_zc_on_latched(&zc, -1); /* static fallback latch */
+            assert(zc.shown_slot == -1 && baldur_dpu_zc_active_count(&zc) == 0U);
+        } else if (act == 9U && baldur_dpu_zc_active_count(&zc) == 0U) {
+            baldur_dpu_zc_invalidate_all(&zc);
+        }
+    }
+    assert(zc.hits > 1000ULL && zc.evictions > 1000ULL);
+    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu)\n",
+           submits, vblanks, (unsigned long long)zc.hits, (unsigned long long)zc.evictions);
     return 0;
 }
 """

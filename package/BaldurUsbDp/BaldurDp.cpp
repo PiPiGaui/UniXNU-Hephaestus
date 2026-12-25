@@ -145,6 +145,11 @@ struct DpState {
 	unsigned switchRequested, videoMode;
 	// dispext0 owns no main-panel state. Only the worker trains and flips.
 	bool desktop, online, changing, writing, queued;
+	bool pendingZc;
+	uint32_t pendingZcIova, pendingZcStride;
+	int pendingZcSlot;
+	IOMemoryDescriptor *pendingZcMem, *shownZcMem;
+	uint64_t *zcPages;
 	bool followHotplug, resumeOnWake, sleepD3;
 	// The catalog can be rebuilt while the display's work loop is busy.
 	// Track what the framebuffer saw independently of planGeneration.
@@ -1670,4 +1675,110 @@ extern "C" bool baldur_dp_external_blit(uint32_t width, uint32_t height,
                                         void *ctx)
 {
 	return blit && submitDesktop(nullptr,0,0,width,height,nullptr,nullptr,blit,ctx);
+}
+
+// Phase 2A external DP zero-copy scanout via Apps-SMMU SID 0x0800 high CB.
+// Retains and prepares the source IOSurface descriptor until the next frame
+// latches (or INTF0 stops in baldur_dpu_dp_end). Returns false on any
+// ineligible surface/state so the caller falls back cleanly to static copy.
+extern "C" bool baldur_dp_external_present_zc(void *memDesc, uint64_t base, uint64_t bytes,
+                                              uint32_t stride, uint32_t width, uint32_t height)
+{
+	if (!baldur_dpu_ext_smmu_zc_ready() || !memDesc || !bytes || !width || !height ||
+	    width > 3840U || height > 2160U || (base & 4095ULL) != 0ULL ||
+	    (stride & 3U) != 0U || stride < width * 4U || stride > 65536U ||
+	    bytes < uint64_t(height - 1U) * stride + 4ULL * width) {
+		return false;
+	}
+	const uint64_t alignedBytes = (bytes + 4095ULL) & ~4095ULL;
+	if (alignedBytes == 0ULL || alignedBytes > BALDUR_DPU_SLOT_BYTES) {
+		return false;
+	}
+	const uint32_t nPages = uint32_t(alignedBytes >> 12);
+	if (nPages == 0U || nPages > BALDUR_DPU_SLOT_PAGES) {
+		return false;
+	}
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	auto *mem = reinterpret_cast<IOMemoryDescriptor *>(memDesc);
+	if (base > mem->getLength() || alignedBytes > mem->getLength() - base) {
+		return false;
+	}
+
+	IOLockLock(st->lock);
+	const auto &v = st->plan(st->shownMode);
+	if (!st->currentDesktop() || st->reconnect ||
+	    !st->desktop || !st->online || st->changing || st->writing || st->queued ||
+	    st->pendingZcMem != nullptr || !v.valid(v.slotBytes()) ||
+	    v.t.width != width || v.t.height != height || v.pitch() != width * 4U) {
+		IOLockUnlock(st->lock);
+		return false;
+	}
+	st->writing = true;
+	IOLockUnlock(st->lock);
+
+	mem->retain();
+	bool prepared = (mem->prepare(kIODirectionOut) == kIOReturnSuccess);
+	bool mapped = false;
+	uint32_t iova = 0U;
+	int zcSlot = -1;
+
+	if (prepared) {
+		if (!st->zcPages) {
+			st->zcPages = static_cast<uint64_t *>(
+			    IOMallocZeroData((size_t)BALDUR_DPU_SLOT_PAGES * sizeof(uint64_t)));
+		}
+		if (st->zcPages) {
+			uint32_t idx = 0U;
+			uint64_t off = base;
+			const uint64_t end = base + alignedBytes;
+			bool pagesOk = true;
+			while (off < end && idx < nPages) {
+				IOByteCount segLen = 0;
+				const addr64_t pa = mem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+				if (!pa || (pa & 4095ULL) != 0ULL || segLen < 4096U) {
+					pagesOk = false;
+					break;
+				}
+				const uint64_t rem = end - off;
+				uint64_t take = (uint64_t)segLen < rem ? (uint64_t)segLen : rem;
+				take &= ~4095ULL;
+				if (!take || pa >= (1ULL << 40) || take > (1ULL << 40) - pa) {
+					pagesOk = false;
+					break;
+				}
+				for (uint64_t p = 0ULL; p < take && idx < nPages; p += 4096ULL) {
+					st->zcPages[idx++] = pa + p;
+				}
+				off += take;
+			}
+			if (pagesOk && idx == nPages) {
+				mapped = baldur_dpu_ext_zc_map(reinterpret_cast<uint64_t>(mem), base,
+				                               st->zcPages, nPages, &iova, &zcSlot);
+			}
+		}
+	}
+
+	IOLockLock(st->lock);
+	st->writing = false;
+	const bool publish = mapped && st->currentDesktop() && !st->reconnect &&
+	                     st->desktop && st->online && !st->changing;
+	if (publish) {
+		st->pendingZc = true;
+		st->pendingZcIova = iova;
+		st->pendingZcStride = stride;
+		st->pendingZcSlot = zcSlot;
+		st->pendingZcMem = mem;
+		st->queued = true;
+	}
+	IOLockWakeup(st->lock, &st->queued, false);
+	IOLockUnlock(st->lock);
+
+	if (!publish) {
+		if (mapped) baldur_dpu_ext_zc_cancel();
+		if (prepared) mem->complete(kIODirectionOut);
+		mem->release();
+		return false;
+	}
+	return true;
 }

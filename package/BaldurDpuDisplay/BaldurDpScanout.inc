@@ -115,6 +115,7 @@ struct Trial {
 	baldurVideo::Mode plan;
 	unsigned count, mode;
 	uint32_t generation, clock, clockRight, intfFlush, savedMergeFlush, slot, latches, underruns, raw, vblSeqStart;
+	uint32_t currentAddr, currentStride;
 	bool split, clockHeld, programmed, running, failed;
 };
 static Trial state = {};
@@ -246,7 +247,7 @@ void commitRoute(uintptr_t b)
 bool active(uintptr_t b)
 {
 	const uint32_t pipes = state.split ? 12U : 4U;
-	const uint32_t pitch = state.plan.pitch();
+	const uint32_t pitch = state.currentStride ? state.currentStride : state.plan.pitch();
 	return rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) == 1U &&
 	       rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) == pipes &&
 	       rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) == pipes &&
@@ -348,10 +349,10 @@ static uint32_t latchSleepUs(uint32_t line, uint32_t vt, uint32_t ht, uint32_t p
 	return remUs > 1800ULL ? 1000U : 200U;
 }
 
-bool latched(uintptr_t b, unsigned slot, uint32_t first)
+bool latched(uintptr_t b, unsigned slot, uint32_t first, uint32_t targetOverride = 0U)
 {
 	uint32_t fc = first, pending = 0, addr = 0, right = 0;
-	const uint32_t target = slotPa(slot);
+	const uint32_t target = targetOverride ? targetOverride : slotPa(slot);
 	bool ok = false;
 	const char *why = "sleep";
 	const bool useIrq = __atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U &&
@@ -462,7 +463,10 @@ bool latched(uintptr_t b, unsigned slot, uint32_t first)
 	                state.generation, slot, ok ? "latched" : "failed-", ok ? "" : why, first, fc, pending, addr,
 	                (unsigned)under);
 	state.running = ok;
-	if (ok) state.slot = slot;
+	if (ok) {
+		state.slot = slot;
+		state.currentAddr = target;
+	}
 	return ok;
 }
 
@@ -593,6 +597,8 @@ baldur_dpu_dp_begin(uint32_t generation, unsigned mode, const baldurVideo::Mode 
 	state.mode = mode;
 	state.plan = v;
 	state.split = split;
+	state.currentAddr = slotPa(0);
+	state.currentStride = v.pitch();
 	state.intfFlush = rd(b, ctl + BALDUR_DPU_CTL_INTF_FLUSH);
 	state.savedMergeFlush = split ? rd(b, ctl + mergeFlush) : 0U;
 	// Linux dpu_hw_sspp_setup_clk_force_ctrl_v13: CMN_CLK_CTRL, bit 0.
@@ -639,12 +645,15 @@ baldur_dp_latches(uint64_t *underruns)
 }
 
 extern "C" bool
-baldur_dpu_dp_flip(uint32_t slot)
+baldur_dpu_dp_flip_ext(uint32_t target_addr, uint32_t target_stride, uint32_t slot_tag)
 {
 	using namespace dpTrial;
-	if (!state.running || slot > 1 || slot == state.slot) return false;
+	if (!state.running || !target_addr || !target_stride ||
+	    target_stride < state.plan.pitch() || (target_stride & 3U) != 0U || target_stride > 65536U) {
+		return false;
+	}
 	const uintptr_t b = gDpu.mdss.va;
-	const uint32_t current = slotPa(state.slot), target = slotPa(slot);
+	const uint32_t current = state.currentAddr ? state.currentAddr : slotPa(state.slot);
 	if (!panelReady() || !active(b) || rd(b, ctl + BALDUR_DPU_CTL_FLUSH) ||
 	    rd(b, rec + BALDUR_DPU_REC_CURRENT_ADDR) != current ||
 	    (state.split && rd(b, recRight + BALDUR_DPU_REC_CURRENT_ADDR) != current)) {
@@ -654,12 +663,27 @@ baldur_dpu_dp_flip(uint32_t slot)
 		return false;
 	}
 	const uint32_t first = rd(b, frame);
-	wr(b, rec + BALDUR_DPU_REC_ADDR, target);
-	if (state.split) wr(b, recRight + BALDUR_DPU_REC_ADDR, target);
+	wr(b, rec + BALDUR_DPU_REC_ADDR, target_addr);
+	if (state.split) wr(b, recRight + BALDUR_DPU_REC_ADDR, target_addr);
+	if (target_stride != state.currentStride) {
+		wr(b, rec + BALDUR_DPU_REC_STRIDE, target_stride);
+		if (state.split) wr(b, recRight + BALDUR_DPU_REC_STRIDE, target_stride);
+		state.currentStride = target_stride;
+	}
 	wr(b, ctl + BALDUR_DPU_CTL_FLUSH, state.split ? splitDmaFlush : dmaFlush);
-	const bool ok = latched(b, slot, first);
+	const bool ok = latched(b, slot_tag, first, target_addr);
 	if (!ok) dpExtIrqDisarm();
 	return ok;
+}
+
+extern "C" bool
+baldur_dpu_dp_flip(uint32_t slot)
+{
+	using namespace dpTrial;
+	if (!state.running || slot > 1U) return false;
+	const uint32_t target = slotPa(slot);
+	if (state.currentAddr == target && state.slot == slot) return false;
+	return baldur_dpu_dp_flip_ext(target, state.plan.pitch(), slot);
 }
 
 extern "C" void

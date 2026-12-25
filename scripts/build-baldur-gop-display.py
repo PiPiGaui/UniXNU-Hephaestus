@@ -1446,6 +1446,7 @@ bool baldur_dp_is_ready(void) __attribute__((weak_import));
 bool baldur_dp_set_mode(const BaldurDpTiming *, bool) __attribute__((weak_import));
 unsigned baldur_dp_desktop_snapshot(BaldurDpTiming *, unsigned *, uint8_t *, unsigned *) __attribute__((weak_import));
 bool baldur_dp_external_present(const void *, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+bool baldur_dp_external_present_zc(void *, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
 bool baldur_dp_external_scale(const void *, uint64_t, uint32_t, uint32_t, uint32_t, const uint32_t *, const uint32_t *) __attribute__((weak_import));
 bool baldur_dp_external_blit(uint32_t, uint32_t, int (*)(volatile void *, uint64_t, uint64_t, uint32_t, uint32_t, void *), void *) __attribute__((weak_import));
 }

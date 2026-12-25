@@ -466,9 +466,14 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
             ok=baldur_dp_external_blit(tbExtWidth,tbExtHeight,&NativeLegacyDisplay::tbExtHalfBlit,&ctx);
         }
     } else {
-        ok=ticket.scaled ?
-            baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
-            baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+        if(!ticket.scaled && &baldur_dp_external_present_zc) {
+            ok=baldur_dp_external_present_zc(f.memory,f.base,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+        }
+        if(!ok) {
+            ok=ticket.scaled ?
+                baldur_dp_external_scale(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight,ticket.src,ticket.dst) :
+                baldur_dp_external_present(pixels,f.bytes,f.stride,tbExtWidth,tbExtHeight);
+        }
     }
     if(ok) {
         tbExtPerf.copyUs+=nowUs()-startUs;

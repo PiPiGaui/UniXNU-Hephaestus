@@ -13,6 +13,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -99,6 +100,14 @@ struct BaldurDpuState {
 	uint32_t  intfOff = BALDUR_DPU_INTF1_BASE;
 	bool      live = false;
 	bool      tried = false;
+	bool      extSmmuLive = false;
+	bool      extSmmuFaulted = false;
+	int       extSmmuMode = 0; /* 0=off, 1=Phase 1 CB78 takeover, 2=Phase 2A zero-copy */
+	IOLock   *extSmmuLock = nullptr;
+	struct baldur_dpu_zc_cache zc = {};
+	uint64_t  zcTlbi = 0ULL;
+	uint64_t  zcFlips = 0ULL;
+	uint64_t  zcFallbacks = 0ULL;
 	uint32_t  faults = 0U;
 	uint32_t  flips = 0U;
 	uint32_t  baseVtotal = BALDUR_PANEL_VTOTAL_120HZ;
@@ -388,10 +397,18 @@ static const char *overlayCheck()
 	    rd(b, co + BALDUR_DPU_CTL_INTF_ACTIVE) != 6U) {
 		return "ctl";
 	}
-	if (rd(s, 0x800U + 4U * r.streamIndex) != r.smr ||
-	    rd(s, 0xC00U + 4U * r.streamIndex) != r.s2cr ||
-	    (r.cbOffset && ((rd(s, r.cbOffset) & 1U) ||
-	                    rd(s, 0x1000U + 4U * (r.s2cr & 0xFFU)) != r.cbar))) {
+	if (__atomic_load_n(&gDpu.extSmmuLive, __ATOMIC_ACQUIRE)) {
+		const uint32_t expS2cr = baldur_dpu_smmu_s2cr_for_bank(gDpu.oldS2cr, gDpu.newBank);
+		if (rd(s, 0x800U + 4U * r.streamIndex) != r.smr ||
+		    rd(s, 0xC00U + 4U * r.streamIndex) != expS2cr ||
+		    !gDpu.cbVa || (rd(gDpu.cbVa, 0x00U) & 1U) == 0U ||
+		    (rd(gDpu.cbVa, 0x58U) & BALDUR_DPU_SMMU_FSR_FAULT) != 0U) {
+			return "smmu";
+		}
+	} else if (rd(s, 0x800U + 4U * r.streamIndex) != r.smr ||
+	           rd(s, 0xC00U + 4U * r.streamIndex) != r.s2cr ||
+	           (r.cbOffset && ((rd(s, r.cbOffset) & 1U) ||
+	                           rd(s, 0x1000U + 4U * (r.s2cr & 0xFFU)) != r.cbar))) {
 		return "smmu";
 	}
 	for (unsigned i = 0; i < 2; ++i) {
@@ -1196,6 +1213,11 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 		    __atomic_load_n(&gOverlayMode, __ATOMIC_ACQUIRE) == 1U) {
 			__atomic_store_n(&gVigEligible, true, __ATOMIC_RELEASE);
 		}
+		int extSmmu = 0;
+		if (PE_parse_boot_argn("dpu-ext-smmu", &extSmmu, sizeof(extSmmu)) &&
+		    (extSmmu == 1 || extSmmu == 2)) {
+			(void)baldur_dpu_ext_smmu_set(extSmmu);
+		}
 		return false;
 	}
 	if (!pair) {
@@ -1332,6 +1354,373 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	         gDpu.newBank, gDpu.oldBank, gDpu.smrIdx, gDpu.ctlIdx, gDpu.flushMask, gDpu.liveHz, gDpu.liveVtotal);
 	baldur_boot_log("baldur-dpu: %s\r\n", gDpu.status);
 	return true;
+}
+
+/* ---- External DP SMMU Zero-Copy Phase 1 (SID 0x0800 CB takeover) & Phase 2A (4-slot LRU) ---- */
+static IOLock *
+extSmmuEnsureLock(void)
+{
+	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
+	if (l) return l;
+	IOLock *fresh = IOLockAlloc();
+	if (!fresh) return nullptr;
+	IOLock *exp = nullptr;
+	if (__atomic_compare_exchange_n(&gDpu.extSmmuLock, &exp, fresh, false,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		baldur_dpu_zc_init(&gDpu.zc);
+		return fresh;
+	}
+	IOLockFree(fresh);
+	return exp;
+}
+
+static bool
+extSmmuTakeoverLocked(void)
+{
+	if (gDpu.extSmmuLive) return true;
+	if (gDpu.live || !gDpu.mdss.va || !gDpu.smmu.va || !panelAwake() || !mdssClocksAlive()) {
+		return false;
+	}
+	if (baldur_apps_smmu_lock() != 0) {
+		return false;
+	}
+
+	const uint32_t id0 = rd(gDpu.smmu.va, 0x20U);
+	const uint32_t id1 = rd(gDpu.smmu.va, 0x24U);
+	const uint32_t id2 = rd(gDpu.smmu.va, 0x28U);
+	const uint32_t nsmr = id0 & 0xFFU;
+	const uint32_t ncb  = id1 & 0xFFU;
+	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
+	const uint32_t numpage = 1U << (((id1 >> 28) & 7U) + 1U);
+	const bool smmuGeomOk = ((id1 >> 31) == 0U && nsmr > 0U && ncb >= 3U && ncb <= 128U &&
+	    numpage <= 128U && (uint64_t)(numpage + ncb) * page <= BALDUR_DPU_SMMU_SIZE);
+	if (!smmuGeomOk) {
+		baldur_apps_smmu_unlock();
+		return false;
+	}
+
+	uint32_t smrs[128] = {}, s2crs[128] = {}, sctlrs[128] = {};
+	const uint32_t scan = (nsmr < 128U) ? nsmr : 128U;
+	for (uint32_t i = 0U; i < scan; ++i) {
+		smrs[i]  = rd(gDpu.smmu.va, 0x800U + 4U * i);
+		s2crs[i] = rd(gDpu.smmu.va, 0xC00U + 4U * i);
+	}
+	for (uint32_t b = 0U; b < ncb; ++b) {
+		sctlrs[b] = rd(gDpu.smmu.va, (numpage + b) * page);
+	}
+	uint32_t smrIdx = ~0U, oldS2cr = 0U;
+	uint32_t oldBank = baldur_dpu_find_smr_bank(smrs, s2crs, scan, ncb, BALDUR_DPU_SMMU_SID, &smrIdx, &oldS2cr);
+	if (oldBank == ~0U) {
+		oldBank = baldur_dpu_find_smr_bank(smrs, s2crs, scan, ncb, BALDUR_DPU_SMMU_SID_ALT, &smrIdx, &oldS2cr);
+	}
+	const uint32_t newBank = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
+	const bool oldValid = (oldBank < ncb || oldBank == BALDUR_DPU_SMMU_BYPASS_BANK);
+	if (!oldValid || newBank >= ncb) {
+		baldur_apps_smmu_unlock();
+		baldur_boot_log("baldur-dpu: ext-smmu refused old=%u free=%u\r\n", oldBank, newBank);
+		return false;
+	}
+
+	const size_t totalBytes = (size_t)BALDUR_DPU_PT_TOTAL_PAGES * 0x1000U;
+	if (!gDpu.ptBuf) {
+		gDpu.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		    kernel_task,
+		    static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | static_cast<IOOptionBits>(kIODirectionInOut),
+		    totalBytes, 0x000000FFFFFFF000ULL);
+		if (!gDpu.ptBuf || gDpu.ptBuf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+			if (gDpu.ptBuf) { gDpu.ptBuf->release(); gDpu.ptBuf = nullptr; }
+			baldur_apps_smmu_unlock();
+			return false;
+		}
+		IOByteCount segLen = 0;
+		gDpu.ptPa = gDpu.ptBuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+		gDpu.ptVa = reinterpret_cast<uintptr_t>(gDpu.ptBuf->getBytesNoCopy());
+		if (!gDpu.ptPa || !gDpu.ptVa || segLen < totalBytes) {
+			gDpu.ptBuf->complete(kIODirectionInOut);
+			gDpu.ptBuf->release();
+			gDpu.ptBuf = nullptr;
+			gDpu.ptPa = gDpu.ptVa = 0;
+			baldur_apps_smmu_unlock();
+			return false;
+		}
+	}
+
+	const uint64_t panelBytes = (uint64_t)gDpu.stride * gDpu.height;
+	if (!baldur_dpu_pt_init_tables(reinterpret_cast<uint64_t *>(gDpu.ptVa), gDpu.ptPa, gDpu.panel, panelBytes)) {
+		baldur_apps_smmu_unlock();
+		return false;
+	}
+	cleanRange(gDpu.ptVa, totalBytes);
+
+	gDpu.oldBank = oldBank;
+	gDpu.newBank = newBank;
+	gDpu.smrIdx  = smrIdx;
+	gDpu.oldS2cr = oldS2cr;
+	gDpu.cbVa    = gDpu.smmu.va + (uintptr_t)(numpage + newBank) * page;
+
+	const uint32_t oasCode = (id2 >> 4) & 7U;
+	const uint32_t tcr2Val = BALDUR_DPU_SMMU_TCR2_PA(oasCode <= 5U ? oasCode : 2U);
+	wr(gDpu.smmu.va, 0x1800U + 4U * newBank, BALDUR_DPU_SMMU_CBA2R_VA64);
+	wr(gDpu.smmu.va, 0x1000U + 4U * newBank, BALDUR_DPU_SMMU_CBAR_S1_BYP);
+	wr(gDpu.cbVa, 0x10U, tcr2Val);
+	wr(gDpu.cbVa, 0x30U, BALDUR_DPU_SMMU_TCR_64GB);
+	wr(gDpu.cbVa, 0x20U, (uint32_t)(gDpu.ptPa & 0xFFFFFFFFULL));
+	wr(gDpu.cbVa, 0x24U, (uint32_t)(gDpu.ptPa >> 32));
+	wr(gDpu.cbVa, 0x28U, 0U);
+	wr(gDpu.cbVa, 0x2CU, 0U);
+	wr(gDpu.cbVa, 0x38U, BALDUR_DPU_SMMU_MAIR0);
+	wr(gDpu.cbVa, 0x3CU, 0U);
+	if (!tlbInvalidate(gDpu.cbVa)) {
+		wr(gDpu.cbVa, 0x20U, 0U);
+		wr(gDpu.cbVa, 0x24U, 0U);
+		baldur_apps_smmu_unlock();
+		baldur_boot_log("baldur-dpu: ext-smmu cb%u tlb sync timeout\r\n", newBank);
+		return false;
+	}
+	wr(gDpu.cbVa, 0x58U, rd(gDpu.cbVa, 0x58U));
+	wr(gDpu.cbVa, 0x00U, BALDUR_DPU_SMMU_SCTLR_ON);
+	const uint32_t rbSctlr = rd(gDpu.cbVa, 0x00U);
+	if ((rbSctlr & 1U) == 0U) {
+		wr(gDpu.cbVa, 0x00U, 0U);
+		baldur_apps_smmu_unlock();
+		baldur_boot_log("baldur-dpu: ext-smmu cb%u sctlr rb=%x\r\n", newBank, rbSctlr);
+		return false;
+	}
+
+	const uint32_t newS2cr = baldur_dpu_smmu_s2cr_for_bank(oldS2cr, newBank);
+	const uint32_t f0 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	wr(gDpu.smmu.va, 0xC00U + 4U * smrIdx, newS2cr);
+	const uint32_t rbS2cr = rd(gDpu.smmu.va, 0xC00U + 4U * smrIdx);
+	baldur_apps_smmu_unlock();
+
+	if ((rbS2cr & 0xFFU) != newBank || ((rbS2cr >> 16) & 3U) != 0U) {
+		if (baldur_apps_smmu_lock() == 0) {
+			bankBack();
+			baldur_apps_smmu_unlock();
+		}
+		baldur_boot_log("baldur-dpu: ext-smmu s2cr%u rb=%x (want %x)\r\n", smrIdx, rbS2cr, newS2cr);
+		return false;
+	}
+
+	/* Observe internal dual-DSI scanout across 60 ms without touching CTL0/VIG0/1. */
+	for (int i = 0; i < 60; ++i) {
+		IOSleep(1);
+		if (rd(gDpu.cbVa, 0x58U) & BALDUR_DPU_SMMU_FSR_FAULT) {
+			break;
+		}
+	}
+	const uint32_t fsr = rd(gDpu.cbVa, 0x58U);
+	const uint32_t f1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	if ((fsr & BALDUR_DPU_SMMU_FSR_FAULT) != 0U || f1 == f0) {
+		const uint32_t farHi = rd(gDpu.cbVa, 0x64U);
+		const uint32_t farLo = rd(gDpu.cbVa, 0x60U);
+		if (baldur_apps_smmu_lock() == 0) {
+			bankBack();
+			baldur_apps_smmu_unlock();
+		}
+		baldur_boot_log("baldur-dpu: ext-smmu reverted cb%u fsr=%08x far=%08x%08x f=%u->%u\r\n",
+		                newBank, fsr, farHi, farLo, f0, f1);
+		return false;
+	}
+
+	baldur_dpu_zc_invalidate_all(&gDpu.zc);
+	gDpu.extSmmuFaulted = false;
+	__atomic_store_n(&gDpu.extSmmuLive, true, __ATOMIC_RELEASE);
+	baldur_boot_log("baldur-dpu: ext-smmu ACTIVE cb%u<-cb%u smr=%u oas=%u id2=%x f=%u->%u\r\n",
+	                newBank, oldBank, smrIdx, oasCode, id2, f0, f1);
+	return true;
+}
+
+static bool
+extSmmuTeardownLocked(void)
+{
+	if (!gDpu.extSmmuLive) return true;
+	if (baldur_dpu_zc_active_count(&gDpu.zc) != 0U) {
+		return false;
+	}
+	__atomic_store_n(&gDpu.extSmmuLive, false, __ATOMIC_RELEASE);
+	if (baldur_apps_smmu_lock() == 0) {
+		bankBack();
+		baldur_apps_smmu_unlock();
+	}
+	baldur_dpu_zc_invalidate_all(&gDpu.zc);
+	baldur_boot_log("baldur-dpu: ext-smmu reverted cleanly cb%u->cb%u\r\n", gDpu.newBank, gDpu.oldBank);
+	return true;
+}
+
+extern "C" int
+baldur_dpu_ext_smmu_set(int mode)
+{
+	if (mode < 0 || mode > 2) return EINVAL;
+	IOLock *l = extSmmuEnsureLock();
+	if (!l) return ENOMEM;
+	IOLockLock(l);
+	int rc = 0;
+	if (mode == 0) {
+		if (gDpu.extSmmuLive && baldur_dpu_zc_active_count(&gDpu.zc) != 0U) {
+			/* Stop issuing new zero-copy flips immediately; caller retries once DMA2/3
+			 * switches back to static physical slot or DP disconnects. */
+			__atomic_store_n(&gDpu.extSmmuMode, 1, __ATOMIC_RELEASE);
+			rc = EBUSY;
+		} else {
+			__atomic_store_n(&gDpu.extSmmuMode, 0, __ATOMIC_RELEASE);
+			(void)extSmmuTeardownLocked();
+		}
+	} else {
+		if (!gDpu.extSmmuLive && !extSmmuTakeoverLocked()) {
+			__atomic_store_n(&gDpu.extSmmuMode, 0, __ATOMIC_RELEASE);
+			rc = EIO;
+		} else {
+			__atomic_store_n(&gDpu.extSmmuMode, mode, __ATOMIC_RELEASE);
+		}
+	}
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_dpu_ext_smmu_get(void)
+{
+	return __atomic_load_n(&gDpu.extSmmuMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool
+baldur_dpu_ext_smmu_zc_ready(void)
+{
+	return __atomic_load_n(&gDpu.extSmmuMode, __ATOMIC_ACQUIRE) == 2 &&
+	       __atomic_load_n(&gDpu.extSmmuLive, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&gDpu.extSmmuFaulted, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool
+baldur_dpu_ext_zc_map(uint64_t cookie, uint64_t base_off,
+                      const uint64_t *pages, uint32_t page_count,
+                      uint32_t *out_iova, int *out_slot)
+{
+	if (out_iova) *out_iova = 0U;
+	if (out_slot) *out_slot = -1;
+	if (!baldur_dpu_ext_smmu_zc_ready() || !pages || !page_count ||
+	    page_count > BALDUR_DPU_SLOT_PAGES || !out_iova || !out_slot) {
+		return false;
+	}
+	IOLock *l = extSmmuEnsureLock();
+	if (!l) return false;
+	IOLockLock(l);
+	if (!gDpu.extSmmuLive || gDpu.extSmmuMode != 2 || !gDpu.ptVa || !gDpu.cbVa) {
+		gDpu.zcFallbacks++;
+		IOLockUnlock(l);
+		return false;
+	}
+	const uint32_t fsr = rd(gDpu.cbVa, 0x58U);
+	if ((fsr & BALDUR_DPU_SMMU_FSR_FAULT) != 0U) {
+		gDpu.faults++;
+		const uint32_t farHi = rd(gDpu.cbVa, 0x64U);
+		const uint32_t farLo = rd(gDpu.cbVa, 0x60U);
+		__atomic_store_n(&gDpu.extSmmuFaulted, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDpu.extSmmuMode, 0, __ATOMIC_RELEASE);
+		gDpu.zcFallbacks++;
+		baldur_boot_log("baldur-dpu: ext-smmu FAULT #%u fsr=%08x far=%08x%08x\r\n",
+		                gDpu.faults, fsr, farHi, farLo);
+		IOLockUnlock(l);
+		return false;
+	}
+
+	const uint64_t paFirst = pages[0];
+	const uint64_t paMid   = pages[page_count / 2U];
+	const uint64_t paLast  = pages[page_count - 1U];
+	bool hit = false;
+	const int slot = baldur_dpu_zc_lookup_or_pick(&gDpu.zc, cookie, base_off, page_count,
+	                                              paFirst, paMid, paLast, &hit);
+	if (slot < 0) {
+		gDpu.zcFallbacks++;
+		IOLockUnlock(l);
+		return false;
+	}
+	uint32_t iova = 0U;
+	if (hit) {
+		iova = gDpu.zc.slots[slot].iova;
+	} else {
+		iova = baldur_dpu_pt_map_slot(reinterpret_cast<uint64_t *>(gDpu.ptVa),
+		                              (unsigned)slot, pages, page_count);
+		if (!iova) {
+			gDpu.zcFallbacks++;
+			IOLockUnlock(l);
+			return false;
+		}
+		const uintptr_t l3Va = gDpu.ptVa +
+		    (uintptr_t)(BALDUR_DPU_PT_L3_FIRST_PAGE + (unsigned)slot * BALDUR_DPU_SLOT_L3_PER_SLOT) * 0x1000U;
+		cleanRange(l3Va, (size_t)BALDUR_DPU_SLOT_PAGES * sizeof(uint64_t));
+		if (!tlbInvalidate(gDpu.cbVa)) {
+			memset(reinterpret_cast<void *>(l3Va), 0, (size_t)BALDUR_DPU_SLOT_PAGES * sizeof(uint64_t));
+			cleanRange(l3Va, (size_t)BALDUR_DPU_SLOT_PAGES * sizeof(uint64_t));
+			gDpu.zcFallbacks++;
+			baldur_boot_log("baldur-dpu: ext-smmu slot=%d TLB sync timeout\r\n", slot);
+			IOLockUnlock(l);
+			return false;
+		}
+		gDpu.zcTlbi++;
+	}
+	if (!baldur_dpu_zc_commit(&gDpu.zc, slot, cookie, base_off, page_count,
+	                          paFirst, paMid, paLast, iova)) {
+		gDpu.zcFallbacks++;
+		IOLockUnlock(l);
+		return false;
+	}
+	*out_iova = iova;
+	*out_slot = slot;
+	IOLockUnlock(l);
+	return true;
+}
+
+extern "C" void
+baldur_dpu_ext_zc_latched(int latched_slot)
+{
+	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
+	if (!l) return;
+	IOLockLock(l);
+	(void)baldur_dpu_zc_on_latched(&gDpu.zc, latched_slot);
+	if (latched_slot >= 0) gDpu.zcFlips++;
+	IOLockUnlock(l);
+}
+
+extern "C" void
+baldur_dpu_ext_zc_cancel(void)
+{
+	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
+	if (!l) return;
+	IOLockLock(l);
+	baldur_dpu_zc_cancel_pending(&gDpu.zc);
+	IOLockUnlock(l);
+}
+
+extern "C" void
+baldur_dpu_ext_zc_reset_active(void)
+{
+	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
+	if (!l) return;
+	IOLockLock(l);
+	(void)baldur_dpu_zc_on_latched(&gDpu.zc, -1);
+	if (gDpu.extSmmuLive && (gDpu.extSmmuFaulted || gDpu.extSmmuMode == 0)) {
+		(void)extSmmuTeardownLocked();
+	}
+	IOLockUnlock(l);
+}
+
+extern "C" size_t
+baldur_dpu_ext_smmu_format(char *buf, size_t cap)
+{
+	if (!buf || cap < 32U) return 0U;
+	const uint32_t fsr = (gDpu.extSmmuLive && gDpu.cbVa) ? rd(gDpu.cbVa, 0x58U) : 0U;
+	int n = snprintf(buf, cap,
+	    "mode=%d live=%u cb=%u old_cb=%u smr=%u fsr=%08x faults=%u zc_hits=%llu zc_misses=%llu zc_evict=%llu zc_tlbi=%llu zc_flips=%llu zc_fallback=%llu shown=%d pending=%d",
+	    __atomic_load_n(&gDpu.extSmmuMode, __ATOMIC_ACQUIRE),
+	    (unsigned)__atomic_load_n(&gDpu.extSmmuLive, __ATOMIC_ACQUIRE),
+	    gDpu.newBank, gDpu.oldBank, gDpu.smrIdx, fsr, gDpu.faults,
+	    (unsigned long long)gDpu.zc.hits, (unsigned long long)gDpu.zc.misses,
+	    (unsigned long long)gDpu.zc.evictions, (unsigned long long)gDpu.zcTlbi,
+	    (unsigned long long)gDpu.zcFlips, (unsigned long long)gDpu.zcFallbacks,
+	    gDpu.zc.shown_slot, gDpu.zc.pending_slot);
+	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
 extern "C" uint32_t

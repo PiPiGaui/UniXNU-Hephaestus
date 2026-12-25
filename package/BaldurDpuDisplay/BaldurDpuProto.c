@@ -378,6 +378,151 @@ baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, un
 	return BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
 }
 
+void
+baldur_dpu_zc_init(struct baldur_dpu_zc_cache *c)
+{
+	if (!c) return;
+	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
+		c->slots[i].cookie     = 0ULL;
+		c->slots[i].base_off   = 0ULL;
+		c->slots[i].pa_first   = 0ULL;
+		c->slots[i].pa_mid     = 0ULL;
+		c->slots[i].pa_last    = 0ULL;
+		c->slots[i].last_use   = 0ULL;
+		c->slots[i].page_count = 0U;
+		c->slots[i].iova       = 0U;
+		c->slots[i].valid      = false;
+	}
+	c->clock        = 0ULL;
+	c->shown_slot   = -1;
+	c->pending_slot = -1;
+	c->hits         = 0ULL;
+	c->misses       = 0ULL;
+	c->evictions    = 0ULL;
+}
+
+int
+baldur_dpu_zc_lookup_or_pick(struct baldur_dpu_zc_cache *c,
+                             uint64_t cookie, uint64_t base_off, uint32_t page_count,
+                             uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
+                             bool *out_hit)
+{
+	if (out_hit) *out_hit = false;
+	if (!c || !cookie || page_count == 0U || page_count > BALDUR_DPU_SLOT_PAGES) {
+		return -1;
+	}
+	/* Never collide with an already-queued pending flip. */
+	if (c->pending_slot >= 0) {
+		return -1;
+	}
+	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
+		const struct baldur_dpu_zc_entry *e = &c->slots[i];
+		if (e->valid && e->cookie == cookie && e->base_off == base_off &&
+		    e->page_count == page_count && e->pa_first == pa_first &&
+		    e->pa_mid == pa_mid && e->pa_last == pa_last && e->iova != 0U) {
+			if (out_hit) *out_hit = true;
+			return (int)i;
+		}
+	}
+	/* Cache miss: pick an invalid slot first, else oldest LRU slot that is
+	 * strictly neither shown_slot nor pending_slot. */
+	int victim = -1;
+	uint64_t oldest = ~0ULL;
+	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
+		if ((int)i == c->shown_slot || (int)i == c->pending_slot) {
+			continue;
+		}
+		if (!c->slots[i].valid) {
+			return (int)i;
+		}
+		if (victim < 0 || c->slots[i].last_use < oldest) {
+			oldest = c->slots[i].last_use;
+			victim = (int)i;
+		}
+	}
+	return victim;
+}
+
+bool
+baldur_dpu_zc_commit(struct baldur_dpu_zc_cache *c, int slot,
+                     uint64_t cookie, uint64_t base_off, uint32_t page_count,
+                     uint64_t pa_first, uint64_t pa_mid, uint64_t pa_last,
+                     uint32_t iova)
+{
+	if (!c || slot < 0 || slot >= (int)BALDUR_DPU_SLOTS || !cookie || !iova ||
+	    page_count == 0U || page_count > BALDUR_DPU_SLOT_PAGES || c->pending_slot >= 0) {
+		return false;
+	}
+	struct baldur_dpu_zc_entry *e = &c->slots[slot];
+	const bool hit = e->valid && e->cookie == cookie && e->base_off == base_off &&
+	                 e->page_count == page_count && e->pa_first == pa_first &&
+	                 e->pa_mid == pa_mid && e->pa_last == pa_last && e->iova == iova;
+	if (!hit && slot == c->shown_slot) {
+		/* Hard invariant: never overwrite the slot currently being scanned out! */
+		return false;
+	}
+	if (hit) {
+		c->hits++;
+	} else {
+		if (e->valid) c->evictions++;
+		c->misses++;
+		e->cookie     = cookie;
+		e->base_off   = base_off;
+		e->pa_first   = pa_first;
+		e->pa_mid     = pa_mid;
+		e->pa_last    = pa_last;
+		e->page_count = page_count;
+		e->iova       = iova;
+		e->valid      = true;
+	}
+	e->last_use     = ++c->clock;
+	c->pending_slot = slot;
+	return true;
+}
+
+int
+baldur_dpu_zc_on_latched(struct baldur_dpu_zc_cache *c, int latched_slot)
+{
+	if (!c) return -1;
+	const int prev = c->shown_slot;
+	if (latched_slot >= 0 && latched_slot < (int)BALDUR_DPU_SLOTS) {
+		c->shown_slot = latched_slot;
+	} else {
+		c->shown_slot = -1;
+	}
+	c->pending_slot = -1;
+	return prev;
+}
+
+void
+baldur_dpu_zc_cancel_pending(struct baldur_dpu_zc_cache *c)
+{
+	if (!c) return;
+	c->pending_slot = -1;
+}
+
+void
+baldur_dpu_zc_invalidate_all(struct baldur_dpu_zc_cache *c)
+{
+	if (!c) return;
+	for (unsigned i = 0U; i < BALDUR_DPU_SLOTS; ++i) {
+		c->slots[i].valid = false;
+		c->slots[i].iova  = 0U;
+	}
+	c->shown_slot   = -1;
+	c->pending_slot = -1;
+}
+
+unsigned
+baldur_dpu_zc_active_count(const struct baldur_dpu_zc_cache *c)
+{
+	if (!c) return 0U;
+	unsigned n = 0U;
+	if (c->shown_slot >= 0) n++;
+	if (c->pending_slot >= 0 && c->pending_slot != c->shown_slot) n++;
+	return n;
+}
+
 uint32_t
 baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz)
 {
