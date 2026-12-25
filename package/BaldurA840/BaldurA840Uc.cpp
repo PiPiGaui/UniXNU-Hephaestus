@@ -555,20 +555,35 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 		if (err == ENOMEM && a.contiguous == 0 && baldur_a840_paged_bo_enabled() &&
 		    baldur_a840_bo_has_slot()) {
 			const uint64_t limit = UINT64_C(1) << 36;
+			const char *failStage = "desc_null";
 			IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 			    kernel_task,
 			    static_cast<IOOptionBits>(kIODirectionInOut) |
 			        static_cast<IOOptionBits>(kIOMemoryMapperNone),
 			    static_cast<mach_vm_size_t>(a.bytes),
 			    (limit - 1ull) & ~UINT64_C(4095));
+			if (desc == nullptr) {
+				/* Retry unconstrained allocation; every physical page is explicitly
+				 * verified below against the 36-bit SMMU output limit. */
+				desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+				    kernel_task,
+				    static_cast<IOOptionBits>(kIODirectionInOut) |
+				        static_cast<IOOptionBits>(kIOMemoryMapperNone),
+				    static_cast<mach_vm_size_t>(a.bytes),
+				    0);
+			}
 			if (desc != nullptr) {
 				if (desc->prepare() == kIOReturnSuccess) {
 					const uint32_t n = (uint32_t)(a.bytes >> 12);
 					uint64_t *pages = (uint64_t *)IOMallocData(n * sizeof(uint64_t));
 					bool ok = (pages != nullptr && desc->getLength() == a.bytes &&
 					    baldur_import_pages(desc, 0, false, pages, n));
+					if (!ok) failStage = pages ? "import_pages" : "pages_oom";
 					for (uint32_t i = 0; ok && i < n; ++i) {
-						if (pages[i] >= limit) ok = false;
+						if (pages[i] >= limit) {
+							ok = false;
+							failStage = "pa_limit";
+						}
 					}
 					if (ok) {
 						if (void *kv = desc->getBytesNoCopy()) {
@@ -576,17 +591,24 @@ AGXDeviceUserClient::method(int client, uint32_t m, const uint8_t *in, uint32_t 
 						}
 						baldur_a840_flush_pages(pages, n);
 						err = baldur_a840_bo_alloc_paged(client, pages, n, desc, &r.handle);
+						if (err != 0) failStage = "register";
 					}
 					if (err != 0) {
 						if (pages) IOFreeData(pages, n * sizeof(uint64_t));
 						baldur_a840_release_ref(desc, false);
 					}
 				} else {
+					failStage = "prepare";
 					desc->release();
 				}
 			}
 			if (err != 0) {
 				baldur_a840_bo_paged_fail();
+				static uint32_t pfail_logs = 0;
+				if (++pfail_logs <= 8u) {
+					uc_log("[BALDUR-A840-UC] paged BO fail #%u c=%d bytes=%llu align=%u stage=%s err=%d\n",
+					    pfail_logs, client, (unsigned long long)a.bytes, a.align_log2, failStage, err);
+				}
 			}
 		}
 		memcpy(out, &r, sizeof(r));

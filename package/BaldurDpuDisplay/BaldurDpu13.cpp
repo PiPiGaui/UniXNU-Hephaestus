@@ -1155,6 +1155,7 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 
 	const uint32_t id0 = rd(gDpu.smmu.va, 0x20U);
 	const uint32_t id1 = rd(gDpu.smmu.va, 0x24U);
+	const uint32_t id2 = rd(gDpu.smmu.va, 0x28U);
 	const uint32_t nsmr = id0 & 0xFFU;
 	const uint32_t ncb  = id1 & 0xFFU;
 	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
@@ -1164,7 +1165,7 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 
 	uint32_t smrs[128] = {}, s2crs[128] = {}, sctlrs[128] = {};
 	const uint32_t scan = (nsmr < 128U) ? nsmr : 128U;
-	uint32_t smrIdx = ~0U, oldS2cr = 0U, oldBank = ~0U;
+	uint32_t smrIdx = ~0U, oldS2cr = 0U, oldBank = ~0U, freeCand = ~0U;
 	if (smmuGeomOk) {
 		for (uint32_t i = 0U; i < scan; ++i) {
 			smrs[i]  = rd(gDpu.smmu.va, 0x800U + 4U * i);
@@ -1177,11 +1178,15 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 		if (oldBank == ~0U) {
 			oldBank = baldur_dpu_find_smr_bank(smrs, s2crs, scan, ncb, BALDUR_DPU_SMMU_SID_ALT, &smrIdx, &oldS2cr);
 		}
+		freeCand = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
 	}
 
 	sampleOverlay(ctls, pair, smrs, s2crs, smmuGeomOk ? scan : 0U, sctlrs, ncb, numpage * page, mode);
-	baldur_boot_log("baldur-dpu: census %s cb%u hz=%u vt=%u\r\n", gDpu.census,
-	                oldBank < ncb ? oldBank : 999U, gDpu.liveHz, gDpu.liveVtotal);
+	baldur_boot_log("baldur-dpu: census %s cb%u smr=%u s2cr=%x id0=%x id1=%x id2=%x free=%u hz=%u vt=%u\r\n",
+	                gDpu.census,
+	                oldBank == BALDUR_DPU_SMMU_BYPASS_BANK ? 998U : (oldBank < ncb ? oldBank : 999U),
+	                smrIdx < scan ? smrIdx : 999U, oldS2cr, id0, id1, id2,
+	                freeCand < ncb ? freeCand : 999U, gDpu.liveHz, gDpu.liveVtotal);
 
 	if (mode < 2U) {
 		baldur_apps_smmu_unlock();
@@ -1200,13 +1205,14 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 		                gDpu.panel, width, height, stride);
 		return false;
 	}
-	if (gDpu.ctlIdx < 0 || !smmuGeomOk || oldBank >= ncb) {
+	const bool oldValid = (oldBank < ncb || oldBank == BALDUR_DPU_SMMU_BYPASS_BANK);
+	if (gDpu.ctlIdx < 0 || !smmuGeomOk || !oldValid) {
 		baldur_apps_smmu_unlock();
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:ctl%d-smr%u", gDpu.ctlIdx, oldBank);
 		return false;
 	}
 
-	const uint32_t newBank = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
+	const uint32_t newBank = freeCand;
 	if (newBank >= ncb) {
 		baldur_apps_smmu_unlock();
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:no-free-cb");
@@ -1242,9 +1248,11 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	cleanRange(gDpu.ptVa, totalBytes);
 
 	/* Program fresh high context bank offline, then atomically flip S2CR[smrIdx] -> newBank. */
+	const uint32_t oasCode = (id2 >> 4) & 7U;
+	const uint32_t tcr2Val = BALDUR_DPU_SMMU_TCR2_PA(oasCode <= 5U ? oasCode : 2U);
 	wr(gDpu.smmu.va, 0x1800U + 4U * newBank, BALDUR_DPU_SMMU_CBA2R_VA64);
 	wr(gDpu.smmu.va, 0x1000U + 4U * newBank, BALDUR_DPU_SMMU_CBAR_S1_BYP);
-	wr(gDpu.cbVa, 0x10U, BALDUR_DPU_SMMU_TCR2_40BIT);
+	wr(gDpu.cbVa, 0x10U, tcr2Val);
 	wr(gDpu.cbVa, 0x30U, BALDUR_DPU_SMMU_TCR_64GB);
 	wr(gDpu.cbVa, 0x20U, (uint32_t)(gDpu.ptPa & 0xFFFFFFFFULL));
 	wr(gDpu.cbVa, 0x24U, (uint32_t)(gDpu.ptPa >> 32));
@@ -1276,13 +1284,13 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 		return false;
 	}
 
-	const uint32_t newS2cr = (oldS2cr & ~0xFFU) | newBank;
+	const uint32_t newS2cr = baldur_dpu_smmu_s2cr_for_bank(oldS2cr, newBank);
 	const uint32_t f0 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
 	wr(gDpu.smmu.va, 0xC00U + 4U * smrIdx, newS2cr);
 	const uint32_t rbS2cr = rd(gDpu.smmu.va, 0xC00U + 4U * smrIdx);
 	baldur_apps_smmu_unlock();
 
-	if ((rbS2cr & 0xFFU) != newBank) {
+	if ((rbS2cr & 0xFFU) != newBank || ((rbS2cr >> 16) & 3U) != 0U) {
 		bankBack();
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:s2cr%u-rb=%x", smrIdx, rbS2cr);
 		return false;

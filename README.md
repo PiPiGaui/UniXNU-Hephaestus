@@ -25,8 +25,9 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 ### 主要适配进展
 
-**最近一次真机验证**　[R153](records/2026-12-25-r153.md) 已通过在线 `boot_b` 更新部署至 Y700（兼容桌面驱动），完整修复 R152 实机暴露的重型网页显存耗尽与 ADSP 冷启动错峰问题：新增 `8192` 槽位与非连续按页 GPU 显存回退（单/双客户端实测 `1.7–1.91 GiB` 零失配零泄漏，用户重型网页恢复正常打开且 `WebKit.GPU` CPU 由 `82%` 降至 `12–15%`）；ADSP 命中 `wifi=3` 错峰 `wq=0` 零超时，`AW88480` 实报 `vol=86% / att=109`（`+7.5 dB`）；默认启用联合调度 `7/1/1` 与外屏 `200 µs` 分段锁存，PG27UCDM 4K120 `21.28 ms` 一次锁定，`latch_us` 降至 `4318 / 4588 µs`，双屏内屏交换升至 `99.60 /s`（+9.04%，`dp_under=0`，`dp_per_s` 为 `81.06 Hz`）。
+**最近一次真机验证**　[R154](records/2026-12-25-r154.md) 已通过在线 `boot_b` 更新部署至 Y700 并完成兼容驱动与 **R150 `full150` NativeMetal V2** 桌面双实测：GPU SMMU 升至 **39-bit（`512 GiB`）VA**（应用客户端每进程 `8 GiB` VA，8× 扩容）与 `16384` BO 槽位（单进程实测 `2.0–3.0 GiB` 实时 `IOSurface MTLTexture` + GPU 渲染/拷贝回读 0 错字 0 故障 0 泄漏）；默认温控释放至 **`< 95 °C` 不降频**（`hw.baldur_thermal_limit_c=95` 运行时可调），NativeMetal V2 下 `check151 bench` 达 **`1507.51 FP32 GFLOPS / 51.68 GB/s`**（`m2v` `1267.29 / 49.90`）；用户接回 PG27UCDM 4K120 实测 B 站流畅正常，外屏 4K120 稳定 `120.00 Hz`（`4,920+` 次锁存 `dp_under=0`），`WindowServer` CPU 降至 `17.3%`、`WebKit.GPU` 仅 `2.2%` 零崩溃，并抓获 DPU 13 `SID 0x0800` 实时普查（`SMR2/CB2`、空闲 `CB78`）。
 
+- **39-bit GPU VA、95 °C 全速温控与 R150 NativeMetal V2 桌面实测（真机已验）**　[R154](records/2026-12-25-r154.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`）：实证 39-bit GPU VA 单进程 `2.0–3.0 GiB` 零错字零泄漏、`95 °C` 全速温控（`hw.baldur_thermal_limit_c` 运行时 `95→70→95` 可调）、DPU 13 `SID 0x0800` 实时普查与 R150 `full150` NativeMetal V2 桌面（`1507.51 FP32 GFLOPS / 51.68 GB/s`、PG27UCDM 4K120 `120.00 Hz` 零欠载、B 站 `WindowServer 17.3% / WebKit.GPU 2.2%` 零报错）。
 - **GPU 按页显存回退、ADSP 错峰与联合调度默认化（真机已验）**　[R153](records/2026-12-25-r153.md) 通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700（内层 UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`）：实证 `1.7–1.91 GiB` GPU 显存无错字零泄漏、`check151 bench` `1256.49 FP32 GFLOPS / 49.17 GB/s`、ADSP `wq=0` 与 `vol=86% / att=109`、外屏 4K120 `latch_us` −358 至 −831 µs 及重型网页恢复正常显示；同时定位兼容桌面 `WindowServer` 占 `85–94%` CPU 与默认 `70 °C` 温控墙将 GPU 压在 `1000 MHz`，转入 R154 推进 DPU13 硬件翻页与 NativeMetal 桌面验证。
 - **DP AUX / 音频修复与双屏 4K120 实测（真机已验）**　[R152](records/2026-12-25-r152.md) 修复 SM8850P `DP_AUX_TRANS_CTRL` `GO` 位不自清零导致的 300–550 ms/次卡顿与音频音量双重衰减（`40% → 88%`），明确 TB323FU 3 属性 AVB2 签名约束；实机完成 8 轮双屏 4K120 ABBA/BAAB（TSENS5 ch11 DDR 传感 `65.8–67.7 °C`）、蓝牙首会话、Wi-Fi 0 丢包与 DPU13 Phase-0 寄存器普查，并捕获 `1024 MiB` GPU 显存池耗尽瓶颈。
 - **内核稳定性与全外设上机（真机已验）**　[R151](records/2026-12-25-r151.md) 在 Y700 实机验证 `BaldurBootResetReason` 发布、蓝牙第 1 会话零超时、ADSP AudioReach + 双 AW882xx 外放音乐出声、TSENS5 DDR 传感与触控/手写笔 `displayUUID` 配对；暴露的 DP AUX 与音量问题已由 R152 修正。
@@ -266,9 +267,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R153 的实测索引与早期移植结果</summary>
+<summary>R38 至 R154 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R154 39-bit GPU VA 8× 扩容、95 °C 全速温控释放、DPU 13 SMMU 普查与 R150 NativeMetal V2 桌面实测](records/2026-12-25-r154.md)。已通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700，实证兼容与 R150 `full150` NativeMetal V2 双桌面、3.0 GiB 实时 VA39 压测、95 °C 全速释放与 PG27UCDM 4K120 `120.00 Hz` + B 站流畅播放。
 
 [R153 GPU 非连续按页 BO 显存回退、ADSP 冷启动错峰、外屏 200 µs 分段锁存与联合调度默认启用](records/2026-12-25-r153.md)。已通过 6 套主机消毒器（含 TSan）并在线双回读部署至 Y700 实机验证。
 
@@ -532,8 +535,9 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 ### Display and charging measurements
 
-**Last device test**　[R153](records/2026-12-25-r153.md) is deployed online via double-readback `boot_b` update on TB323FU (compatibility desktop, inner UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`), resolving all three R152 live bottlenecks: 8192-slot GPU non-contiguous paged BO fallback reached `1.7–1.91 GiB` live VRAM with `0` mismatches/`0` leaks (fixing heavy Safari webpage stalls; `WebKit.GPU` CPU `82% → 12–15%`), ADSP `wifi=3` stagger (`2500 ms`, `wq=0`) brought dual AW88480 speakers up at `vol=86% / att=109` (`+7.5 dB` vs R151), and default-on joint `7/1/1` + segmented `200 µs` DP latch locked 4K120 in `21.28 ms` (`latch_us` `4318 / 4588 µs`, dual-4K120 panel swaps `99.60 /s` +9.04%, `dp_under=0`, `dp_per_s` `81.06 Hz`).
+**Last device test**　[R154](records/2026-12-25-r154.md) is deployed online via double-readback `boot_b` update on TB323FU (inner UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`) and live-verified on both compatibility and one-boot **R150 `full150` NativeMetal V2** desktops: 39-bit (`512 GiB`) GPU SMMU VA (`8 GiB` per app client, 8× expansion) with `16,384` BOs passed `2.00–3.00 GiB` single-client live `IOSurface MTLTexture` GPU clear/blit readback with `0` mismatches/`0` faults/`0` leaks; default `< 95 °C` no-throttling thermal release (`hw.baldur_thermal_limit_c=95`) pushed NativeMetal V2 `check151 bench` to **`1507.51 FP32 GFLOPS / 51.68 GB/s`** (`1267.29 / 49.90` on `m2v`); user-verified PG27UCDM 4K120 + Bilibili locked **`120.00 Hz`** (`4,920+` flips, `dp_under=0`) at `WindowServer 17.3%` / `WebKit.GPU 2.2%` CPU with `0` errors, alongside live DPU 13 `SID 0x0800` census (`SMR2/CB2`, free `CB78`).
 
+- [R154](records/2026-12-25-r154.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies 39-bit GPU VA (`8 GiB/app`, `3.00 GiB` live stress), `< 95 °C` thermal ceiling (`hw.baldur_thermal_limit_c` runtime `95→70→95`), DPU 13 `SID 0x0800` census, and R150 `full150` NativeMetal V2 desktop (`1507.51 FP32 GFLOPS / 51.68 GB/s`, 4K120 `120.00 Hz` `dp_under=0`, smooth Bilibili at `17.3%` WindowServer / `2.2%` WebKit.GPU CPU).
 - [R153](records/2026-12-25-r153.md) passes 6 host sanitizer suites (incl. TSan) and deploys live on TB323FU: verifies `1.7–1.91 GiB` paged GPU VRAM, `check151 bench` (`1256.49 FP32 GFLOPS / 49.17 GB/s`), ADSP `wq=0` cold-boot + `vol=86% / att=109`, segmented `200 µs` DP latch, default joint `7/1/1`, and heavy webpage recovery; isolates remaining compat `WindowServer` CPU (`85–94%`) and `70 °C` thermal `1000 MHz` GPU cap for R154.
 - [R152](records/2026-12-25-r152.md) fixes the R151 DP AUX GO-bit stall and audio volume double-attenuation (`40% → 88%`), documents the TB323FU 3-property AVB2 signing requirement (`2368 B` VBMeta), verifies 8-round dual-4K120 ABBA/BAAB with live TSENS5 ch11 DDR sensing (`65.8–67.7 °C`), Bluetooth cold-boot Session 1, Wi-Fi 0% loss, DPU13 Phase-0 register census, and captures the `1024 MiB` GPU pool bottleneck.
 - [R151](records/2026-12-25-r151.md) verified `BaldurBootResetReason`, Bluetooth cold-boot Session 1 with zero HCI timeouts, audible ADSP AudioReach + dual AW882xx speaker playback, TSENS5 DDR readings, and Touch/Pen `displayUUID` pairing on the tablet; the two live regressions (DP AUX and low speaker volume) were addressed in R152.

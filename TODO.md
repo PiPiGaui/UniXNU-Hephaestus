@@ -1,6 +1,6 @@
 # Y700 五代适配待办
 
-**当前状态 · 2026-12-25**　真机已通过在线 `boot_b` 更新至 [R153](records/2026-12-25-r153.md)（内层内核 UUID `E88F7142-A388-3FD8-9FCC-B8802237E2B9`，兼容桌面驱动），同步更新 `BaldurAudio.driver`（`99bc1493`）与 `Hephaestus Thermal.app`（`07f8e733`）。R153 修复了 R152 实机暴露的全部 3 项卡顿根因：GPU 新增 `8192` 槽位与非连续按页 BO 显存回退（实测单/双客户端突破至 `1.7–1.91 GiB` 零失配零泄漏，用户重型网页恢复正常打开且 `WebKit.GPU` CPU 由 `82%` 降至 `12–15%`）；ADSP 识别 `wifi=3` 错峰（`stagger=2500ms`，`wq=0` 零超时，双功放实报 `vol=86% / att=109`，较 R151 提声 `+7.5 dB`）；默认启用联合调度 `7/1/1` 与外屏 `200 µs` 分段锁存（PG27UCDM 4K120 `21.28 ms` 一次锁定，`latch_us` 降 −358 至 −831 µs，双屏内屏交换升至 `99.60 /s`（+9.04%），`dp_under=0`，`dp_per_s` 为 `81.06 Hz` 较 R152 略低 `2.5–2.8 Hz` 如实保留）。下一步 R154 推进 DPU13 硬件三缓冲翻页/独立光标、Display SMMU 外屏零拷贝探测与 NativeMetal R150 桌面验证。R145/R133 意外重启与 R84 黑屏继续跟踪（`BaldurBootResetReason` 已上线取证）。
+**当前状态 · 2026-12-25**　真机已通过在线 `boot_b` 更新至 [R154](records/2026-12-25-r154.md)（内层内核 UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`，完整 3 属性 AVB2 `60819deb`），并已完成兼容桌面与 **R150 `full150` NativeMetal V2** 单次桌面实测（`WindowServer` 与 `baldur-rotate` 均加载 `BaldurNativeMetal` `43d29f51`）。R154 根治 B 站/浏览器二次 GPU 崩溃：GPU SMMU 升至 **39-bit（`512 GiB`）VA**（应用客户端 `4..47` 每进程 **`8 GiB` VA**，8× 扩容）与 **`16384`** BO 槽位（单进程压测 `2.0–3.0 GiB` 实时 `IOSurface MTLTexture` + GPU 渲染/拷贝回读 0 错字 0 故障 0 泄漏）；默认温控释放至 **`< 95 °C` 不降频**（`hw.baldur_thermal_limit_c=95` 运行时可调），`check151 bench` 在 NativeMetal V2 下达 **`1507.51 FP32 GFLOPS / 51.68 GB/s`**（`m2v` `1267.29 GFLOPS / 49.90 GB/s`）；用户接回 PG27UCDM 4K120 实测 B 站确认流畅正常，外屏 4K120 稳定 `120.00 Hz`（`4,920+` 次锁存 `dp_under=0`），`WindowServer` CPU 降至 `17.3%`、`WebKit.GPU` 仅 `2.2%` 零崩溃；并首次抓获 DPU 13 `SID 0x0800` 实时普查（`SMR2/CB2`、空闲 `CB78`、`id2=0x5211`）。**范围更新**：16 KiB 逻辑页（`VM16K`）升格为主线推进，iPadOS 暂缓、手写笔无硬件不测、NPU 列为副线；下一步 R155 推进显示休眠唤醒/重启加固、DP 镜像/冷启与外屏 SMMU 零拷贝，随后 R156 推进 16 KiB 逻辑页主线。
 
 **[R60](records/2026-12-24-r60.md) 已在纯 NativeMetal 会话中接入 4K120 扩展桌面，用户确认画面正常。仅外屏动画实测约 120 次换址/秒，双屏同时动画约 108 次/秒。下列版本按日期保留历史结果。**
 
@@ -9,6 +9,13 @@
 **R53 已实测 1440p120 扩展与 4K 约 97 Hz 的 2× HiDPI。用户确认两档正常，1440p 的显示器读数为 120 Hz，仍有掉帧。4K120 持续欠载，自动退到 4K60 后需重新接入外屏才能恢复画面。**
 
 **R52 已在 PG27UCDM 的系统设置中选到原生 3840 × 2160、60 Hz 扩展桌面，用户确认显示正常，动画约 53.0 次换址/秒。4K120 仍为纯蓝。带屏启动出现过 I/O 读超时，暂时请先启动第 2 项、进入桌面后接屏。R51 已在 PG27UCDM 上确认 1080p 扩展桌面。120 Hz 连续动画两轮约 109.2 和 110.1 次换址/秒，60 Hz 约 51.5 次。R50 能跨屏拖动系统设置并切换 60 / 120 Hz。R48 已在 PG27UCDM 上确认 4K120 棋盘。R47 已确认 1440p60 桌面和 1080p120 输入。用户确认 1440p 更清晰、颜色与键鼠正常，显示器在 120 Hz 实测时显示 120。** 最近核对于 2026-12-24，TB323FU，SM8850P，macOS 27.3。常用项使用原生横屏 3040 × 1904 和多点触控。R57 起常用项与日志项都支持外屏接入。以下每项分别记录完成的范围和还需要通过的测试。
+
+## R154 · 2026-12-25 39-bit GPU VA 8× 扩容、95 °C 温控释放、DPU 13 普查与 R150 NativeMetal V2 桌面实测
+
+- [R154](records/2026-12-25-r154.md) 已通过 6 套主机消毒器（含 TSan），完成完整 3 属性 AVB2 签名 `boot.img`（`60819deb`，内层 UUID `4DF4E5AF-9E8B-37E2-B949-5B9162A42ED2`，`UNXNFAT1` 余量 `681,216` B），并将双驱动内 `BaldurNativeMetal.bundle` 升级至 R150 实测通过的 `full150`（`43d29f51`），在线无屏双回读写入 `boot_b`（备份 R153 `ec1e693a`）一次拉起。
+- **根治浏览器显存崩溃**：GPU SMMU 升至 39-bit（`512 GiB`）VA（回退 `baldur-gpu-va39=0`），应用客户端 `4..47` 每进程独立 **`8 GiB`** VA（8× 扩容），`BALDUR_GPU_MAX_BOS` 扩至 `16384`，按页 BO 补 `physicalMask=0` 重试。单进程 `r154_va39_stress` 在兼容驱动实测 `2.00 GiB / 3.00 GiB`、在 NativeMetal V2 实测 `2.00 GiB` 实时 `IOSurface MTLTexture` + GPU 渲染/跨窗 32 MiB 拷贝回读均 **0 错字、0 故障、0 泄漏**。
+- **95 °C 全速温控释放**：CPU/GPU 温控档位抬升至 **`95 / 98 / 101 °C`**（DDR `95/92 °C`，保留 `98/101 °C` 零延迟原始峰值急升安全墙），扩展 CPU 代理温控平滑，并新增运行时可调 `hw.baldur_thermal_limit_c`（实测 `95→70→95` 即时生效）。`< 95 °C` 下 `check151 bench`：`m2v` 达 `1267.29 FP32 GFLOPS / 49.90 GB/s / 704.36 4K fps`，R150 `full150` NativeMetal V2 达 **`1507.51 FP32 GFLOPS / 51.68 GB/s`**（`FastSync ccu_saved=1999`，`3840×2160` 合成器 `182.14 gpu_fps / p50=5.411 ms / miss=0` 如实保留）。
+- **R150 `full150` NativeMetal V2 + PG27UCDM 4K120 + B 站实机验收**：单次切换实证 `WindowServer` 与 `baldur-rotate` 均加载新版原生驱动，`check151 verify` 全项 `bad=0`；用户接回 PG27UCDM 4K120 实测 B 站确认流畅正常，外屏 4K120 稳定 `120.00 Hz`（`4,920+` 次锁存 `dp_under=0`），`WindowServer` CPU 由 `85–94%` 降至 **`17.3%`**、`WebKit.GPU` 仅 **`2.2%`** 零崩溃（`0` `MTLTexture` 失败、`0` `ANGLE: ERR`）；同步捕获 DPU 13 `SID 0x0800` 实时普查（`SMR2/CB2`、空闲 `CB78`、`id2=0x5211`）。
 
 ## R153 · 2026-12-25 GPU 按页显存回退、ADSP 冷启动错峰、外屏 200 µs 分段锁存与联合调度默认启用
 
