@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R126 已完成整包回读和正常重启](devices/baldur/records/2026-12-25-r130.md)。七个桌面及应用进程已加载纯 NativeMetal。内屏快速移窗仍有换址波动，早前的唤醒黑屏尚未确定原因。
 
+- **外屏拖动**　[R131](devices/baldur/records/2026-12-25-r131.md) 在 4K120 下实测 Safari 拖窗平均每秒锁存约 81 次，无欠载，仍有明显卡顿。
 - **真机验证**　[R130](devices/baldur/records/2026-12-25-r130.md) 独立进程的共享视图单帧中位耗时从 7.19 降至 4.51 毫秒。内屏两路扫描约 120 Hz，八轮快速移窗时整屏换址每秒约 102 至 115 次。
 - **主机测试校准**　[R129](devices/baldur/records/2026-12-25-r129.md) R121 的新版对照从创建时就选择 A840。两种负载的 16 帧指令均一致。
 - **分层测试**　[R128](devices/baldur/records/2026-12-25-r128.md) 结束采样后单独核对每层未完成的命令，等待时间不计入帧率。独立工具已签名，待真机复测。
@@ -191,6 +192,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R126 passed full readback and restarted normally](devices/baldur/records/2026-12-25-r130.md). Seven processes loaded NativeMetal. Internal display swap rates varied during rapid window movement. The earlier black screen on wake remains under investigation.
 
+- [R131](devices/baldur/records/2026-12-25-r131.md) measured 81 external latches per second during manual Safari dragging at 4K120. Stutter remains.
 - [R130](devices/baldur/records/2026-12-25-r130.md) records R126 on the tablet. Shared-view median time fell from 7.19 to 4.51 ms. Internal screen swaps ranged from 102 to 115 per second.
 - [R129](devices/baldur/records/2026-12-25-r129.md) aligns the mock transport and frontend on A840. Sixteen frames matched across the R120 and R121 builds.
 - [R128](devices/baldur/records/2026-12-25-r128.md) checks late Metal completions separately from the timed display run. Host tests passed, tablet comparison pending.
