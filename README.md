@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R140 已完整回读并正常重启](devices/baldur/records/2026-12-25-r140.md)。WindowServer 和旋转进程均加载原生 Metal。用户确认内屏和 4K120 扩展桌面正常。16 轮双屏移窗未记录欠载，快速移窗仍会掉帧。此前重启及唤醒黑屏仍在排查。
 
+- **外屏计时校对**　[R144](devices/baldur/records/2026-12-25-r144.md) 用 14 个硬件确认时间点校对复制和释放日志。初始画面也占一次确认，不能按同一编号直接配对。
 - **拖窗掉帧定位**　[R143](devices/baldur/records/2026-12-25-r143.md) 在 4K120 八轮测试中，77 个至少跨 2.5 个刷新周期的确认间隔，只有 2 个与记录到的慢移窗通知重合。
 - **外屏换帧间隔**　[R142](devices/baldur/records/2026-12-25-r142.md) 在 4K120 两窗同时移动测试中，约 36.7% 的相邻确认间隔达到 12.5 毫秒，掉帧仍待解决。
 - **窗口移动计时**　[R141](devices/baldur/records/2026-12-25-r141.md) 在 R140 上配对了 227 次移动通知的经过时间与线程 CPU 时间，尚未复现启动时的长帧。
@@ -204,6 +205,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　[R140 passed full readback and rebooted](devices/baldur/records/2026-12-25-r140.md). Both display clients loaded NativeMetal. The internal screen and 4K120 extended desktop worked together. Window motion still drops frames despite zero underruns in 16 dual-screen runs. Earlier restarts and wake failures remain under investigation.
 
+- [R144](devices/baldur/records/2026-12-25-r144.md) aligns desktop copy and release logs with external flip confirmations. The initial scanout counts toward the hardware sequence.
 - [R143](devices/baldur/records/2026-12-25-r143.md) found that only 2 of 77 long external confirmation gaps overlapped a recorded slow WindowMoved dispatch. Investigation continues.
 - [R142](devices/baldur/records/2026-12-25-r142.md) measured external flip confirmation intervals on R140. With both test windows moving at 4K120 output, 36.7% reached 12.5 ms.
 - [R141](devices/baldur/records/2026-12-25-r141.md) pairs AppKit event latency with thread CPU time on the R140 desktop. Startup stalls remain under investigation.

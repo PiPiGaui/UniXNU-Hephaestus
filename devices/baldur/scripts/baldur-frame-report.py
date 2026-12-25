@@ -18,6 +18,7 @@ measure the time a pixel reached the panel.
 
 import argparse
 import json
+import re
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from statistics import mean
@@ -275,7 +276,60 @@ def window_pool(lines):
               f" relock_ms={wait/1e6:.3f} overlap={overlap}")
 
 
-def latch_report(lines, begin, end, steps=None):
+def dp_clock_report(path, begin, bounds):
+    """Correlate timestamped batch markers in one unchanged 4K or other DP stream."""
+    if len(bounds) < 2:
+        raise ValueError("DP clock comparison needs two or more confirmed flips")
+    # A reset of the DP route restarts cadence, but not the global counter.
+    # Learn the offset from observed confirmations. Never match by ID alone.
+    series = {k: {} for k in ("cadence", "batch", "notify")}
+    pattern = re.compile(r"^\[\s*(\d+)\.(\d{6})\]: BALDUR-(?:DP|EXTDISP): "
+                         r"(cadence|batch|notify)=(\d+) (.*)$")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = pattern.match(line)
+        if not m:
+            continue
+        sec, us, kind, seq, rest = m.groups()
+        stamp = (int(sec)*1_000_000+int(us))*1000
+        if not bounds[0][0] <= stamp <= bounds[-1][1]:
+            continue
+        n = int(seq)
+        if not n or n % 120 or n in series[kind]:
+            raise ValueError("invalid or repeated DP batch ID")
+        series[kind][n] = (stamp, fields(rest))
+    starts = [lo for lo, _ in bounds]
+    results, offset, prev = [], None, None
+    for n, (stamp, _) in series["cadence"].items():
+        i = bisect_right(starts, stamp)-1
+        if (i < 0 or stamp > bounds[i][1] or (i and stamp <= bounds[i-1][1])):
+            raise ValueError("ambiguous or missing DP clock anchor")
+        delta = begin+1+i-n
+        if delta < 0 or (prev is not None and (delta != offset or n != prev+120)):
+            raise ValueError("DP clock discontinuity or stream reset")
+        prev, offset = n, delta
+        # DPU cadence includes initial slot 0 at route setup. The first
+        # desktop submission requests the next slot. Verify that ordering
+        # before reporting the observed delay to the following confirmation.
+        if i+1 == len(bounds):
+            continue
+        if n not in series["batch"] or n not in series["notify"]:
+            raise ValueError("incomplete DP batch markers")
+        copy, batch = series["batch"][n]
+        notify, signal = series["notify"][n]
+        lo, hi = bounds[i+1]
+        if (int(batch["drops"]) or int(signal["failed"]) or int(signal["released"]) != 120
+                or not stamp <= copy <= notify <= lo):
+            raise ValueError("unconfirmed DP submission order or release")
+        results.append((n, copy-stamp, notify-copy, lo-copy, hi-copy))
+    if len(results) < 2:
+        raise ValueError("need at least two matched DP batches from the same boot and stream")
+    print(f"dp-clock batches={len(results)} cadence_offset={offset}")
+    for n, earlier, release, lo, hi in results:
+        print(f"dp-marker batch={n} after_cadence_us={earlier//1000}"
+              f" to_notify_us={release//1000} to_next_confirm_ms={lo/1e6:.3f}..{hi/1e6:.3f}")
+
+
+def latch_report(lines, begin, end, steps=None, clock_log=None):
     """Bound adjacent counter publications. A jump shares one observation window."""
     info = one(lines, "latch-trace ")
     first, last, reads, failed, widest, count = [
@@ -307,6 +361,8 @@ def latch_report(lines, begin, end, steps=None):
     widths = [hi-lo for lo, hi in bounds]
     print(f"latch-observed n={len(bounds)} reads={reads} failed={failed} jumps={jumps}"
           f" widest_read_ms={widest/1e6:.3f} widest_edge_ms={max(widths, default=0)/1e6:.3f}")
+    if clock_log:
+        dp_clock_report(clock_log, begin, bounds)
     if len(bounds) < 2:
         return
     lower, upper = [], []
@@ -385,7 +441,7 @@ def event_cpu_report(name, rows):
                  [a["peak"] - a["peak_cpu_ns"] for a in valid], show_mean=True)
 
 
-def report(path, rotation, markers=None, profile=None):
+def report(path, rotation, markers=None, profile=None, clock_log=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
                 "peak type subtype", "peak_begin peak_end", "card_x card_bottom", "peak_cpu_ns")
@@ -452,7 +508,9 @@ def report(path, rotation, markers=None, profile=None):
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
     if has_trace:
-        latch_report(lines, begin, end, x[:-1])
+        latch_report(lines, begin, end, x[:-1], clock_log)
+    elif clock_log:
+        raise ValueError("--dp-clock requires a --latch-timing capture")
     window_load(lines, display)
     window_dvfs(lines, display)
     window_pool(lines)
@@ -811,8 +869,12 @@ def main():
     parser.add_argument("--match-iomfb", type=Path,
                         help="match one R83 window log and its own shorter R75 panel trace")
     parser.add_argument("--rotation", type=Path)
+    parser.add_argument("--dp-clock", type=Path,
+                        help="timestamped DP cadence, batch and notify lines from the same boot and stream")
     parser.add_argument("--ws-profile", type=Path, help="WindowServer CPU timeline or standalone R101 work sample")
     args = parser.parse_args()
+    if args.dp_clock and (args.iomfb or args.rotation or args.match_iomfb or args.ws_profile):
+        parser.error("--dp-clock accepts only external window logs")
     if args.ws_profile and not args.match_iomfb:
         if args.windows or args.rotation or args.iomfb:
             parser.error("standalone --ws-profile takes only the CPU sample")
@@ -838,7 +900,7 @@ def main():
             markers = None
             if args.match_iomfb:
                 markers = iomfb_report(args.match_iomfb, match=True, ws_pid=profile[0] if profile else None)
-            report(path, trace, markers, profile)
+            report(path, trace, markers, profile, args.dp_clock)
             if profile:
                 ws_work_report(args.ws_profile, profile)
     except (KeyError, ValueError, TypeError, OSError) as exc:
