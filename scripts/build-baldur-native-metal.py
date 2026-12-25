@@ -187,6 +187,8 @@ def main():
                         help="test generation-stamped resource and read caches from NativeMetal PR 100")
     parser.add_argument("--texture-key-cache", action="store_true",
                         help="test reuse of the private texture shape in the render descriptor key")
+    parser.add_argument("--descriptor-snapshot", action="store_true",
+                        help="compare A840 texture inputs directly and publish the descriptor once (includes --texture-key-cache)")
     parser.add_argument("--pass-index", action="store_true",
                         help="test indexed pre-pass resource lookup with exact-key collision handling")
     parser.add_argument("--retained-cache", action="store_true",
@@ -236,7 +238,7 @@ def main():
     run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-timing.patch", cwd=src)
     if args.planner_cache:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-planner.patch", cwd=src)
-    if args.texture_key_cache:
+    if args.texture_key_cache or args.descriptor_snapshot:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-texture.patch", cwd=src)
     if args.pass_index:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-index.patch", cwd=src)
@@ -268,6 +270,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-work.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
+    if args.descriptor_snapshot:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-descriptor-snapshot.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
     run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
