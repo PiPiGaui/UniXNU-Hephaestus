@@ -1,0 +1,745 @@
+Baldur A840 owned-BO cache maintenance optimization (Layer 1 + Layer 2).
+Layer 1 narrows fallback Clean-state read-clean rules in metal-plan/sync.rs
+(preserving untracked CPU-writable Buffer/Heap and all host imports), narrows
+dirty byte ranges for non-imported DescriptorPool/ShaderBinary/Texture2D roots,
+and uses range-scoped dirty marking for ShaderSlab, SdsSlab, and Tier-2 heaps.
+Layer 2 recognizes BaldurA840Uc's WC CPU + SMMU NC Outer-Shareable owned-BO
+contract (`owned_wc_nc`) and synchronizes owned BOs and PM4 IBs with `dsb sy`
+instead of per-line `dc cvac`/`dc civac` while preserving `owned_is_coherent()
+== false`, `BO_MAP(writeback=0, shareability=2)`, and full `dc cvac`/`dc civac`
+on every imported BO (`newBufferWithBytesNoCopy:` and `IOSurface`).
+Rollback switch: `BALDUR_A840_DISABLE_OWNED_WC_SYNC=1`.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f4d20ea..08782f0 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6860,8 +6860,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         return NO;
+     }
+     populateBytes(viewInfo.cpu_ptr, allocBytes);
+-    nm_v2_resource_mark_cpu_written(_dev, viewInfo.token_id, viewInfo.token_generation,
+-                                    viewInfo.token_kind, viewInfo.token_flags);
++    nm_v2_resource_mark_cpu_written_range(_dev, viewInfo.token_id, viewInfo.token_generation,
++                                          viewInfo.token_kind, viewInfo.token_flags,
++                                          0ULL, allocBytes);
+     _diagShaderSliceAllocs.fetch_add(1ULL, std::memory_order_relaxed);
+     if (outSlab) *outSlab = chosen;
+     if (outImmOffset) *outImmOffset = immOff;
+@@ -6916,8 +6917,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         if (chosen) {
+             // #912 P0-2: Mark CPU-written + Release barrier strictly BEFORE publishing into `_sdsDedup`
+             // so no concurrent thread can observe & submit a dedup hit before cache visibility finishes!
+-            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+-                                            chosen->_res.token_kind, chosen->_res.token_flags);
++            nm_v2_resource_mark_cpu_written_range(_dev, chosen->_res.token_id, chosen->_res.token_generation,
++                                                  chosen->_res.token_kind, chosen->_res.token_flags,
++                                                  sliceOff, alignedBytes);
+             std::atomic_thread_fence(std::memory_order_release);
+             const uint64_t va = chosen->_res.gpu_va + sliceOff;
+             NMV2_LOCK_RAW(_smallBufLock) {
+@@ -7007,8 +7009,9 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+         if (closing) return NO;
+         if (chosen) {
+             // #912 P0-2: Publish to `_sdsDedup` strictly AFTER `mark_cpu_written` + Release fence!
+-            nm_v2_resource_mark_cpu_written(_dev, chosen->_res.token_id, chosen->_res.token_generation,
+-                                            chosen->_res.token_kind, chosen->_res.token_flags);
++            nm_v2_resource_mark_cpu_written_range(_dev, chosen->_res.token_id, chosen->_res.token_generation,
++                                                  chosen->_res.token_kind, chosen->_res.token_flags,
++                                                  sliceOff, alignedBytes);
+             std::atomic_thread_fence(std::memory_order_release);
+             const uint64_t va = chosen->_res.gpu_va + sliceOff;
+             NMV2_LOCK_RAW(_smallBufLock) {
+@@ -10449,20 +10452,26 @@ nmv2_ios_root_unlocked:
+     if (!_tier2TexRetireQueue.empty()) {
+         (void)nm_a740_pack_null_texture_descriptor_for_chip(chipId, nullTex);
+     }
++    uint64_t texMinOff = UINT64_MAX, texMaxEnd = 0ULL;
+     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
+         const uint32_t s = _tier2TexRetireQueue.front().second;
+         _tier2TexRetireQueue.pop_front();
+         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
+-            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
++            const uint64_t off = (uint64_t)s * 64ULL;
++            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + off, nullTex, 64u);
+             texZeroed = YES;
++            if (off < texMinOff) texMinOff = off;
++            if (off + 64ULL > texMaxEnd) texMaxEnd = off + 64ULL;
+             _tier2TexFreeSlots.push_back(s);
+         }
+     }
+-    if (texZeroed) {
+-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++    if (texZeroed && texMaxEnd > texMinOff) {
++        nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                              _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
++                                              texMinOff, texMaxEnd - texMinOff);
+     }
+     BOOL smpZeroed = NO;
++    uint64_t smpMinOff = UINT64_MAX, smpMaxEnd = 0ULL;
+     uint32_t nullSmp[16]{};
+     if (!_tier2SmpRetireQueue.empty()) {
+         const NmA740SamplerDescParams nullSmpParams{};
+@@ -10472,14 +10481,18 @@ nmv2_ios_root_unlocked:
+         const uint32_t s = _tier2SmpRetireQueue.front().second;
+         _tier2SmpRetireQueue.pop_front();
+         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
+-            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
++            const uint64_t off = (uint64_t)s * 64ULL;
++            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + off, nullSmp, 64u);
+             smpZeroed = YES;
++            if (off < smpMinOff) smpMinOff = off;
++            if (off + 64ULL > smpMaxEnd) smpMaxEnd = off + 64ULL;
+             _tier2SmpFreeSlots.push_back(s);
+         }
+     }
+-    if (smpZeroed) {
+-        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+-                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++    if (smpZeroed && smpMaxEnd > smpMinOff) {
++        nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                              _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
++                                              smpMinOff, smpMaxEnd - smpMinOff);
+     }
+ }
+ - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
+@@ -10500,8 +10513,9 @@ nmv2_ios_root_unlocked:
+             return 0u;
+         }
+         memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+-        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+-                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++        nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                              _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
++                                              (uint64_t)slot * 64ULL, 64ULL);
+     }
+     return slot;
+ }
+@@ -10518,8 +10532,9 @@ nmv2_ios_root_unlocked:
+                 const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+                 (void)nm_a740_pack_null_texture_descriptor_for_chip(chipId, nullTex);
+                 memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+-                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+-                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++                nm_v2_resource_mark_cpu_written_range(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                                      _tier2TexHeap.token_kind, _tier2TexHeap.token_flags,
++                                                      (uint64_t)slot * 64ULL, 64ULL);
+                 _tier2TexFreeSlots.push_back(slot);
+             }
+         }
+@@ -10543,8 +10558,9 @@ nmv2_ios_root_unlocked:
+             return 0u;
+         }
+         memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
+-        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+-                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++        nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                              _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
++                                              (uint64_t)slot * 64ULL, 64ULL);
+     }
+     return slot;
+ }
+@@ -10562,8 +10578,9 @@ nmv2_ios_root_unlocked:
+                 const uint32_t chipId = _devInfo.chip_id ? _devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+                 (void)nm_a740_pack_sampler_descriptor_for_chip(chipId, &nullSmpParams, nullSmp);
+                 memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
+-                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+-                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++                nm_v2_resource_mark_cpu_written_range(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                                      _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags,
++                                                      (uint64_t)slot * 64ULL, 64ULL);
+                 _tier2SmpFreeSlots.push_back(slot);
+             }
+         }
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 7d28e6c..82ab3ef 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -495,6 +495,15 @@ fn arm64_release_store_barrier() {
+     }
+ }
+ 
++#[inline]
++pub fn arm64_dsb_sy() {
++    fence(Ordering::SeqCst);
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
++    }
++}
++
+ #[inline]
+ pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
+     if ptr != 0 && len > 0 {
+@@ -536,6 +545,11 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     /// preventing concurrent idle-sweep/purge calls from freeing the ring while in flight.
+     pm4_ring_submit_pinned: bool,
+     is_ws_process: bool,
++    /// True on BaldurA840Uc where all owned BOs are CPU write-combine (NC) and
++    /// SMMU NC + Outer Shareable (with kernel zeroing flushed before delivery),
++    /// so owned BOs synchronize with `dsb sy` instead of per-line `dc cvac`/`dc civac`.
++    /// Imported BOs keep host WB mappings and MUST never use this path.
++    owned_wc_nc: bool,
+     pub pm4_ring_hits: u64,
+     pub pm4_ring_fallbacks: u64,
+     pub ib_pool_hits: u64,
+@@ -640,6 +654,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             && params.max_bo_bytes == 256 << 20
+             && params.flags & !params_flags::SUBMIT_MANIFEST == params_flags::HOST_IMPORT
+             && dev_info.flags == abi::device_flags::CLIENT_IOVA;
++        let disable_owned_wc = Self::parse_disable_owned_wc(
++            std::env::var("BALDUR_A840_DISABLE_OWNED_WC_SYNC")
++                .ok()
++                .as_deref(),
++        );
++        let owned_wc_nc = baldur_serial
++            && (params.flags & params_flags::OWNED_COHERENT) == 0
++            && !disable_owned_wc;
+         let mut q_rep = NativeAdrenoAbiQueueReply::default();
+         if !baldur_serial {
+             let q_req = NativeAdrenoAbiQueue { queue: 0 };
+@@ -717,6 +739,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             pm4_ring_promoted: false,
+             pm4_ring_submit_pinned: false,
+             is_ws_process,
++            owned_wc_nc,
+             pm4_ring_hits: 0,
+             pm4_ring_fallbacks: 0,
+             ib_pool_hits: 0,
+@@ -798,6 +821,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         if let Some((ptr, len)) = self.prepare_gpu_visible_range(token, byte_offset, byte_len)? {
+             clean_dcache_range_unlocked(ptr, len);
+             self.record_cpu_clean(len);
++        } else if self.owned_wc_nc && !self.is_imported_id(token.id) {
++            arm64_dsb_sy();
+         }
+         Ok(())
+     }
+@@ -1009,6 +1034,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         (self.params.flags & params_flags::OWNED_COHERENT) != 0
+     }
+ 
++    pub const fn owned_wc_nc(&self) -> bool {
++        self.owned_wc_nc
++    }
++
++    fn parse_disable_owned_wc(val: Option<&str>) -> bool {
++        matches!(val.map(str::trim), Some(v) if !v.is_empty() && v != "0")
++    }
++
+     fn is_compositor_exe_name(name: &str) -> bool {
+         matches!(name, "WindowServer" | "backboardd")
+     }
+@@ -1641,8 +1674,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+             }
+             if !self.owned_is_coherent() {
+-                arm64_clean_dcache_range(ptr, total_len);
+-                self.cpu_clean_count += 1;
++                if self.owned_wc_nc {
++                    arm64_dsb_sy();
++                } else {
++                    arm64_clean_dcache_range(ptr, total_len);
++                    self.cpu_clean_count += 1;
++                }
+             }
+         }
+         Ok(())
+@@ -1713,8 +1750,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 );
+             }
+             if !self.owned_is_coherent() {
+-                arm64_clean_dcache_range(sub_ptr, flag_len);
+-                self.cpu_clean_count += 1;
++                if self.owned_wc_nc {
++                    arm64_dsb_sy();
++                } else {
++                    arm64_clean_dcache_range(sub_ptr, flag_len);
++                    self.cpu_clean_count += 1;
++                }
+             }
+         }
+         Ok(())
+@@ -2043,7 +2084,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         } else if !is_compressed && prep.req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+             eff_vis_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+         }
+-        if !coherent {
++        if !coherent && !self.owned_wc_nc {
+             eff_vis_flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                 | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+         }
+@@ -3220,6 +3261,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+                 if coherent {
+                     arm64_release_store_barrier();
++                } else if self.owned_wc_nc {
++                    arm64_dsb_sy();
+                 } else {
+                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
+                     self.cpu_clean_count += 1;
+@@ -3407,9 +3450,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+             }
+             if !coherent {
+-                // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
+-                arm64_clean_dcache_range(ptr, total_bytes);
+-                self.cpu_clean_count += 1;
++                if self.owned_wc_nc {
++                    arm64_dsb_sy();
++                } else {
++                    // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
++                    arm64_clean_dcache_range(ptr, total_bytes);
++                    self.cpu_clean_count += 1;
++                }
+             }
+             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
+                 handle,
+@@ -3972,6 +4019,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 }
+                 if coherent {
+                     arm64_release_store_barrier();
++                } else if self.owned_wc_nc {
++                    arm64_dsb_sy();
+                 } else {
+                     arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
+                     self.cpu_clean_count += 1;
+@@ -4155,8 +4204,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     }
+                 }
+                 if !coherent {
+-                    arm64_clean_dcache_range(ptr, total_bytes);
+-                    self.cpu_clean_count += 1;
++                    if self.owned_wc_nc {
++                        arm64_dsb_sy();
++                    } else {
++                        arm64_clean_dcache_range(ptr, total_bytes);
++                        self.cpu_clean_count += 1;
++                    }
+                 }
+                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
+                     handle,
+@@ -5460,7 +5513,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                 } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+                     flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                 }
+-                if !coherent {
++                if !coherent && !self.owned_wc_nc {
+                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+                 }
+@@ -5789,6 +5842,8 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                 arm64_clean_invalidate_dcache_range(ptr, bo.size_bytes as usize);
+                 self.cpu_invalidate_count += 1;
+             }
++        } else if !bo.is_imported && self.owned_wc_nc {
++            arm64_dsb_sy();
+         }
+         Ok(())
+     }
+@@ -7531,5 +7586,111 @@ mod tests {
+         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
+         assert_eq!(va_64k_4k, PAGE);
+     }
++
++    fn mock_baldur_a840_transport() -> MockXnuTransport {
++        let mut tr = MockXnuTransport::default();
++        tr.chip_id_override = Some(native_metal_schema::ADRENO840_CHIP_ID);
++        tr.output_bits_override = Some(36);
++        tr.max_bo_bytes_override = Some(256 << 20);
++        tr.params_flags = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST;
++        tr.device_flags_override = Some(abi::device_flags::CLIENT_IOVA);
++        tr
++    }
++
++    #[test]
++    fn baldur_a840_owned_wc_nc_skips_owned_dcache_but_keeps_nc_map_and_imports_full_maint() {
++        let mut bk = XnuAdrenoBackend::new(mock_baldur_a840_transport(), 1).unwrap();
++        assert!(!bk.owned_is_coherent());
++        assert!(bk.owned_wc_nc());
++        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_disable_owned_wc(None));
++        assert!(!XnuAdrenoBackend::<MockXnuTransport>::parse_disable_owned_wc(Some("0")));
++        assert!(XnuAdrenoBackend::<MockXnuTransport>::parse_disable_owned_wc(Some("1")));
++
++        // 1) Owned Buffer must keep NonCoherent + writeback=0 + SHARE_OUTER(2) while omitting
++        //    per-line CPU clean/invalidate flags.
++        let owned_req = ResourceAllocRequest {
++            kind: ResourceKind::Buffer as u16,
++            size_bytes: 65536,
++            align_bytes: 4096,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: 65536,
++            height: 1,
++            stride_bytes: 65536,
++            visibility: NmVisibilityContract {
++                cpu_access_mask: 3,
++                gpu_access_mask: map_perm::READ | map_perm::WRITE,
++                coherency_mode: CoherencyMode::NonCoherent as u32,
++                capability_flags: 0,
++            },
++            external_handle: None,
++        };
++        let owned = bk.allocate_or_import(&owned_req).unwrap();
++        assert_eq!(bk.transport().last_mapped_writeback, Some(0));
++        assert_eq!(bk.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
++        assert_eq!(owned.visibility.coherency_mode, CoherencyMode::NonCoherent as u32);
++        assert_eq!(
++            owned.visibility.capability_flags
++                & (visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
++                    | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
++            0
++        );
++        bk.make_gpu_visible(owned.token).unwrap();
++        bk.make_cpu_visible(owned.token).unwrap();
++        assert_eq!(bk.cpu_clean_count, 0);
++        assert_eq!(bk.cpu_clean_bytes, 0);
++        assert_eq!(bk.cpu_invalidate_count, 0);
++
++        // 2) PM4 ring and pooled IB fallback submissions must skip dc cvac (use dsb sy).
++        let nop_ib = [0x7000_0000u32, 0u32];
++        let _ = bk.submit_ibs(&[&nop_ib], None, 0).unwrap();
++        assert_eq!(bk.cpu_clean_count, 0);
++        bk.pm4_ring_enabled = false;
++        let _ = bk.submit_ibs(&[&nop_ib], None, 0).unwrap();
++        assert_eq!(bk.cpu_clean_count, 0);
++
++        // 3) Direct NoCopy host import MUST keep full dc cvac / dc civac!
++        #[repr(align(4096))]
++        struct PageBuf([u8; 16384]);
++        let mut host_buf = PageBuf([0x5au8; 16384]);
++        let imp_req = ResourceAllocRequest {
++            kind: ResourceKind::Buffer as u16,
++            size_bytes: host_buf.0.len() as u64,
++            align_bytes: 4096,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: host_buf.0.len() as u32,
++            height: 1,
++            stride_bytes: host_buf.0.len() as u32,
++            visibility: NmVisibilityContract {
++                cpu_access_mask: 3,
++                gpu_access_mask: map_perm::READ | map_perm::WRITE,
++                coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
++                capability_flags: visibility_flags::EXTERNAL_SHARED,
++            },
++            external_handle: Some(host_buf.0.as_mut_ptr() as u64),
++        };
++        let imp = bk.allocate_or_import(&imp_req).unwrap();
++        assert_ne!(
++            imp.visibility.capability_flags & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU,
++            0
++        );
++        assert_ne!(
++            imp.visibility.capability_flags & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU,
++            0
++        );
++        bk.make_gpu_visible(imp.token).unwrap();
++        bk.make_cpu_visible(imp.token).unwrap();
++        assert_eq!(bk.cpu_clean_count, 1);
++        assert_eq!(bk.cpu_clean_bytes, host_buf.0.len() as u64);
++        assert_eq!(bk.cpu_invalidate_count, 1);
++
++        // 4) Non-Baldur non-coherent device must NOT enable owned_wc_nc.
++        let mut other_tr = MockXnuTransport::default();
++        other_tr.params_flags = params_flags::HOST_IMPORT;
++        let other_bk = XnuAdrenoBackend::new(other_tr, 1).unwrap();
++        assert!(!other_bk.owned_is_coherent());
++        assert!(!other_bk.owned_wc_nc());
++    }
+ }
+ 
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index f189aec..79cb69d 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -687,6 +687,9 @@ pub struct MockXnuTransport {
+     pub va_size_override: Option<u64>,
+     /// Host-test knob: report a different chip_id from GET_DEVICE_INFO (None -> A740 default).
+     pub chip_id_override: Option<u32>,
++    pub output_bits_override: Option<u32>,
++    pub max_bo_bytes_override: Option<u64>,
++    pub device_flags_override: Option<u32>,
+     pub fail_method: Option<u32>,
+     pub fail_map_cpu_view: bool,
+     /// When true, mirrors UniXNU `NativeAdrenoVm::preflight` (`aliasClass` check): rejects
+@@ -749,6 +752,9 @@ impl Default for MockXnuTransport {
+             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+             va_size_override: None,
+             chip_id_override: None,
++            output_bits_override: None,
++            max_bo_bytes_override: None,
++            device_flags_override: None,
+             fail_method: None,
+             fail_map_cpu_view: false,
+             enforce_import_alias_class: false,
+@@ -838,9 +844,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 let p = NativeAdrenoAbiParams {
+                     abi_version: NATIVE_ADRENO_ABI_VERSION,
+                     input_bits: 48,
+-                    output_bits: 40,
++                    output_bits: self.output_bits_override.unwrap_or(40),
+                     flags: self.params_flags,
+-                    max_bo_bytes: 512 * 1024 * 1024,
++                    max_bo_bytes: self.max_bo_bytes_override.unwrap_or(512 * 1024 * 1024),
+                 };
+                 let b = as_bytes(&p);
+                 output[..b.len()].copy_from_slice(b);
+@@ -858,7 +864,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                     ubwc_swizzle: ADRENO740_UBWC_SWIZZLE,
+                     macrotile_mode: ADRENO740_MACROTILE_MODE,
+                     ubwc_version: ADRENO740_UBWC_VERSION,
+-                    flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
++                    flags: self
++                        .device_flags_override
++                        .unwrap_or(device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT),
+                     reserved: 0,
+                 };
+                 let b = as_bytes(&info);
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+index aa37265..a52ab04 100644
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -136,11 +136,19 @@ impl CacheOwnershipTracker {
+         // strictly to Phase 3 (under `d.inner` lock: `root_cleaned_cpu_gen` updates ONLY AFTER
+         // `backend.make_gpu_visible` returns `Ok(())`, and `GpuDirty` updates ONLY AFTER
+         // `backend.submit` returns `Ok(fence)`), so aborted/failed commits never corrupt state.
+-        let is_non_iosurface_host_import = needs_clean
+-            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
++        let is_host_import = desc.visibility.coherency_mode
++            == CoherencyMode::HostImportExplicitMaint as u32
++            || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0;
++        let is_cpu_writable_buf_or_heap = desc.visibility.cpu_access_mask != 0
++            && (desc.visibility.capability_flags & visibility_flags::NO_CPU_MAP) == 0
++            && (desc.token.kind == native_metal_schema::ResourceKind::Buffer as u16
++                || desc.token.kind == native_metal_schema::ResourceKind::Heap as u16);
++        let may_have_untracked_cpu_writes = needs_clean
++            && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16
++            && (is_host_import || is_cpu_writable_buf_or_heap);
+         let action = if needs_clean
+             && (owner == CacheOwner::CpuDirty
+-                || (is_non_iosurface_host_import
++                || (may_have_untracked_cpu_writes
+                     && owner != CacheOwner::GpuDirty
+                     && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
+         {
+@@ -1461,3 +1469,124 @@ impl HazardTracker {
+         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+     }
+ }
++
++#[cfg(test)]
++mod baldur_owned_cache_tests {
++    use super::*;
++    use native_metal_schema::{
++        ImageLayout, NmGpuAddress, NmResourceToken, NmVisibilityContract, PixelFormat, ResourceKind,
++    };
++
++    fn make_desc(
++        id: u64,
++        kind: ResourceKind,
++        coherency_mode: CoherencyMode,
++        cpu_access_mask: u32,
++        capability_flags: u32,
++    ) -> NmResourceDescriptor {
++        NmResourceDescriptor {
++            token: NmResourceToken {
++                id,
++                generation: 1,
++                kind: kind as u16,
++                flags: 0,
++            },
++            gpu_addr: NmGpuAddress {
++                va: 0x1000_0000 + id * 0x10000,
++                address_space_generation: 1,
++                size_bytes: 65536,
++                align_bytes: 4096,
++                flags: 0,
++            },
++            visibility: NmVisibilityContract {
++                cpu_access_mask,
++                gpu_access_mask: 3,
++                coherency_mode: coherency_mode as u32,
++                capability_flags,
++            },
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: 65536,
++            height: 1,
++            stride_bytes: 65536,
++        }
++    }
++
++    #[test]
++    fn layer1_clean_read_matrix_distinguishes_five_resource_classes() {
++        let mut tracker = CacheOwnershipTracker::default();
++        let req_clean = visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU;
++
++        // 1) Owned Private Buffer (NO_CPU_MAP or cpu_access_mask=0): Clean read skips clean.
++        let priv_buf_nocpu = make_desc(
++            1,
++            ResourceKind::Buffer,
++            CoherencyMode::NonCoherent,
++            0,
++            req_clean,
++        );
++        let priv_buf_flag = make_desc(
++            2,
++            ResourceKind::Buffer,
++            CoherencyMode::NonCoherent,
++            3,
++            req_clean | visibility_flags::NO_CPU_MAP,
++        );
++        assert_eq!(tracker.prepare_for_gpu(&priv_buf_nocpu, ACCESS_READ), CacheAction::None);
++        assert_eq!(tracker.prepare_for_gpu(&priv_buf_flag, ACCESS_READ), CacheAction::None);
++
++        // 2) Owned standalone Texture2D / ShaderBinary / DescriptorPool: Clean skips, CpuDirty cleans once.
++        for (id, kind) in [
++            (3, ResourceKind::Texture2D),
++            (4, ResourceKind::ShaderBinary),
++            (5, ResourceKind::DescriptorPool),
++        ] {
++            let d = make_desc(id, kind, CoherencyMode::NonCoherent, 3, req_clean);
++            assert_eq!(tracker.prepare_for_gpu(&d, ACCESS_READ | ACCESS_EXEC), CacheAction::None);
++            tracker.mark_cpu_written(d.token);
++            assert_eq!(
++                tracker.prepare_for_gpu(&d, ACCESS_READ | ACCESS_EXEC),
++                CacheAction::MakeGpuVisible(d.token)
++            );
++            assert_eq!(tracker.prepare_for_gpu(&d, ACCESS_READ | ACCESS_EXEC), CacheAction::None);
++        }
++
++        // 3) Owned Shared Buffer & Heap (cpu-writable, non-NO_CPU_MAP): MUST clean on Clean read
++        //    in fallback non-coherent mode because Metal .contents writes are untracked.
++        for (id, kind) in [(6, ResourceKind::Buffer), (7, ResourceKind::Heap)] {
++            let d = make_desc(id, kind, CoherencyMode::NonCoherent, 3, req_clean);
++            assert_eq!(
++                tracker.prepare_for_gpu(&d, ACCESS_READ),
++                CacheAction::MakeGpuVisible(d.token)
++            );
++        }
++
++        // 4) HostImport Shared Buffer & Texture2D: MUST clean on Clean read.
++        let host_buf = make_desc(
++            8,
++            ResourceKind::Buffer,
++            CoherencyMode::HostImportExplicitMaint,
++            3,
++            req_clean | visibility_flags::EXTERNAL_SHARED,
++        );
++        assert_eq!(
++            tracker.prepare_for_gpu(&host_buf, ACCESS_READ),
++            CacheAction::MakeGpuVisible(host_buf.token)
++        );
++
++        // 5) ExternalIoSurface: Clean read skips (tracked via explicit CPU write / seed).
++        let ios = make_desc(
++            9,
++            ResourceKind::ExternalIoSurface,
++            CoherencyMode::HostImportExplicitMaint,
++            3,
++            req_clean | visibility_flags::EXTERNAL_SHARED,
++        );
++        assert_eq!(tracker.prepare_for_gpu(&ios, ACCESS_READ), CacheAction::None);
++        tracker.mark_cpu_written(ios.token);
++        assert_eq!(
++            tracker.prepare_for_gpu(&ios, ACCESS_READ),
++            CacheAction::MakeGpuVisible(ios.token)
++        );
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b30e69f..146caa2 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5144,6 +5144,8 @@ pub extern "C" fn nm_v2_resource_prepare_cpu_read(
+                 .telemetry
+                 .cache_invalidate_bytes
+                 .saturating_add(desc.gpu_addr.size_bytes);
++        } else if g.backend.owned_wc_nc() && !g.backend.is_imported_id(root_tok.id) {
++            backend_xnu_adreno::arm64_dsb_sy();
+         }
+         NM_V2_OK
+     })
+@@ -12140,9 +12142,9 @@ fn batch_commit_impl(
+             )
+         });
+         let has_imported_views = !g.imported_view_ids.is_empty() && frozen.leases.may_have_imported();
+-        let owned_coherent = g.backend.owned_is_coherent();
++        let owned_no_cpu_maint = g.backend.owned_is_coherent() || g.backend.owned_wc_nc();
+         if has_managed || has_views {
+-            if fast_phase3 && !has_managed && owned_coherent {
++            if fast_phase3 && !has_managed && owned_no_cpu_maint {
+                 if used_unlocked && !has_imported_views {
+                     // v411: Phase 1 already captured `written_view_roots` while scanning `registry`;
+                     // skip iterating all `frozen.leases` and probing `g.view_to_root`.
+@@ -12323,7 +12325,15 @@ fn batch_commit_impl(
+             Vec::with_capacity(clean_roots.len());
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
+         for &(root_tok, managed_info) in &clean_roots {
+-            let (off, req_len) = if let Some((_, _)) = managed_info {
++            let can_narrow_dirty_range = managed_info.is_some()
++                || (!g.backend.is_imported_id(root_tok.id)
++                    && matches!(
++                        root_tok.kind,
++                        k if k == ResourceKind::DescriptorPool as u16
++                            || k == ResourceKind::ShaderBinary as u16
++                            || k == ResourceKind::Texture2D as u16
++                    ));
++            let (off, req_len) = if can_narrow_dirty_range {
+                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+                     Some(Some((s, e))) if e > s => (s, e - s),
+                     _ => (0u64, u64::MAX),
