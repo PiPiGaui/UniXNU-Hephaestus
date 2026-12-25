@@ -27,13 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](devices/baldur/records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](devices/baldur/records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
-- **原生图形诊断**　[R115](devices/baldur/records/2026-12-25-r115.md) 可单独检查设备发现和名称读取，启动日志可分开保存。已在构建机验证，待平板复测。
-- **通用外屏时序**　[R114](devices/baldur/records/2026-12-25-r114.md) 保留原先可用的方案，按通道能力重算传输单元。历史显示器样本的档数未变。内核已编译，未部署。
-- **外屏恢复**　[R113](devices/baldur/records/2026-12-25-r113.md) 系统切换超时后仅恢复一次原档，撤销过期请求。24 个场景回放通过，待实机验证。
-- **外屏切换**　[R112](devices/baldur/records/2026-12-25-r112.md) 按实际行周期计算高刷双路桌面的重试窗口。内核和模拟回放通过，待实机重复直切。
-- **外屏选档**　[R111](devices/baldur/records/2026-12-25-r111.md) 保留实际接通的时序，首档需要四通道时重新初始化。内核已编译，待实测。
-- **远程测试**　[R110](devices/baldur/records/2026-12-25-r110.md) 支持检查亮屏与登录状态，按需临时保持唤醒。平板待测。
-- **本地候选**　[R109](devices/baldur/records/2026-12-25-r109.md) 组合 R105 内核与 R108 原生插件。已完成签名和载荷对照，尚未在平板上启动。
+- **本地候选**　[R116](devices/baldur/records/2026-12-25-r116.md) 采用 R114 内核，保留 R109 的原生插件、启动菜单与回退入口。四版逐块核验通过，尚未部署。
 
 - **桌面**　[原生 Metal 试验](devices/baldur/records/2026-12-24-r60.md)中，WindowServer 和横屏旋转进程都加载了 Adreno 840 的 NativeMetal 插件。日常启动保留旧驱动，便于复测和回退。[R64](devices/baldur/records/2026-12-24-r64.md) 修复了 Safari 测试页上的横条。
 - **外屏**　进入桌面后接上 USB-C 显示器，在「系统设置 → 显示器」中调整排列、缩放和刷新率。驱动按 EDID 和当前链路选择可用档位。[4K 120 Hz](devices/baldur/records/2026-12-24-r54.md) 下可用 1920 × 1080 点的 2× HiDPI，实际输出仍为 3840 × 2160。
@@ -41,7 +35,15 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 - **供电**　[R68b](devices/baldur/records/2026-12-24-r68.md) 加入 PD 快充自动旁路。用 Hephaestus Thermal 1.2 开启后，原装 PPS 充电器实测电池充入电流降到约 0.1 A。拔插和接电重启均能自动恢复。关闭该选项可恢复原充电策略。
 
 <details>
-<summary>R69 至 R108 的测试结果和已知限制</summary>
+<summary>R69 至 R115 的测试结果和已知限制</summary>
+
+- **原生图形诊断**　[R115](devices/baldur/records/2026-12-25-r115.md) 可单独检查设备发现和名称读取，启动日志可分开保存。已在构建机验证，待平板复测。
+- **通用外屏时序**　[R114](devices/baldur/records/2026-12-25-r114.md) 保留原先可用的方案，按通道能力重算传输单元。历史显示器样本的档数未变。内核已编译，未部署。
+- **外屏恢复**　[R113](devices/baldur/records/2026-12-25-r113.md) 系统切换超时后仅恢复一次原档，撤销过期请求。24 个场景回放通过，待实机验证。
+- **外屏切换**　[R112](devices/baldur/records/2026-12-25-r112.md) 按实际行周期计算高刷双路桌面的重试窗口。内核和模拟回放通过，待实机重复直切。
+- **外屏选档**　[R111](devices/baldur/records/2026-12-25-r111.md) 保留实际接通的时序，首档需要四通道时重新初始化。内核已编译，待实测。
+- **远程测试**　[R110](devices/baldur/records/2026-12-25-r110.md) 支持检查亮屏与登录状态，按需临时保持唤醒。平板待测。
+- **本地候选**　[R109](devices/baldur/records/2026-12-25-r109.md) 组合 R105 内核与 R108 原生插件。已完成签名和载荷对照，尚未在平板上启动。
 
 - **函数缓存**　[R108](devices/baldur/records/2026-12-25-r108.md) 修复着色器副本丢失编译信息。两种编译配置的缓存测试通过。
 - **私有纹理布局**　[R107](devices/baldur/records/2026-12-25-r107.md) 分开验证私有渲染目标与共享读回，保留原系统配置。
@@ -175,6 +177,13 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](devices/baldur/records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](devices/baldur/records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R116](devices/baldur/records/2026-12-25-r116.md) uses the R114 kernel with the same native plugin and boot menu as R109. Four images passed offline checks. Device validation is pending.
+- [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
+- [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
+
+<details>
+<summary>R69 through R115 tests and limitations</summary>
+
 - [R115](devices/baldur/records/2026-12-25-r115.md) isolates Metal discovery and records startup markers separately. Host tests passed, tablet pending.
 - [R114](devices/baldur/records/2026-12-25-r114.md) preserves existing RGB8 plans and considers higher link capacity for the same advertised timing. Built and tested on the host.
 - [R113](devices/baldur/records/2026-12-25-r113.md) recovers a timed-out external mode once and rejects obsolete requests. Host tests passed, tablet verification pending.
@@ -182,11 +191,6 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 - [R111](devices/baldur/records/2026-12-25-r111.md) keeps the actual trained timing and checks lane and training capabilities. Kernel built, hardware validation pending.
 - [R110](devices/baldur/records/2026-12-25-r110.md) checks desktop availability before remote tests and can prevent idle sleep for a limited time.
 - [R109](devices/baldur/records/2026-12-25-r109.md) combines the R105 kernel and R108 graphics plugin. The signed image passed offline comparison and has not booted on the tablet.
-- [R60](devices/baldur/records/2026-12-24-r60.md) reached **119.99 external scanout updates/s** with one animated window on the 4K120 display. Animating both screens brought the external count to **108.10/s**. [Moving a titled window rapidly](devices/baldur/records/2026-12-24-r61.md) reached **69.40 latches/s** on the first run with shadows. These counters measure display updates. Game FPS must be measured separately.
-- [R68b](devices/baldur/records/2026-12-24-r68.md) reduced battery charging current to about **100 mA** on the original PPS adapter. The setting reapplied after a cable reconnect and a controlled restart. Turn off automatic PD bypass in Hephaestus Thermal 1.2 to resume normal charging. Electrical isolation of the battery remains unverified.
-
-<details>
-<summary>R69 through R108 tests and limitations</summary>
 
 - [R108](devices/baldur/records/2026-12-25-r108.md) preserves specialization data on shader copies. Tests passed with and without AIR on the build host.
 - [R107](devices/baldur/records/2026-12-25-r107.md) adds an opt-in private BGRA8 tiling experiment and two-pass pixel checks. Device verification is pending.
