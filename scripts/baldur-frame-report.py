@@ -274,22 +274,52 @@ def window_pool(lines):
               f" relock_ms={wait/1e6:.3f} overlap={overlap}")
 
 
+def event_cpu_report(name, rows):
+    # One event per gap at most. A shorter event with higher CPU never
+    # replaces the event selected by the probe on elapsed time.
+    events = [a for a in rows if a["type"] >= 0]
+    valid = [a for a in events if 0 <= a["peak_cpu_ns"] <= a["peak"]]
+    missing = sum(a["peak_cpu_ns"] < 0 for a in events)
+    print(f"{name} events={len(events)} paired={len(valid)} unavailable={missing}"
+          f" cpu_gt_elapsed={len(events)-missing-len(valid)}")
+    distribution(name + "-elapsed", [a["peak"] for a in valid], show_mean=True)
+    distribution(name + "-thread", [a["peak_cpu_ns"] for a in valid], show_mean=True)
+    # Includes time off CPU, e.g. descheduling. This does not identify a fence wait.
+    distribution(name + "-elapsed-minus-thread",
+                 [a["peak"] - a["peak_cpu_ns"] for a in valid], show_mean=True)
+
+
 def report(path, rotation, markers=None, profile=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     x = samples(lines, "window-step ", "start move flush done due pump send calls",
-                "peak type subtype", "peak_begin peak_end", "card_x card_bottom")
+                "peak type subtype", "peak_begin peak_end", "card_x card_bottom", "peak_cpu_ns")
     whole = one(lines, "window-loop ")
     display = one(lines, "display-delta phase=window-loop ")
     if (len(x) < 2 or len(x) != int(whole["n"]) + 1 or
             one(lines, "window focus_same=")["focus_same"] != "1" or
             one(lines, "window calls=")["valid"] != "1" or display["valid"] != "1"):
         raise ValueError("missing steps, invalid counters or foreground changed")
+    if any(line.startswith("window-dp ") for line in lines):
+        limits = one(lines, "window-dp ")
+        begin, end = int(limits["begin"]), int(limits["end"])
+        if begin < 0 or end < begin or end - begin != int(display["dp_latches"]):
+            raise ValueError("invalid external latch range")
+        print(f"window-dp begin={begin} end={end}")
     typed = "peak" in x[0]
     peak_times = "peak_begin" in x[0]
     if any(("peak" in step) != typed or ("peak_begin" in step) != peak_times or
            not 0 <= step.get("peak", 0) <= step["send"]
            for step in x):
         raise ValueError("invalid dispatch samples")
+    event_cpu = "peak_cpu_ns" in x[0]
+    if any(("peak_cpu_ns" in a) != event_cpu for a in x):
+        raise ValueError("incomplete event CPU samples")
+    if event_cpu and (not typed or not peak_times or any(
+            a["peak_cpu_ns"] < -1 or a["type"] < -1 or
+            (a["type"] == -1 and (a["peak_cpu_ns"] != -1 or a["peak"] != 0 or
+                                  a["peak_begin"] or a["peak_end"]))
+            for a in x)):
+        raise ValueError("invalid event CPU samples")
     gaps, slow = [], []
     for a, b in zip(x, x[1:]):
         t, u = a["start"], b["start"]
@@ -336,6 +366,12 @@ def report(path, rotation, markers=None, profile=None):
         if one(lines, "window id=")["builtin"] != "1" or int(display["dp_latches"]):
             raise ValueError("clock matching requires the internal panel alone")
         match_callbacks(one(lines, "window-clock "), x, slow, markers, profile)
+    if event_cpu:
+        event_cpu_report("peak-cpu", x[:-1])
+        event_cpu_report("window-moved-cpu", [a for a in x[:-1]
+                                              if (a["type"], a["subtype"]) == (13, 4)])
+        if slow:
+            event_cpu_report("app-ge48-peak-cpu", [a for _, _, a in slow])
     if slow:
         def avg(key):
             return mean(a[key] for _, _, a in slow) / 1e6
