@@ -610,8 +610,13 @@ struct Queue : QueueBase {
     Request entries[8]{};
     const Request *validated[8]{}, *tbExtHead=nullptr, *tbExtHeldZc=nullptr;
     uint64_t tbExtHeldZcCopy=0, tbExtWaitLatchSeq=0;
-    bool tbExtLastWasZc=false;
-    unsigned completeCalls=0;
+    bool tbExtLastWasZc=false, tbExtCleanedOnly=false;
+    struct TbExtDeferredRelbuf { uint32_t swapId; uintptr_t surface; uint64_t waitSeq; };
+    TbExtDeferredRelbuf tbExtDefCur{}, tbExtDefRet{};
+    bool tbExtCaptureSwapId=false, tbExtZcSplitDisabled=false, tbExtRelbuf=true;
+    uintptr_t tbExtLastZcSurface=0;
+    uint32_t nextSwapId=100, lastRelbufId=0;
+    unsigned completeCalls=0, relbufCalls=0;
     const void *lastReleased=nullptr;
     bool trackReleaseOnly=false;
     @ticket@
@@ -619,7 +624,7 @@ struct Queue : QueueBase {
     // The test clock has 24 ticks per microsecond, not a nanosecond timebase.
     static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *out){*out=n*24/1000;}
     struct { uintptr_t memory; } tbExtSource{};
-    enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped } tbExtStage{};
+    enum class TbExtStage { New, Fence, Ready, Flushed, CleanedZc, Copied, Dropped } tbExtStage{};
     uint64_t tbExtSince=0, tbExtSlotStart=0, tbExtFenceStart=0;
     unsigned tbExtTarget=0, parentCalls=0, tbExtFrames=0;
     bool tbExtFirstRetry=false;
@@ -630,7 +635,22 @@ struct Queue : QueueBase {
     uint64_t nowUs() { return clockUs++; }
     uint64_t pendingSwapTime=0, pendingSwapAbsTime=0;
     const void *tbExtReleaseFor=nullptr;
-    struct { unsigned wanted; } tbExtSignals{};
+    struct { unsigned wanted, vsync, vsyncFailed, reports, clients, released, failed, error; } tbExtSignals{};
+    bool tbExtZcRelbufSplit() const { return !tbExtZcSplitDisabled; }
+    void tbExtFlushDeferredRelbuf(bool force) {
+        if(tbExtDefRet.swapId) {
+            const bool ready=force || tbExtDraining || !tbExtConnected ||
+                (tbExtDefRet.waitSeq && baldur_dp_external_latched_seq()>=tbExtDefRet.waitSeq);
+            if(ready) {
+                const uint32_t id=tbExtDefRet.swapId;
+                tbExtDefRet={};
+                if(!force && tbExtConnected && !tbExtDraining && tbExtRelbuf) {
+                    ++relbufCalls; lastRelbufId=id; ++tbExtSignals.released; ++tbExtPerf.zcDefRel;
+                }
+            }
+        }
+        if(force && tbExtDefCur.swapId) tbExtDefCur={};
+    }
     bool vsyncWanted() { return true; }
     bool activateOnlyPendingSwap(const Request *) { return activate; }
     uint64_t mach_absolute_time() { return 12; }
@@ -650,6 +670,13 @@ struct Queue : QueueBase {
     void native_legacy_parent_complete_current_swap(Queue *) {
         ++completeCalls;
         lastReleased=tbExtReleaseFor;
+        if(tbExtCaptureSwapId && tbExtReleaseFor) {
+            tbExtCaptureSwapId=false;
+            tbExtDefCur={++nextSwapId, tbExtLastZcSurface, 0ULL};
+            tbExtReleaseFor=nullptr;
+            if(clearOnReturn)clear_up_swap_queue_gated();
+            return;
+        }
         if(trackReleaseOnly) {
             if(clearOnReturn)clear_up_swap_queue_gated();
             return;
@@ -803,6 +830,7 @@ static void checkQueue() {
     // R156: Zero-copy deferred relbuf — never release swap N before hardware latches swap N+1.
     {
         Queue zc;
+        zc.tbExtZcSplitDisabled=true; /* Test fallback R156/R158 held-zc mode */
         zc.clearOnReturn=false;
         zc.trackReleaseOnly=true;
         mockLatchedSeq=0;
@@ -882,6 +910,41 @@ static void checkQueue() {
         assert(zc.tbExtHeldZc==nullptr && zc.tbExtHead==nullptr);
     }
     puts("PASS R156/R158 zero-copy deferred relbuf, mode=2->1 transition, blank-on-clear and B4 reentrancy");
+    {
+        /* R159 (A1): tb-zc-relbuf-split decouples kLegacyCurrentSwap from deferred relbuf */
+        Queue sp;
+        sp.clearOnReturn=false;
+        sp.trackReleaseOnly=true;
+        mockLatchedSeq=0;
+        sp.validated[0]=&sp.entries[0];
+        sp.tbExtHead=&sp.entries[0];
+        sp.tbExtStage=Queue::TbExtStage::Copied;
+        sp.tbExtLastWasZc=true;
+        sp.tbExtLastZcSurface=0x1000;
+        assert(sp.tbExtComplete(&sp.entries[0]));
+        assert(sp.tbExtHeldZc==nullptr && sp.completeCalls==1 && sp.relbufCalls==0);
+        assert(sp.tbExtDefCur.swapId==101 && sp.tbExtDefCur.surface==0x1000 && sp.tbExtDefCur.waitSeq==0);
+        /* Frame 1 replaces Frame 0 on hardware (seq=2) -> promotes DefCur -> DefRet(waitSeq=2) */
+        sp.tbExtDefRet=sp.tbExtDefCur; sp.tbExtDefRet.waitSeq=2; sp.tbExtDefCur={};
+        sp.validated[1]=&sp.entries[1];
+        sp.tbExtHead=&sp.entries[1];
+        sp.tbExtStage=Queue::TbExtStage::Copied;
+        sp.tbExtLastWasZc=true;
+        sp.tbExtLastZcSurface=0x2000;
+        assert(sp.tbExtComplete(&sp.entries[1]));
+        assert(sp.completeCalls==2 && sp.relbufCalls==0 && sp.tbExtDefCur.swapId==102);
+        mockLatchedSeq=1;
+        sp.tbExtFlushDeferredRelbuf(false);
+        assert(sp.relbufCalls==0 && sp.tbExtDefRet.swapId==101);
+        mockLatchedSeq=2;
+        sp.tbExtFlushDeferredRelbuf(false);
+        assert(sp.relbufCalls==1 && sp.lastRelbufId==101 && sp.tbExtDefRet.swapId==0);
+        /* clear_up_swap_queue_gated while DefCur live nudges static blank & clears DefCur */
+        const unsigned blanksBefore=mockBlankSubmits;
+        sp.clear_up_swap_queue_gated();
+        assert(mockBlankSubmits==blanksBefore+1 && sp.tbExtDefCur.swapId==0);
+    }
+    puts("PASS R159 tb-zc-relbuf-split decoupled completion & deferred relbuf retirement");
 }
 
 // Replay the SoCCP handoff with the board's real GLINK encoder and parser.

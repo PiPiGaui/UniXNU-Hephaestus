@@ -862,8 +862,9 @@ volatile uint32_t *scanoutCtl(void)
 {
     if (gScanoutMapTried) return gScanoutCtl;
     gScanoutMapTried = true;
-    unsigned mode = 0;
-    if (!gPacingOverride && PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && (mode == 1u || mode == 2u))
+    unsigned mode = 2u; /* R160: default non-blocking hardware VBlank IRQ; rollback: tb-vbl=0 */
+    (void)PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode));
+    if (!gPacingOverride && (mode == 1u || mode == 2u))
         gPacingRequested = mode;
     // Keep polling by default. A later IRQ request needs both deadlines
     // even when the boot menu did not select tb-vbl.
@@ -944,8 +945,9 @@ void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start, uint32_t epoch)
 
 extern "C" bool baldur_scanout_async_requested(void)
 {
-    unsigned mode = 0;
-    return PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode)) && mode == 2u;
+    unsigned mode = 2u;
+    (void)PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode));
+    return mode == 2u;
 }
 
 extern "C" void baldur_scanout_set_wake(void *source)
@@ -1568,6 +1570,8 @@ extern "C" void native_legacy_retirement_observed(IOService *display)
     }
 }
 
+extern "C" size_t baldur_dpu_format_layers(char *buf, size_t cap) __attribute__((weak_import));
+
 extern "C" void baldur_gop_display_report(void)
 {
     /* pl52: the CDC "disp" verb. Everything the pl51 log could not show: how many
@@ -1623,6 +1627,15 @@ extern "C" void baldur_gop_display_report(void)
                (unsigned long long)(lastNs / 1000ull),
                (unsigned long long)(cnt ? (sumNs / 1000ull) / cnt : 0ull),
                (unsigned long long)(maxNs / 1000ull));
+    }
+
+    {
+        if (baldur_dpu_format_layers) {
+            char lbuf[320] = {};
+            if (baldur_dpu_format_layers(lbuf, sizeof(lbuf)) > 0) {
+                printf("BALDUR GopDisplay: dpu-layers %s\n", lbuf);
+            }
+        }
     }
 
     if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED) || !lockPixelSampleResult()) return;

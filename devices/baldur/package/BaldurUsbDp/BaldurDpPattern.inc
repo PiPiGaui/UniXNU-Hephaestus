@@ -58,12 +58,12 @@
 		const unsigned period = left + active + right;
 		struct Word { bool pixel; uint8_t offset; uint32_t value; };
 		const Word words[] = {
-			{false, 0x00, 3U << 23}, {false, 0x2c, v.depth() == 6U ? 1U : 0x21U},
+			{false, 0x00, 3U << 23}, {false, 0x2c, (v.depth() == 6U && !dscActive) ? 1U : 0x21U},
 			{false, 0x1c, (vt << 16) | ht}, {false, 0x20, (y << 16) | x},
 			{false, 0x24, sync}, {false, 0x28, (t.height << 16) | t.width},
 			{true, 0x14, quad ? 0x10U : 0U}, /* DATABUS_WIDEN */
 			{false, 0x10, v.mvid}, {false, 0x18, hbr ? 100U * 327U : v.nvid},
-			{true, 0x7c, 0}, /* no DSC */
+			{true, 0x7c, dscActive ? BALDUR_DP_P0_DSC_DTO_3TO1 : 0U}, /* DSC DTO (3:1 when opt-in DSC active) */
 			{false, 0x30, !four ? v.boundary : hbr ? 0x1f000eU : 0x370009U},
 			{false, 0x4c, four && !hbr ? 39U : v.tuMinusOne},
 			{false, 0x34, four && !hbr ? 0x310011U : v.boundary2},
@@ -136,6 +136,25 @@
 		if (!current() || !patClocked() || (rd32(p0, 0x10) & 1U) ||
 		    (rd32(p0, 0) & 1U) || rd32(p0, 0x60)) return false;
 		patTiming(false);
+		if (dscActive) {
+			uint8_t pps[128];
+			uint32_t sdpHdr[2], sdpBody[32];
+			if (baldur_dp_dsc_build_pps_8bpc_8bpp(pps, uint16_t(video().t.width),
+			                                      uint16_t(video().t.height),
+			                                      uint16_t(video().t.width / 4U), 108U)) {
+				baldur_dp_dsc_pack_sdp(pps, sdpHdr, sdpBody);
+				wr32(link, BALDUR_DP_PPS_SDP_HEADER0, sdpHdr[0]);
+				wr32(link, BALDUR_DP_PPS_SDP_HEADER1, sdpHdr[1]);
+				for (unsigned i = 0U; i < 32U; ++i) {
+					wr32(link, BALDUR_DP_PPS_SDP_BODY0 + 4U * i, sdpBody[i]);
+				}
+				wr32(link, BALDUR_DP_COMPRESSION_MODE_CTRL, 0x00000017U);
+				(void)put(BALDUR_DPCD_DSC_ENABLE, 0x01U);
+				baldur_boot_log("BALDUR-DP: opt-in DSC 1.2 8-bpc 4-slice PPS SDP armed\n");
+			} else {
+				dscActive = false;
+			}
+		}
 		patConfigured = true;
 		// Direct scanout must supply the first video after training.
 		if (direct) return current() && patClocked();
@@ -202,7 +221,10 @@
 	void restorePattern()
 	{
 		if (!patClockOwned) return;
-		if (patConfigured && patClocked()) patTiming(true);
+		if (patConfigured && patClocked()) {
+			if (dscActive) wr32(link, BALDUR_DP_COMPRESSION_MODE_CTRL, 0U);
+			patTiming(true);
+		}
 		patConfigured = false;
 		if (dispAhbLive()) {
 			/* Switch back while the PHY clock still runs, then release PIXEL0. */

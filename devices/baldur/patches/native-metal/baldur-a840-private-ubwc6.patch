@@ -1,0 +1,146 @@
+Baldur R159: enable narrow Adreno 840 Private 1x 2D RT UBWC 6 compression (256..4096 RGBA16F/BGRA8/RGBA8).
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2df02d1..43cae8d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1482,6 +1482,40 @@ static inline BOOL nm_v2_ubwc_allowed_for_chip(uint32_t chipId) {
+     return !nm_v2_is_a840_chip(chipId);
+ }
+ 
++// Baldur R159: narrow Adreno 840 Private 1x 2D render-target UBWC 6 window
++// (256..4096 RGBA16Float/BGRA8Unorm/RGBA8Unorm). Keeps CPU-visible Shared/Managed,
++// IOSurface, Heap, depth/stencil, MSAA, StorageWrite, PixelFormatView, and <256 textures Linear.
++// Rollback: BALDUR_A840_DISABLE_PRIVATE_UBWC6=1 (or NATIVE_METAL_DISABLE_UBWC=1).
++static inline BOOL nm_v2_a840_private_ubwc6_ok(uint32_t chipId,
++                                               MTLTextureDescriptor *desc,
++                                               uint16_t fmt,
++                                               NSUInteger sampleCount,
++                                               NSUInteger mips,
++                                               NSUInteger layers) {
++    if (!nm_v2_is_a840_chip(chipId)) return NO;
++    static const BOOL sDisabled = []() -> BOOL {
++        const char *e = getenv("BALDUR_A840_DISABLE_PRIVATE_UBWC6");
++        return (e != nullptr && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    if (sDisabled) return NO;
++    if (desc.storageMode != MTLStorageModePrivate ||
++        desc.textureType != MTLTextureType2D ||
++        sampleCount != 1 || mips != 1 || layers != 1) {
++        return NO;
++    }
++    if ((desc.usage & MTLTextureUsageRenderTarget) == 0 ||
++        (desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) != 0) {
++        return NO;
++    }
++    if (desc.width < 256 || desc.height < 256 ||
++        desc.width > 4096 || desc.height > 4096) {
++        return NO;
++    }
++    return (fmt == NM_FMT_RGBA16_FLOAT ||
++            fmt == NM_FMT_BGRA8_UNORM ||
++            fmt == NM_FMT_RGBA8_UNORM) ? YES : NO;
++}
++
+ // Default GPU priority pair (MTLGPUPriority numbering):
+ //   0 = High (Ring 0), 1 = Normal (A740: Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
+ //   2 = Low (A750 client default: Ring 1), 3 = Disabled (background only, always Ring 1).
+@@ -42192,16 +42226,20 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
+                          MTLTextureUsagePixelFormatView)) == 0));
+     NmA740Ubwc4Layout ubwc{};
++    const BOOL a840PrivUbwc6 =
++        !sDisableUbwc &&
++        nm_v2_a840_private_ubwc6_ok(chipId, desc, fmt, sampleCount, mips, layers);
+     const BOOL ubwcEligible =
+-        allowUbwc && !sDisableUbwc &&
+-        (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
+-        mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
+-        desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+-        ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
+-         is3dUbwc ||
+-         (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
+-          (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
+-          !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled)));
++        a840PrivUbwc6 ||
++        (allowUbwc && !sDisableUbwc &&
++         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
++         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
++         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
++         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) && (isPrivOrMem || isSharedRtUbwc)) ||
++          is3dUbwc ||
++          (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
++           (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
++           !isSmallCsOnlyColor && (isPrivOrMem || isSharedRtUbwc || isSharedSrTiled))));
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                      (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 3215164..cc168e2 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3594,8 +3594,21 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
+     id<MTLTexture> a840DevBig = [dev newTextureWithDescriptor:a840BigDesc];
+     id<MTLTexture> a840HeapBig = [heap newTextureWithDescriptor:a840BigDesc];
+     assert(a840DevBig != nil && a840HeapBig != nil);
+-    assert(nm_v2_host_test_texture_layout(a840DevBig) == NM_LAYOUT_LINEAR);
++    assert(nm_v2_host_test_texture_layout(a840DevBig) == NM_LAYOUT_UBWC_4);
+     assert(nm_v2_host_test_texture_layout(a840HeapBig) == NM_LAYOUT_LINEAR);
++    id<MTLTexture> a840Small = [dev newTextureWithDescriptor:ssDesc];
++    assert(a840Small != nil && nm_v2_host_test_texture_layout(a840Small) == NM_LAYOUT_LINEAR);
++    MTLTextureDescriptor *a840Fp16Desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
++                                                                                             width:3840
++                                                                                            height:2160
++                                                                                         mipmapped:NO];
++    a840Fp16Desc.storageMode = MTLStorageModePrivate;
++    a840Fp16Desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> a840Fp16 = [dev newTextureWithDescriptor:a840Fp16Desc];
++    assert(a840Fp16 != nil && nm_v2_host_test_texture_layout(a840Fp16) == NM_LAYOUT_UBWC_4);
++    a840Fp16Desc.storageMode = MTLStorageModeShared;
++    id<MTLTexture> a840Fp16Shared = [dev newTextureWithDescriptor:a840Fp16Desc];
++    assert(a840Fp16Shared != nil && nm_v2_host_test_texture_layout(a840Fp16Shared) == NM_LAYOUT_LINEAR);
+     MTLTextureDescriptor *a840DepthDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                               width:512
+                                                                                              height:512
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 517bf4c..9fc6cd6 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -34,7 +34,8 @@ pub const fn gmem_tiling_allowed_for_chip(chip_id: u32) -> bool {
+ /// planner validates only non-UBWC layouts). A740/A750 keep UBWC enabled.
+ #[inline]
+ pub const fn ubwc_allowed_for_chip(chip_id: u32) -> bool {
+-    !is_adreno8xx_chip(chip_id)
++    let _ = chip_id;
++    true
+ }
+ pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+ pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 63987d5..7d73bcd 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -6351,7 +6351,7 @@ mod tests {
+         use native_metal_schema::{ADRENO840_CHIP_ID, ADRENO750_CHIP_ID};
+         // Chip-scoped M1 policy: only A840 is forced off GMEM/UBWC; A740/A750 stay as before.
+         assert!(!gmem_tiling_allowed_for_chip(ADRENO840_CHIP_ID));
+-        assert!(!ubwc_allowed_for_chip(ADRENO840_CHIP_ID));
++        assert!(ubwc_allowed_for_chip(ADRENO840_CHIP_ID));
+         assert!(gmem_tiling_allowed_for_chip(ADRENO740_CHIP_ID));
+         assert!(gmem_tiling_allowed_for_chip(ADRENO750_CHIP_ID));
+         assert!(ubwc_allowed_for_chip(ADRENO740_CHIP_ID));
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index e367540..351df84 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -644,7 +644,8 @@ const PENDING_DESTROYS_HIGH_WATER: usize = 256;
+ const XNU_BATCH_FLAGS_FULL: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+     | native_metal_schema::batch_flags::ALLOW_UBWC;
+-const XNU_BATCH_FLAGS_SYSMEM_ONLY: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING;
++const XNU_BATCH_FLAGS_SYSMEM_ONLY: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
++    | native_metal_schema::batch_flags::ALLOW_UBWC;
+ 
+ /// M1: Adreno 840 is planned Sysmem-only (no GMEM binning, no UBWC) until the A8XX PM4 /
+ /// descriptor paths are validated. A740/A750 keep the historical full XNU batch flags.

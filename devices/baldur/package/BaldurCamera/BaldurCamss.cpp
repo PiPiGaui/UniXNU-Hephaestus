@@ -22,6 +22,7 @@
 
 #include "../BaldurHardware.h"
 #include "../BaldurPlatformIpc/BaldurPlatformIpc.h"
+#include "BaldurCamClock.h"
 #include "BaldurCamera.h"
 #include "BaldurCamSensorTables.h"
 #include "QcomCamCci.h"
@@ -119,8 +120,8 @@ bool mapAll(CamState *st)
 {
 	if (st->mapped) return true;
 	bool ok =
-	    mapWin(st->wins[kRegCci0],    BALDUR_CAMSS_CCI0_PA,       0x4000ULL) &&
-	    mapWin(st->wins[kRegCci2],    BALDUR_CAMSS_CCI2_PA,       0x4000ULL) &&
+	    mapWin(st->wins[kRegCci0],    BALDUR_CAMSS_CCI0_PA,       BALDUR_CAMSS_CCI0_SIZE) &&
+	    mapWin(st->wins[kRegCci2],    BALDUR_CAMSS_CCI2_PA,       BALDUR_CAMSS_CCI2_SIZE) &&
 	    mapWin(st->wins[kRegCsiphy2], BALDUR_CAMSS_CSIPHY2_PA,    0x2000ULL) &&
 	    mapWin(st->wins[kRegCsiphy3], BALDUR_CAMSS_CSIPHY3_PA,    0x2000ULL) &&
 	    mapWin(st->wins[kRegCsid0],   BALDUR_CAMSS_CSID_LITE0_PA, 0x4000ULL) &&
@@ -138,17 +139,17 @@ bool mapAll(CamState *st)
 
 void powerSensor(bool rear, bool on)
 {
-	/* Enable/disable sensor rails (includes divclk1/C5A_E0) + PMK8850 MCLK + PMH0110_I RST. */
+	/* Enable/disable sensor rails (C11A_E0 divclk1) + PMK8850 MCLK func2 (3) + PMH0110_I RST. */
 	(void)baldur_rpmh_vote_camera_rails(rear, on);
 	if (on) {
-		(void)baldur_spmi_set_gpio(0U, rear ? kPmkGpio1Ppid : kPmkGpio8Ppid, 0U, 2U, true);
-		(void)baldur_spmi_set_gpio(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x00U, false);
+		(void)baldur_spmi_config_gpio_ex(0U, rear ? kPmkGpio1Ppid : kPmkGpio8Ppid, 0U, BALDUR_SPMI_GPIO_FUNC2, true);
+		(void)baldur_spmi_config_gpio_ex(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x00U, true);
 		IOSleep(2);
-		(void)baldur_spmi_set_gpio(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x80U, false);
+		(void)baldur_spmi_config_gpio_ex(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x80U, true);
 		IOSleep(5);
 	} else {
-		(void)baldur_spmi_set_gpio(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x00U, false);
-		(void)baldur_spmi_set_gpio(0U, rear ? kPmkGpio1Ppid : kPmkGpio8Ppid, 0U, 0x00U, false);
+		(void)baldur_spmi_config_gpio_ex(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x00U, false);
+		(void)baldur_spmi_config_gpio_ex(0U, rear ? kPmkGpio1Ppid : kPmkGpio8Ppid, 0U, 0x00U, false);
 	}
 }
 
@@ -226,12 +227,88 @@ void camProbeThread(void *arg, wait_result_t)
 	thread_terminate(current_thread());
 }
 
-static char gCamPhase0Report[512] = "";
+static char gCamPhase0Report[768] = "";
+static char gCamPhase1Status[512] = "phase1=idle";
+static IOLock *gCamPhase1Lock = nullptr;
+
+IOLock *getCamPhase1Lock(void)
+{
+	IOLock *l = __atomic_load_n(&gCamPhase1Lock, __ATOMIC_ACQUIRE);
+	if (l) return l;
+	IOLock *cand = IOLockAlloc();
+	if (!cand) return nullptr;
+	if (!__atomic_compare_exchange_n(&gCamPhase1Lock, &l, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		IOLockFree(cand);
+		return l;
+	}
+	return cand;
+}
+
+struct Phase1Mmio {
+	MmioWin gcc;
+	MmioWin camcc;
+	MmioWin cci2;
+};
+
+void unmapWin(MmioWin &w)
+{
+	if (w.map) w.map->release();
+	w.map = nullptr;
+	w.va  = nullptr;
+}
+
+uint32_t p1GccRd32(void *ctx, uint32_t off)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(m->gcc.va + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+void p1GccWr32(void *ctx, uint32_t off, uint32_t val)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	__asm__ volatile("dsb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(m->gcc.va + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint32_t p1CamccRd32(void *ctx, uint32_t off)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(m->camcc.va + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+void p1CamccWr32(void *ctx, uint32_t off, uint32_t val)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	__asm__ volatile("dsb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(m->camcc.va + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+uint32_t p1CciRd32(void *ctx, uint32_t, uint32_t off)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	uint32_t v = *reinterpret_cast<volatile const uint32_t *>(m->cci2.va + off);
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+void p1CciWr32(void *ctx, uint32_t, uint32_t off, uint32_t val)
+{
+	Phase1Mmio *m = static_cast<Phase1Mmio *>(ctx);
+	__asm__ volatile("dsb st" ::: "memory");
+	*reinterpret_cast<volatile uint32_t *>(m->cci2.va + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
 
 void camPhase0CensusThread(void *, wait_result_t)
 {
 	IOSleep(2000);
-	char buf[512] = {};
+	char buf[768] = {};
 	(void)baldur_cam_run_phase0_census(buf, sizeof(buf));
 	thread_terminate(current_thread());
 }
@@ -249,7 +326,7 @@ baldur_cam_run_phase0_census(char *dst, size_t cap)
 		{ "pmh11", kPmhIGpio11Ppid },
 		{ "pmh12", kPmhIGpio12Ppid },
 	};
-	char out[512];
+	char out[768];
 	int pos = snprintf(out, sizeof(out), "phase0=ro");
 	for (unsigned i = 0U; i < 4U && pos > 0 && (size_t)pos < sizeof(out); ++i) {
 		uint32_t apid = 0U, owner = 0xFFU;
@@ -262,11 +339,22 @@ baldur_cam_run_phase0_census(char *dst, size_t cap)
 	static const struct { const char *n; const char *a; } kDb[] = {
 		{ "L10B_E0", "ldob10" }, { "L18B_E0", "ldob18" }, { "L16B_E0", "ldob16" },
 		{ "L11B_E0", "ldob11" }, { "L7B_E0",  "ldob7"  }, { "L6B_E0",  "ldob6"  },
-		{ "C5A_E0",  "divclk1" }, { "mmcx.lvl", nullptr }, { "mxc.lvl", nullptr },
+		{ BALDUR_CAM_MCLK_CLK_NAME, "divclk1" }, { "mmcx.lvl", nullptr }, { "mxc.lvl", nullptr },
 	};
 	for (unsigned i = 0U; i < sizeof(kDb) / sizeof(kDb[0]) && pos > 0 && (size_t)pos < sizeof(out); ++i) {
 		const uint32_t addr = baldur_cmddb_lookup(kDb[i].n, kDb[i].a);
 		pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " %s=%x", kDb[i].n, addr);
+	}
+	uint32_t g115c = 0U, g115io = 0U, g116c = 0U, g116io = 0U;
+	uint32_t gccAhb = 0U, gccXo = 0U;
+	(void)baldur_tlmm_read_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, &g115c, &g115io);
+	(void)baldur_tlmm_read_cfg(BALDUR_CAM_FRONT_CCI_SCL_GPIO, &g116c, &g116io);
+	(void)baldur_gcc_read32(BALDUR_GCC_CAMERA_AHB_CBCR, &gccAhb);
+	(void)baldur_gcc_read32(BALDUR_GCC_CAMERA_XO_CBCR, &gccXo);
+	if (pos > 0 && (size_t)pos < sizeof(out)) {
+		pos += snprintf(out + pos, sizeof(out) - (size_t)pos,
+		                " tlmm115=%x/%x tlmm116=%x/%x gcc_cam=%x/%x",
+		                g115c, g115io, g116c, g116io, gccAhb, gccXo);
 	}
 	if (pos < 0) pos = 0;
 	if ((size_t)pos >= sizeof(out)) pos = (int)sizeof(out) - 1;
@@ -284,6 +372,129 @@ baldur_cam_run_phase0_census(char *dst, size_t cap)
 		return strlcpy(dst, gCamPhase0Report, cap);
 	}
 	return (size_t)pos;
+}
+
+extern "C" size_t
+baldur_cam_format_status(char *dst, size_t cap)
+{
+	if (!dst || cap == 0U) return 0U;
+	return strlcpy(dst, gCamPhase1Status, cap);
+}
+
+extern "C" int
+baldur_cam_trigger_probe(int mode)
+{
+	if (mode != 1 && mode != 2) return EINVAL;
+	IOLock *l = getCamPhase1Lock();
+	if (!l) return ENOMEM;
+	IOLockLock(l);
+
+	Phase1Mmio mmio = {};
+	struct baldur_cam_clk_state clkSt = {};
+	struct baldur_cam_clk_ops clkOps = {
+		&mmio, p1GccRd32, p1GccWr32, p1CamccRd32, p1CamccWr32, camUdelay
+	};
+	QcomCamOps cciOps = { &mmio, p1CciRd32, p1CciWr32, camUdelay };
+
+	const char *step = "map";
+	int clkRc = 0, mmRc = 0, isoRc = 0, mclkRc = 0, rstRc = 0;
+	int cciRstOk = 0;
+	uint32_t hwVer = 0U, cciRc = 0U, ownMask = 0U;
+	uint16_t chipId = 0U;
+	uint32_t saved115 = 0U, saved116 = 0U;
+	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoOn = false, gpioDriven = false;
+
+	if (!mapWin(mmio.gcc, BALDUR_GCC_PA, BALDUR_GCC_SIZE) ||
+	    !mapWin(mmio.camcc, BALDUR_CAMCC_PA, BALDUR_CAMCC_SIZE) ||
+	    !mapWin(mmio.cci2, BALDUR_CAMSS_CCI2_PA, BALDUR_CAMSS_CCI2_SIZE)) {
+		goto teardown;
+	}
+
+	step = "camcc-rails";
+	mmRc = baldur_rpmh_vote_camcc_rails(true);
+	if (mmRc != 0) goto teardown;
+	mmVoted = true;
+
+	step = "camcc-clks";
+	clkRc = baldur_cam_clk_cci2_enable(&clkOps, &clkSt);
+	ownMask = clkSt.owned_mask;
+	if (clkRc != BALDUR_CAM_CLK_OK) goto teardown;
+	clksOn = true;
+
+	step = "tlmm-cci2";
+	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SDA_GPIO, 1U, 3U, 0U, true, &saved115) != 0 ||
+	    baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SCL_GPIO, 1U, 3U, 0U, true, &saved116) != 0) {
+		goto teardown;
+	}
+	pinsMuxed = true;
+
+	step = "sensor-power";
+	/* Assert RST LOW before raising isolated VANA/VDIG/VIO + 19.2 MHz MCLK. */
+	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
+	gpioDriven = true;
+	isoRc = baldur_rpmh_vote_cam_front_isolated_rails(true);
+	if (isoRc != 0) goto teardown;
+	isoOn = true;
+	mclkRc = baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, BALDUR_SPMI_GPIO_FUNC2, true);
+	IOSleep(2);
+	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x80U, true);
+	IOSleep(5);
+
+	step = "cci2-reset";
+	hwVer = p1CciRd32(&mmio, 0U, CCI2_HW_VERSION);
+	cciRstOk = qcom_cam_cci_reset_init(&cciOps, 0U, 0 /* 19.2 MHz BI_TCXO */,
+	                                   mode == 2 ? QCOM_CAM_CCI_FAST : QCOM_CAM_CCI_STANDARD);
+	if (!cciRstOk) goto teardown;
+
+	step = "gc08a8-read";
+	{
+		uint8_t rx[2] = { 0U, 0U };
+		cciRc = qcom_cam_cci_read_reg(&cciOps, 0U, BALDUR_CAM_FRONT_CCI_MASTER,
+		                              BALDUR_CAM_FRONT_I2C_ADDR,
+		                              BALDUR_CAM_FRONT_CHIP_ID_REG, 2U, rx, 2U);
+		chipId = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
+	}
+	if (cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID) {
+		step = "ok";
+	}
+
+teardown:
+	if (gpioDriven) {
+		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
+		IOSleep(1);
+		(void)baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, 0x00U, false);
+		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, false);
+	}
+	if (isoOn) {
+		(void)baldur_rpmh_vote_cam_front_isolated_rails(false);
+	}
+	if (pinsMuxed) {
+		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, saved115);
+		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SCL_GPIO, saved116);
+	}
+	if (clksOn) {
+		baldur_cam_clk_cci2_disable(&clkOps, &clkSt);
+	}
+	if (mmVoted) {
+		(void)baldur_rpmh_vote_camcc_rails(false);
+	}
+	unmapWin(mmio.cci2);
+	unmapWin(mmio.camcc);
+	unmapWin(mmio.gcc);
+
+	const bool ok = (cciRstOk != 0 && cciRc == 0U && chipId == BALDUR_CAM_FRONT_CHIP_ID);
+	snprintf(gCamPhase1Status, sizeof(gCamPhase1Status),
+	         "phase1=front mode=%d step=%s ok=%u id=0x%04x(want=0x%04x) hw_ver=0x%08x "
+	         "cci_rst=%d cci_rc=0x%x clk_rc=%d own=0x%x reg=0x%x/0x%x mm_rc=%d iso_rc=%d mclk=%d rst=%d",
+	         mode, step, ok ? 1U : 0U, chipId, BALDUR_CAM_FRONT_CHIP_ID, hwVer,
+	         cciRstOk, cciRc, clkRc, ownMask, clkSt.last_reg, clkSt.last_val,
+	         mmRc, isoRc, mclkRc, rstRc);
+	baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase1Status);
+	if (IOService *res = IOService::getResourceService()) {
+		res->setProperty("BaldurCamPhase1", gCamPhase1Status);
+	}
+	IOLockUnlock(l);
+	return ok ? 0 : EIO;
 }
 
 extern "C" void

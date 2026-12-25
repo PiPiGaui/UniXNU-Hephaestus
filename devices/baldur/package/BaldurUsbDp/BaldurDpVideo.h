@@ -14,9 +14,10 @@ struct Mode {
 	unsigned m, n, mvid, nvid, boundary, tuMinusOne, boundary2;
 	constexpr bool patternOnly() const { return !bpp; }
 	enum Link { DualHbr2, QuadHbr2, QuadHbr3Rgb6, QuadHbr3 } link;
+	bool dsc = false;
 	constexpr bool wide() const { return link != DualHbr2; }
 	constexpr unsigned lanes() const { return wide() ? 4U : 2U; }
-	constexpr unsigned depth() const { return link == QuadHbr3Rgb6 ? 6U : 8U; }
+	constexpr unsigned depth() const { return (link == QuadHbr3Rgb6 && !dsc) ? 6U : 8U; }
 	constexpr unsigned rate() const { return link == QuadHbr3Rgb6 || link == QuadHbr3 ? 0x1eU : 0x14U; }
 	constexpr bool largeDesktop() const { return bpp == 4U && (wide() || planeWidth >= 2560U || uint64_t(planeWidth)*t.height > 0x280000U); }
 	constexpr bool splitDesktop() const { return largeDesktop() && wide(); }

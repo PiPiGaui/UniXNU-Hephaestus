@@ -36,6 +36,7 @@
 #include "../BaldurPlatformIpc/BaldurGccArbiter.h"
 #include "BaldurQmpV8Tables.h"
 #include "BaldurUsbDp.h"
+#include "BaldurDpDsc.h"
 #include "BaldurDpVideo.h"
 
 extern "C" boolean_t pmap_valid_page(ppnum_t);
@@ -1336,7 +1337,8 @@ baldur_dp_start(bool shared_usb2)
 	thread_t th = nullptr;
 	if (st->lock && kernel_thread_start(dpWorkerThread, st, &th) == KERN_SUCCESS) {
 		unsigned overlay = 0;
-		if (st->testPattern && PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) && overlay == 1U)
+		if (st->testPattern && PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) &&
+		    (overlay == 1U || overlay >= 4U))
 			st->scanout = IOMemoryDescriptor::withPhysicalAddress(BALDUR_DPU_OVERLAY_FIRST,
 			                  2U * BALDUR_DPU_OVERLAY_SLOT_BYTES, kIODirectionInOut);
 		if (st->shared && st->scanout) {
@@ -1506,7 +1508,8 @@ extern "C" bool baldur_dp_set_mode(const BaldurDpTiming *mode, bool enable_tpg)
 }
 
 // Runtime A/B only. This policy changes no sink or panel registers.
-static unsigned externalPacing;
+// R159 (A4): Default externalPacing=1 (150 us short fence retries for >=100 Hz).
+static unsigned externalPacing = 1U;
 extern "C" bool baldur_dp_set_external_pacing(unsigned mode)
 {
 	if (mode > 1U) return false;

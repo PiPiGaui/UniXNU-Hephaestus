@@ -76,6 +76,7 @@ def main() -> None:
     includes = [output, src_dir, pkg_dir, ipc_dir, xnu_work / "osfmk", xnu_work / "libkern"]
 
     sources = [
+        (src_dir / "BaldurCamClock.c", True, ["-Oz"]),
         (src_dir / "QcomCamCci.c", True, ["-Oz"]),
         (src_dir / "QcomCamIsp.c", True, ["-Oz"]),
         (src_dir / "BaldurCamss.cpp", False, ["-Oz"]),

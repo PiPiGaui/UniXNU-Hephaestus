@@ -1267,7 +1267,8 @@ def add_landscape_mode(text):
         text = text.replace(before, after, 1)
 
     board_hook('#include "GopDisplayLayout.h"\n',
-               '#include "GopDisplayLayout.h"\n#include "../BaldurDpuDisplay/BaldurDpuDisplay.h"\n'
+               '#include "GopDisplayLayout.h"\n#include <IOKit/IOBufferMemoryDescriptor.h>\n#include <kern/task.h>\n'
+               '#include "../BaldurDpuDisplay/BaldurDpuDisplay.h"\n'
                '#include "../BaldurDpuDisplay/BaldurDpuProto.h"\nextern "C" unsigned baldur_overlay_take_test(void);\nextern "C" void baldur_pacing_set_irq(bool);\n')
     board_hook('void sheng_display_standby_wait_awake(void)', 'bool sheng_display_standby_wait_awake(void)')
     board_hook('        publishOneLayer();\n', '')
@@ -1284,12 +1285,12 @@ def add_landscape_mode(text):
     board_hook('        if(!next || !isValidated(next))return;\n',
                '        if(!next || !isValidated(next))return;\n'
                '        const uint32_t updated=tbPlaneWord(next,kRequestMasks);\n'
-               '        if(!(updated&1u) || ((updated&2u) && tbPlane().owner==this))return;\n')
+               '        if(!(updated&1u) || ((updated&0xeu) && tbPlane().owner==this))return;\n')
     board_hook('        if(presentNotDue(request))return;\n',
                '        if(presentNotDue(request) || tbPlaneKick(request))return;\n')
     board_hook('if(early==1 && retireSwap(request,true,0))', 'if(early==1 && !tbPlane().pending && retireSwap(request,true,0))')
     board_hook('        if(!retireSwap(request,force,confirmedTime)) {',
-               '        const bool cursorCommit=tbPlane().cursor && tbPlane().pending==request;\n'
+               '        const bool cursorCommit=(tbPlane().cursor || tbPlane().multiLayer) && tbPlane().pending==request;\n'
                '        tbPlaneCommit(request);\n'
                '        if(cursorCommit && tbPlane().enabled)confirmedTime=mach_absolute_time();\n'
                '        if(!retireSwap(request,force,confirmedTime)) {')
@@ -1304,12 +1305,15 @@ def add_landscape_mode(text):
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
                '            if(!(word(kRequestMasks)&1u))surface=nullptr;\n'
                '            const bool pair=tbPlaneValidate(request,surfaces);\n'
-               '            if(tbPlane().cursor && tbPlaneOnlySecond(word(kRequestMasks))) {\n'
+               '            if((tbPlane().cursor || tbPlane().multiLayer) && tbPlaneOnlyExtra(word(kRequestMasks))) {\n'
                '                surface=nullptr;reason=6;accepted=pair;\n'
-               '            } else if(pair && !surface && (word(kRequestMasks)&2u) && (surfaces[1] || !(word(kRequestMasks)&1u))) {\n'
-               '                reason=surfaces[1]?0:6;accepted=true;\n'
+               '            } else if(pair && !surface && !(word(kRequestMasks)&1u) && (word(kRequestMasks)&0xeu)) {\n'
+               '                reason=6;accepted=true;\n'
                '            } else if(surface && surface->metaCast("IOSurface") && (pair || (!surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))))) {')
+    board_hook('                   native_legacy_rect_in_bounds(dstRect,width,height) &&\n',
+               '                   native_legacy_rect_in_bounds(dstRect,width,height) &&\n'
+               '                   !(tbPlane().multiLayer && tbPlane().advertised && !native_legacy_is_full_rect(dstRect,width,height)) &&\n')
     board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
                '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     add_dp_mirror(board_hook)
@@ -1521,9 +1525,9 @@ def add_primary_async_and_vbl(hook):
          '    static bool tbPrimaryAsyncEnabled() {\n'
          '        static int cached=-1;\n'
          '        if(cached<0) {\n'
-         '            unsigned v=0;\n'
+         '            unsigned v=1;\n'
          '            PE_parse_boot_argn("tb-primary-async",&v,sizeof(v));\n'
-         '            cached=(v==1)?1:0;\n'
+         '            cached=(v!=0)?1:0;\n'
          '        }\n'
          '        return cached!=0;\n'
          '    }\n'

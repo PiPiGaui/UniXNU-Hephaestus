@@ -481,6 +481,7 @@ bool eth_start(void *self, IOService *provider)
         printf("BALDUR Ethernet: attachInterface failed\n");
         return false;
     }
+    iface->setProperty("IOBuiltin", true);
     if (gIfaceAdopted) {
         iface->setProperty("IO80211InterfaceRole", "Infrastructure");
         iface->setProperty("NativeSandboxGrantProcess",

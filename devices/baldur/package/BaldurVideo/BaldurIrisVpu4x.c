@@ -27,7 +27,9 @@ uint32_t baldur_iris_vpu4x_read_efuse(const struct baldur_iris_vpu_ops *ops)
 void baldur_iris_vpu4x_preset_and_irq_init(const struct baldur_iris_vpu_ops *ops)
 {
 	if (!ops || !ops->rd32 || !ops->wr32) return;
-	ops->wr32(ops->ctx, BALDUR_VPU4X_WRAP_PRESET, 0U);
+	/* Kaanapali VPU 4.0 preset: clear WRAPPER_CORE_CLOCK_CONFIG (0xB0088) only.
+	 * Do NOT write VPU 3.3 SM8650 QoS/CPU registers (0x13030..0x13838 / 0xA013C). */
+	ops->wr32(ops->ctx, BALDUR_VPU4X_WRAP_PRESET, 0x00000000U);
 	uint32_t mask = ops->rd32(ops->ctx, BALDUR_VPU4X_WRAP_INTR_MASK);
 	mask &= ~(BIT(3) | BIT(2)); /* unmask A2H & watchdog */
 	ops->wr32(ops->ctx, BALDUR_VPU4X_WRAP_INTR_MASK, mask);

@@ -238,7 +238,7 @@ index 7d28e6c..82ab3ef 100644
      pub ib_pool_hits: u64,
 @@ -640,6 +654,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
              && params.max_bo_bytes == 256 << 20
-             && params.flags & !params_flags::SUBMIT_MANIFEST == params_flags::HOST_IMPORT
+             && params.flags & !(params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE) == params_flags::HOST_IMPORT
              && dev_info.flags == abi::device_flags::CLIENT_IOVA;
 +        let disable_owned_wc = Self::parse_disable_owned_wc(
 +            std::env::var("BALDUR_A840_DISABLE_OWNED_WC_SYNC")
@@ -400,7 +400,7 @@ index 7d28e6c..82ab3ef 100644
 +        tr.chip_id_override = Some(native_metal_schema::ADRENO840_CHIP_ID);
 +        tr.output_bits_override = Some(36);
 +        tr.max_bo_bytes_override = Some(256 << 20);
-+        tr.params_flags = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST;
++        tr.params_flags = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE;
 +        tr.device_flags_override = Some(abi::device_flags::CLIENT_IOVA);
 +        tr
 +    }

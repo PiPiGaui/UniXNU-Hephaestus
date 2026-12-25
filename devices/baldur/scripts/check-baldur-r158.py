@@ -281,10 +281,12 @@ int main(void) {
     assert(baldur_iris_clock_configure(&cops));
     assert((mc->vcc[BALDUR_VCC_SPARE1 / 4] & 1U) != 0U);
     assert((mc->vcc[0x8088 / 4] & (0x1FU << 21)) == (0x1FU << 21));
-    assert(mc->vcc[(BALDUR_VCC_PLL0_OFF + 0x10) / 4] == (0x12U | (0x48U << 16)));
-    assert(mc->vcc[(BALDUR_VCC_PLL1_OFF + 0x10) / 4] == (0x19U | (0x48U << 16)));
+    assert(mc->vcc[(BALDUR_VCC_PLL0_OFF + 0x10) / 4] == (0x22U | (0x48U << 16)));
+    assert(mc->vcc[(BALDUR_VCC_PLL1_OFF + 0x10) / 4] == (0x2EU | (0x48U << 16)));
     assert(baldur_iris_clock_controller_on(&cops));
+    assert((mc->vcc[(BALDUR_VCC_MVS0C_RCG + 4) / 4] & (1U << 20)) != 0U);
     assert(baldur_iris_clock_hardware_on(&cops, 0U));
+    assert((mc->vcc[(BALDUR_VCC_MVS0_RCG + 4) / 4] & (1U << 20)) != 0U);
     assert((mc->vcc[BALDUR_VCC_MVS0_FREERUN_MEM / 4] & (1U << 3)) == 0U); /* inverted mem_enable cleared! */
     assert(baldur_iris_clock_set_hwmode(&cops, 0U, true));
     assert((mc->vcc[BALDUR_VCC_MVS0_GDSCR / 4] & (1U << 1)) != 0U);

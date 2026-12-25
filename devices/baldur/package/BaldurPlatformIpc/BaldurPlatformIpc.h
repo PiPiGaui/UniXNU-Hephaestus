@@ -62,6 +62,11 @@ bool baldur_rpmh_mdp_boost(bool enable);
 int baldur_rpmh_vote_audio_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_usb_rails(uint32_t *mask_out);
 int baldur_rpmh_vote_camera_rails(bool rear, bool enable);
+/* Isolated front GC08A8 sensor rails ONLY (L16B_E0, L18B_E0, L10B_E0 + C11A_E0).
+ * Never touches shared L1D_E0 / L3D_E0 / L11B_E0 / L3I_E0 rails! */
+int baldur_rpmh_vote_cam_front_isolated_rails(bool enable);
+/* Shared refcounted MMCX/MXC >= NOM + MMNOC MM1 vote for CAMCC TITAN_TOP_GDSC. */
+int baldur_rpmh_vote_camcc_rails(bool enable);
 int baldur_rpmh_vote_video_rails(bool enable);
 /* Strictly read-only cmd-db / SPMI / TLMM / GCC inspection helpers (zero hardware writes). */
 uint32_t baldur_cmddb_lookup(const char *name, const char *alt_name);
@@ -73,6 +78,10 @@ int baldur_gcc_read32(uint32_t off, uint32_t *val_out);
 /* SPMI v8 EE0 GPIO helper with mandatory PERPH_TYPE==0x10 safety check */
 int baldur_spmi_set_gpio(uint32_t bus, uint32_t ppid, uint8_t vin,
                          uint8_t out_src, bool is_alt_func);
+/* Extended SPMI v8 EE0 GPIO control: explicit 0x44 OUT_SRC (e.g. func2=3, low=0, high=0x80)
+ * and explicit 0x46 EN_CTL (enable=true -> 0x80, enable=false -> 0x00). */
+int baldur_spmi_config_gpio_ex(uint32_t bus, uint32_t ppid, uint8_t vin,
+                               uint8_t out_src, bool enable);
 /* Read-only SPMI v8 observer register read (cached mapping for PON/sensor polling). */
 int baldur_spmi_read8(uint32_t bus, uint32_t ppid, uint8_t reg, uint8_t *val_out);
 /* HLOS EE0-verified SPMI v8 channel 1-byte register write (e.g. PMIH0108 eUSB2 repeater). */
@@ -83,6 +92,10 @@ int  baldur_tlmm_config_gpio(uint32_t pin, bool output, bool high,
                              uint32_t pull, uint32_t drv_str);
 int  baldur_tlmm_config_func(uint32_t pin, uint32_t func,
                              uint32_t pull, uint32_t drv_str);
+/* TLMM function pinmux with optional SM8850 strong I2C pull-up (BIT(13)) & save/restore. */
+int  baldur_tlmm_config_i2c_func(uint32_t pin, uint32_t func, uint32_t pull,
+                                 uint32_t drv_str, bool strong_pull, uint32_t *saved_cfg_out);
+int  baldur_tlmm_restore_cfg(uint32_t pin, uint32_t saved_cfg);
 int  baldur_tlmm_set_out(uint32_t pin, bool high);
 int  baldur_tlmm_read_in(uint32_t pin);
 
@@ -117,8 +130,8 @@ int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_l
 int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_len);
 
-/* First thermal tier in whole degrees C. Both values must be 55..73, or
- * (0, 0) to restore 70/70. Invalid pairs leave the live policy unchanged. */
+/* First thermal tier in whole degrees C. Both values must be 55..95, or
+ * (0, 0) to restore 95/95. Invalid pairs leave the live policy unchanged. */
 int      baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c);
 uint32_t baldur_thermal_settings(void);  /* cpu_c | (gpu_c << 8) */
 int32_t  baldur_cpu_temp_dc(void);       /* hottest TSENS point in 0.1 C, -1000 if unavailable */

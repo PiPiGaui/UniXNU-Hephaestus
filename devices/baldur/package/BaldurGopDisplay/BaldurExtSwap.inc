@@ -89,6 +89,7 @@ struct TbExtPerf {
     unsigned samples, sampleUs, sampleMax, contended, pagesHit, pagesMiss, pagesFailed;
     unsigned unknown, writer, clear, trimmed;
     unsigned armed, shortRetries, overBudget, gapSamples, idle, overlap;
+    unsigned zcEarlyReuse, zcDefRel;
     uint64_t gapUs, queueUs, gapMax, queueMax, headMax;
 };
 TbExtPerf tbExtPerf;
@@ -102,7 +103,17 @@ const void *tbExtReleaseFor=nullptr;
 const OriginalLegacySwapRequest *tbExtHeldZc=nullptr;
 uint64_t tbExtHeldZcCopy=0, tbExtWaitLatchSeq=0;
 bool tbExtLastWasZc=false;
-enum class TbExtStage { New, Fence, Ready, Flushed, Copied, Dropped };
+bool tbExtCleanedOnly=false;
+struct TbExtDeferredRelbuf {
+    uint32_t swapId;
+    uintptr_t surface;
+    uint64_t waitSeq;
+};
+TbExtDeferredRelbuf tbExtDefCur={}, tbExtDefRet={};
+bool tbExtCaptureSwapId=false;
+bool tbExtZcSplitDisabled=false;
+uintptr_t tbExtLastZcSurface=0;
+enum class TbExtStage { New, Fence, Ready, Flushed, CleanedZc, Copied, Dropped };
 TbExtStage tbExtStage;
 
 struct TbExtFrame {
@@ -412,12 +423,52 @@ static unsigned tbExtZcCacheMode() {
     }
     return unsigned(v);
 }
+bool tbExtZcRelbufSplit() const {
+    if(tbExtZcSplitDisabled)return false;
+    static int cached=-1;
+    int v=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(v<0) {
+        unsigned m=0U; /* R159 (A1): opt-in decoupled relbuf (tb-zc-relbuf-split=1); default 0 preserves tear-free held-zc for 2/3-surface swap chains */
+        (void)PE_parse_boot_argn("tb-zc-relbuf-split",&m,sizeof(m));
+        v=m!=0U?1:0;
+        __atomic_store_n(&cached,v,__ATOMIC_RELEASE);
+    }
+    return v!=0;
+}
+void tbExtFlushDeferredRelbuf(bool force) {
+    if(tbExtDefRet.swapId) {
+        const bool ready=force || tbExtDraining || !tbExtConnected || !&baldur_dp_external_latched_seq ||
+            (tbExtDefRet.waitSeq && baldur_dp_external_latched_seq()>=tbExtDefRet.waitSeq);
+        if(ready) {
+            const uint32_t id=tbExtDefRet.swapId;
+            tbExtDefRet={};
+            if(!force && tbExtConnected && !tbExtDraining && baldur_gop_relbuf_client(this)) {
+                ++tbExtSignals.clients;
+                if(tbExtRelbuf) {
+                    const uint64_t stamp=mach_absolute_time();
+                    const IOReturn rc=native_legacy_relbufinfo_notify_dispatch(this,id,stamp,stamp);
+                    if(rc==kIOReturnSuccess){++tbExtSignals.released;++tbExtPerf.zcDefRel;}
+                    else {++tbExtSignals.failed;tbExtSignals.error=unsigned(rc);}
+                }
+            }
+        }
+    }
+    if(force && tbExtDefCur.swapId) {
+        tbExtDefCur={};
+    }
+}
 bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     if(!f.memory) {
         const bool ok=baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
         if(ok) {
             tbExtLastWasZc=false;
+            tbExtLastZcSurface=0;
             tbExtWaitLatchSeq=&baldur_dp_external_submit_seq ? baldur_dp_external_submit_seq() : 0ULL;
+            if(tbExtDefCur.swapId && !tbExtDefRet.swapId) {
+                tbExtDefRet=tbExtDefCur;
+                tbExtDefRet.waitSeq=tbExtWaitLatchSeq;
+                tbExtDefCur={};
+            }
         }
         return ok;
     }
@@ -468,38 +519,54 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     const uintptr_t start=map->getVirtualAddress();
     if(start>UINTPTR_MAX-f.base || start+f.base>UINTPTR_MAX-f.bytes)return false;
     const void *pixels=reinterpret_cast<const void *>(start+f.base);
-    const bool zcEligible=!f.half && !ticket.scaled &&
+    bool zcEligible=!f.half && !ticket.scaled &&
         &baldur_dp_external_present_zc && &baldur_dpu_ext_smmu_zc_ready &&
         baldur_dpu_ext_smmu_zc_ready();
-    bool cleanedOnly=false;
+    tbExtFlushDeferredRelbuf(false);
+    /* R159 (A1 safety fuse): If WindowServer ever reuses an IOSurface whose
+     * deferred relbuf has not yet been released (still live on DMA2/3), trip
+     * the fuse, revert to R158 held-zc mode, and force static copy for this frame. */
+    if(zcEligible && tbExtZcRelbufSplit() &&
+       ((tbExtDefCur.swapId && tbExtDefCur.surface==ticket.surface) ||
+        (tbExtDefRet.swapId && tbExtDefRet.surface==ticket.surface))) {
+        tbExtZcSplitDisabled=true;
+        ++tbExtPerf.zcEarlyReuse;
+        zcEligible=false;
+        IOLog("BALDUR-EXTDISP: zc-early-reuse detected surf=%lx, reverting to held-zc\n",
+              static_cast<unsigned long>(ticket.surface));
+    }
     if(zcEligible) {
-        /* R158 (B2): Check DP slot readiness BEFORE cleaning cache so we never
-         * mark Flushed on a busy slot and skip cleaning on a later retry! */
+        /* R159 (A3): Run 2-thread dc cvac speculatively once GPU fence retires,
+         * BEFORE waiting on DP slot_ready, so cache clean overlaps scanout latch! */
+        if(tbExtStage!=TbExtStage::CleanedZc) {
+            const uint64_t flushStart=nowUs();
+            const unsigned zcMode=tbExtZcCacheMode();
+            unsigned helper=0;
+            bool canceled=false;
+            const bool cleanedOnly=(zcMode==1U);
+            if(zcMode>0U && &baldur_dp_external_clean_zc &&
+               baldur_dp_external_clean_zc(pixels,unsigned(f.bytes),cleanedOnly,&helper,&canceled)) {
+                ++tbExtPerf.flushJobs;
+                if(helper && helper<f.bytes)++tbExtPerf.flushShared;
+                if(canceled)++tbExtPerf.flushCanceled;
+                tbExtPerf.flushHelperKiB+=helper>>10;
+            } else if(cleanedOnly) {
+                clean_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+            } else {
+                flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            const unsigned elapsed=unsigned(nowUs()-flushStart);
+            tbExtPerf.flushUs+=elapsed;
+            if(elapsed>tbExtPerf.flushMax)tbExtPerf.flushMax=elapsed;
+            tbExtCleanedOnly=cleanedOnly;
+            tbExtStage=TbExtStage::CleanedZc;
+        }
         if(&baldur_dp_external_slot_ready && !baldur_dp_external_slot_ready()) {
             ++tbExtPerf.busy;
             if(!tbExtSlotStart)tbExtSlotStart=nowUs();
             return false;
         }
-        const uint64_t flushStart=nowUs();
-        const unsigned zcMode=tbExtZcCacheMode();
-        unsigned helper=0;
-        bool canceled=false;
-        cleanedOnly=(zcMode==1U);
-        if(zcMode>0U && &baldur_dp_external_clean_zc &&
-           baldur_dp_external_clean_zc(pixels,unsigned(f.bytes),cleanedOnly,&helper,&canceled)) {
-            ++tbExtPerf.flushJobs;
-            if(helper && helper<f.bytes)++tbExtPerf.flushShared;
-            if(canceled)++tbExtPerf.flushCanceled;
-            tbExtPerf.flushHelperKiB+=helper>>10;
-        } else if(cleanedOnly) {
-            clean_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
-        } else {
-            flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
-        }
-        __asm__ volatile("dsb sy" ::: "memory");
-        const unsigned elapsed=unsigned(nowUs()-flushStart);
-        tbExtPerf.flushUs+=elapsed;
-        if(elapsed>tbExtPerf.flushMax)tbExtPerf.flushMax=elapsed;
     } else if(tbExtStage!=TbExtStage::Flushed) {
         // Static-copy path: retry still owns the same immutable source.
         const uint64_t startUs=nowUs();
@@ -542,8 +609,9 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
         if(!ok) {
             /* If we only ran clean_dcache64 (dc cvac) for zero-copy and fell back to CPU
              * memcpy, invalidate CPU lines before reading GPU-written pixels! */
-            if(cleanedOnly) {
+            if(tbExtCleanedOnly) {
                 flush_dcache64((addr64_t)pixels,unsigned(f.bytes),false);
+                tbExtCleanedOnly=false;
                 tbExtStage=TbExtStage::Flushed;
             }
             ok=ticket.scaled ?
@@ -553,7 +621,14 @@ bool tbExtCopy(const TbExtFrame &f,const TbExtTicket &ticket) {
     }
     if(ok) {
         tbExtLastWasZc=usedZc;
+        tbExtLastZcSurface=usedZc?ticket.surface:0;
         tbExtWaitLatchSeq=&baldur_dp_external_submit_seq ? baldur_dp_external_submit_seq() : 0ULL;
+        tbExtFlushDeferredRelbuf(false);
+        if(tbExtDefCur.swapId && !tbExtDefRet.swapId) {
+            tbExtDefRet=tbExtDefCur;
+            tbExtDefRet.waitSeq=tbExtWaitLatchSeq;
+            tbExtDefCur={};
+        }
         tbExtPerf.copyUs+=nowUs()-startUs;
         if(tbExtSlotStart) {
             const unsigned waited=unsigned(startUs-tbExtSlotStart);
@@ -574,6 +649,11 @@ void tbExtRelease(const void *swap,uint32_t swapID) {
     tbExtReleaseFor=nullptr;
     auto &s=tbExtSignals;
     ++s.reports;
+    if(tbExtCaptureSwapId) {
+        tbExtCaptureSwapId=false;
+        tbExtDefCur={swapID,tbExtLastZcSurface,0ULL};
+        return;
+    }
     if(!baldur_gop_relbuf_client(this))return;
     ++s.clients;
     if(!tbExtRelbuf)return;
@@ -597,6 +677,9 @@ void tbExtForgetPending() {
     tbExtSince=tbExtSlotStart=tbExtFenceStart=0;
     tbExtFirstRetry=false;
     tbExtLastWasZc=false;
+    tbExtCleanedOnly=false;
+    tbExtLastZcSurface=0;
+    tbExtCaptureSwapId=false;
     tbExtWaitLatchSeq=0;
 }
 bool tbExtCanRetireHeldZc() const {
@@ -637,9 +720,11 @@ void clear_up_swap_queue_gated() override {
     if(tbExternal) {
         /* R158 (B4): If connected and scanning a live zero-copy IOSurface, nudge DMA2/3
          * onto a static black slot before releasing the held swap. */
-        if(tbExtHeldZc && tbExtConnected && !tbExtDraining && &baldur_dp_external_present) {
+        if((tbExtHeldZc || tbExtDefCur.swapId || tbExtDefRet.swapId) &&
+           tbExtConnected && !tbExtDraining && &baldur_dp_external_present) {
             (void)baldur_dp_external_present(nullptr,0,0,tbExtWidth,tbExtHeight);
         }
+        tbExtFlushDeferredRelbuf(true);
         tbExtRetireHeldZc(false);
         tbExtForgetPending();
     }
@@ -659,29 +744,33 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     if(!activateOnlyPendingSwap(request))return false;
     const bool report=tbExtConnected && !tbExtDraining && copiedHead;
     const bool holdZc=report && wasZc;
+    const bool splitRelbuf=holdZc && tbExtZcRelbufSplit() && !tbExtDefCur.swapId;
     removeValidated(request);
     tbExtHead=nullptr;
     tbExtLastWasZc=false;
+    tbExtCleanedOnly=false;
     tbExtWaitLatchSeq=0;
-    if(holdZc) {
-        // Zero-copy DMA2/3 scans WindowServer's live IOSurface directly.
-        // Hold this swap in the current-swap slot and defer relbuf until
-        // hardware confirms latching the NEXT frame (or static fallback/drain).
+    if(holdZc && !splitRelbuf) {
+        // Fallback held-zc path (tb-zc-relbuf-split=0 or zc-early-reuse fuse tripped).
         tbExtHeldZc=request;
         tbExtHeldZcCopy=tbExtLastCopy;
         return true;
     }
-    // The source can be released after the synchronous copy. The DP worker
-    // confirms the physical latch separately before recycling the old slot.
+    // Complete kLegacyCurrentSwap immediately; when splitRelbuf is true,
+    // tbExtRelease() captures swapID into tbExtDefCur and defers relbuf until
+    // hardware latches the next replacement frame.
     pendingSwapAbsTime=report?mach_absolute_time():0;
     pendingSwapTime=report?mach_continuous_time():0;
     if(report && vsyncWanted())++tbExtSignals.wanted;
     tbExtReleaseFor=report?request:nullptr;
+    tbExtCaptureSwapId=splitRelbuf;
     const uint64_t copied=report?tbExtLastCopy:0;
     const uint64_t entered=copied?nowUs():0;
     native_legacy_parent_complete_current_swap(this);
     if(copied)tbExtDelivery.finish(copied,tbExtStreamEpoch,entered,nowUs());
+    tbExtCaptureSwapId=false;
     tbExtReleaseFor=nullptr;
+    tbExtLastZcSurface=0;
     pendingSwapTime=pendingSwapAbsTime=0;
     tbExtMaybeLogSignals(report);
     return true;
@@ -692,7 +781,7 @@ void tbExtSubmit() {
     if(!ticket){tbExtHead=nullptr;return;}
     if(request!=tbExtHead) {
         tbExtHead=request;tbExtSince=nowUs();tbExtStage=TbExtStage::New;
-        tbExtSlotStart=tbExtFenceStart=0;tbExtFirstRetry=false;tbExtPace={};
+        tbExtSlotStart=tbExtFenceStart=0;tbExtFirstRetry=false;tbExtCleanedOnly=false;tbExtPace={};
     }
     // A busy current-swap slot can defer completion after a successful copy.
     // In that case only retry activation, never copy this same head twice.
@@ -752,9 +841,10 @@ void tbExtSubmit() {
                 IOLog("BALDUR-EXTDISP: batch=%u avg_us head=%u flush=%u copy=%u waits layer=%u fence=%u slot=%u active=%u missed=%u drops=%u wake=%u phase=%u\n",
                       tbExtFrames,unsigned(p.headUs/120U),unsigned(p.flushUs/120U),unsigned(p.copyUs/120U),
                       p.layer,p.fence,p.busy,p.activate,p.missed,tbExtDrops,p.wakes,p.phased);
-                IOLog("BALDUR-EXTDISP: pace=%u armed=%u short=%u over=%u head_max=%llu queue_avg=%llu queue_max=%llu gap_n=%u gap_avg=%llu gap_max=%llu overlap=%u idle=%u\n",
+                IOLog("BALDUR-EXTDISP: pace=%u armed=%u short=%u over=%u head_max=%llu queue_avg=%llu queue_max=%llu gap_n=%u gap_avg=%llu gap_max=%llu overlap=%u idle=%u def_rel=%u reuse=%u\n",
                       tbExtFrames,p.armed,p.shortRetries,p.overBudget,p.headMax,p.queueUs/120U,
-                      p.queueMax,p.gapSamples,p.gapSamples?p.gapUs/p.gapSamples:0ULL,p.gapMax,p.overlap,p.idle);
+                      p.queueMax,p.gapSamples,p.gapSamples?p.gapUs/p.gapSamples:0ULL,p.gapMax,p.overlap,p.idle,
+                      p.zcDefRel,p.zcEarlyReuse);
                 IOLog("BALDUR-EXTDISP: waits=%u gpu_frames=%u gpu_us=%u gpu_max=%u depth=%u unavailable=%u slot_frames=%u slot_us=%u slot_max=%u\n",
                       tbExtFrames,p.gpuFrames,p.gpuUs,p.gpuMax,p.depthMax,p.unavailable,
                       p.slotFrames,p.slotUs,p.slotMax);
@@ -801,6 +891,7 @@ void tbExtSubmit() {
 void tbExtDrain() {
     if(!tbExternal || tbExtDraining)return;
     tbExtDraining=true;
+    tbExtFlushDeferredRelbuf(true);
     tbExtRetireHeldZc(false);
     for(unsigned i=0;i<16;++i) {
         const auto *r=pendingSwapRequest();
@@ -887,6 +978,7 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             tbExtNext=tbExtAnchor=0;
         }
         if(latched)++tbExtPerf.wakes;
+        tbExtFlushDeferredRelbuf(false);
         if(vsyncWanted()) {
             const uint64_t edge=tbExtWake && (latched || !tbExtNext) ?
                 baldur_gop_external_phase(tbExtModes[tbExtSelected].pclk_khz) : 0;
@@ -907,8 +999,9 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             static int tbExtVblCached=-1;
             int extVbl=__atomic_load_n(&tbExtVblCached,__ATOMIC_ACQUIRE);
             if(extVbl<0) {
-                unsigned v=0;
-                extVbl=(PE_parse_boot_argn("tb-ext-vbl",&v,sizeof(v)) && v==1U)?1:0;
+                unsigned v=1U;
+                (void)PE_parse_boot_argn("tb-ext-vbl",&v,sizeof(v));
+                extVbl=v!=0U?1:0;
                 __atomic_store_n(&tbExtVblCached,extVbl,__ATOMIC_RELEASE);
             }
             if(extVbl && tbExtWake && latched) {
@@ -953,7 +1046,7 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             } else {
                 // A released slot wakes us immediately. Keep the existing
                 // fallback poll, and give a new head a fresh workloop turn.
-                const bool slot=tbExtStage==TbExtStage::Flushed;
+                const bool slot=tbExtStage==TbExtStage::Flushed || tbExtStage==TbExtStage::CleanedZc;
                 const bool busy=slot || tbExtStage==TbExtStage::Copied ||
                                 (tbExtHeldZc && tbExtStage==TbExtStage::Dropped);
                 uint64_t delay=0;

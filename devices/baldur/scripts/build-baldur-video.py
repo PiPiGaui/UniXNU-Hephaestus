@@ -43,6 +43,9 @@ def main() -> None:
         (src_dir / "BaldurIrisClock.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisVpu4x.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisHfiGen2.c", True, ["-Oz"]),
+        (src_dir / "BaldurIrisMmu.c", True, ["-Oz"]),
+        (src_dir / "BaldurIrisBufVpu4x.c", True, ["-Oz"]),
+        (src_dir / "BaldurIrisSession.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisPhase0.cpp", False, ["-Oz"]),
     ]
 

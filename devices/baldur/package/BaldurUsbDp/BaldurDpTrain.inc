@@ -4,7 +4,29 @@
 
 	uint8_t savedConfig[9], savedPower, savedAssr;
 	uint32_t savedState, savedControl, savedLaneMap, savedConfigCtrl;
-	bool sinkChanged, controllerChanged;
+	bool sinkChanged, controllerChanged, dscActive, fecActive;
+
+	bool dpDscRequested() const
+	{
+		static int cached = -1;
+		int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+		if (v < 0) {
+			unsigned opt = 0U; /* Strictly opt-in via tb-dp-dsc=1 */
+			(void)PE_parse_boot_argn("tb-dp-dsc", &opt, sizeof(opt));
+			v = opt != 0U ? 1 : 0;
+			__atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+		}
+		return v != 0;
+	}
+
+	bool wantDscForMode() const
+	{
+		const auto &v = video();
+		return dpDscRequested() && v.link == baldurVideo::Mode::QuadHbr3Rgb6 &&
+		       v.t.width == 3840U && v.t.height == 2160U &&
+		       receiver.revision >= 0x14U && receiver.dscValid && (receiver.dsc[0] & 1U) &&
+		       receiver.fecValid && (receiver.fec & 1U);
+	}
 
 	bool dpcd(bool read, unsigned reg, uint8_t *bytes, unsigned n)
 	{
@@ -147,9 +169,17 @@
 		wr32(link, 0, savedControl | 2U);
 		wr32(link, 0, savedControl);
 		wr32(link, 0, savedControl | (1U << 25) | 1U);
+		const bool wantDsc = wantDscForMode();
+		if (wantDsc) {
+			/* VESA DP 1.4a: set DPCD 0x120 FEC_READY before TPS1 link training. */
+			if (put(BALDUR_DPCD_FEC_CONFIG, 0x01U)) {
+				fecActive = true;
+				baldur_boot_log("BALDUR-DP: opt-in FEC_READY=1 set before TPS1\n");
+			}
+		}
 		const bool enhanced = caps[2] & 0x80U;
 		const bool assr = caps[13] & 1U;
-		const uint32_t rgb = video().depth() == 6U ? 0x4007U : 0x4107U;
+		const uint32_t rgb = (video().depth() == 6U && !wantDsc) ? 0x4007U : 0x4107U;
 		wr32(link, 8, rgb | ((lanes - 1U) << 4) | (enhanced ? 0x40U : 0U) | (assr ? 0x400U : 0U));
 		wr32(link, 0x38, 0xe4U);
 		uint8_t coding[] = { (uint8_t)((caps[3] & 1) ? 0x10 : 0), 1 };
@@ -168,6 +198,20 @@
 		wr32(link, 4, 0);
 		if (!put(0x102, 0)) return false;
 		IOSleep(2);
+		if (fecActive && current() && linkClocked()) {
+			wr32(link, 0, rd32(link, 0) | BALDUR_DP_MAINLINK_FEC_EN);
+			IOSleep(5);
+			uint8_t fecSt = 0U;
+			const bool fecOk = dpcd(true, BALDUR_DPCD_FEC_STATUS, &fecSt, 1U) && (fecSt & 1U);
+			baldur_boot_log("BALDUR-DP: opt-in FEC enabled status=%02x ok=%u\n", fecSt, unsigned(fecOk));
+			if (fecOk) {
+				dscActive = true;
+			} else {
+				wr32(link, 0, rd32(link, 0) & ~BALDUR_DP_MAINLINK_FEC_EN);
+				(void)put(BALDUR_DPCD_FEC_CONFIG, 0x00U);
+				fecActive = false;
+			}
+		}
 		if (current() && linkClocked()) probePostTrainDiag();
 		return current() && linkClocked();
 	}
@@ -262,7 +306,9 @@
 			return false;
 		}
 		dpuTouched = true;
-		if (!baldur_dpu_dp_begin(generation, modeIndex, &video()) || !canScan()) return false;
+		baldurVideo::Mode activePlan = video();
+		activePlan.dsc = dscActive;
+		if (!baldur_dpu_dp_begin(generation, modeIndex, &activePlan) || !canScan()) return false;
 		(void)patAck(1U);
 		if (cold) {
 			wr32(link, 4, 0);
@@ -862,6 +908,8 @@
 			const uint8_t targetPower = (st->sleepD3 && standby) ?
 			                            static_cast<uint8_t>((savedPower & ~7U) | 2U) : awakePower;
 			(void)put(0x102, 0);
+			if (dscActive) (void)put(BALDUR_DPCD_DSC_ENABLE, 0x00U);
+			if (fecActive) (void)put(BALDUR_DPCD_FEC_CONFIG, 0x00U);
 			(void)dpcd(false, 0x103, savedConfig + 3, lanes);
 			(void)dpcd(false, 0x100, savedConfig, 2);
 			(void)dpcd(false, 0x107, savedConfig + 7, 2);

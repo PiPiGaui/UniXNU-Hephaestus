@@ -22,19 +22,24 @@
 #define PLL_OUTCTRL        BIT(0)
 #define PLL_RESET_N        BIT(2)
 #define PLL_LOCK_DET       BIT(31)
-#define PLL_OUT_MAIN       BIT(0)
+#define PLL_OUT_MASK       0x7U /* MAIN | EVEN | ODD */
 
 #define RCG_CMD            0x00U
 #define RCG_CFG            0x04U
 #define RCG_CMD_UPDATE     BIT(0)
+#define RCG_CMD_ROOT_EN    BIT(1)
+#define RCG_CMD_ROOT_OFF   BIT(31)
 #define RCG_CFG_HW_CLK_CTL BIT(20)
+#define RCG_CFG_MASK       (0x1FU | (0x7U << 8) | (0x3U << 12) | RCG_CFG_HW_CLK_CTL)
 
 #define CBCR_ENABLE        BIT(0)
+#define CBCR_HWCG          BIT(1)
 #define CBCR_ARES          BIT(2)
 #define CBCR_CLK_OFF       BIT(31)
 
 #define GDSC_SW_COLLAPSE   BIT(0)
 #define GDSC_HW_CONTROL    BIT(1)
+#define GDSC_SW_OVERRIDE   BIT(2)
 #define GDSC_RETAIN_FF_EN  BIT(11)
 #define GDSC_PWR_ON_CFG    BIT(16) /* in gdscr + 0x04 */
 
@@ -62,7 +67,8 @@ static bool cbcr_enable(const struct baldur_iris_clk_ops *o, uint32_t reg, uint3
 {
 	uint32_t v = r32(o, reg, off);
 	w32(o, reg, off, v | CBCR_ENABLE);
-	if (skip_halt) {
+	/* Skip halt check when explicit or branch is in hardware clock-gating (HWCG) mode. */
+	if (skip_halt || (v & CBCR_HWCG) != 0U) {
 		o->udelay(o->ctx, 5U);
 		return true;
 	}
@@ -100,7 +106,7 @@ static bool pll_enable(const struct baldur_iris_clk_ops *o, uint32_t base)
 		return false;
 	}
 	uint32_t uc = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL);
-	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL, uc | PLL_OUT_MAIN);
+	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL, uc | PLL_OUT_MASK);
 	mode = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_MODE);
 	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_MODE, mode | PLL_OUTCTRL);
 	return true;
@@ -111,28 +117,40 @@ static void pll_disable(const struct baldur_iris_clk_ops *o, uint32_t base)
 	uint32_t mode = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_MODE);
 	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_MODE, mode & ~PLL_OUTCTRL);
 	uint32_t uc = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL);
-	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL, uc & ~PLL_OUT_MAIN);
+	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_USER_CTL, uc & ~PLL_OUT_MASK);
 	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + PLL_OPMODE, 0U); /* STANDBY */
 }
 
 static bool rcg_set(const struct baldur_iris_clk_ops *o, uint32_t base,
                     uint32_t src_sel, uint32_t hid_div, bool hw_clk_ctrl)
 {
-	const uint32_t cfg = (hid_div & 0x1FU) | ((src_sel & 0x7U) << 8) |
-	                     (hw_clk_ctrl ? RCG_CFG_HW_CLK_CTL : 0U);
-	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CFG, cfg);
+	/* Shared RCG2 protocol: force ROOT_EN, wait !ROOT_OFF, program CFG (with HW_CLK_CTL
+	 * for Kaanapali video RCGs), latch UPDATE, wait !UPDATE, then clear ROOT_EN. */
 	uint32_t cmd = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD);
-	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, cmd | RCG_CMD_UPDATE);
-	return poll_bits(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, RCG_CMD_UPDATE, 0U, 200U, 5U);
+	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, cmd | RCG_CMD_ROOT_EN);
+	bool ok = poll_bits(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, RCG_CMD_ROOT_OFF, 0U, 500U, 1U);
+	if (ok) {
+		const uint32_t prev = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CFG);
+		const uint32_t cfg = (prev & ~RCG_CFG_MASK) |
+		                     (hid_div & 0x1FU) | ((src_sel & 0x7U) << 8) |
+		                     (hw_clk_ctrl ? RCG_CFG_HW_CLK_CTL : 0U);
+		w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CFG, cfg);
+		cmd = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD);
+		w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, cmd | RCG_CMD_UPDATE);
+		ok = poll_bits(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, RCG_CMD_UPDATE, 0U, 500U, 1U);
+	}
+	cmd = r32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD);
+	w32(o, BALDUR_IRIS_REG_VIDEOCC, base + RCG_CMD, cmd & ~RCG_CMD_ROOT_EN);
+	return ok;
 }
 
 static void gdsc_init(const struct baldur_iris_clk_ops *o, uint32_t gdscr,
                       uint32_t en_few, uint32_t en_rest, uint32_t clk_dis)
 {
 	uint32_t v = r32(o, BALDUR_IRIS_REG_VIDEOCC, gdscr);
-	/* Clear HW_CONTROL and SW_OVERRIDE; program wait fields [27:16]. */
-	v &= ~(GDSC_HW_CONTROL | (0xFFFU << 16));
-	v |= ((en_few & 0xFU) << 16) | ((en_rest & 0xFU) << 20) | ((clk_dis & 0xFU) << 24);
+	/* Clear HW_CONTROL + SW_OVERRIDE; wait fields: en_rest[23:20], en_few[19:16], clk_dis[15:12]. */
+	v &= ~(GDSC_HW_CONTROL | GDSC_SW_OVERRIDE | (0xFFFU << 12));
+	v |= ((en_rest & 0xFU) << 20) | ((en_few & 0xFU) << 16) | ((clk_dis & 0xFU) << 12);
 	w32(o, BALDUR_IRIS_REG_VIDEOCC, gdscr, v);
 }
 
@@ -144,6 +162,7 @@ static bool gdsc_on(const struct baldur_iris_clk_ops *o, uint32_t gdscr)
 	if (!poll_bits(o, BALDUR_IRIS_REG_VIDEOCC, gdscr + 4U, GDSC_PWR_ON_CFG, GDSC_PWR_ON_CFG, 200U, 10U)) {
 		return false;
 	}
+	o->udelay(o->ctx, 1U);
 	v = r32(o, BALDUR_IRIS_REG_VIDEOCC, gdscr);
 	w32(o, BALDUR_IRIS_REG_VIDEOCC, gdscr, v | GDSC_RETAIN_FF_EN);
 	return true;
@@ -187,11 +206,11 @@ bool baldur_iris_clock_configure(const struct baldur_iris_clk_ops *ops)
 		w32(ops, BALDUR_IRIS_REG_VIDEOCC, kAccuOffs[i], v | (0x1FU << 21));
 	}
 
-	/* Configure Taycan-EKO-T PLL0..PLL3 for LOW_SVS_D1 boot OPP (360 MHz ctrl / 240 MHz core). */
-	pll_configure(ops, BALDUR_VCC_PLL0_OFF, 0x12U, 0xC000U); /* 360 MHz */
-	pll_configure(ops, BALDUR_VCC_PLL1_OFF, 0x19U, 0x0000U); /* 480 MHz */
-	pll_configure(ops, BALDUR_VCC_PLL2_OFF, 0x19U, 0x0000U); /* 480 MHz */
-	pll_configure(ops, BALDUR_VCC_PLL3_OFF, 0x19U, 0x0000U); /* 480 MHz */
+	/* Configure Taycan-EKO-T PLL0..PLL3 for NOM-safe Kaanapali OPP (666 MHz ctrl / 444 MHz core). */
+	pll_configure(ops, BALDUR_VCC_PLL0_OFF, 0x22U, 0xB000U); /* 666 MHz */
+	pll_configure(ops, BALDUR_VCC_PLL1_OFF, 0x2EU, 0x4000U); /* 888 MHz */
+	pll_configure(ops, BALDUR_VCC_PLL2_OFF, 0x2EU, 0x4000U); /* 888 MHz */
+	pll_configure(ops, BALDUR_VCC_PLL3_OFF, 0x2EU, 0x4000U); /* 888 MHz */
 
 	/* Enable VIDEO_CC critical always-on branches. */
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_AHB_CLK, false)) return false;
@@ -213,7 +232,7 @@ bool baldur_iris_clock_controller_on(const struct baldur_iris_clk_ops *ops)
 	if (!ops) return false;
 	if (!gdsc_on(ops, BALDUR_VCC_MVS0C_GDSCR)) return false;
 	if (!pll_enable(ops, BALDUR_VCC_PLL0_OFF)) return false;
-	if (!rcg_set(ops, BALDUR_VCC_MVS0C_RCG, 1U, 1U, true)) return false; /* 360 MHz */
+	if (!rcg_set(ops, BALDUR_VCC_MVS0C_RCG, 1U, 1U, true)) return false; /* 666 MHz, HW_CLK_CTL */
 	(void)cbcr_enable(ops, BALDUR_IRIS_REG_GCC, BALDUR_GCC_VIDEO_AXI1_CBCR, true);
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0C_FREERUN_CLK, false)) return false;
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0C_CLK, false)) return false;
@@ -231,28 +250,26 @@ bool baldur_iris_clock_hardware_on(const struct baldur_iris_clk_ops *ops, uint32
 	if (!pll_enable(ops, BALDUR_VCC_PLL2_OFF)) return false;
 	if (!pll_enable(ops, BALDUR_VCC_PLL3_OFF)) return false;
 
-	if (!rcg_set(ops, BALDUR_VCC_MVS0_RCG,  1U, 3U, true)) return false; /* 240 MHz */
-	if (!rcg_set(ops, BALDUR_VCC_MVS0B_RCG, 1U, 3U, true)) return false; /* 240 MHz */
-	if (!rcg_set(ops, BALDUR_VCC_MVS0A_RCG, 1U, 3U, true)) return false; /* 240 MHz */
+	if (!rcg_set(ops, BALDUR_VCC_MVS0_RCG,  1U, 3U, true)) return false; /* 444 MHz, HW_CLK_CTL */
+	if (!rcg_set(ops, BALDUR_VCC_MVS0B_RCG, 1U, 3U, true)) return false; /* 444 MHz, HW_CLK_CTL */
+	if (!rcg_set(ops, BALDUR_VCC_MVS0A_RCG, 1U, 3U, true)) return false; /* 444 MHz, HW_CLK_CTL */
 
 	(void)cbcr_enable(ops, BALDUR_IRIS_REG_GCC, BALDUR_GCC_VIDEO_AXI0_CBCR, true);
 
-	/* MVS0_FREERUN_CLK inverted memory enable at 0x80E4: clear BIT(3) and poll 0xC00 != 0. */
+	/* MVS0_FREERUN_CLK inverted memory enable at 0x80E4: clear BIT(3) and poll 0xC00 == 0xC00. */
 	uint32_t mem = r32(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_FREERUN_MEM);
 	w32(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_FREERUN_MEM, mem & ~BIT(3));
-	for (uint32_t i = 0U; i < 40U; ++i) {
-		if ((r32(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_FREERUN_MEM) & 0xC00U) != 0U) break;
-		ops->udelay(ops->ctx, 5U);
+	for (uint32_t i = 0U; i < 100U; ++i) {
+		if ((r32(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_FREERUN_MEM) & 0xC00U) == 0xC00U) break;
+		ops->udelay(ops->ctx, 10U);
 	}
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_FREERUN_CLK, false)) return false;
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_CLK, false)) return false;
 	if (!cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0B_CLK, false)) return false;
 	if ((efuse & BALDUR_IRIS_EFUSE_DISABLE_VPP0) == 0U) {
-		(void)cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP0_FREERUN_CLK, true);
 		(void)cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP0_CLK, false);
 	}
 	if ((efuse & BALDUR_IRIS_EFUSE_DISABLE_VPP1) == 0U) {
-		(void)cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP1_FREERUN_CLK, true);
 		(void)cbcr_enable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP1_CLK, false);
 	}
 	if ((efuse & BALDUR_IRIS_EFUSE_DISABLE_APV) == 0U) {
@@ -287,11 +304,9 @@ void baldur_iris_clock_hardware_off(const struct baldur_iris_clk_ops *ops, uint3
 	}
 	if ((efuse & BALDUR_IRIS_EFUSE_DISABLE_VPP1) == 0U) {
 		cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP1_CLK);
-		cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP1_FREERUN_CLK);
 	}
 	if ((efuse & BALDUR_IRIS_EFUSE_DISABLE_VPP0) == 0U) {
 		cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP0_CLK);
-		cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_VPP0_FREERUN_CLK);
 	}
 	cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0B_CLK);
 	cbcr_disable(ops, BALDUR_IRIS_REG_VIDEOCC, BALDUR_VCC_MVS0_CLK);

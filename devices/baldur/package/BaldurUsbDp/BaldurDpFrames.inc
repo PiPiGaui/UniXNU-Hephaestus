@@ -32,7 +32,8 @@
 		// exclusive to mode 1 regardless of the active USB connector.
 		if (dpFrames || !st->testPattern || !current() ||
 		    (st->shared && (hostRails != 0xfU || hbrRate != video().rate() || hbrLanes != video().lanes())) ||
-		    !PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) || overlay != 1U) {
+		    !PE_parse_boot_argn("dpu-overlay", &overlay, sizeof(overlay)) ||
+		    (overlay != 1U && overlay < 4U)) {
 			baldur_boot_log("BALDUR-DP: frames refused gen=%u shared=%u rails=%x mode=%u\n",
 			                generation, (unsigned)st->shared, hostRails, overlay);
 			return false;

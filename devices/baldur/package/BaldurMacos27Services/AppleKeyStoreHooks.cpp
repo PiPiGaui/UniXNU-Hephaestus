@@ -27,9 +27,22 @@ bool native_aks_state_enabled(void)
 
 uint32_t native_aks_lock_state(void)
 {
-    uint32_t v = 3; /* 3 = no passcode (default for macOS bring-up) */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    uint32_t v = 0; /* 0 = unlocked on macOS for Keychain / Apple ID / BLE pairing */
+#else
+    uint32_t v = 3; /* 3 = no passcode (iPadOS bring-up) */
+#endif
     (void)PE_parse_boot_argn("aks-sls", &v, sizeof(v));
     return v;
+}
+
+int native_aks_ref_key_enabled(void)
+{
+    unsigned v = 1;
+    if (PE_parse_boot_argn("aks-refkey", &v, sizeof(v))) {
+        return v != 0 ? 1 : 0;
+    }
+    return 1;
 }
 
 void native_aks_call(uint32_t selector, int32_t result)

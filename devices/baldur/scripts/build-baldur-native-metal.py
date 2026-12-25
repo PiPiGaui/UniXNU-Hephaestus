@@ -227,6 +227,10 @@ def main():
                         help="allow A840 compute branchstack=64 and invalidate non-WS GPU-written direct IOSurfaces on fence retire")
     parser.add_argument("--sync-fastpath", action="store_true",
                         help="unlock BO_FREE with deferred non-ex worker, skip unused IOSurfaceGetSeed, inline drain takeover, and fix dual-display CA pacing")
+    parser.add_argument("--direct-ios-fast-inv", action="store_true",
+                        help="unroll dc civac 8x, run 4-thread parallel arm64e dc civac outside Rust mutex on >=4 MiB direct IOSurfaces, and dedup/gate capFence")
+    parser.add_argument("--a840-private-ubwc6", action="store_true",
+                        help="enable Adreno 840 Private 1x 2D render-target UBWC 6 compression (256..4096 RGBA16F/BGRA8/RGBA8)")
     args = parser.parse_args()
     if args.buffer_shape and args.descriptor_snapshot:
         parser.error("--buffer-shape and --descriptor-snapshot select different descriptor caches")
@@ -290,6 +294,10 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-visual-fixes.patch", cwd=src)
     if args.sync_fastpath:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-sync-fastpath.patch", cwd=src)
+    if args.direct_ios_fast_inv:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-direct-ios-fast-inv.patch", cwd=src)
+    if args.a840_private_ubwc6:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-private-ubwc6.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
     run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "

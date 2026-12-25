@@ -54,6 +54,299 @@ baldur_dpu_split_overlay(const struct baldur_dpu_overlay *p, bool shared,
 	return mask;
 }
 
+uint32_t
+baldur_dpu_sspp_mdss_base(uint8_t id)
+{
+	switch (id) {
+	case BALDUR_SSPP_DMA0: return BALDUR_DPU_DMA0 + 0U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_DMA1: return BALDUR_DPU_DMA0 + 1U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_DMA2: return BALDUR_DPU_DMA0 + 2U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_DMA3: return BALDUR_DPU_DMA0 + 3U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_DMA4: return BALDUR_DPU_DMA0 + 4U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_DMA5: return BALDUR_DPU_DMA0 + 5U * BALDUR_DPU_DMA_STEP;
+	case BALDUR_SSPP_VIG0: return BALDUR_DPU_VIG0 + 0U * BALDUR_DPU_VIG_STEP;
+	case BALDUR_SSPP_VIG1: return BALDUR_DPU_VIG0 + 1U * BALDUR_DPU_VIG_STEP;
+	case BALDUR_SSPP_VIG2: return BALDUR_DPU_VIG0 + 2U * BALDUR_DPU_VIG_STEP;
+	case BALDUR_SSPP_VIG3: return BALDUR_DPU_VIG0 + 3U * BALDUR_DPU_VIG_STEP;
+	default: return 0U;
+	}
+}
+
+uint32_t
+baldur_dpu_sspp_fetch_bit(uint8_t id)
+{
+	switch (id) {
+	case BALDUR_SSPP_DMA0: return 1U << 0;
+	case BALDUR_SSPP_DMA1: return 1U << 1;
+	case BALDUR_SSPP_DMA2: return 1U << 2;
+	case BALDUR_SSPP_DMA3: return 1U << 3;
+	case BALDUR_SSPP_DMA4: return 1U << 4;
+	case BALDUR_SSPP_DMA5: return 1U << 5;
+	case BALDUR_SSPP_VIG0: return 1U << 16;
+	case BALDUR_SSPP_VIG1: return 1U << 17;
+	case BALDUR_SSPP_VIG2: return 1U << 18;
+	case BALDUR_SSPP_VIG3: return 1U << 19;
+	default: return 0U;
+	}
+}
+
+uint32_t
+baldur_dpu_sspp_flush_bit(uint8_t id)
+{
+	switch (id) {
+	case BALDUR_SSPP_DMA0: return 1U << 11;
+	case BALDUR_SSPP_DMA1: return 1U << 12;
+	case BALDUR_SSPP_DMA2: return 1U << 24;
+	case BALDUR_SSPP_DMA3: return 1U << 25;
+	case BALDUR_SSPP_DMA4: return 1U << 13;
+	case BALDUR_SSPP_DMA5: return 1U << 14;
+	case BALDUR_SSPP_VIG0: return 1U << 0;
+	case BALDUR_SSPP_VIG1: return 1U << 1;
+	case BALDUR_SSPP_VIG2: return 1U << 2;
+	case BALDUR_SSPP_VIG3: return 1U << 18;
+	default: return 0U;
+	}
+}
+
+uint8_t
+baldur_dpu_sspp_src_sel(uint8_t id)
+{
+	switch (id) {
+	case BALDUR_SSPP_DMA0: return 0x00U;
+	case BALDUR_SSPP_DMA1: return 0x01U;
+	case BALDUR_SSPP_DMA2: return 0x02U;
+	case BALDUR_SSPP_DMA3: return 0x03U;
+	case BALDUR_SSPP_DMA4: return 0x04U;
+	case BALDUR_SSPP_DMA5: return 0x05U;
+	case BALDUR_SSPP_VIG0: return 0x40U;
+	case BALDUR_SSPP_VIG1: return 0x41U;
+	case BALDUR_SSPP_VIG2: return 0x42U;
+	case BALDUR_SSPP_VIG3: return 0x43U;
+	default: return 0xC0U;
+	}
+}
+
+bool
+baldur_dpu_sspp_is_vig(uint8_t id)
+{
+	return id >= BALDUR_SSPP_VIG0 && id <= BALDUR_SSPP_VIG3;
+}
+
+bool
+baldur_dpu_sspp_needs_int2(uint8_t id)
+{
+	return id == BALDUR_SSPP_VIG2 || id == BALDUR_SSPP_VIG3 || id == BALDUR_SSPP_DMA5;
+}
+
+static bool
+baldur_dpu_layer_iova_valid(uint32_t iova, uint64_t span)
+{
+	if (!iova || (iova & 3U) != 0U || span == 0ULL) {
+		return false;
+	}
+	/* Internal Zone 1/2: 12 x 24 MiB non-overlapping SMMU slots [0x48000000, 0x5A000000). */
+	const uint64_t int_base = (uint64_t)BALDUR_DPU_INT_SLOT_BASE;
+	const uint64_t int_end  = int_base + (uint64_t)BALDUR_DPU_INT_TOTAL_SLOTS * BALDUR_DPU_INT_SLOT_BYTES;
+	if ((uint64_t)iova >= int_base && (uint64_t)iova < int_end) {
+		const uint64_t off_in_slot = ((uint64_t)iova - int_base) % BALDUR_DPU_INT_SLOT_BYTES;
+		return span <= BALDUR_DPU_INT_SLOT_BYTES - off_in_slot;
+	}
+	/* Zero-conflict splash cursor aperture [0xFDE20000, 0xFDEE0000), strictly below DP 0xFDF00000. */
+	const uint64_t cur_base = BALDUR_DPU_CURSOR_FIRST;
+	const uint64_t cur_end  = cur_base + (uint64_t)BALDUR_DPU_CURSOR_SLOTS * BALDUR_DPU_CURSOR_SLOT_BYTES;
+	if ((uint64_t)iova >= cur_base && (uint64_t)iova < cur_end) {
+		const uint64_t off_in_slot = ((uint64_t)iova - cur_base) % BALDUR_DPU_CURSOR_SLOT_BYTES;
+		return span <= BALDUR_DPU_CURSOR_SLOT_BYTES - off_in_slot &&
+		       (uint64_t)iova + span <= BALDUR_DPU_OVERLAY_FIRST;
+	}
+	/* Explicitly reject DP Zone 0 [0x40000000, 0x48000000), 0xFDF00000, and 0xCB800000. */
+	return false;
+}
+
+bool
+baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count,
+                       bool shared, bool dma4_ready, bool int2_ready,
+                       struct baldur_dpu_scene_plan *out)
+{
+	if (!out || count > BALDUR_DPU_MAX_EXTRA_LAYERS || (count > 0U && !layers)) {
+		return false;
+	}
+	*out = (struct baldur_dpu_scene_plan){0};
+	for (unsigned e = 0U; e < BALDUR_DPU_MAX_EXTRA_LAYERS; ++e) {
+		out->extra[e].pipe[0]   = BALDUR_SSPP_NONE;
+		out->extra[e].pipe[1]   = BALDUR_SSPP_NONE;
+		out->extra[e].lm_sel[0] = BALDUR_DPU_LM_EMPTY;
+		out->extra[e].lm_sel[1] = BALDUR_DPU_LM_EMPTY;
+		out->extra[e].lm_op     = BALDUR_DPU_BLEND_PREMULTI;
+		out->extra[e].lm_alpha  = BALDUR_DPU_CONST_ALPHA_OPAQUE;
+	}
+	if (count == 0U) {
+		return true;
+	}
+
+	uint8_t half_mask[BALDUR_DPU_MAX_EXTRA_LAYERS] = {0};
+	struct baldur_dpu_overlay_rect rects[BALDUR_DPU_MAX_EXTRA_LAYERS][2];
+
+	/* Pass 1: validate geometry, bounds, format, and IOVA isolation for every active layer. */
+	for (unsigned e = 0U; e < count; ++e) {
+		const struct baldur_dpu_layer_req *r = &layers[e];
+		rects[e][0] = (struct baldur_dpu_overlay_rect){0};
+		rects[e][1] = (struct baldur_dpu_overlay_rect){0};
+		if (r->width == 0U && r->height == 0U && r->iova == 0U) {
+			continue; /* inactive slot */
+		}
+		if (!r->width || !r->height ||
+		    r->width > BALDUR_PANEL_WIDTH || r->height > BALDUR_PANEL_HEIGHT ||
+		    r->dst_x > BALDUR_PANEL_WIDTH - r->width || r->dst_y > BALDUR_PANEL_HEIGHT - r->height ||
+		    !r->stride || r->stride > 0xFFFFU || (r->stride & 3U) != 0U ||
+		    (uint64_t)r->src_x + r->width > r->stride / 4U ||
+		    r->src_y > 0xFFFFU - r->height ||
+		    r->blend_mode > 1U || r->opaque_rgb > 1U) {
+			return false;
+		}
+		const uint64_t span = (uint64_t)(r->src_y + r->height - 1U) * r->stride +
+		                      ((uint64_t)r->src_x + r->width) * 4ULL;
+		if (!baldur_dpu_layer_iova_valid(r->iova, span)) {
+			return false;
+		}
+		const uint32_t end = r->dst_x + r->width;
+		uint8_t hm = 0U;
+		for (unsigned side = 0U; side < 2U; ++side) {
+			const uint32_t left  = side * BALDUR_PANEL_LINK_WIDTH;
+			const uint32_t right = left + BALDUR_PANEL_LINK_WIDTH;
+			const uint32_t x1 = r->dst_x > left ? r->dst_x : left;
+			const uint32_t x2 = end < right ? end : right;
+			if (x2 <= x1) continue;
+			rects[e][side].size = (r->height << 16) | (x2 - x1);
+			rects[e][side].src  = (r->src_y << 16) | (r->src_x + x1 - r->dst_x);
+			rects[e][side].dst  = (r->dst_y << 16) | (shared ? x1 : x1 - left);
+			hm |= (uint8_t)(1U << side);
+		}
+		if (!hm) return false;
+		half_mask[e] = hm;
+	}
+
+	/* Track allocated SSPP IDs; pre-lock VIG0/1 (L0) and DMA2/3 (External DP!). */
+	uint32_t used_ids = (1U << BALDUR_SSPP_VIG0) | (1U << BALDUR_SSPP_VIG1) |
+	                    (1U << BALDUR_SSPP_DMA2) | (1U << BALDUR_SSPP_DMA3);
+
+	/* Pass 2A: assign straddling layers first to matched pipe pairs. */
+	const uint8_t pairs[3][2] = {
+		{ BALDUR_SSPP_DMA0, BALDUR_SSPP_DMA1 },
+		{ BALDUR_SSPP_VIG2, BALDUR_SSPP_VIG3 },
+		{ BALDUR_SSPP_DMA4, BALDUR_SSPP_DMA5 },
+	};
+	for (unsigned e = 0U; e < count; ++e) {
+		if (half_mask[e] != 3U) continue;
+		bool assigned = false;
+		for (unsigned p = 0U; p < 3U; ++p) {
+			const uint8_t pl = pairs[p][0], pr = pairs[p][1];
+			if ((used_ids & ((1U << pl) | (1U << pr))) != 0U) continue;
+			if ((pl == BALDUR_SSPP_DMA4 || pr == BALDUR_SSPP_DMA4) && !dma4_ready) continue;
+			if ((baldur_dpu_sspp_needs_int2(pl) || baldur_dpu_sspp_needs_int2(pr)) && !int2_ready) continue;
+			used_ids |= (1U << pl) | (1U << pr);
+			struct baldur_dpu_layer_plan *lp = &out->extra[e];
+			lp->pipe[0] = pl;
+			lp->pipe[1] = pr;
+			lp->lm_side[0] = 0U;
+			lp->lm_side[1] = 1U;
+			lp->pipe_count = 2U;
+			lp->rect[0] = rects[e][0];
+			lp->rect[1] = rects[e][1];
+			assigned = true;
+			break;
+		}
+		if (!assigned) return false;
+	}
+
+	/* Pass 2B: assign single-half layers. Prefer DMA4 first so DMA0/1 remain free
+	 * for straddling layers without migrating an active cursor/HUD pipe! */
+	for (unsigned e = 0U; e < count; ++e) {
+		if (half_mask[e] != 1U && half_mask[e] != 2U) continue;
+		const uint8_t side = (half_mask[e] == 1U) ? 0U : 1U;
+		const uint8_t cands_left[6]  = {
+			BALDUR_SSPP_DMA4, BALDUR_SSPP_DMA0, BALDUR_SSPP_DMA1,
+			BALDUR_SSPP_DMA5, BALDUR_SSPP_VIG2, BALDUR_SSPP_VIG3
+		};
+		const uint8_t cands_right[6] = {
+			BALDUR_SSPP_DMA4, BALDUR_SSPP_DMA1, BALDUR_SSPP_DMA0,
+			BALDUR_SSPP_DMA5, BALDUR_SSPP_VIG3, BALDUR_SSPP_VIG2
+		};
+		const uint8_t *cands = (side == 0U) ? cands_left : cands_right;
+		bool assigned = false;
+		for (unsigned k = 0U; k < 6U; ++k) {
+			const uint8_t pid = cands[k];
+			if ((used_ids & (1U << pid)) != 0U) continue;
+			if (pid == BALDUR_SSPP_DMA4 && !dma4_ready) continue;
+			if (baldur_dpu_sspp_needs_int2(pid) && !int2_ready) continue;
+			used_ids |= (1U << pid);
+			struct baldur_dpu_layer_plan *lp = &out->extra[e];
+			lp->pipe[0] = pid;
+			lp->pipe[1] = BALDUR_SSPP_NONE;
+			lp->lm_side[0] = side;
+			lp->lm_side[1] = 0U;
+			lp->pipe_count = 1U;
+			lp->rect[0] = rects[e][side];
+			assigned = true;
+			break;
+		}
+		if (!assigned) return false;
+	}
+
+	/* Pass 3: populate LM selectors, blend ops, and CTL active/flush bitmasks. */
+	for (unsigned e = 0U; e < count; ++e) {
+		struct baldur_dpu_layer_plan *lp = &out->extra[e];
+		if (lp->pipe_count == 0U) continue;
+		const struct baldur_dpu_layer_req *r = &layers[e];
+		lp->iova       = r->iova;
+		lp->stride     = r->stride;
+		lp->opaque_rgb = r->opaque_rgb;
+		lp->lm_op      = r->blend_mode == 1U ? BALDUR_DPU_BLEND_OPAQUE : BALDUR_DPU_BLEND_PREMULTI;
+		lp->lm_alpha   = BALDUR_DPU_CONST_ALPHA_OPAQUE;
+		out->extra_count++;
+
+		if (lp->pipe_count == 2U) {
+			const uint8_t sl = baldur_dpu_sspp_src_sel(lp->pipe[0]);
+			const uint8_t sr = baldur_dpu_sspp_src_sel(lp->pipe[1]);
+			if (shared) {
+				const uint32_t pair_sel = ((uint32_t)sr << 8) | (uint32_t)sl;
+				lp->lm_sel[0] = pair_sel;
+				lp->lm_sel[1] = pair_sel;
+			} else {
+				lp->lm_sel[0] = 0xC000U | (uint32_t)sl;
+				lp->lm_sel[1] = 0xC000U | (uint32_t)sr;
+			}
+		} else {
+			const uint8_t sp = baldur_dpu_sspp_src_sel(lp->pipe[0]);
+			const uint32_t sel = 0xC000U | (uint32_t)sp;
+			if (shared) {
+				lp->lm_sel[0] = sel;
+				lp->lm_sel[1] = sel;
+			} else {
+				lp->lm_sel[lp->lm_side[0]]     = sel;
+				lp->lm_sel[lp->lm_side[0] ^ 1] = BALDUR_DPU_LM_EMPTY;
+			}
+		}
+
+		for (unsigned p = 0U; p < lp->pipe_count; ++p) {
+			const uint8_t pid = lp->pipe[p];
+			out->active_pipe_mask |= baldur_dpu_sspp_fetch_bit(pid);
+			out->pipe_flush_mask  |= baldur_dpu_sspp_flush_bit(pid);
+			if (pid == BALDUR_SSPP_DMA4) out->used_dma4 = 1U;
+			if (baldur_dpu_sspp_needs_int2(pid)) out->used_int2 = 1U;
+		}
+	}
+
+	/* Hard safety invariant: NEVER touch DP pipes (DMA2/3), ABL pipes (VIG0/1), or unpowered INT2. */
+	if ((out->active_pipe_mask & (BALDUR_DPU_DP_PIPE_MASK | BALDUR_DPU_FETCH_VIG01_MASK)) != 0U) {
+		return false;
+	}
+	if (!int2_ready && (out->active_pipe_mask & BALDUR_DPU_INT2_PIPE_MASK) != 0U) {
+		return false;
+	}
+	return true;
+}
+
 uint64_t
 baldur_dpu_smmu_leaf(uint64_t pa)
 {
@@ -244,9 +537,13 @@ baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 	if (slot_l1_idx == panel_l1_idx || panel_l1_idx >= 64U) {
 		return false;
 	}
-	const uint32_t slot_l3 = BALDUR_DPU_SLOTS * BALDUR_DPU_SLOT_L3_PER_SLOT; /* 64 */
-	const uint32_t slot_l2_idx = (BALDUR_DPU_SLOT_BASE >> 21) & 0x1FFU;
-	if (slot_l2_idx + slot_l3 > 512U) {
+	const uint32_t ext_l3 = BALDUR_DPU_PT_EXT_L3_PAGES; /* 64 */
+	const uint32_t int_l3 = BALDUR_DPU_PT_INT_L3_PAGES; /* 144 */
+	const uint32_t ext_l2_idx = (BALDUR_DPU_SLOT_BASE >> 21) & 0x1FFU;
+	const uint32_t int_l2_idx = (BALDUR_DPU_INT_SLOT_BASE >> 21) & 0x1FFU;
+	if ((BALDUR_DPU_INT_SLOT_BASE >> 30) != slot_l1_idx ||
+	    ext_l2_idx + ext_l3 > int_l2_idx ||
+	    int_l2_idx + int_l3 > 512U) {
 		return false;
 	}
 
@@ -258,7 +555,8 @@ baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 	uint64_t *l1       = pt_va + (size_t)0U * 512U;
 	uint64_t *l2_slots = pt_va + (size_t)1U * 512U;
 
-	/* L1[1] (0x40000000..0x47FFFFFF) -> 4 x 32 MiB 4K IOSurface slots.
+	/* L1[1] Zone 0 (0x40000000..0x47FFFFFF) -> 4 x 32 MiB external DP IOSurface slots.
+	 * L1[1] Zone 1/2 (0x48000000..0x59FFFFFF) -> 4 layers x 3 x 24 MiB internal layer slots.
 	 * L1[2] (0x80000000..0xBFFFFFFF) -> 1 GiB identity block.
 	 * L1[3] (0xC0000000..0xFFFFFFFF) -> 1 GiB identity block covering cont_splash (0xFC800000),
 	 *                                   DP 64 MiB keepout (0xCB800000), and low DMA (0xD0000000). */
@@ -269,9 +567,13 @@ baldur_dpu_pt_init_tables(uint64_t *pt_va, uint64_t pt_pa,
 		l1[panel_l1_idx] = baldur_dpu_smmu_l1_block((uint64_t)panel_l1_idx << 30);
 	}
 
-	for (uint32_t k = 0U; k < slot_l3; k++) {
-		l2_slots[slot_l2_idx + k] =
+	for (uint32_t k = 0U; k < ext_l3; k++) {
+		l2_slots[ext_l2_idx + k] =
 		    (pt_pa + (uint64_t)(BALDUR_DPU_PT_L3_FIRST_PAGE + k) * 0x1000ULL) | 3ULL;
+	}
+	for (uint32_t k = 0U; k < int_l3; k++) {
+		l2_slots[int_l2_idx + k] =
+		    (pt_pa + (uint64_t)(BALDUR_DPU_PT_INT_L3_FIRST_PAGE + k) * 0x1000ULL) | 3ULL;
 	}
 	return true;
 }
@@ -376,6 +678,23 @@ baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot, const uint64_t *pages, un
 		l3[i] = (i < count) ? baldur_dpu_smmu_leaf(pages[i]) : 0ULL;
 	}
 	return BALDUR_DPU_SLOT_BASE + (uint32_t)slot * BALDUR_DPU_SLOT_BYTES;
+}
+
+uint32_t
+baldur_dpu_pt_map_int_slot(uint64_t *pt_va, unsigned layer, unsigned slot,
+                           const uint64_t *pages, unsigned count)
+{
+	if (!pt_va || layer >= BALDUR_DPU_INT_LAYERS || slot >= BALDUR_DPU_INT_SLOTS_PER_LAYER ||
+	    count > BALDUR_DPU_INT_SLOT_PAGES || (count > 0U && !pages)) {
+		return 0U;
+	}
+	const unsigned flat = layer * BALDUR_DPU_INT_SLOTS_PER_LAYER + slot;
+	uint64_t *l3 = pt_va +
+	    (size_t)(BALDUR_DPU_PT_INT_L3_FIRST_PAGE + flat * BALDUR_DPU_INT_SLOT_L3_PER_SLOT) * 512U;
+	for (unsigned i = 0U; i < BALDUR_DPU_INT_SLOT_PAGES; ++i) {
+		l3[i] = (i < count) ? baldur_dpu_smmu_leaf(pages[i]) : 0ULL;
+	}
+	return BALDUR_DPU_INT_SLOT_BASE + (uint32_t)flat * BALDUR_DPU_INT_SLOT_BYTES;
 }
 
 uint64_t

@@ -1,0 +1,281 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Clean-room Kaanapali GCC + CAMCC TITAN_TOP_GDSC & CCI2 Clock Driver.
+ */
+#include "BaldurCamClock.h"
+#include <string.h>
+
+static int
+wait_cbcr_on(const struct baldur_cam_clk_ops *ops,
+             bool is_gcc,
+             uint32_t off,
+             struct baldur_cam_clk_state *st)
+{
+	uint32_t v = is_gcc ? ops->gcc_rd32(ops->ctx, off) : ops->camcc_rd32(ops->ctx, off);
+	if ((v & BALDUR_CAM_CBCR_ENABLE) == 0U) {
+		v |= BALDUR_CAM_CBCR_ENABLE;
+		if (is_gcc) ops->gcc_wr32(ops->ctx, off, v);
+		else ops->camcc_wr32(ops->ctx, off, v);
+	}
+	for (unsigned i = 0U; i < 500U; ++i) {
+		v = is_gcc ? ops->gcc_rd32(ops->ctx, off) : ops->camcc_rd32(ops->ctx, off);
+		if (v != 0xFFFFFFFFU && (v & BALDUR_CAM_CBCR_CLK_OFF) == 0U) {
+			return 0;
+		}
+		if (ops->udelay) ops->udelay(ops->ctx, 10U);
+	}
+	st->last_reg = off;
+	st->last_val = v;
+	return -1;
+}
+
+static void
+cbcr_off(const struct baldur_cam_clk_ops *ops, bool is_gcc, uint32_t off)
+{
+	uint32_t v = is_gcc ? ops->gcc_rd32(ops->ctx, off) : ops->camcc_rd32(ops->ctx, off);
+	if (v == 0xFFFFFFFFU) return;
+	v &= ~BALDUR_CAM_CBCR_ENABLE;
+	if (is_gcc) ops->gcc_wr32(ops->ctx, off, v);
+	else ops->camcc_wr32(ops->ctx, off, v);
+	for (unsigned i = 0U; i < 200U; ++i) {
+		v = is_gcc ? ops->gcc_rd32(ops->ctx, off) : ops->camcc_rd32(ops->ctx, off);
+		if ((v & BALDUR_CAM_CBCR_CLK_OFF) != 0U) break;
+		if (ops->udelay) ops->udelay(ops->ctx, 10U);
+	}
+}
+
+static int
+enable_branch(const struct baldur_cam_clk_ops *ops,
+              bool is_gcc,
+              uint32_t off,
+              uint32_t own_bit,
+              struct baldur_cam_clk_state *st)
+{
+	uint32_t cur = is_gcc ? ops->gcc_rd32(ops->ctx, off) : ops->camcc_rd32(ops->ctx, off);
+	if (cur == 0xFFFFFFFFU) {
+		st->last_reg = off;
+		st->last_val = cur;
+		return -1;
+	}
+	const bool was_enabled = (cur & BALDUR_CAM_CBCR_ENABLE) != 0U;
+	if (wait_cbcr_on(ops, is_gcc, off, st) != 0) {
+		if (!was_enabled) cbcr_off(ops, is_gcc, off);
+		return -1;
+	}
+	if (!was_enabled) {
+		st->owned_mask |= own_bit;
+	}
+	return 0;
+}
+
+static int
+set_rcg2_xo(const struct baldur_cam_clk_ops *ops,
+            uint32_t cmd_off,
+            uint32_t cfg_off,
+            uint32_t *saved_cfg_out,
+            bool *saved_flag_out,
+            struct baldur_cam_clk_state *st)
+{
+	uint32_t cur_cfg = ops->camcc_rd32(ops->ctx, cfg_off);
+	uint32_t cur_cmd = ops->camcc_rd32(ops->ctx, cmd_off);
+	if (cur_cfg == 0xFFFFFFFFU || cur_cmd == 0xFFFFFFFFU) {
+		st->last_reg = cmd_off;
+		st->last_val = cur_cmd;
+		return -1;
+	}
+	*saved_cfg_out  = cur_cfg;
+	*saved_flag_out = true;
+
+	/* Select BI_TCXO (parent_src=0, hid_div=0 -> bypass 19.2 MHz, mode=0). */
+	uint32_t new_cfg = cur_cfg & ~0x0000371FU;
+	ops->camcc_wr32(ops->ctx, cfg_off, new_cfg);
+	ops->camcc_wr32(ops->ctx, cmd_off, cur_cmd | BALDUR_CAM_RCGR_UPDATE);
+
+	for (unsigned i = 0U; i < 500U; ++i) {
+		uint32_t c = ops->camcc_rd32(ops->ctx, cmd_off);
+		if (c != 0xFFFFFFFFU && (c & BALDUR_CAM_RCGR_UPDATE) == 0U) {
+			return 0;
+		}
+		if (ops->udelay) ops->udelay(ops->ctx, 10U);
+	}
+	st->last_reg = cmd_off;
+	st->last_val = ops->camcc_rd32(ops->ctx, cmd_off);
+	return -1;
+}
+
+static int
+enable_titan_top_gdsc(const struct baldur_cam_clk_ops *ops,
+                      struct baldur_cam_clk_state *st)
+{
+	uint32_t gdscr = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR);
+	uint32_t cfg   = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR);
+	if (gdscr == 0xFFFFFFFFU || cfg == 0xFFFFFFFFU) {
+		st->last_reg = BALDUR_CAMCC_TITAN_TOP_GDSCR;
+		st->last_val = gdscr;
+		return -1;
+	}
+	if ((gdscr & BALDUR_CAM_GDSCR_SW_COLLAPSE) == 0U &&
+	    (cfg & BALDUR_CAM_GDSCR_PWR_ON) != 0U) {
+		return 0;
+	}
+
+	/* Program Kaanapali wait timings [27:16] and clear SW_COLLAPSE + HW_CONTROL
+	 * (matching live-verified SM8850P sequence in BaldurIrisClock.c). */
+	uint32_t next = (gdscr & ~(BALDUR_CAM_GDSCR_SW_COLLAPSE |
+	                           BALDUR_CAM_GDSCR_HW_CONTROL |
+	                           BALDUR_CAM_TITAN_GDSC_WAIT_MASK)) |
+	                BALDUR_CAM_TITAN_GDSC_WAITS;
+	ops->camcc_wr32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR, next);
+
+	for (unsigned i = 0U; i < 1000U; ++i) {
+		cfg = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR);
+		if (cfg != 0xFFFFFFFFU && (cfg & BALDUR_CAM_GDSCR_PWR_ON) != 0U) {
+			uint32_t cur = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR);
+			ops->camcc_wr32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR,
+			                cur | BALDUR_CAM_GDSCR_RETAIN_FF);
+			st->owned_mask |= BALDUR_CAM_CLK_OWN_TITAN_GDSC;
+			if (ops->udelay) ops->udelay(ops->ctx, 50U);
+			return 0;
+		}
+		if (ops->udelay) ops->udelay(ops->ctx, 10U);
+	}
+
+	/* Roll back SW_COLLAPSE on timeout */
+	ops->camcc_wr32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR, gdscr);
+	st->last_reg = BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR;
+	st->last_val = cfg;
+	return -1;
+}
+
+int
+baldur_cam_clk_cci2_enable(const struct baldur_cam_clk_ops *ops,
+                           struct baldur_cam_clk_state *st)
+{
+	if (!ops || !st || !ops->gcc_rd32 || !ops->gcc_wr32 ||
+	    !ops->camcc_rd32 || !ops->camcc_wr32) {
+		return BALDUR_CAM_CLK_ERR_ARG;
+	}
+	memset(st, 0, sizeof(*st));
+
+	int err = BALDUR_CAM_CLK_OK;
+
+	/* 1. GCC camera bus & XO clocks (mandatory before any CAMCC MMIO access) */
+	if (enable_branch(ops, true, BALDUR_GCC_CAMERA_AHB_CBCR, BALDUR_CAM_CLK_OWN_GCC_AHB, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_GCC_AHB;
+		goto fail;
+	}
+	if (enable_branch(ops, true, BALDUR_GCC_CAMERA_XO_CBCR, BALDUR_CAM_CLK_OWN_GCC_XO, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_GCC_XO;
+		goto fail;
+	}
+
+	/* 2. CAMCC critical GDSC/DRV/sleep branches */
+	if (enable_branch(ops, false, BALDUR_CAMCC_DRV_XO_CBCR, BALDUR_CAM_CLK_OWN_DRV_XO, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_DRV_XO;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_DRV_AHB_CBCR, BALDUR_CAM_CLK_OWN_DRV_AHB, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_DRV_AHB;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_GDSC_CBCR, BALDUR_CAM_CLK_OWN_GDSC_CBCR, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_GDSC_CBCR;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_SLEEP_CBCR, BALDUR_CAM_CLK_OWN_SLEEP_CBCR, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_SLEEP_CBCR;
+		goto fail;
+	}
+
+	/* 3. Power up TITAN_TOP_GDSC FIRST (caller holds mmcx>=NOM, mxc>=NOM, MM1).
+	 *    CAM_CC_CAM_TOP_AHB_CBCR (0x2137C) resides inside TITAN_TOP_GDSC and
+	 *    remains CLK_OFF (0x88000001) if enabled before the GDSC powers on. */
+	if (enable_titan_top_gdsc(ops, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_TITAN_GDSC;
+		goto fail;
+	}
+
+	/* 4. CAMCC slow AHB RCG2 -> BI_TCXO (19.2 MHz, zero PLL) + core/top AHB branches */
+	if (set_rcg2_xo(ops, BALDUR_CAMCC_SLOW_AHB_CMD_RCGR, BALDUR_CAMCC_SLOW_AHB_CFG_RCGR,
+	                &st->saved_slow_ahb_cfg, &st->saved_slow_ahb, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_SLOW_AHB_RCG;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_CORE_AHB_CBCR, BALDUR_CAM_CLK_OWN_CORE_AHB, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_CORE_AHB;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_CAM_TOP_AHB_CBCR, BALDUR_CAM_CLK_OWN_TOP_AHB, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_TOP_AHB;
+		goto fail;
+	}
+
+	/* 5. Configure CCI2 RCG2 to BI_TCXO (19.2 MHz) and enable CCI2 branch */
+	if (set_rcg2_xo(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR,
+	                &st->saved_cci2_cfg, &st->saved_cci2, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_CCI2_RCG;
+		goto fail;
+	}
+	if (enable_branch(ops, false, BALDUR_CAMCC_CCI_2_CBCR, BALDUR_CAM_CLK_OWN_CCI2_CBCR, st) != 0) {
+		err = BALDUR_CAM_CLK_ERR_CCI2_CBCR;
+		goto fail;
+	}
+
+	return BALDUR_CAM_CLK_OK;
+
+fail:
+	baldur_cam_clk_cci2_disable(ops, st);
+	return err;
+}
+
+void
+baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
+                            struct baldur_cam_clk_state *st)
+{
+	if (!ops || !st || !ops->gcc_rd32 || !ops->gcc_wr32 ||
+	    !ops->camcc_rd32 || !ops->camcc_wr32) {
+		return;
+	}
+
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CCI2_CBCR) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_CCI_2_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_TOP_AHB) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_CAM_TOP_AHB_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CORE_AHB) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_CORE_AHB_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_TITAN_GDSC) != 0U) {
+		uint32_t gdscr = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR);
+		if (gdscr != 0xFFFFFFFFU) {
+			ops->camcc_wr32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR,
+			                (gdscr & ~BALDUR_CAM_GDSCR_HW_CONTROL) | BALDUR_CAM_GDSCR_SW_COLLAPSE);
+			for (unsigned i = 0U; i < 500U; ++i) {
+				uint32_t cfg = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_CFG_GDSCR);
+				if ((cfg & BALDUR_CAM_GDSCR_PWR_ON) == 0U) break;
+				if (ops->udelay) ops->udelay(ops->ctx, 10U);
+			}
+		}
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_SLEEP_CBCR) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_SLEEP_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_GDSC_CBCR) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_GDSC_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_DRV_AHB) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_DRV_AHB_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_DRV_XO) != 0U) {
+		cbcr_off(ops, false, BALDUR_CAMCC_DRV_XO_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_GCC_XO) != 0U) {
+		cbcr_off(ops, true, BALDUR_GCC_CAMERA_XO_CBCR);
+	}
+	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_GCC_AHB) != 0U) {
+		cbcr_off(ops, true, BALDUR_GCC_CAMERA_AHB_CBCR);
+	}
+	st->owned_mask = 0U;
+}
