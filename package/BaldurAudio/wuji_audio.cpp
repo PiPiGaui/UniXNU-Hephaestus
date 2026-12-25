@@ -92,7 +92,7 @@ struct WujiAudioState {
 	uint32_t bootMode;     /* 0=off, 1=probe only, 2=full */
 	uint64_t dmaPa;        /* default 0xD0000000 */
 	uint16_t streamBits;   /* 16 or 24 */
-	uint8_t  initVolPct;   /* default 40% */
+	uint8_t  initVolPct;   /* default 88% (-12.5 dB; safely below -6 dB hardware cap) */
 	uint32_t apmSrcPort;   /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
 	uint32_t prmSrcPort;   /* default WUJI_GPR_PORT_PRM (2); overridable via audio-gpr-port */
 	uint32_t dataSrcPort;  /* default WUJI_GPR_PORT_APM (1); overridable via audio-gpr-port */
@@ -677,14 +677,15 @@ hal_gain_q24_to_hw_pct(uint32_t gain_q24, uint8_t max_pct)
 	if (gain_q24 >= 0x01000000U) {
 		return max_pct;
 	}
-	/* HAL already applies the perceptual dB curve to PCM in gOut; track hardware
-	 * attenuation gently (~10 pct per 6 dB octave, pure integer) to lower analog
-	 * noise floor at quiet levels without double-attenuating mid-range playback. */
+	/* ShengAudioPlugIn already applies macOS's perceptual dB volume curve to PCM
+	 * in gOut. Keep hardware attenuation gentle (-2 pct per 6 dB octave, clamped
+	 * at max_pct / 2) so mid-volume playback never double-attenuates to -60 dB. */
 	const uint32_t bit = 31U - (uint32_t)__builtin_clz(gain_q24);
 	const uint32_t octaves_down = (bit < 24U) ? (24U - bit) : 0U;
-	const uint32_t drop = octaves_down * 10U;
-	if (drop >= (uint32_t)max_pct) {
-		return 1U;
+	const uint32_t drop = octaves_down * 2U;
+	const uint32_t floor_pct = (max_pct > 1U) ? ((uint32_t)max_pct / 2U) : 1U;
+	if (drop >= (uint32_t)max_pct || ((uint32_t)max_pct - drop) < floor_pct) {
+		return (uint8_t)floor_pct;
 	}
 	return (uint8_t)((uint32_t)max_pct - drop);
 }
@@ -1053,6 +1054,9 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		return false;
 	}
 
+	if (!for_tone) {
+		sync_hal_volume_mute(st);
+	}
 	{
 		struct wuji_aw88480_drv_status as;
 		wuji_aw88480_drv_get_status(&as);
@@ -1060,10 +1064,6 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		              (unsigned)as.left_state, (unsigned)as.left_sysst, (unsigned)as.left_atten,
 		              (unsigned)as.right_state, (unsigned)as.right_sysst, (unsigned)as.right_atten,
 		              (unsigned)as.volume_pct);
-	}
-
-	if (!for_tone) {
-		sync_hal_volume_mute(st);
 	}
 	if (st->ctl) {
 		__atomic_or_fetch(&st->ctl->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
@@ -1469,7 +1469,7 @@ wuji_audio_start(void)
 	st->bootMode    = mode;
 	st->dmaPa       = WUJI_AR_DMA_PA_DEFAULT;
 	st->streamBits  = 16U;
-	st->initVolPct  = 40U;
+	st->initVolPct  = 88U;
 	st->apmSrcPort  = WUJI_GPR_PORT_APM; /* 1U: Kaanapali ADSP APM service port (patch 0076) */
 	st->prmSrcPort  = WUJI_GPR_PORT_PRM; /* 2U: Kaanapali ADSP PRM service port */
 	st->dataSrcPort = WUJI_GPR_PORT_APM; /* 1U default; override via audio-gpr-port=0x2001 */
