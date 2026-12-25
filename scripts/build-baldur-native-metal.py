@@ -187,6 +187,8 @@ def main():
                         help="test generation-stamped resource and read caches from NativeMetal PR 100")
     parser.add_argument("--texture-key-cache", action="store_true",
                         help="test reuse of the private texture shape in the render descriptor key")
+    parser.add_argument("--buffer-shape", action="store_true",
+                        help="reuse the private descriptor shape on directly pinned linear views (includes --texture-key-cache)")
     parser.add_argument("--descriptor-snapshot", action="store_true",
                         help="compare A840 texture inputs directly and publish the descriptor once (includes --texture-key-cache)")
     parser.add_argument("--pass-index", action="store_true",
@@ -220,6 +222,8 @@ def main():
     parser.add_argument("--submission-timing", action="store_true",
                         help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
     args = parser.parse_args()
+    if args.buffer_shape and args.descriptor_snapshot:
+        parser.error("--buffer-shape and --descriptor-snapshot select different descriptor caches")
     if (args.dual or args.edge) and not args.r54:
         parser.error("--dual and --edge require --r54")
     scripts, out = args.tree / "scripts", args.out
@@ -238,7 +242,7 @@ def main():
     run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-timing.patch", cwd=src)
     if args.planner_cache:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-planner.patch", cwd=src)
-    if args.texture_key_cache or args.descriptor_snapshot:
+    if args.texture_key_cache or args.descriptor_snapshot or args.buffer_shape:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-texture.patch", cwd=src)
     if args.pass_index:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-pass-index.patch", cwd=src)
@@ -270,6 +274,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-ws-work.patch", cwd=src)
     if args.submission_timing:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-submission-timing.patch", cwd=src)
+    if args.buffer_shape:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-buffer-shape.patch", cwd=src)
     if args.descriptor_snapshot:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-descriptor-snapshot.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
