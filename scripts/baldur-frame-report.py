@@ -276,15 +276,54 @@ def window_pool(lines):
               f" relock_ms={wait/1e6:.3f} overlap={overlap}")
 
 
+def delivery_parts(series, n, copy, notify):
+    """Validate the active copy-to-validation gaps in one R145 batch."""
+    if n not in series["pace"] or n not in series["delivery"]:
+        raise ValueError(f"missing pace or delivery for batch {n}")
+    pace_at, pace = series["pace"][n]
+    mark, row = series["delivery"][n]
+    if not copy <= pace_at <= mark <= notify:
+        raise ValueError(f"out-of-order delivery markers for batch {n}")
+    count, avg = int(pace["gap_n"]), int(pace["gap_avg"])
+    values = tuple(int(row[k]) for k in
+                   ("paired", "missing", "early", "before_us", "parent_us", "after_us",
+                    "parent_max", "after_max"))
+    paired, missing, early, before, parent, after, pmax, amax = values
+    measured = before + parent + after
+    # gap_avg is rounded down, not an exact total. Each missing sample
+    # contributed between zero and 100 ms to the original active gap sum.
+    if (min(values) < 0 or count != paired+missing or count > 120 or early > paired or
+            not 0 <= avg <= 100000 or (not count and avg) or
+            measured > 100000*paired or measured > count*avg+max(0, count-1) or
+            measured + 100000*missing < count*avg or
+            pmax > 100000 or amax > 100000 or not pmax <= parent <= pmax*paired or
+            not amax <= after <= amax*(paired-early)):
+        raise ValueError(f"inconsistent delivery accounting for batch {n}")
+    return values
+
+
+def delivery_report(parts):
+    if not parts:
+        print("dp-delivery complete_batches=0")
+        return
+    paired, missing, early, before, parent, after, pmax, amax = zip(*parts)
+    n = sum(paired)
+    print(f"dp-delivery complete_batches={len(parts)} paired={n} missing={sum(missing)}"
+          f" early={sum(early)}")
+    if n:
+        print(f"dp-paired before_mean_us={sum(before)/n:.2f} parent_mean_us={sum(parent)/n:.2f}"
+              f" after_mean_us={sum(after)/n:.2f} parent_max_us={max(pmax)} after_max_us={max(amax)}")
+
+
 def dp_clock_report(path, begin, bounds):
     """Correlate timestamped batch markers in one unchanged 4K or other DP stream."""
     if len(bounds) < 2:
         raise ValueError("DP clock comparison needs two or more confirmed flips")
     # A reset of the DP route restarts cadence, but not the global counter.
     # Learn the offset from observed confirmations. Never match by ID alone.
-    series = {k: {} for k in ("cadence", "batch", "notify")}
+    series = {k: {} for k in ("cadence", "batch", "notify", "pace", "delivery")}
     pattern = re.compile(r"^\[\s*(\d+)\.(\d{6})\]: BALDUR-(?:DP|EXTDISP): "
-                         r"(cadence|batch|notify)=(\d+) (.*)$")
+                         r"(cadence|batch|notify|pace|delivery)=(\d+) (.*)$")
     for line in path.read_text(encoding="utf-8").splitlines():
         m = pattern.match(line)
         if not m:
@@ -298,7 +337,7 @@ def dp_clock_report(path, begin, bounds):
             raise ValueError("invalid or repeated DP batch ID")
         series[kind][n] = (stamp, fields(rest))
     starts = [lo for lo, _ in bounds]
-    results, offset, prev = [], None, None
+    results, parts, offset, prev = [], [], None, None
     for n, (stamp, _) in series["cadence"].items():
         i = bisect_right(starts, stamp)-1
         if (i < 0 or stamp > bounds[i][1] or (i and stamp <= bounds[i-1][1])):
@@ -320,10 +359,20 @@ def dp_clock_report(path, begin, bounds):
         if (int(batch["drops"]) or int(signal["failed"]) or int(signal["released"]) != 120
                 or not stamp <= copy <= notify <= lo):
             raise ValueError("unconfirmed DP submission order or release")
+        if series["delivery"]:
+            values = delivery_parts(series, n, copy, notify)
+            # The first partial batch may include warm-up and a prior idle gap.
+            # Account only windows with the preceding cadence boundary in view.
+            if i >= 120:
+                parts.append(values)
         results.append((n, copy-stamp, notify-copy, lo-copy, hi-copy))
     if len(results) < 2:
         raise ValueError("need at least two matched DP batches from the same boot and stream")
     print(f"dp-clock batches={len(results)} cadence_offset={offset}")
+    if series["delivery"]:
+        delivery_report(parts)
+    else:
+        print("dp-delivery unavailable")
     for n, earlier, release, lo, hi in results:
         print(f"dp-marker batch={n} after_cadence_us={earlier//1000}"
               f" to_notify_us={release//1000} to_next_confirm_ms={lo/1e6:.3f}..{hi/1e6:.3f}")
@@ -870,7 +919,7 @@ def main():
                         help="match one R83 window log and its own shorter R75 panel trace")
     parser.add_argument("--rotation", type=Path)
     parser.add_argument("--dp-clock", type=Path,
-                        help="timestamped DP cadence, batch and notify lines from the same boot and stream")
+                        help="timestamped DP cadence, batch, pace, delivery and notify lines from one boot and stream")
     parser.add_argument("--ws-profile", type=Path, help="WindowServer CPU timeline or standalone R101 work sample")
     args = parser.parse_args()
     if args.dp_clock and (args.iomfb or args.rotation or args.match_iomfb or args.ws_profile):
