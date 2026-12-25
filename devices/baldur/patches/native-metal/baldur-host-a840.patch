@@ -1,4 +1,5 @@
 Baldur: select A840 when creating the host mock and verify both chip IDs.
+Check the host memory class and the matching layout across purge and restore.
 
 Copyright (c) 2026, UniXNU contributors. All rights reserved.
 
@@ -86,3 +87,102 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      Class cls = nm_v2_metal_device_class();
      if (!cls) return nil;
      id deviceObj = [[cls alloc] init];
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -49089,6 +49089,15 @@
+     if (state) state->_registryID = registryID;
+ }
+
++extern "C" uint32_t baldur_host_layout_device(id<MTLDevice> device, uint64_t *vaBytes) {
++    NMV2DeviceState *st=nm_v2_state(device);
++    NmV2DeviceInfo info{};
++    if (!st || nm_v2_device_get_info(st->_dev,&info)!=NM_V2_OK ||
++        info.chip_id!=st->_devInfo.chip_id || info.va_size!=st->_devInfo.va_size) return 0;
++    *vaBytes=info.va_size;
++    return info.chip_id;
++}
++
+ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t chipId) {
+     NMV2DeviceState *state = nm_v2_state(device);
+     if (!state) return 0u;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2577,6 +2577,8 @@
+     printf("PASS: CPU-side command-buffer error preserves shared descriptor arena\n");
+ }
+
++extern "C" uint32_t baldur_host_layout_device(id<MTLDevice> device, uint64_t *vaBytes);
++
+ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     // 1. PR #69 advertises Metal3 + Mac2, shared texture handles + GL caps.
+     assert([dev supportsFamily:MTLGPUFamilyMetal3]);
+@@ -2589,9 +2591,27 @@
+     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
+     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+
+-    // 2. Working set cap is bounded <= 5.5 GiB (PR #69 ceiling).
+-    const uint64_t ws = [dev recommendedMaxWorkingSetSize];
+-    assert(ws > 0ULL && ws <= 5632ULL * 1024ULL * 1024ULL);
++    // 2. The host mock uses the Mac's physical memory, not the tablet's.
++    // Keep the 5.5 GiB ceiling for the 16 GiB class. Check the actual
++    // recommendation against RAM and the reported address space.
++    uint64_t vaBytes=0;
++    const uint32_t chip=baldur_host_layout_device(dev,&vaBytes);
++    const bool a840=chip==NM_AIR_CHIP_ADRENO_840;
++    assert(a840 || chip==NM_AIR_CHIP_ADRENO_740);
++    constexpr uint64_t mib=1ULL<<20;
++    const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
++    uint64_t expected=std::min<uint64_t>(ram/2,5632*mib);
++    if (ram<=9216*mib) expected=std::min<uint64_t>(ram/4,1536*mib);
++    if (ram>=20480*mib) {
++        assert(vaBytes>=1024*mib);
++        expected=std::min<uint64_t>(12288*mib,std::min(ram/2,vaBytes*3/4));
++        expected=std::max<uint64_t>(2048*mib,expected);
++    }
++    const char *overrideMb=getenv("NATIVE_METAL_WORKING_SET_MB");
++    const uint64_t mb=overrideMb ? strtoull(overrideMb,nullptr,10) : 0;
++    if (mb>=128 && mb<=16384) expected=mb*mib;
++    const uint64_t ws=[dev recommendedMaxWorkingSetSize];
++    assert(ws>0 && ws==expected);
+
+     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
+     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
+@@ -2747,23 +2767,32 @@
+     [dShared replaceRegion:MTLRegionMake2D(20, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:16 * 4];
+     [dShared replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:depthPixels.data() bytesPerRow:4];
+
+-    // 8. r4-fix1 MUST-FIX #5: UBWC 4.0 Private texture (>64 KiB so standalone UBWC4) purge/restore preserves NM_LAYOUT_UBWC_4 (2) & 0x1F flags.
++    // 8. A740 expects UBWC 4. A840 forbids it. Use a standalone
++    // allocation below the optional 256-pixel BGRA tiling experiment.
+     {
++        const NSUInteger side=a840 ? 192 : 256;
++        const uint16_t layout=a840 ? NM_LAYOUT_LINEAR : NM_LAYOUT_UBWC_4;
++        uint32_t descriptor[16]{};
+         MTLTextureDescriptor *uDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+-                                                                                         width:256 height:256 mipmapped:NO];
++                                                                                         width:side height:side mipmapped:NO];
+         uDesc.storageMode = MTLStorageModePrivate;
+         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
+         assert(uTex != nil && uTex.allocatedSize > 0);
+-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
++        assert(nm_v2_host_test_texture_layout(uTex)==layout);
++        assert(nm_v2_host_test_texture_pack_a740_desc(uTex,descriptor));
+         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++        assert(!nm_v2_host_test_texture_pack_a740_desc(uTex,descriptor));
+         SEL gaSel = sel_registerName("gpuAddress");
+         assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
+         assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+         assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
++        assert(nm_v2_host_test_texture_layout(uTex)==layout);
++        assert(nm_v2_host_test_texture_pack_a740_desc(uTex,descriptor));
++        printf("host purge chip=%08x cap_mib=%llu layout=%u side=%u\n",chip,
++               (unsigned long long)(ws/mib),unsigned(layout),unsigned(side));
+     }
+
+     // 9. r4-fix1 MUST-FIX #6: Buffer child-texture pin blocks purge until child texture deallocates, then re-tracks Volatile.
