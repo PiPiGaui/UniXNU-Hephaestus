@@ -518,75 +518,90 @@ int main(void) {
     /* Tick 1 & 2: seed IIR at 90.0 C (no throttle below 95 C); DDR at 93.0 C -> cool */
     set_gpuss_all(900, GPUSS_ALL);
     set_ddr_ch11(930, true);
-    gpu_thermal_sample(&s, top);
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 0u && s.filt_valid && s.filt_dc == 900);
     assert(s.ddr_valid && !s.ddr_hot);
 
     /* Single-tick spike to 96.0 C smoothed -> (3*900 + 960 + 2)/4 = 915 < 950 => NO Tier 1 chatter! */
     set_gpuss_all(960, GPUSS_ALL);
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 0u && s.filt_dc == 915);
 
     /* Sustained 96.5 C enters Tier 1 with 15-tick dwell */
     set_gpuss_all(965, GPUSS_ALL);
-    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top);
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
 
     /* Immediate cooling to 89.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
     set_gpuss_all(890, GPUSS_ALL);
     for (int k = 0; k < 15; ++k) {
-        gpu_thermal_sample(&s, top);
+        gpu_thermal_sample(&s, top, true);
         assert(s.tier == 1u);
     }
     /* Incomplete (<11 ch) scan MUST NEVER relax Tier 1 */
     set_gpuss_all(850, GPUSS_ALL & ~(1u << 3));
     for (int k = 0; k < 5; ++k) {
-        gpu_thermal_sample(&s, top);
+        gpu_thermal_sample(&s, top, true);
         assert(s.tier == 1u);
     }
     /* Full 11-ch scan <= 92.0 C relaxes only after 3 consecutive cool ticks */
     set_gpuss_all(890, GPUSS_ALL);
-    gpu_thermal_sample(&s, top); assert(s.tier == 1u && s.cool_streak == 1u);
-    gpu_thermal_sample(&s, top); assert(s.tier == 1u && s.cool_streak == 2u);
-    gpu_thermal_sample(&s, top); assert(s.tier == 0u && s.cool_streak == 0u);
+    gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 1u);
+    gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 2u);
+    gpu_thermal_sample(&s, top, true); assert(s.tier == 0u && s.cool_streak == 0u);
 
     /* Safety invariant: raw peak >= 98.0 C escalates to Tier 2 with ZERO delay! */
     set_gpuss_all(985, GPUSS_ALL);
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 2u);
 
     /* Safety invariant: raw peak >= 101.0 C escalates to Tier 3 with ZERO delay! */
     set_gpuss_all(1015, GPUSS_ALL);
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 3u);
 
     /* CPU-proxy smoothing (mode 0, source == 2): single spike 90->96C stays Tier 0, sustained enters Tier 1 with dwell */
     memset(&s, 0, sizeof(s));
     gpuss_request = 0u;
+    baldur_screen_state = 0u;
     fake_cpu_dc = 900;
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.source == 2u && s.tier == 0u && s.cpu_filt_dc == 900);
     fake_cpu_dc = 960;
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 0u && s.cpu_filt_dc == 915);
     fake_cpu_dc = 965;
-    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top);
+    for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
     fake_cpu_dc = 985;
-    gpu_thermal_sample(&s, top);
+    gpu_thermal_sample(&s, top, true);
     assert(s.tier == 2u);
     fake_cpu_dc = 500;
+
+    /* R158: Panel-asleep active GPU overrides cool OPP0-parked CPU proxy even in default mode=0! */
+    memset(&s, 0, sizeof(s));
+    gpuss_request = 0u;
+    gpuss_asleep_enabled = 1u;
+    baldur_screen_state = 1u;
+    fake_cpu_dc = 520;
+    set_gpuss_all(985, GPUSS_ALL);
+    gpu_thermal_sample(&s, top, true);
+    assert(s.gpuss.valid && s.tier == 2u);
+    set_gpuss_all(1015, GPUSS_ALL);
+    gpu_thermal_sample(&s, top, true);
+    assert(s.tier == 3u);
+    baldur_screen_state = 0u;
 
     /* TSENS5 ch11 DDR hysteresis: >=95.0C sets ddr_hot, 93.0C stays hot, <=92.0C clears, invalid keeps fail-closed */
     memset(&s, 0, sizeof(s));
     gpuss_request = 0x102u;
     set_gpuss_all(500, GPUSS_ALL);
-    set_ddr_ch11(950, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(930, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && s.ddr_hot);
-    set_ddr_ch11(920, true); gpu_thermal_sample(&s, top); assert(s.ddr_valid && !s.ddr_hot);
-    set_ddr_ch11(955, true); gpu_thermal_sample(&s, top); assert(s.ddr_hot);
-    set_ddr_ch11(500, false); gpu_thermal_sample(&s, top); assert(!s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(950, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(930, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && s.ddr_hot);
+    set_ddr_ch11(920, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_valid && !s.ddr_hot);
+    set_ddr_ch11(955, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_hot);
+    set_ddr_ch11(500, false); gpu_thermal_sample(&s, top, true); assert(!s.ddr_valid && s.ddr_hot);
 
     puts("PASS GPUSS+CPU-Proxy Smoothing & TSENS5 DDR (95/98/101C tiers, IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay T2/T3, DDR 95/92C)");
     return 0;
@@ -775,7 +790,22 @@ int main(void) {
         }
     }
     assert(zc.hits > 1000ULL && zc.evictions > 1000ULL && zc.same_slot_rejects > 100ULL);
-    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu same_rej=%llu)\n",
+
+    /* 7. R158: ARMv8 SMMU TCR encoding & VFP=0 4K120 unsafe VSync flip window guard */
+    assert(((BALDUR_DPU_SMMU_TCR_64GB >> 30) & 3U) == 2U); /* TG1=4K (not reserved 0) */
+    assert(((BALDUR_DPU_SMMU_TCR_64GB >> 23) & 1U) == 1U); /* EPD1=1 */
+    assert(((BALDUR_DPU_SMMU_TCR_64GB >> 12) & 3U) == 2U); /* SH0=Outer */
+    assert(((BALDUR_DPU_SMMU_TCR_64GB >> 8)  & 15U) == 0U); /* ORGN0=IRGN0=NC */
+    assert((BALDUR_DPU_SMMU_TCR_64GB & 0x3FU) == 28U);     /* T0SZ=28 (36-bit VA) */
+    assert((BALDUR_DPU_SMMU_TCR2_40BIT & (1U << 4)) != 0U); /* AS=1 (16-bit ASID) */
+    for (uint32_t line = 0U; line <= 2300U; ++line) {
+        const bool want = (line < 2287U) && (line < 8U || line >= 2263U);
+        assert(baldur_dpu_line_in_unsafe_window(line, 2287U, 24U, 8U) == want);
+    }
+    assert(!baldur_dpu_line_in_unsafe_window(0U, 0U, 24U, 8U));
+    assert(!baldur_dpu_line_in_unsafe_window(5U, 20U, 24U, 8U));
+
+    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU/VSync-Guard (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu same_rej=%llu)\n",
            submits, vblanks, (unsigned long long)zc.hits, (unsigned long long)zc.evictions,
            (unsigned long long)zc.same_slot_rejects);
     return 0;

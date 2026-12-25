@@ -201,6 +201,7 @@ struct WujiBtState {
 	bool     ibsKeepAwake;
 	bool     coldHold;
 	uint64_t coldHoldUntil;
+	uint32_t activeConns;
 	bool     ready;
 	uint64_t ibsSleepSuppressed;
 	uint64_t rxWakeInd;
@@ -1089,6 +1090,12 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 			rs = bytes[3];
 			st->lastRxOp = op;
 			st->lastRxStatus = rs;
+		} else if (evt == 0x03U && n >= 4U && bytes[3] == 0x00U) {
+			st->activeConns++;
+		} else if (evt == 0x3EU && n >= 5U && (bytes[3] == 0x01U || bytes[3] == 0x0AU) && bytes[4] == 0x00U) {
+			st->activeConns++;
+		} else if (evt == 0x05U && n >= 4U && bytes[3] == 0x00U && st->activeConns > 0U) {
+			st->activeConns--;
 		}
 		if (op && op == st->watchOp) st->watchOp = 0U;
 		if (st->tbDiag) {
@@ -1124,7 +1131,8 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return 0U;
-	const bool awake = st->ibsKeepAwake || (st->coldHoldUntil && nowNs(nullptr) < st->coldHoldUntil);
+	const bool awake = st->ibsKeepAwake || (st->coldHold && st->activeConns > 0U) ||
+	    (st->coldHoldUntil && nowNs(nullptr) < st->coldHoldUntil);
 	if (wuji_bt_should_suppress_ibs_sleep(awake, st->ready && !st->stage1Only && st->powered, p, n)) {
 		st->ibsSleepSuppressed++;
 		return 1U;
@@ -1420,6 +1428,7 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	st->service = false;
 	st->scanReplyBy = 0ULL;
 	st->coldHoldUntil = 0ULL;
+	st->activeConns = 0U;
 
 	int e = 0;
 	if (!st->stage1Only && st->core && st->geni.state != QBT_GENI_OFF) {

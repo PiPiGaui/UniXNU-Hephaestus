@@ -369,6 +369,7 @@ archives = [
   "build-baldur-audio.py",
   "build-baldur-usb-dp.py",
   "build-baldur-camera.py",
+  "build-baldur-video.py",
   "build-baldur-macos27-services.py",
   "build-baldur-gop-display.py",
 ]

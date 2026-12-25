@@ -34,6 +34,7 @@ extern "C" void baldur_bt_start(void) __attribute__((weak_import));
 extern "C" void baldur_audio_start(void) __attribute__((weak_import));
 extern "C" void baldur_usb_dp_start(void) __attribute__((weak_import));
 extern "C" void baldur_camera_start(void) __attribute__((weak_import));
+extern "C" void baldur_video_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" void native_baldur_a840_start(void) __attribute__((weak_import));
 extern "C" int baldur_a840_ready(void) __attribute__((weak_import));
@@ -310,6 +311,10 @@ extern "C" void native_baldur_services_start(void)
 
     if (baldur_camera_start) {
         baldur_camera_start();
+    }
+
+    if (baldur_video_start) {
+        baldur_video_start();
     }
 
     if (native_baldur_gop_display_start) {

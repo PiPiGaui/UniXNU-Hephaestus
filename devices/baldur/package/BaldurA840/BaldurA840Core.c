@@ -3702,7 +3702,7 @@ static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed
 static uint64_t gpu_stat_fast, gpu_stat_fallback;
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
-enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u };
+enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u, GPU_KICK_POWER = 8u };
 #define DCVS_TICK_MS        16u
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
@@ -3779,6 +3779,13 @@ void
 baldur_a840_kick_touch(void)
 {
 	if (__atomic_load_n(&gpu_touch_enabled, __ATOMIC_ACQUIRE)) gpu_dcvs_wake(GPU_KICK_TOUCH);
+}
+
+void baldur_a840_display_power_notify(void);
+void
+baldur_a840_display_power_notify(void)
+{
+	gpu_dcvs_wake(GPU_KICK_POWER);
 }
 
 static uint32_t
@@ -4946,19 +4953,23 @@ gpuss_smooth_ctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_gpu_therm_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, gpuss_smooth_ctl, "I", "This boot only: 0 raw GPUSS tiering, 1 IIR+dwell+confirm smoothing");
 
+static uint32_t gpuss_asleep_enabled = 1u;
+
 static void
-gpuss_poll(struct gpu_thermal_state *s)
+gpuss_poll(struct gpu_thermal_state *s, bool asleep_active)
 {
 	uint32_t request = __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE);
 	const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
-	const bool want_gpuss = (request & 3u) != 0;
+	const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
+	const bool allow_asleep = asleep_active && __atomic_load_n(&gpuss_asleep_enabled, __ATOMIC_ACQUIRE) != 0u;
+	const bool want_gpuss = (request & 3u) != 0 || (panel_asleep && allow_asleep);
 	const bool want_ddr = (bw_pol & GPU_BW_POLICY_DDR_DECOUPLE) != 0;
 	uint32_t full = s->gpuss.request == request ? s->gpuss.full : 0;
 	uint64_t prev = s->gpuss.stamp_us;
 	s->gpuss = (struct gpuss_sample){ .request = request, .hottest = -1000, .channel = -1 };
 	s->ddr_valid = false;
 	s->ddr_dc = -1000;
-	if ((!want_gpuss && !want_ddr) || (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
+	if ((!want_gpuss && !want_ddr) || (panel_asleep && !allow_asleep)) {
 		if (!want_ddr) s->ddr_hot = false;
 		return;
 	}
@@ -4971,7 +4982,7 @@ gpuss_poll(struct gpu_thermal_state *s)
 		/* TSENS5 ch11 (DDR): strictly read-only TM_Sn_STATUS read; fail-closed if invalid. */
 		const uint32_t st = gpu_rd(s->tm, 0xa0u + 4u * 11u);
 		if (st != 0xffffffffu && (st & (1u << 21)) &&
-		    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
+		    (allow_asleep || !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u))) {
 			const int32_t ddc = (int32_t)(st << 20) >> 20;
 			if (ddc > -400 && ddc < 1500) {
 				s->ddr_dc = ddc;
@@ -4996,7 +5007,7 @@ gpuss_poll(struct gpu_thermal_state *s)
 		v.valid |= 1u << i;
 	}
 	if (request != __atomic_load_n(&gpuss_request, __ATOMIC_ACQUIRE) ||
-	    (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) return;
+	    (!allow_asleep && (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u))) return;
 	uint64_t now;
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
 	v.stamp_us = now / 1000ull;
@@ -5007,12 +5018,12 @@ gpuss_poll(struct gpu_thermal_state *s)
 }
 
 static void
-gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
+gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top, bool asleep_active)
 {
 	uint32_t first = baldur_thermal_settings ? (baldur_thermal_settings() >> 8) & 0xffu : 0;
 	if (first < 55 || first > 95) first = 95;
 	const int32_t trips[] = { (int32_t)first * 10, 980, 1010 };
-	gpuss_poll(s);
+	gpuss_poll(s, asleep_active);
 	const bool smooth = __atomic_load_n(&gpuss_smooth_enabled, __ATOMIC_ACQUIRE) != 0u;
 	if (!s->gpuss.stamp_us || s->gpuss.request != s->filt_req) {
 		s->filt_valid = false;
@@ -5033,12 +5044,16 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 	int32_t eval_dc = (smooth && s->cpu_filt_valid) ? s->cpu_filt_dc : cpu_dc;
 	uint32_t source = cpu_dc == -1000 ? 0 : 2;
 	const bool mode2 = (s->gpuss.request & 3u) == 2u;
+	const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
+	const bool asleep_safety = panel_asleep && asleep_active &&
+	    __atomic_load_n(&gpuss_asleep_enabled, __ATOMIC_ACQUIRE) != 0u;
 	const bool full_gpuss = s->gpuss.valid == GPUSS_ALL && s->gpuss.channel >= 0 && s->gpuss.full > 0;
 	/* Require full coverage to replace the CPU proxy. Keep CPU protection
 	 * at the second and emergency trips. A partial scan may only raise
-	 * the temperature. Observation alone never changes this decision. */
-	if (mode2 && s->gpuss.channel >= 0 &&
-	    ((full_gpuss && cpu_dc < trips[1] && (s->tier < 2 || cpu_dc <= trips[1] - 30)) ||
+	 * the temperature. While screen-off with active GPU load, CPU is parked
+	 * at OPP0, so always allow read-only TSENS5 to raise above CPU proxy. */
+	if ((mode2 || asleep_safety) && s->gpuss.channel >= 0 &&
+	    ((mode2 && full_gpuss && cpu_dc < trips[1] && (s->tier < 2 || cpu_dc <= trips[1] - 30)) ||
 	     s->gpuss.hottest > cpu_dc)) {
 		raw_dc = s->gpuss.hottest;
 		eval_dc = (smooth && full_gpuss && s->filt_valid) ? s->filt_dc : raw_dc;
@@ -5060,7 +5075,7 @@ gpu_thermal_sample(struct gpu_thermal_state *s, uint32_t top)
 			s->cool_streak = 0;
 		} else {
 			/* Never relax a GPUSS tier on an incomplete (<11 ch) TSENS5 scan. */
-			const bool allow_cool = !mode2 || full_gpuss;
+			const bool allow_cool = (!mode2 && !asleep_safety) || full_gpuss;
 			if (tier && allow_cool && hot_dc <= trips[tier - 1] - 30) {
 				if (!smooth || (!s->hold_ticks && ++s->cool_streak >= 3u)) {
 					while (tier && hot_dc <= trips[tier - 1] - 30) tier--;
@@ -5517,6 +5532,51 @@ dpu_ext_smmu_stats_read SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_ext_smmu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, dpu_ext_smmu_stats_read, "A", "Baldur DPU13 external SMMU zero-copy slot cache and fault counters");
 
+extern size_t baldur_cam_run_phase0_census(char *dst, size_t cap) __attribute__((weak_import));
+extern size_t baldur_video_format_status(char *dst, size_t cap) __attribute__((weak_import));
+extern int baldur_video_trigger_probe(int mode) __attribute__((weak_import));
+
+static int
+cam_phase0_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[512];
+	size_t n = baldur_cam_run_phase0_census
+	    ? baldur_cam_run_phase0_census(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_cam_phase0, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cam_phase0_read, "A", "Baldur Camera Phase-0 strictly zero-write SPMI/cmd-db census");
+
+static int
+video_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[512];
+	size_t n = baldur_video_format_status
+	    ? baldur_video_format_status(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_video_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, video_status_read, "A", "Baldur Iris VPU 4.0 Phase-0 bring-up status and firmware version");
+
+static int
+video_probe_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = 0;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (!baldur_video_trigger_probe) return ENOTSUP;
+	return baldur_video_trigger_probe(val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_video_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, video_probe_ctl, "I", "One-shot opt-in Iris VPU 4.0 Phase-0 probe trigger (1=boot, 3=boot+cycle)");
+
 static void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
@@ -5543,7 +5603,10 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	uint32_t smooth_boot = 1u;
 	if (PE_parse_boot_argn("baldur-gpu-smooth", &smooth_boot, sizeof(smooth_boot)))
 		__atomic_store_n(&gpuss_smooth_enabled, smooth_boot ? 1u : 0u, __ATOMIC_RELEASE);
-	gpu_thermal_sample(&thermal, top);
+	uint32_t asleep_tsens_boot = 1u;
+	if (PE_parse_boot_argn("baldur-gpu-asleep-tsens", &asleep_tsens_boot, sizeof(asleep_tsens_boot)))
+		__atomic_store_n(&gpuss_asleep_enabled, asleep_tsens_boot ? 1u : 0u, __ATOMIC_RELEASE);
+	gpu_thermal_sample(&thermal, top, false);
 	const uint32_t start_cap = gpu_thermal_limit(&thermal);
 	const uint32_t initial = MIN(DCVS_INITIAL, top);
 	const uint32_t start_level = MIN(initial, start_cap);
@@ -5588,6 +5651,12 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	bool vote_fused = false;
 	uint32_t screenoff_clamp = 1u;
 	(void)PE_parse_boot_argn("baldur-a840-dcvs-screenoff", &screenoff_clamp, sizeof(screenoff_clamp));
+	/* Cap asleep (non-clamshell) GPU load to OPP10 (578 MHz / BW3) by default to
+	 * eliminate OPP1<->OPP18 current surges and asleep thermal runaway; 0 disables cap. */
+	uint32_t screenoff_max = MIN(10u, top);
+	if (PE_parse_boot_argn("baldur-a840-screenoff-max", &screenoff_max, sizeof(screenoff_max))) {
+		screenoff_max = MIN(screenoff_max, top);
+	}
 	__atomic_store_n(&gpu_touch_enabled, interactive, __ATOMIC_RELEASE);
 	for (;;) {
 		uint64_t deadline;
@@ -5750,54 +5819,73 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		if (active) {
 			idle_since = t;
 		}
-		thermal.elapsed_ns += ns;
-		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC) gpu_thermal_sample(&thermal, top);
-		const uint32_t cap = gpu_thermal_limit(&thermal);
 		const bool panel_asleep = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u) != 0u;
-		const bool screen_off = screenoff_clamp && panel_asleep;
-		if (screen_off && !queued) {
-			/* Keep GX/CX powered (never enter slumber here), clamp to OPP1 160 MHz. */
-			want = 1u;
-			floor = 1u;
-			tick_ms = DCVS_QUIET_MS;
-		} else {
-			want = MAX(want, floor);
-		}
-		stats.demand = want;
-		if (want > cap) clipped_ns += ns;
-		want = MIN(want, cap);
-		/* Keep the normal paired DDR vote as the minimum. During a UI
-		 * burst allow BW11, bounded by the same thermal/body/user cap
-		 * as GX. Do not resend an unchanged acknowledged pair. */
 		const uint32_t bw_pol = __atomic_load_n(&gpu_bw_policy, __ATOMIC_ACQUIRE);
 		bool dp_active = false;
+		const bool legacy_ext = (&native_external_display_active &&
+		    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
 		if (bw_pol & GPU_BW_POLICY_EXT_DP_FLOOR) {
 			uint64_t dp_under = 0;
 			const uint64_t dp_now = baldur_dp_latches ? baldur_dp_latches(&dp_under) : 0;
-			if (dp_baseline && dp_now != last_dp_latches && !panel_asleep) {
+			if (dp_baseline && dp_now != last_dp_latches && (!panel_asleep || legacy_ext)) {
 				dp_active_until = since + 150ull * NSEC_PER_MSEC;
 			}
 			last_dp_latches = dp_now;
 			dp_baseline = true;
-			if (panel_asleep) {
+			if (panel_asleep && !legacy_ext) {
 				dp_active_until = 0;
 			} else {
-				const bool legacy_ext = (&native_external_display_active &&
-				    __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0);
 				dp_active = legacy_ext || (dp_active_until != 0 && since < dp_active_until);
 			}
 		} else {
 			dp_baseline = false;
 			dp_active_until = 0;
+			dp_active = legacy_ext;
 		}
+		thermal.elapsed_ns += ns;
+		if (thermal.elapsed_ns >= 100ull * NSEC_PER_MSEC)
+			gpu_thermal_sample(&thermal, top, panel_asleep && active);
+		const uint32_t cap = gpu_thermal_limit(&thermal);
+		/* Clamshell mode (panel asleep with active external DP) keeps normal policy. */
+		const bool screen_off = screenoff_clamp && panel_asleep && !dp_active;
+		uint32_t eff_cap = cap;
+		if (screen_off) {
+			if (screenoff_max > 0u && screenoff_max < eff_cap) eff_cap = screenoff_max;
+			uint64_t idle_ns = 0;
+			if (!active) absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
+			if (!active && idle_ns >= 100ull * NSEC_PER_MSEC) {
+				/* Keep GX/CX powered (never enter slumber here), clamp to OPP1 160 MHz. */
+				want = 1u;
+				floor = 1u;
+				tick_ms = DCVS_QUIET_MS;
+			} else if (!active) {
+				/* 100 ms asleep hysteresis prevents OPP1<->OPPmax oscillation between sync CBs. */
+				want = MIN(cur, eff_cap);
+				floor = 1u;
+				tick_ms = DCVS_ACTIVE_MS;
+			} else {
+				/* Active asleep load: ignore wake/UI spike floor, scale purely on demand <= eff_cap. */
+				want = MAX(want, 1u);
+				floor = 1u;
+				tick_ms = DCVS_ACTIVE_MS;
+			}
+		} else {
+			want = MAX(want, floor);
+		}
+		stats.demand = want;
+		if (want > eff_cap) clipped_ns += ns;
+		want = MIN(want, eff_cap);
+		/* Keep the normal paired DDR vote as the minimum. During a UI
+		 * burst allow BW11, bounded by the same thermal/body/user cap
+		 * as GX. Do not resend an unchanged acknowledged pair. */
 		const uint8_t *bw_tbl = (bw_pol & GPU_BW_POLICY_TUNED) ? gpu_opp_bw_tuned : gpu_opp_bw;
-		uint32_t bw_cap = bw_tbl[cap - 1];
-		/* bit1: Tier 1 DDR decouple strictly requires TSENS5 ch11 valid & < 70 C
-		 * (hysteresis clear <= 67 C), screen on, tier == 1, and no body/user cap below
-		 * thermal.ceiling. Fail-closed to coupled bw_tbl[cap - 1] otherwise. */
+		uint32_t bw_cap = bw_tbl[eff_cap - 1];
+		/* bit1: Tier 1 DDR decouple strictly requires TSENS5 ch11 valid & < 92 C
+		 * (ddr_hot trips >= 95 C, clears <= 92 C), screen on, tier == 1, and no
+		 * body/user cap below thermal.ceiling. Fail-closed otherwise. */
 		if ((bw_pol & GPU_BW_POLICY_DDR_DECOUPLE) && !panel_asleep &&
-		    thermal.source != 0 && thermal.tier == 1u && cap == thermal.ceiling &&
-		    thermal.ddr_valid && !thermal.ddr_hot && thermal.ddr_dc < 700) {
+		    thermal.source != 0 && thermal.tier == 1u && eff_cap == thermal.ceiling &&
+		    thermal.ddr_valid && !thermal.ddr_hot && thermal.ddr_dc < 920) {
 			bw_cap = bw_tbl[top - 1];
 		}
 		uint32_t bw = bw_tbl[want - 1];
@@ -5853,7 +5941,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		stats.gpu_tier = thermal.tier;
 		stats.source = thermal.source;
 		stats.gpuss = thermal.gpuss;
-		stats.cap = cap;
+		stats.cap = eff_cap;
 		stats.thermal_cap = thermal.ceiling;
 		stats.ddr_dc = thermal.ddr_dc;
 		stats.ddr_valid = thermal.ddr_valid;

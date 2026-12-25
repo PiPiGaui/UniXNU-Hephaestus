@@ -42,6 +42,7 @@ extern "C" boolean_t pmap_valid_page(ppnum_t);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t);
 extern "C" int get_preemption_level(void);
 extern "C" void flush_dcache64(addr64_t, unsigned, int);
+extern "C" void clean_dcache64(addr64_t, unsigned, int);
 
 namespace {
 
@@ -99,7 +100,7 @@ struct DpRxCaps {
 struct DesktopFlush {
 	thread_call_t call;
 	unsigned mode;
-	bool busy;
+	bool busy, cleanOnly;
 	addr64_t address;
 	uint8_t *destination;
 	unsigned bytes, next, assisted;
@@ -118,6 +119,8 @@ static unsigned desktopBlocks(DesktopFlush &job)
 		const unsigned n = job.bytes - off < block ? job.bytes - off : block;
 		if (job.destination)
 			memcpy(job.destination + off, reinterpret_cast<const void *>(job.address + off), n);
+		else if (job.cleanOnly)
+			clean_dcache64(job.address + off, n, false);
 		else
 			flush_dcache64(job.address + off, n, false);
 		total += n;
@@ -383,6 +386,13 @@ struct AuxProbe {
 		baldur_boot_log("BALDUR-DP: FEC D0=%u one=%02x/%u pair=%02x,%02x/%u valid=%u stat280=%02x/%x rep=%02x hdr=%08x aux=%08x\n",
 		                (unsigned)awake, one, (unsigned)a, pair[0], pair[1], (unsigned)b, receiver.fecValid,
 		                fstat, sRc, rep, hdr, auxSt);
+		if (awake && receiver.dscValid) {
+			baldur_boot_log("BALDUR-DP: DSC D0 cap=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			                receiver.dsc[0], receiver.dsc[1], receiver.dsc[2], receiver.dsc[3],
+			                receiver.dsc[4], receiver.dsc[5], receiver.dsc[6], receiver.dsc[7],
+			                receiver.dsc[8], receiver.dsc[9], receiver.dsc[10], receiver.dsc[11],
+			                receiver.dsc[12], receiver.dsc[13], receiver.dsc[14], receiver.dsc[15]);
+		}
 		if (awake && (receiver.fecValid || receiver.dscValid)) {
 			IOLockLock(st->lock);
 			if (current() && st->edidLen) {
@@ -397,10 +407,19 @@ struct AuxProbe {
 	void readReceiver()
 	{
 		uint8_t ext[16] = {};
-		const bool hasExt = (caps[14] & 0x80U) && dpcd(true, 0x2200U, ext, sizeof(ext)) &&
-		    ext[0] >= caps[0] && ext[0] <= 0x22U &&
-		    (ext[1] == 6 || ext[1] == 10 || ext[1] == 20 || ext[1] == 30) &&
-		    ((ext[2] & 31) == 1 || (ext[2] & 31) == 2 || (ext[2] & 31) == 4);
+		bool hasExt = false;
+		if (caps[14] & 0x80U) {
+			for (unsigned tries = 0U; tries < 3U && current() && auxClocked(); ++tries) {
+				if (dpcd(true, 0x2200U, ext, sizeof(ext)) &&
+				    ext[0] >= caps[0] && ext[0] <= 0x22U &&
+				    (ext[1] == 6 || ext[1] == 10 || ext[1] == 20 || ext[1] == 30) &&
+				    ((ext[2] & 31) == 1 || (ext[2] & 31) == 2 || (ext[2] & 31) == 4)) {
+					hasExt = true;
+					break;
+				}
+				IOSleep(3);
+			}
+		}
 		// Capture the base pair before a four-lane probe installs extended
 		// capabilities. Do not change the published receiver structure.
 		dualHbr2 = caps[0] >= 0x12U && caps[1] >= 0x14U && (caps[2] & 31U) >= 2U;
@@ -777,6 +796,15 @@ struct AuxProbe {
 	{
 		uint8_t dummy = 0;
 		(void)transfer(false, true, 0x102U, &dummy, 1U);
+		/* Ensure sink is in D0 before reading extended DPCD 0x2200 / DSC / FEC caps. */
+		if (!(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U)) {
+			uint8_t pwr = 0U;
+			if (transfer(false, true, 0x600U, &pwr, 1U) == 0U && (pwr & 7U) == 2U) {
+				uint8_t d0 = static_cast<uint8_t>((pwr & ~7U) | 1U);
+				(void)transfer(false, false, 0x600U, &d0, 1U);
+				IOSleep(2);
+			}
+		}
 		uint32_t rc = 0;
 		for (unsigned n = 0; n < 8U && current(); ++n) {
 			rc = transfer(false, true, 0U, caps, sizeof(caps));
@@ -892,6 +920,7 @@ void dpWorkerThread(void *arg, wait_result_t)
 		IOLockLock(st->lock);
 		st->running = st->canSwitch = false;
 		st->switchRequested = 0;
+		IOLockWakeup(st->lock, &st->running, false);
 		while (!st->dirty) IOLockSleep(st->lock, &st->dirty, THREAD_UNINT);
 		st->dirty = false;
 		st->running = true;
@@ -905,12 +934,20 @@ void dpWorkerThread(void *arg, wait_result_t)
 			st->videoMode = st->wantMode;
 			pending = 0;
 		}
+		const bool changingNow = st->changing;
 		probe.modeIndex = st->videoMode;
 		probe.halfBlank = st->halfBlank;
 		probe.external = st->desktop;
 		probe.generation = __atomic_load_n(&st->generation, __ATOMIC_ACQUIRE);
 		const bool cancelled = pending == 11U && pendingGen == probe.generation && !st->desktop;
 		if (pending && pendingGen == probe.generation && !cancelled) probe.directRequest = pending;
+		else if (probe.external && changingNow && probe.video().splitDesktop()) {
+			/* Skip 1.0 s checkerboard TPG + 58 us hot-switch race on online 4K60<->4K120 switches. */
+			unsigned hotSwitch = 0U;
+			if (!PE_parse_boot_argn("tb-dp-hot-switch", &hotSwitch, sizeof(hotSwitch)) || !hotSwitch) {
+				probe.directRequest = 11U;
+			}
+		}
 		pending = 0;
 		IOLockUnlock(st->lock);
 		baldur_boot_log("BALDUR-DP: gen=%u connected=%u irq=%u mux=%u pin=%u reverse=%u\n",
@@ -1173,6 +1210,17 @@ extern "C" void baldur_dp_display_power(void)
 	                      st->online || st->changing || st->canSwitch)) {
 		const auto ev = st->alt;
 		refreshConnectorLocked(st, &ev);
+	}
+	if (asleep && st->running) {
+		AbsoluteTime deadline;
+		clock_interval_to_deadline(50U, kMillisecondScale, &deadline);
+		while (st->running) {
+			const int w = IOLockSleepDeadline(st->lock, &st->running, deadline, THREAD_UNINT);
+			if (w == THREAD_TIMED_OUT) break;
+		}
+		if (st->running) {
+			baldur_boot_log("BALDUR-DP: standby quiesce timed out (50ms) with worker still active\n");
+		}
 	}
 	IOLockUnlock(st->lock);
 }
@@ -1521,7 +1569,7 @@ extern "C" int baldur_dp_flush_pinned(const uint32_t *pages, unsigned count, uns
 // A null destination means clean AND invalidate. Only a separate second
 // invocation may read the source, after maintenance of the entire surface.
 static bool shareDesktopRange(DesktopFlush &job, const void *src, uint8_t *dst, unsigned bytes,
-                              unsigned *helperBytes, bool *canceled)
+                              unsigned *helperBytes, bool *canceled, bool cleanOnly = false)
 {
 	const addr64_t address = reinterpret_cast<addr64_t>(src);
 	if (!job.call || !src || !helperBytes || !canceled || (address & 4095U) ||
@@ -1532,6 +1580,7 @@ static bool shareDesktopRange(DesktopFlush &job, const void *src, uint8_t *dst, 
 
 	job.address = address;
 	job.destination = dst;
+	job.cleanOnly = cleanOnly;
 	job.bytes = bytes;
 	job.next = job.assisted = 0;
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -1543,6 +1592,7 @@ static bool shareDesktopRange(DesktopFlush &job, const void *src, uint8_t *dst, 
 	*helperBytes = __atomic_load_n(&job.assisted, __ATOMIC_ACQUIRE);
 	job.address = 0;
 	job.destination = nullptr;
+	job.cleanOnly = false;
 	__atomic_store_n(&job.busy, false, __ATOMIC_RELEASE);
 	return true;
 }
@@ -1553,7 +1603,27 @@ extern "C" bool baldur_dp_external_flush(const void *src, unsigned bytes, unsign
 	if (!st) return false;
 	const unsigned mode = __atomic_load_n(&st->flush.mode, __ATOMIC_ACQUIRE);
 	return (mode == 1U || mode == 4U) &&
-	       shareDesktopRange(st->flush, src, nullptr, bytes, helperBytes, canceled);
+	       shareDesktopRange(st->flush, src, nullptr, bytes, helperBytes, canceled, false);
+}
+
+extern "C" bool baldur_dp_external_clean_zc(const void *src, unsigned bytes, bool cleanOnly,
+                                            unsigned *helperBytes, bool *canceled)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	return shareDesktopRange(st->flush, src, nullptr, bytes, helperBytes, canceled, cleanOnly);
+}
+
+extern "C" bool baldur_dp_external_slot_ready(void)
+{
+	auto *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+	if (!st) return false;
+	IOLockLock(st->lock);
+	const bool ready = st->currentDesktop() && !st->reconnect &&
+	                   st->desktop && st->online && !st->changing &&
+	                   !st->writing && !st->queued && st->pendingZcMem == nullptr;
+	IOLockUnlock(st->lock);
+	return ready;
 }
 
 // Only the submitting thread owns these counters, under the writing lease.
@@ -1642,7 +1712,21 @@ static bool submitDesktop(const void *src, uint64_t bytes, uint32_t stride, uint
 			if (w == crop[2]) memcpy(out+left, in, 4U*w);
 			else {
 				uint64_t sx = step >> 1;
-				for (unsigned x = 0; x < w; ++x, sx += step) out[left+x] = in[sx >> 32];
+				unsigned x = 0U;
+				if (((uintptr_t)(out + left) & 7U) && w > 0U) {
+					out[left] = in[sx >> 32];
+					sx += step;
+					x = 1U;
+				}
+				for (; x + 1U < w; x += 2U) {
+					const uint32_t p0 = in[sx >> 32];
+					sx += step;
+					const uint32_t p1 = in[sx >> 32];
+					sx += step;
+					const uint64_t pair = (uint64_t)p0 | ((uint64_t)p1 << 32);
+					memcpy(out + left + x, &pair, sizeof(pair));
+				}
+				if (x < w) out[left + x] = in[sx >> 32];
 			}
 			if (left+w < width) fillBlack(out + left + w, width - left - w);
 		}

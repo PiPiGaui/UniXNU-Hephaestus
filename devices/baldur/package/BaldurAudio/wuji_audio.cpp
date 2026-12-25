@@ -120,6 +120,7 @@ struct WujiAudioState {
 	uint32_t                    micMemHandle;
 	bool                        micDmaMapped;
 	bool                        micGraphReady;
+	bool                        micGraphPrepared;
 	bool                        micRunning;
 	bool                        micHpfDone;
 	uint32_t                    micInFlight;
@@ -1025,15 +1026,24 @@ start_input_path(WujiAudioState *st)
 	uint32_t n1 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
 	                                    WUJI_AR_OP_GRAPH_PREPARE, WUJI_AR_SG_MIC);
 	if (!n1 || !send_apm_cmd(st, pkt, n1, WUJI_AR_OP_GRAPH_PREPARE)) {
-		wuji_boot_log("baldur-mic: startInput BE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
-		return;
+		if (!st->micGraphPrepared) {
+			wuji_boot_log("baldur-mic: startInput BE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+			return;
+		}
+		wuji_boot_log("baldur-mic: startInput repeat BE PREPARE st=0x%x (already prepared, continuing)\r\n",
+		              (unsigned)st->lastDspStatus);
 	}
 	uint32_t n2 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
 	                                    WUJI_AR_OP_GRAPH_PREPARE, WUJI_AR_SG_CAPTURE);
 	if (!n2 || !send_apm_cmd(st, pkt, n2, WUJI_AR_OP_GRAPH_PREPARE)) {
-		wuji_boot_log("baldur-mic: startInput FE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
-		return;
+		if (!st->micGraphPrepared) {
+			wuji_boot_log("baldur-mic: startInput FE PREPARE failed st=0x%x\r\n", (unsigned)st->lastDspStatus);
+			return;
+		}
+		wuji_boot_log("baldur-mic: startInput repeat FE PREPARE st=0x%x (already prepared, continuing)\r\n",
+		              (unsigned)st->lastDspStatus);
 	}
+	st->micGraphPrepared = true;
 	uint32_t n3 = wuji_ar_graph_command(pkt, sizeof(pkt), st->apmSrcPort, ++st->gprToken,
 	                                    WUJI_AR_OP_GRAPH_START, WUJI_AR_SG_CAPTURE);
 	if (!n3 || !send_apm_cmd(st, pkt, n3, WUJI_AR_OP_GRAPH_START)) {

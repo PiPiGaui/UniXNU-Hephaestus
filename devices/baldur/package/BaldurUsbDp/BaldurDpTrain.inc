@@ -291,7 +291,8 @@
 		const unsigned vt = video().vt();
 		const unsigned hz = video().t.refresh_hz;
 		const unsigned frameUs = (1000000U + hz - 1U) / hz;
-		const unsigned nearEnd = vt - (vt * hz * 2U / 1000U);
+		const unsigned leadLines = vt * hz * 4U / 1000U;
+		const unsigned nearEnd = leadLines < vt ? vt - leadLines : 0U;
 		uint32_t firstFrame = initial, earliest = ~0U, confirmed = 0;
 		unsigned rejected = 0;
 		for (;;) {
@@ -602,29 +603,37 @@
 			if (!flipped) break;
 			const uint64_t shownUs = dpMirror::nowUs();
 			latchUs += shownUs - startUs;
+			/* R158 (B3): Keep st->queued=true until SMMU slot state, previous
+			 * IOSurface completion, AND latchedSeq publication are all finished.
+			 * Prevents tbExtTimer from colliding with pending_slot >= 0 or reading
+			 * a stale latchedSeq before relbuf retirement. */
+			baldur_dpu_ext_zc_latched(isZc ? zcSlot : -1);
 			IOMemoryDescriptor *retireMem = nullptr;
 			IOLockLock(st->lock);
-			if (!isZc) st->backSlot ^= 1U;
-			st->queued = false;
 			if (isZc) {
 				retireMem = st->shownZcMem;
 				st->shownZcMem = zcMem;
-				st->pendingZc = false;
-				st->pendingZcIova = 0U;
-				st->pendingZcStride = 0U;
-				st->pendingZcSlot = -1;
-				st->pendingZcMem = nullptr;
 			} else if (st->shownZcMem) {
 				retireMem = st->shownZcMem;
 				st->shownZcMem = nullptr;
 			}
 			IOLockUnlock(st->lock);
-			baldur_dpu_ext_zc_latched(isZc ? zcSlot : -1);
 			if (retireMem) {
 				retireMem->complete(kIODirectionOut);
 				retireMem->release();
 			}
 			__atomic_store_n(&st->latchedSeq, frameSeq, __ATOMIC_RELEASE);
+			IOLockLock(st->lock);
+			if (!isZc) st->backSlot ^= 1U;
+			if (isZc) {
+				st->pendingZc = false;
+				st->pendingZcIova = 0U;
+				st->pendingZcStride = 0U;
+				st->pendingZcSlot = -1;
+				st->pendingZcMem = nullptr;
+			}
+			st->queued = false;
+			IOLockUnlock(st->lock);
 			baldur_external_latched(&video().t);
 			if (!(++flips % 120U)) {
 				baldur_boot_log("BALDUR-DP: independent flips=%u last120_ms=%llu latch_us=%u\n",
@@ -699,7 +708,7 @@
 			if (request) {
 				if (external && !(s[5] & 1U) && tick < 49U) continue;
 				if (!(s[5] & 1U) || !selectScanout()) {
-					if (missedRx) nextRequest = request;
+					if (missedRx || (external && request == 11U)) nextRequest = request;
 					baldur_boot_log("BALDUR-DP: INTF0 start refused gen=%u\n", generation);
 					break;
 				}
@@ -839,8 +848,16 @@
 			baldur_boot_log("BALDUR-DP: training stopped at %s gen_current=%u\n", stage, (unsigned)current());
 		}
 		const bool standby = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) != 0;
+		bool keepAwakeForSwitch = false;
+		if (st && !standby) {
+			IOLockLock(st->lock);
+			keepAwakeForSwitch = st->changing;
+			IOLockUnlock(st->lock);
+		}
 		if (current() && sinkChanged && auxClocked()) {
-			const uint8_t awakePower = (st->sleepD3 && (savedPower & 7U) == 2U) ?
+			/* Never push an awake monitor back into D3 (0x02) on teardown/mode-switch,
+			 * which drops DPCD 0x2200 HBR3 capabilities on the subsequent probe. */
+			const uint8_t awakePower = ((savedPower & 7U) == 2U) ?
 			                           static_cast<uint8_t>((savedPower & ~7U) | 1U) : savedPower;
 			const uint8_t targetPower = (st->sleepD3 && standby) ?
 			                            static_cast<uint8_t>((savedPower & ~7U) | 2U) : awakePower;
@@ -849,7 +866,7 @@
 			(void)dpcd(false, 0x100, savedConfig, 2);
 			(void)dpcd(false, 0x107, savedConfig + 7, 2);
 			if (caps[13] & 1) (void)put(0x10a, savedAssr);
-			(void)put(0x600, targetPower);
+			if (!keepAwakeForSwitch) (void)put(0x600, targetPower);
 		} else if (!current() && sinkChanged && st->sleepD3 && standby && auxClocked()) {
 			IOLockLock(st->lock);
 			const bool plugged = st->alt.connected;

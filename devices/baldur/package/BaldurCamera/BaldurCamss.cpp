@@ -14,6 +14,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -28,10 +29,11 @@
 
 namespace {
 
-/* SPMI v8 PPIDs verified from baldur-camera.dtsi (PMK8850 SID 0, PMH0110_I SID 8):
- * PMIC GPIO peripheral base = 0x88 + (gpio_num - 1). */
-constexpr uint32_t kPmkGpio1Ppid   = 0x088U; /* Rear MCLK (PMK8850@0 gpio1, func2) */
-constexpr uint32_t kPmkGpio8Ppid   = 0x08FU; /* Front MCLK (PMK8850@0 gpio8, func2) */
+/* SPMI v8 PPIDs verified from baldur-camera.dtsi + BaldurHardware.h:
+ *   - PMK8850 (SID 0) GPIO peripheral base is 0xB8 (gpio3 sleep clk = 0x0BA).
+ *   - PMH0110_I (SID 8) GPIO peripheral base is 0x88. */
+constexpr uint32_t kPmkGpio1Ppid   = 0x0B8U; /* Rear MCLK (PMK8850@0 gpio1, func2) */
+constexpr uint32_t kPmkGpio8Ppid   = 0x0BFU; /* Front MCLK (PMK8850@0 gpio8, func2) */
 constexpr uint32_t kPmhIGpio11Ppid = 0x892U; /* Rear RST (PMH0110_I@8 gpio11, active-low) */
 constexpr uint32_t kPmhIGpio12Ppid = 0x893U; /* Front RST (PMH0110_I@8 gpio12, active-low) */
 
@@ -136,9 +138,8 @@ bool mapAll(CamState *st)
 
 void powerSensor(bool rear, bool on)
 {
-	/* Enable/disable sensor rails + 19.2 MHz PMK8850 DIV_CLK1 MCLK + PMH0110_I active-low reset */
+	/* Enable/disable sensor rails (includes divclk1/C5A_E0) + PMK8850 MCLK + PMH0110_I RST. */
 	(void)baldur_rpmh_vote_camera_rails(rear, on);
-	(void)baldur_rpmh_vote_clk("DIV_CLK1", "div_clk1", on);
 	if (on) {
 		(void)baldur_spmi_set_gpio(0U, rear ? kPmkGpio1Ppid : kPmkGpio8Ppid, 0U, 2U, true);
 		(void)baldur_spmi_set_gpio(0U, rear ? kPmhIGpio11Ppid : kPmhIGpio12Ppid, 0U, 0x00U, false);
@@ -225,7 +226,65 @@ void camProbeThread(void *arg, wait_result_t)
 	thread_terminate(current_thread());
 }
 
+static char gCamPhase0Report[512] = "";
+
+void camPhase0CensusThread(void *, wait_result_t)
+{
+	IOSleep(2000);
+	char buf[512] = {};
+	(void)baldur_cam_run_phase0_census(buf, sizeof(buf));
+	thread_terminate(current_thread());
+}
+
 } /* namespace */
+
+extern "C" size_t
+baldur_cam_run_phase0_census(char *dst, size_t cap)
+{
+	/* Strictly zero-write census: SPMI Observer read + cmd-db read only.
+	 * Never touches CAMCC, CCI, VRM writes, SPMI writes, or Virtual UVC. */
+	static const struct { const char *tag; uint32_t ppid; } kPins[4] = {
+		{ "pmk1",  kPmkGpio1Ppid },
+		{ "pmk8",  kPmkGpio8Ppid },
+		{ "pmh11", kPmhIGpio11Ppid },
+		{ "pmh12", kPmhIGpio12Ppid },
+	};
+	char out[512];
+	int pos = snprintf(out, sizeof(out), "phase0=ro");
+	for (unsigned i = 0U; i < 4U && pos > 0 && (size_t)pos < sizeof(out); ++i) {
+		uint32_t apid = 0U, owner = 0xFFU;
+		uint8_t type = 0U, sub = 0U;
+		int rc = baldur_spmi_probe_channel(0U, kPins[i].ppid, &apid, &owner, &type, &sub);
+		pos += snprintf(out + pos, sizeof(out) - (size_t)pos,
+		                " %s(0x%03x)=%d:a%u/e%u/t%02x.%02x",
+		                kPins[i].tag, kPins[i].ppid, rc, apid, owner, type, sub);
+	}
+	static const struct { const char *n; const char *a; } kDb[] = {
+		{ "L10B_E0", "ldob10" }, { "L18B_E0", "ldob18" }, { "L16B_E0", "ldob16" },
+		{ "L11B_E0", "ldob11" }, { "L7B_E0",  "ldob7"  }, { "L6B_E0",  "ldob6"  },
+		{ "C5A_E0",  "divclk1" }, { "mmcx.lvl", nullptr }, { "mxc.lvl", nullptr },
+	};
+	for (unsigned i = 0U; i < sizeof(kDb) / sizeof(kDb[0]) && pos > 0 && (size_t)pos < sizeof(out); ++i) {
+		const uint32_t addr = baldur_cmddb_lookup(kDb[i].n, kDb[i].a);
+		pos += snprintf(out + pos, sizeof(out) - (size_t)pos, " %s=%x", kDb[i].n, addr);
+	}
+	if (pos < 0) pos = 0;
+	if ((size_t)pos >= sizeof(out)) pos = (int)sizeof(out) - 1;
+	out[pos] = '\0';
+
+	const bool first = (gCamPhase0Report[0] == '\0');
+	strlcpy(gCamPhase0Report, out, sizeof(gCamPhase0Report));
+	if (first) {
+		baldur_boot_log("BALDUR-CAM: %s\n", gCamPhase0Report);
+		if (IOService *res = IOService::getResourceService()) {
+			res->setProperty("BaldurCamPhase0", gCamPhase0Report);
+		}
+	}
+	if (dst && cap > 0U) {
+		return strlcpy(dst, gCamPhase0Report, cap);
+	}
+	return (size_t)pos;
+}
 
 extern "C" void
 baldur_cam_get_info(struct BaldurCameraInfo *out)
@@ -353,6 +412,14 @@ extern "C" void
 baldur_camera_start(void)
 {
 	if (__atomic_exchange_n(&gCamStarted, 1U, __ATOMIC_ACQ_REL)) return;
+	uint32_t probeArg = 0U;
+	if (PE_parse_boot_argn("cam-probe", &probeArg, sizeof(probeArg)) && probeArg == 1U) {
+		thread_t pth = nullptr;
+		if (kernel_thread_start(camPhase0CensusThread, nullptr, &pth) == KERN_SUCCESS) {
+			thread_deallocate(pth);
+		}
+		return;
+	}
 	uint32_t camArg = 0U;
 	if (!PE_parse_boot_argn("cam", &camArg, sizeof(camArg)) || camArg == 0U) return;
 

@@ -225,7 +225,9 @@ static void host_mmio_wr32(volatile uint8_t *b, uint32_t off, uint32_t v) {
 
 /* Unused subsystem link stubs */
 extern "C" {
+__attribute__((weak)) int native_ufs_part_find(const char *, uint32_t *, uint64_t *, uint64_t *) { return -1; }
 __attribute__((weak)) int native_ufs_part_find_ab(const char *, uint32_t *, uint64_t *, uint64_t *) { return 0; }
+__attribute__((weak)) char native_ufs_active_slot_suffix(void) { return 'a'; }
 __attribute__((weak)) int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) { return 0; }
 void baldur_cpufreq_schedule_start(void) {}
 int qcom_cmd_db_find(const uint8_t *, size_t, const char *, QcomRpmhResource *) { return QcomRpmhMissing; }
@@ -530,11 +532,21 @@ static void test_protected_vrm_rail_blocklist(MmioRegion &db, MmioRegion &rsc) {
     };
 
     for (const auto &b : blocked) {
-        /* enable=true MUST vote normally (3 commands: mode, mv, en=1) */
+        /* enable=true: L11B_E0 (internal panel core VDD) MUST be enable-only (1 cmd, never voltage write!);
+         * other protected shared rails vote normally when mv >= minMv (3 commands: mode, mv, en=1). */
         g_rsc_cmds.clear();
         assert(baldur_rpmh_vote_vrm(b.pri, b.alt, 1800U, 7U, true) == 0);
-        assert(g_rsc_cmds.size() == 3U);
-        assert(g_rsc_cmds[2].addr == b.addr + 4U && g_rsc_cmds[2].data == 1U);
+        if (strcmp(b.pri, "L11B_E0") == 0) {
+            assert(g_rsc_cmds.size() == 1U);
+            assert(g_rsc_cmds[0].addr == b.addr + 4U && g_rsc_cmds[0].data == 1U);
+            /* Also verify rear-cam 1072 mV request never mutates L11B_E0 voltage */
+            g_rsc_cmds.clear();
+            assert(baldur_rpmh_vote_vrm(b.pri, b.alt, 1072U, 7U, true) == 0);
+            assert(g_rsc_cmds.size() == 1U && g_rsc_cmds[0].addr == b.addr + 4U && g_rsc_cmds[0].data == 1U);
+        } else {
+            assert(g_rsc_cmds.size() == 3U);
+            assert(g_rsc_cmds[2].addr == b.addr + 4U && g_rsc_cmds[2].data == 1U);
+        }
 
         /* enable=false via primary name, alt_name, or null pair MUST be blocked (0 RSC writes!) */
         g_rsc_cmds.clear();
@@ -544,6 +556,11 @@ static void test_protected_vrm_rail_blocklist(MmioRegion &db, MmioRegion &rsc) {
         assert(baldur_rpmh_vote_vrm(nullptr, b.alt, 0U, 0U, false) == 0);
         assert(g_rsc_cmds.empty());
     }
+
+    /* Under-voltage request on shared rail L1D_E0 (< 1200 mV) MUST degrade to enable-only (1 cmd) */
+    g_rsc_cmds.clear();
+    assert(baldur_rpmh_vote_vrm("L1D_E0", "ldod1", 1000U, 5U, true) == 0);
+    assert(g_rsc_cmds.size() == 1U && g_rsc_cmds[0].addr == 0x30104U && g_rsc_cmds[0].data == 1U);
 
     /* Non-blocklisted rail (L3K_E1) MUST still emit addr+4 = 0 on enable=false */
     g_rsc_cmds.clear();
@@ -611,7 +628,7 @@ def main() -> int:
     assert old_rd in pwr_src and old_wr in pwr_src, "unexpected rd32/wr32 signature in BaldurPowerMgr.cpp"
     instrumented = (
         pwr_src
-        .replace("__attribute__((weak_import))", "")
+        .replace("__attribute__((weak_import))", "__attribute__((weak))")
         .replace(old_rd, "inline uint32_t rd32(volatile uint8_t *b, uint32_t off) { return host_mmio_rd32(b, off); }")
         .replace(old_wr, "inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v) { host_mmio_wr32(b, off, v); }")
     )
@@ -638,13 +655,16 @@ def main() -> int:
         harness = td / "test_pon.cpp"
         harness.write_text(HOST_HARNESS_CPP, encoding="utf-8")
         smem_obj = td / "smem.o"
+        super_obj = td / "super_ext4.o"
         exe = td / "test_pon"
 
         inc = [f"-I{td}", f"-I{ipc_dir}", f"-I{pkg_dir}"]
         subprocess.run([cc, "-std=c11", *common_flags, *inc, "-c",
                         str(ipc_dir / "BaldurQcomSmem.c"), "-o", str(smem_obj)], check=True)
+        subprocess.run([cc, "-std=c11", *common_flags, *inc, "-c",
+                        str(ipc_dir / "BaldurUfsSuperExt4.c"), "-o", str(super_obj)], check=True)
         subprocess.run([cxx, "-std=c++17", *common_flags, *inc,
-                        str(harness), str(smem_obj), "-o", str(exe)], check=True)
+                        str(harness), str(smem_obj), str(super_obj), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
     return 0
 

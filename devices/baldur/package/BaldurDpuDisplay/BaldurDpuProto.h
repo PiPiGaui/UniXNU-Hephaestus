@@ -152,8 +152,8 @@ extern "C" {
 #define BALDUR_DPU_SMMU_CBA2R_VA64      1U
 #define BALDUR_DPU_SMMU_CBAR_S1_BYP     ((1U << 16) | (0xFU << 12) | (3U << 8))
 #define BALDUR_DPU_SMMU_SCTLR_ON        ((1U << 12) | (1U << 5) | (1U << 2) | (1U << 1) | (1U << 0))
-#define BALDUR_DPU_SMMU_TCR_64GB        ((1U << 23) | (3U << 12) | (1U << 10) | (1U << 8) | 28U)
-#define BALDUR_DPU_SMMU_TCR2_PA(oas)    (((uint32_t)(oas) & 7U) | (7U << 15))
+#define BALDUR_DPU_SMMU_TCR_64GB        ((2U << 30) | (1U << 23) | (2U << 12) | 28U)
+#define BALDUR_DPU_SMMU_TCR2_PA(oas)    (((uint32_t)(oas) & 7U) | (1U << 4) | (7U << 15))
 #define BALDUR_DPU_SMMU_TCR2_40BIT      BALDUR_DPU_SMMU_TCR2_PA(2U)
 #define BALDUR_DPU_SMMU_MAIR0           (0x44U | (0xFFU << 8) | (0x04U << 16) | (0xF4U << 24))
 #define BALDUR_DPU_SMMU_ASID            0U
@@ -257,6 +257,7 @@ uint32_t baldur_dpu_pt_map_slot(uint64_t *pt_va, unsigned slot,
                                 const uint64_t *pages, unsigned count);
 uint32_t baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz);
 uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
+bool     baldur_dpu_line_in_unsafe_window(uint32_t line, uint32_t vt, uint32_t guard_end, uint32_t guard_start);
 
 /* Read-only snapshot. Caller holds the current HPD generation and DP pixel clock. */
 void baldur_dpu_log_dp_route(uint32_t generation);

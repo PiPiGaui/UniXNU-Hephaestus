@@ -28,6 +28,7 @@ BOARD_FW_NAMES = (
     "gen80200_zap.mbn",
     "novatek_ts_fw.bin",
     "aw882xx_acf.bin",
+    "vpu40_2v.mbn",
 )
 
 
@@ -93,7 +94,7 @@ def inject_ngpuadd2(addon_in: Path, fw_dir: Path, addon_out: Path) -> int:
     merged = b"NGPUADD2" + struct.pack("<IIQ", len(entries), 0, 24 + len(body)) + bytes(body)
     addon_out.parent.mkdir(parents=True, exist_ok=True)
     addon_out.write_bytes(merged)
-    print(f"[OK] Wrote {addon_out} ({len(entries)} entries, {len(merged)} B, injected {added}/6 blobs)")
+    print(f"[OK] Wrote {addon_out} ({len(entries)} entries, {len(merged)} B, injected {added}/{len(BOARD_FW_NAMES)} blobs)")
     return added
 
 

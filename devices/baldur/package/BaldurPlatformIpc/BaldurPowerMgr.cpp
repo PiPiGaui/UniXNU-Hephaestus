@@ -22,11 +22,15 @@
 #include "BaldurQcomRpmh.h"
 #include "BaldurQcomSmem.h"
 #include "BaldurUfsFat.h"
+#include "BaldurUfsSuperExt4.h"
 
 /* Read-only UFS partition exports from BaldurUfs (NativeUfs.cpp) */
 extern "C" {
+int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+    __attribute__((weak_import));
 int native_ufs_part_find_ab(const char *baseName, uint32_t *lun, uint64_t *first, uint64_t *blocks)
     __attribute__((weak_import));
+char native_ufs_active_slot_suffix(void) __attribute__((weak_import));
 int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
     __attribute__((weak_import));
 }
@@ -457,6 +461,28 @@ bool isProtectedSharedVrmRail(const char *name, const char *alt)
 	return false;
 }
 
+/* Minimum safe mV for protected shared VRM rails. UINT32_MAX means never
+ * overwrite voltage/mode (e.g. L11B_E0 internal panel core VDD). */
+uint32_t protectedSharedVrmMinMv(const char *name, const char *alt)
+{
+	struct Guard { const char *n; const char *a; uint32_t minMv; };
+	static const Guard kGuards[] = {
+		{ "L11B_E0", "ldob11", 0xFFFFFFFFU }, /* Internal panel VDD: never mutate voltage */
+		{ "L1D_E0",  "ldod1",  1200U },       /* UFS PHY PLL + DSI0/1 + PCIe0 Wi-Fi + USB/DP QMP */
+		{ "L12B_E0", "ldob12", 1800U },       /* Panel VDDIO + AW882xx VDDIO */
+		{ "L15B_E0", "ldob15", 1800U },       /* USB/eUSB2 repeater + WCD9395 */
+		{ "L3D_E0",  "ldod3",  880U },        /* DSI0/1 PHY 0.9V */
+		{ "L3I_E0",  "ldoi3",  880U },        /* PCIe0 Wi-Fi PHY 0.9V */
+	};
+	for (size_t i = 0; i < sizeof(kGuards) / sizeof(kGuards[0]); ++i) {
+		if ((name && strcmp(name, kGuards[i].n) == 0) ||
+		    (alt  && strcmp(alt,  kGuards[i].a) == 0)) {
+			return kGuards[i].minMv;
+		}
+	}
+	return 0U;
+}
+
 bool voteOneVrm(volatile uint8_t *db, volatile uint8_t *rsc,
                 const char *name, const char *alt, uint32_t mv, uint32_t mode, bool enable)
 {
@@ -475,6 +501,16 @@ bool voteOneVrm(volatile uint8_t *db, volatile uint8_t *rsc,
 		return false;
 	}
 	if (enable) {
+		const uint32_t minMv = protectedSharedVrmMinMv(name, alt);
+		if (minMv == 0xFFFFFFFFU || (minMv != 0U && mv > 0U && mv < minMv)) {
+			static uint32_t voltGuardLogs = 0U;
+			if (__atomic_add_fetch(&voltGuardLogs, 1U, __ATOMIC_RELAXED) <= 16U) {
+				baldur_boot_log("BALDUR-PWR: blocked voltage overwrite on shared rail %s (%s) req=%umV min=%umV (enable-only)\n",
+				                name ? name : "?", alt ? alt : "-", mv, minMv);
+			}
+			const uint32_t a = addr + 4U, v = 1U;
+			return rscSendActive(rsc, &a, &v, 1U);
+		}
 		if (mv == 0U) {
 			/* Buck-boost / fixed rails (e.g. B1B_E0 vreg_bob1): mode + enable only. */
 			const uint32_t addrs[2] = { addr + 8U, addr + 4U };
@@ -1101,6 +1137,189 @@ baldur_rpmh_vote_camera_rails(bool rear, bool enable)
 	}
 	(void)baldur_rpmh_vote_clk("divclk1", "C5A_E0", enable);
 	return errs ? -EIO : 0;
+}
+
+extern "C" int
+baldur_rpmh_vote_video_rails(bool enable)
+{
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	static QcomRpmhResource gMxcArc = {};
+	static uint32_t gMxcNom = 0U, gMxcRestore = 0U;
+	static uint32_t gMm1Addr = 0U;
+	static bool gMxcHeld = false;
+
+	if (!resolveMdpRail(gMdpRail)) {
+		IOLockUnlock(l);
+		return -ENOENT;
+	}
+	if (!gMxcArc.address || !gMm1Addr) {
+		RegWin db = {};
+		if (mapWin(db, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) {
+			if (!gMm1Addr) gMm1Addr = cmdDbFind(db.va, "MM1");
+			auto *copy = static_cast<uint8_t *>(IOMallocData(BALDUR_CMD_DB_SIZE));
+			if (copy) {
+				for (uint32_t i = 0; i < BALDUR_CMD_DB_SIZE; i += 4U) {
+					const uint32_t w = rd32(db.va, i);
+					memcpy(copy + i, &w, sizeof(w));
+				}
+				QcomRpmhResource r = {};
+				if (qcom_cmd_db_find(copy, BALDUR_CMD_DB_SIZE, "mxc.lvl", &r) == 0 &&
+				    r.address && r.level_count) {
+					uint32_t nomIdx = 0U;
+					if (qcom_rpmh_level_index(&r, 256U, &nomIdx) == 0) {
+						gMxcArc = r;
+						gMxcNom = nomIdx;
+					}
+				}
+				IOFreeData(copy, BALDUR_CMD_DB_SIZE);
+			}
+			unmapWin(db);
+		}
+	}
+
+	RegWin rsc = {};
+	if (!mapWin(rsc, BALDUR_APPS_RSC_DRV2_PA, BALDUR_APPS_RSC_DRV2_SIZE) ||
+	    !acquireDrv2Lock(2000U)) {
+		unmapWin(rsc);
+		IOLockUnlock(l);
+		return -EBUSY;
+	}
+
+	bool ok = true;
+	if (enable) {
+		/* Raise mmcx.lvl to at least NOM (256), never lowering active MDP TURBO. */
+		uint32_t curMmcx = ~0U;
+		if (rscTransferLocked(rsc.va, &gMdpRail.arc.address, nullptr, 1U, &curMmcx) &&
+		    curMmcx < gMdpRail.arc.level_count) {
+			if (curMmcx < gMdpRail.nom) {
+				ok = rscTransferLocked(rsc.va, &gMdpRail.arc.address, &gMdpRail.nom, 1U) && ok;
+			}
+		} else {
+			ok = false;
+		}
+		if (gMxcArc.address) {
+			uint32_t curMxc = ~0U;
+			if (rscTransferLocked(rsc.va, &gMxcArc.address, nullptr, 1U, &curMxc) &&
+			    curMxc < gMxcArc.level_count && curMxc < gMxcNom) {
+				if (!gMxcHeld) gMxcRestore = curMxc;
+				gMxcHeld = true;
+				(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcNom, 1U);
+			}
+		}
+		if (gMm1Addr) {
+			const uint32_t vote = 0x60000001U;
+			(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
+		}
+	} else {
+		if (gMm1Addr) {
+			const uint32_t vote = 0U;
+			(void)rscTransferLocked(rsc.va, &gMm1Addr, &vote, 1U);
+		}
+		if (gMxcArc.address && gMxcHeld) {
+			(void)rscTransferLocked(rsc.va, &gMxcArc.address, &gMxcRestore, 1U);
+			gMxcHeld = false;
+		}
+		/* Never lower mmcx.lvl below display NOM / active MDP boost. */
+	}
+
+	releaseDrv2Lock();
+	unmapWin(rsc);
+	IOLockUnlock(l);
+	return ok ? 0 : -EIO;
+}
+
+extern "C" uint32_t
+baldur_cmddb_lookup(const char *name, const char *alt_name)
+{
+	if (!name) return 0U;
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return 0U;
+	IOLockLock(l);
+	RegWin dbW = {};
+	uint32_t addr = 0U;
+	if (mapWin(dbW, BALDUR_CMD_DB_PA, BALDUR_CMD_DB_SIZE)) {
+		addr = cmdDbFind(dbW.va, name);
+		if (!addr && alt_name) addr = cmdDbFind(dbW.va, alt_name);
+		unmapWin(dbW);
+	}
+	IOLockUnlock(l);
+	return addr;
+}
+
+extern "C" int
+baldur_spmi_probe_channel(uint32_t bus, uint32_t ppid, uint32_t *apid_out,
+                          uint32_t *owner_out, uint8_t *type_out, uint8_t *sub_out)
+{
+	if (bus > 1U || ppid > 0x1FFFU) return -EINVAL;
+	if (apid_out) *apid_out = 0U;
+	if (owner_out) *owner_out = 0xFFU;
+	if (type_out) *type_out = 0U;
+	if (sub_out) *sub_out = 0U;
+
+	IOLock *l = getAtomicLock(&gSpmiLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+
+	SpmiChannel ch = {};
+	int rc = spmiFindChannelLocked(bus, ppid, false, ch);
+	if (rc == 0) {
+		if (apid_out) *apid_out = ch.apid;
+		if (owner_out) *owner_out = ch.owner;
+		if (mapWin(gSpmiObsWin, BALDUR_SPMI_OBSRVR_PA, 0x400000ULL)) {
+			const uint32_t obsStride = ch.isV8 ? 0x20U : 0x1000U;
+			if ((uint64_t)ch.apid * obsStride + 0x20ULL <= 0x400000ULL) {
+				uint8_t t = 0U, s = 0U;
+				int trc = spmiRead8(gSpmiObsWin.va, obsStride, ch.apid, 0x04U, &t);
+				int src = (trc == 0) ? spmiRead8(gSpmiObsWin.va, obsStride, ch.apid, 0x05U, &s) : trc;
+				if (trc == 0 && type_out) *type_out = t;
+				if (src == 0 && sub_out) *sub_out = s;
+				if (src != 0) rc = src;
+			} else {
+				rc = -ERANGE;
+			}
+		} else {
+			rc = -ENOMEM;
+		}
+	}
+	IOLockUnlock(l);
+	return rc;
+}
+
+extern "C" int
+baldur_tlmm_read_cfg(uint32_t pin, uint32_t *cfg_out, uint32_t *inout_out)
+{
+	if (pin >= 220U) return -EINVAL;
+	IOLock *l = getAtomicLock(&gTlmmLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gTlmmWin, BALDUR_TLMM_PA, BALDUR_TLMM_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	const uint32_t off = pin * (uint32_t)BALDUR_TLMM_PIN_STRIDE;
+	if (cfg_out) *cfg_out = rd32(gTlmmWin.va, off + 0x00U);
+	if (inout_out) *inout_out = rd32(gTlmmWin.va, off + 0x04U);
+	IOLockUnlock(l);
+	return 0;
+}
+
+extern "C" int
+baldur_gcc_read32(uint32_t off, uint32_t *val_out)
+{
+	if (!val_out || (off & 3U) != 0U || off >= BALDUR_GCC_SIZE) return -EINVAL;
+	IOLock *l = getAtomicLock(&gPwrLock);
+	if (!l) return -ENOMEM;
+	IOLockLock(l);
+	if (!mapWin(gGccWin, BALDUR_GCC_PA, BALDUR_GCC_SIZE)) {
+		IOLockUnlock(l);
+		return -ENOMEM;
+	}
+	*val_out = rd32(gGccWin.va, off);
+	IOLockUnlock(l);
+	return 0;
 }
 
 extern "C" int
@@ -1739,6 +1958,78 @@ baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len)
 		IOFreeData(buf, sz);
 		return -EIO;
 	}
+	*out_buf = buf;
+	*out_len = sz;
+	return 0;
+}
+
+namespace {
+int superLunBlockRead(void *ctx, uint64_t lba_4k, uint32_t count_4k, void *dst)
+{
+	const uint32_t lun = *static_cast<const uint32_t *>(ctx);
+	if (!native_ufs_part_read) return -ENODEV;
+	return native_ufs_part_read(lun, lba_4k, count_4k, dst) ? 0 : -EIO;
+}
+} /* namespace */
+
+extern "C" int
+baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_len)
+{
+	if (!fw_name || !out_buf || !out_len) return -EINVAL;
+	*out_buf = nullptr;
+	*out_len = 0U;
+	if (!baldur_super_fw_name_allowed(fw_name)) return -EACCES;
+	if (!native_ufs_part_find || !native_ufs_part_read) return -ENODEV;
+
+	uint32_t superLun = 0U;
+	uint64_t superFirst = 0ULL, superBlocks = 0ULL;
+	if (!native_ufs_part_find("super", &superLun, &superFirst, &superBlocks) ||
+	    superBlocks < 16ULL) {
+		return -ENODEV;
+	}
+	const char pref = native_ufs_active_slot_suffix ? native_ufs_active_slot_suffix() : 'a';
+
+	IOLock *l = getAtomicLock(&gUfsLock);
+	if (!l) return -ENOMEM;
+	auto *ctx = static_cast<struct baldur_super_ctx *>(IOMallocData(sizeof(struct baldur_super_ctx)));
+	if (!ctx) return -ENOMEM;
+	memset(ctx, 0, sizeof(struct baldur_super_ctx));
+
+	IOLockLock(l);
+	size_t sz = 0U;
+	char usedSlot = '\0';
+	int rc = baldur_super_ext4_read_vendor_fw(ctx, superLunBlockRead, &superLun,
+	                                          superFirst, superBlocks, pref, fw_name,
+	                                          nullptr, 0U, &sz, &usedSlot);
+	if (rc != BALDUR_SUPER_OK || sz == 0U || sz > BALDUR_SUPER_MAX_FW_BYTES) {
+		IOLockUnlock(l);
+		IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+		baldur_boot_log("BALDUR-UFS: super vendor fw %s rc=%d sz=%zu lun=%u first=%llu blks=%llu\n",
+		                fw_name, rc, sz, superLun, (unsigned long long)superFirst,
+		                (unsigned long long)superBlocks);
+		if (strcmp(fw_name, "vpu40_2v.mbn") == 0 &&
+		    baldur_ufs_read_modem_file("image/vpu40_2v.mbn", out_buf, out_len) == 0) {
+			return 0;
+		}
+		return rc != 0 ? rc : -ENOENT;
+	}
+	uint8_t *buf = static_cast<uint8_t *>(IOMallocData(sz));
+	if (!buf) {
+		IOLockUnlock(l);
+		IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+		return -ENOMEM;
+	}
+	rc = baldur_super_ext4_read_vendor_fw(ctx, superLunBlockRead, &superLun,
+	                                      superFirst, superBlocks, usedSlot, fw_name,
+	                                      buf, sz, &sz, &usedSlot);
+	IOLockUnlock(l);
+	IOFreeData(ctx, sizeof(struct baldur_super_ctx));
+	if (rc != BALDUR_SUPER_OK) {
+		IOFreeData(buf, sz);
+		return rc;
+	}
+	baldur_boot_log("BALDUR-UFS: read vendor_%c:/firmware/%s (%zu B) from LUN%u super\n",
+	                usedSlot ? usedSlot : '?', fw_name, sz, superLun);
 	*out_buf = buf;
 	*out_len = sz;
 	return 0;

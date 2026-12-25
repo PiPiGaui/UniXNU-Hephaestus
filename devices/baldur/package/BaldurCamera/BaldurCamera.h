@@ -46,6 +46,9 @@ int  baldur_cam_grab_yuy2(uint32_t cam_idx, uint8_t *dst_yuy2,
 /* Pure-kernel macOS 27.3 Virtual UVC 1.1 Host Controller bootstrap */
 void baldur_virtual_uvc_start(void);
 
+/* Strictly read-only Phase-0 camera census (SPMI Observer + cmd-db, zero writes). */
+size_t baldur_cam_run_phase0_census(char *dst, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

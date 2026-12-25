@@ -294,4 +294,22 @@
 #define BALDUR_CAM_FRONT_PMIC_RST_GPIO   12U   /* PMH0110_I gpio12 */
 #define BALDUR_CAM_FRONT_MCLK_PMK_GPIO   8U    /* PMK8850 gpio8 func2 (19.2 MHz) */
 
+/* =========================================================================
+ * 10. Video Codec: SM8850P Kaanapali Iris VPU 4.0 (vpu40_2v.mbn, PAS ID 9)
+ * ========================================================================= */
+#define BALDUR_IRIS_PA                   0x02000000ULL
+#define BALDUR_IRIS_SIZE                 0x000F0000ULL
+#define BALDUR_VIDEOCC_PA                0x020F0000ULL
+#define BALDUR_VIDEOCC_SIZE              0x00010000ULL
+#define BALDUR_IRIS_SPI                  174U  /* GIC INTID 206 */
+#define BALDUR_IRIS_INTID                (32U + BALDUR_IRIS_SPI)
+#define BALDUR_VIDEO_MEM_SIZE            0x00800000ULL /* 8 MiB: 0x9A600000..0x9AE00000 */
+#define BALDUR_IRIS_PAS_ID               9U
+#define BALDUR_IRIS_SID0                 0x1940U
+#define BALDUR_IRIS_SID1                 0x1943U
+#define BALDUR_IRIS_SID2                 0x1944U
+#define BALDUR_IRIS_SID3                 0x1A20U
+#define BALDUR_IRIS_IOVA_START           0x25800000U
+#define BALDUR_IRIS_IOVA_END             0xE0000000U
+
 #endif /* BALDUR_HARDWARE_H */
