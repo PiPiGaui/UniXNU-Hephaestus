@@ -27,6 +27,7 @@ UniXNU-Hephaestus 是联想拯救者 Y700 五代的 macOS 实验性移植项目�
 
 **最近一次真机验证**　[R81 原生插件与 R75 内核](records/2026-12-25-r82.md) 已在桌面和常用应用中运行。快速拖动窗口仍有长帧。[R84](records/2026-12-25-r84.md) 运行基准程序时远程连接中断，原因待查。后续版本的测试环境见各自记录。
 
+- **主机测试校准**　[R129](records/2026-12-25-r129.md) R121 的新版对照从创建时就选择 A840。两种负载的 16 帧指令均一致。
 - **分层测试**　[R128](records/2026-12-25-r128.md) 结束采样后单独核对每层未完成的命令，等待时间不计入帧率。独立工具已签名，待真机复测。
 - **内屏中断**　[R127](records/2026-12-25-r127.md) 新周期不沿用旧时间戳，避免把休眠或未监听的间隔计作一帧。仅完成编译和模拟回放。
 - **联合候选**　[R126](records/2026-12-25-r126.md) R125 内核和 R121 插件已完成签名与六版对照。相对 R123 仅更换内核，尚未部署。
@@ -242,9 +243,11 @@ bash scripts/package.sh --os macos --gpu-backend m2v --unixnu ../UniXNU --uefi .
 ## 版本档案
 
 <details>
-<summary>R38 至 R128 的实测索引与早期移植结果</summary>
+<summary>R38 至 R129 的实测索引与早期移植结果</summary>
 
 以下保留各版当时的结论，启动项和限制以所测版本为准。
+
+[R129 模拟校准](records/2026-12-25-r129.md)。从创建设备开始对齐 A840 配置，区分主机回放与平板数据。
 
 [R128 末帧验证](records/2026-12-25-r128.md)。提交结束时保存显示统计，再逐阶段检查两层成功数、错误和超时。
 
@@ -460,6 +463,7 @@ The test unit has a Snapdragon 8 Elite Gen 5 (SM8850P), Adreno 840, DPU 13, 16 G
 
 **Last device test**　The [R81 native plugin and R75 kernel](records/2026-12-25-r82.md) ran the desktop and applications. Motion still stalled during rapid window moves. Remote access stopped during an [R84 baseline run](records/2026-12-25-r84.md). The cause is under investigation.
 
+- [R129](records/2026-12-25-r129.md) aligns the mock transport and frontend on A840. Sixteen frames matched across the R120 and R121 builds.
 - [R128](records/2026-12-25-r128.md) checks late Metal completions separately from the timed display run. Host tests passed, tablet comparison pending.
 - [R127](records/2026-12-25-r127.md) isolates VBlank intervals across sleep and interrupt gaps. Host replay retained a genuine 50 ms interval. Hardware tests are pending.
 - [R126](records/2026-12-25-r126.md) integrates the R125 kernel with the R121 plugin. Six local images passed payload verification. Device tests are pending.
