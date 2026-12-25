@@ -723,11 +723,77 @@ static int bc7(id<MTLDevice> gpu, bool byteOffset) {
     return 0;
 }
 
+// Keep every other mip and array slice observable when copying a whole level.
+// Compare the compressed bytes directly. No decoder or rendering is involved.
+static int bc7Mips(id<MTLDevice> gpu) {
+    if (!gpu.supportsBCTextureCompression) return baldurNativeError(30,"bc7-unsupported");
+    id<MTLCommandQueue> q = [gpu newCommandQueue];
+    if (!q) return baldurNativeError(32,"bc7-queue");
+    for (unsigned pass = 0; pass < 8; ++pass) @autoreleasepool {
+        const unsigned w = pass & 1 ? 12 : 32, h = pass & 1 ? 8 : 16;
+        const unsigned srcSlice = (pass >> 1) & 1, dstSlice = 1 - srcSlice;
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm width:w height:h mipmapped:YES];
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = 2;
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> src = [gpu newTextureWithDescriptor:desc];
+        if (pass & 4) desc.mipmapLevelCount = 1;
+        id<MTLTexture> dst = [gpu newTextureWithDescriptor:desc];
+        if (!src || !dst) return baldurNativeError(33,"bc7-mip-allocation");
+        size_t checked = 0;
+        auto data = [&](bool verify) {
+            for (unsigned out = 0; out < 2; ++out) {
+                id<MTLTexture> t = out ? dst : src;
+                for (unsigned s = 0; s < 2; ++s) for (unsigned m = 0; m < t.mipmapLevelCount; ++m) {
+                    const auto region = MTLRegionMake2D(0,0,std::max(w >> m,1u),std::max(h >> m,1u));
+                    const size_t pitch = (region.size.width+3)/4*16;
+                    const size_t bytes = pitch*((region.size.height+3)/4);
+                    const bool copied = verify && out && s == dstSlice && m == 0;
+                    const unsigned tag = copied ? srcSlice*32 : out*128 + s*32 + m;
+                    std::vector<uint8_t> buf(bytes,0);
+                    if (verify) [t getBytes:buf.data() bytesPerRow:pitch bytesPerImage:bytes
+                                 fromRegion:region mipmapLevel:m slice:s];
+                    for (size_t i = 0; i < bytes; ++i) {
+                        uint8_t want = uint8_t(1 + tag + i*29 + (i>>6)*7);
+                        if (verify && buf[i] != want) {
+                            fprintf(stderr,"bc7-mips pass=%u dst=%u slice=%u mip=%u byte=%zu got=%u want=%u\n",
+                                    pass,out,s,m,i,unsigned(buf[i]),unsigned(want));
+                            return false;
+                        }
+                        buf[i] = want;
+                    }
+                    if (verify) checked += bytes;
+                    else [t replaceRegion:region mipmapLevel:m slice:s withBytes:buf.data()
+                              bytesPerRow:pitch bytesPerImage:bytes];
+                }
+            }
+            return true;
+        };
+        data(false);
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        id<MTLBlitCommandEncoder> enc = [cmd blitCommandEncoder];
+        if (!enc) return baldurNativeError(34,"bc7-mip-encoder");
+        [enc copyFromTexture:src sourceSlice:srcSlice sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                  sourceSize:MTLSizeMake(w,h,1) toTexture:dst destinationSlice:dstSlice
+            destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted || cmd.error)
+            return baldurNativeError(35,"bc7-mip-command",cmd.error.localizedDescription.UTF8String);
+        if (!data(true)) return baldurNativeError(36,"bc7-mip-data");
+        printf("bc7-mips pass=%u %ux%u slice=%u->%u checked=%zu\n",pass,w,h,srcSlice,dstSlice,checked);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool system = argc >= 2 && !strcmp(argv[1], "--system");
     if (argc < 2 || argc > 3 || (!system && argv[1][0] != '/'))
-        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [bc7|bc7-offset|draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
+        return baldurNativeError(2,"usage","baldur-native-probe /path/to/bundle|--system [bc7|bc7-offset|bc7-mips|draw|strips|layers|rt-private|rt-panel|buffers|textures12|textures12-100|textures12-200|1080p|4k|mask|mask62|mask-fixed|indexed]");
     @autoreleasepool {
         @try {
             id<MTLDevice> gpu = nil;
@@ -741,6 +807,7 @@ int main(int argc, char **argv) {
             if (argc == 2) rc = probe(gpu);
             else if (!strcmp(argv[2], "bc7")) rc = bc7(gpu,false);
             else if (!strcmp(argv[2], "bc7-offset")) rc = bc7(gpu,true);
+            else if (!strcmp(argv[2], "bc7-mips")) rc = bc7Mips(gpu);
             else if (!strcmp(argv[2], "mask")) rc = maskChain(gpu,63);
             else if (!strcmp(argv[2], "mask62")) rc = maskChain(gpu,62);
             else if (!strcmp(argv[2], "mask-fixed")) rc = maskChain(gpu,62,true);

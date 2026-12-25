@@ -1,0 +1,164 @@
+Baldur: copy linear compressed textures by level and region, not the entire mip chain.
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31967,7 +31967,13 @@
+          sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+          nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
+
+-    if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
++    // A compressed array slice can contain a whole mip chain. Neither
++    // its padded byte size nor a matching level-zero pitch bounds this copy.
++    // Use the existing block-region path (per-level offset, pitch and extent).
++    const BOOL baldurBlockRegion = sSamples == 1u && dSamples == 1u &&
++        s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR &&
++        sFmtFast == dFmtFast && nm_v2_is_bc_format(sFmtFast) != 0u;
++    if (!baldurBlockRegion && isMsaaOrDsCopy && !d->_gpuReadOnly &&
+         sourceLevel == 0 && destinationLevel == 0 &&
+         sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
+         destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+@@ -32012,7 +32018,7 @@
+     const BOOL dstDirectOk =
+         !d->_parentTexture ||
+         (d->_layout == NM_LAYOUT_UBWC_4 && d->_ubwcFlagVa != 0ULL && d->_ubwcPixelVa != 0ULL);
+-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
++    if (!baldurBlockRegion && isFullLevel0Slice0 && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
+         if (isMsaaOrDsCopy) {
+             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
+                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5870,6 +5870,71 @@
+     printf("PASS: A740 priority=1 default + scheduledPresent default OFF (A750 ON / A740 =1 opt-in) + FIFO + macOS supportsFeatureSet\n");
+ }
+
++// A level-zero blit must not consume trailing mips or row padding.
++// The host transport does not execute blits. Inspect the frozen command and
++// require the real emitter to accept it instead of testing completion alone.
++static void test_baldur_block_level_copy(id<MTLDevice> dev) {
++    const uint32_t saved = nm_v2_host_test_set_chip_id(dev, NM_AIR_CHIP_ADRENO_840);
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q);
++    std::vector<uint8_t> data(262144);
++    std::vector<uint32_t> words(32768);
++    const MTLPixelFormat formats[] = {MTLPixelFormatBC1_RGBA, MTLPixelFormatBC2_RGBA,
++        MTLPixelFormatBC3_RGBA, MTLPixelFormatBC4_RUnorm, MTLPixelFormatBC5_RGUnorm,
++        MTLPixelFormatBC6H_RGBUfloat, MTLPixelFormatBC7_RGBAUnorm, MTLPixelFormatBC7_RGBAUnorm_sRGB};
++    for (MTLPixelFormat fmt : formats) for (unsigned k = 0; k < 8; ++k) @autoreleasepool {
++        const unsigned w = k & 1 ? 10 : 32, h = k & 1 ? 6 : 16;
++        const unsigned layer = (k >> 1) & 1;
++        MTLTextureDescriptor *d = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:YES];
++        d.storageMode = MTLStorageModeShared;
++        if (layer) {
++            d.textureType = MTLTextureType2DArray;
++            d.arrayLength = 2;
++        }
++        id<MTLTexture> src = [dev newTextureWithDescriptor:d];
++        if (k & 4) d.mipmapLevelCount = 1;
++        id<MTLTexture> dst = [dev newTextureWithDescriptor:d];
++        assert(src && dst);
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
++        [enc copyFromTexture:src sourceSlice:layer sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                  sourceSize:MTLSizeMake(w, h, 1) toTexture:dst destinationSlice:layer
++            destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++        Ivar iv = class_getInstanceVariable(object_getClass(src), "_backendBox");
++        assert(iv);
++        NmV2Device *raw = nullptr;
++        get_ivar_bytes(object_getIvar(src, iv), "_dev", &raw, sizeof(raw));
++        size_t len = 0;
++        uint64_t gen = 0;
++        assert(raw && nm_v2_host_test_copy_last_frozen_batch(raw, data.data(), data.size(), &len, &gen) == NM_V2_OK);
++        assert(len >= sizeof(NmCommandBatchHeader));
++        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(data.data());
++        const auto *cmd = reinterpret_cast<const NmCommandRecord *>(data.data() + hdr->commands_offset);
++        unsigned regions = 0;
++        for (uint32_t i = 0; i < hdr->command_count; ++i) {
++            assert(cmd[i].opcode != NM_CMD_BLIT_COPY_BUFFER);
++            if (cmd[i].opcode != NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) continue;
++            NmBufferTextureCopyPayload cp{};
++            const size_t pos = size_t(hdr->payload_offset) + cmd[i].payload_offset;
++            assert(cmd[i].payload_bytes >= sizeof(cp) && pos <= len && len - pos >= sizeof(cp));
++            memcpy(&cp, data.data() + pos, sizeof(cp));
++            assert(cp.copy_width == w && cp.copy_height == h && cp.origin_x == 0 && cp.origin_y == 0);
++            const unsigned bytes = fmt == MTLPixelFormatBC1_RGBA || fmt == MTLPixelFormatBC4_RUnorm ? 8 : 16;
++            assert(cp.buf_bytes_per_row >= (w + 3) / 4 * bytes && cp.tex_bytes_per_row >= (w + 3) / 4 * bytes);
++            ++regions;
++        }
++        uint32_t used = 0;
++        assert(regions == 1 && nm_v2_host_test_emit_last_batch_pm4(dev, words.data(), words.size(), &used) && used);
++    }
++    (void)nm_v2_host_test_set_chip_id(dev, saved);
++    printf("PASS: compressed level-zero blits respect mip and array boundaries\n");
++}
++
+ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevice> dev) {
+     // 1. NMV2Texture::gpuHandle MUST equal gpuResourceID._impl (Tier-2 bindless slot), never raw GPU VA.
+     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+@@ -5948,6 +6013,7 @@
+         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
+         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
++        NMV2_RUN_TEST(test_baldur_block_level_copy, dev);
+         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
+         NMV2_RUN_TEST(test_device_capability_answers, dev);
+         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
