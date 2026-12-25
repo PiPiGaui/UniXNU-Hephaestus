@@ -1,0 +1,2261 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f2f2db7..5370dc2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3300,8 +3300,24 @@ static bool nm_v2_bootarg_set(const char *token) {
+     return nm_v2_bootarg_token(args, token) != nullptr;
+ }
+ 
+-static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
+-static std::atomic<uint64_t> gNmCaLastAskNs{0};
++struct NmCaDispSlot {
++    std::atomic<uintptr_t> key{0};
++    std::atomic<uint64_t> beganNs{0};
++    std::atomic<uint64_t> lastAskNs{0};
++    std::atomic<double> lastGrid{0.0};
++    std::atomic<double> estRefresh{0.0};
++};
++static NmCaDispSlot gNmCaSlots[4];
++static NmCaDispSlot *nm_v2_ca_slot_for(id selfObj) {
++    const uintptr_t k = (uintptr_t)selfObj;
++    if (!k) return nullptr;
++    for (auto &s : gNmCaSlots) {
++        uintptr_t cur = s.key.load(std::memory_order_acquire);
++        if (cur == k) return &s;
++        if (cur == 0 && s.key.compare_exchange_strong(cur, k, std::memory_order_acq_rel)) return &s;
++    }
++    return nullptr;
++}
+ static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
+ static unsigned gNmCaTripleBufOptIdx = ~0u;
+ static std::atomic<bool> gNmCaTripleBufCur{false};
+@@ -3400,9 +3416,12 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
+         static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+         method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
+-            gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
+-                                     std::memory_order_relaxed);
++            nm_v2_ca_refresh_live_toggles(nowNs);
++            if (NmCaDispSlot *slot = nm_v2_ca_slot_for(selfObj)) {
++                const uint64_t askedNs = slot->lastAskNs.load(std::memory_order_relaxed);
++                slot->beganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
++                                    std::memory_order_relaxed);
++            }
+             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
+             gNmWsInExternalUpdate.store(true, std::memory_order_release);
+             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+@@ -3458,25 +3477,34 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
+         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
+             const double grid = wakeGrid(selfObj, wakeSel);
+             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
++            NmCaDispSlot *slot = nm_v2_ca_slot_for(selfObj);
++            if (slot) {
++                slot->lastAskNs.store(nowNs, std::memory_order_relaxed);
++                if (grid > 0.0) {
++                    const double prevGrid = slot->lastGrid.exchange(grid, std::memory_order_relaxed);
++                    const double dt = grid - prevGrid;
++                    if (prevGrid > 0.0 && dt >= (1.0 / 240.0) - 0.0002 && dt <= (1.0 / 30.0) + 0.0002) {
++                        slot->estRefresh.store(dt, std::memory_order_relaxed);
++                    }
++                }
++            }
+             nm_v2_ca_refresh_live_toggles(nowNs);
+-            if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
+-            // Dynamically track live panel refresh rate (e.g. 144 Hz / 90 Hz / 60 Hz when boot-args
+-            // specifies vsync=120) instead of disabling ca-free-wakeup on non-120 Hz modes. During
+-            // ProMotion idle dips (< 60 Hz, e.g. 30/48/50 Hz), keep nominal `hz` so waking into a
+-            // high-refresh animation never paces at 30 Hz during the 100 ms sysctl cache window.
+-            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+-            const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
+-            const double effRefresh = 1.0 / (double)effHz;
+-            const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
++            if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed) || !slot) return grid;
++            double effRefresh = slot->estRefresh.load(std::memory_order_relaxed);
++            if (effRefresh < (1.0 / 240.0) - 0.0002 || effRefresh > (1.0 / 60.0) + 0.0005) {
++                const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
++                const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
++                effRefresh = 1.0 / (double)effHz;
++            }
++            const uint64_t beganNs = slot->beganNs.load(std::memory_order_relaxed);
+             if (grid <= 0.0 || !beganNs) return grid;
+             const double now = (double)nowNs * 1e-9;
+             const double start = (double)beganNs * 1e-9;
+             if (now - start > 1.0) return grid;
+             const double due = start + effRefresh - 0.0005;
+-            const double ahead = start + 1.25 * effRefresh + 0.001;
+             if (now < due) return due < grid ? due : grid;
+-            return now > ahead ? now : ahead;
++            // Never push wakeup later than CoreAnimation's own grid when already past due.
++            return (grid > now) ? now : grid;
+         }));
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     }
+@@ -4349,6 +4377,7 @@ struct NMV2AirInFlightCompile {
+     NSMutableArray<NMV2NoCopyImportRoot *> *_liveNoCopyRoots; // nm03 P0-2: protected by _ioSurfaceRootCond
+     uint32_t _liveUnverifiedNoCopyCount; // R13 P0-5: protected by _ioSurfaceRootCond
+     std::atomic<uint32_t> _liveNoCopyTotalCount; // v436: lock-free check to skip mach_vm_region_recurse when 0
++    BOOL _kernelHasSeed;
+     NSMutableArray<NMV2HostImportLeaseAnchor *> *_liveHostImportAnchors; // #510 P1 #9/#16: weak anchors to live bytesNoCopy buffers
+     NSUInteger _hostImportPruneThreshold; // #510 P2 #15: amortized O(1) compaction threshold
+     // nm03 P0-3: Bounded 256 KiB small-buffer & shader-binary slabs (protected by _smallBufLock).
+@@ -4990,8 +5019,10 @@ static void *nm_v2_gop_thread(void *arg) {
+     _presentQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.present", compAttr);
+     _useRealtimeExecutors = nm_v2_use_realtime_executors();
+     if (_useRealtimeExecutors) {
++        const char *nonRtComp = getenv("NM_V2_NON_RT_COMPLETION");
++        const bool adoptRtComp = !(nonRtComp && nonRtComp[0] != '\0' && nonRtComp[0] != '0');
+         _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
+-            "org.blu-sharky.NativeAdrenoMetalV2.rt-completion", true, QOS_CLASS_USER_INTERACTIVE);
++            "org.blu-sharky.NativeAdrenoMetalV2.rt-completion", adoptRtComp, QOS_CLASS_USER_INTERACTIVE);
+     } else {
+         const char *gcdComp = getenv("NM_V2_GCD_COMPLETION");
+         if (!(gcdComp && gcdComp[0] == '1')) {
+@@ -5029,6 +5060,11 @@ static void *nm_v2_gop_thread(void *arg) {
+     _liveIoSurfaceRoots = [[NSMutableArray alloc] init];
+     _liveNoCopyRoots = [[NSMutableArray alloc] init];
+     _liveNoCopyTotalCount.store(0u, std::memory_order_relaxed);
++    static const bool sKeepLegacySeeds = []() {
++        const char *e = getenv("NM_V2_KEEP_LEGACY_IOSURFACE_SEEDS");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    _kernelHasSeed = sKeepLegacySeeds || (_dev && nm_v2_device_kernel_has_seed(_dev) != 0u);
+     _liveHostImportAnchors = [[NSMutableArray alloc] init];
+     _hostImportPruneThreshold = 64u;
+     _activeSmallBufSlabs = [[NSMutableArray alloc] init];
+@@ -9776,12 +9812,47 @@ nmv2_ios_root_unlocked:
+         }
+         return crc;
+     }
++    static const bool sDisableManagedNoCopyTag = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_MANAGED_NOCOPY_CPU_TAG");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    // P1-3A Fast-path 1: When the kernel does not consume SUBMIT_MANIFEST_SEED tags and there are
++    // zero live NoCopy roots, skip nm_v2_batch_import_roots, _ioSurfaceRootCond, and IOSurfaceGetSeed().
++    if (!_kernelHasSeed &&
++        (sDisableManagedNoCopyTag || _liveNoCopyTotalCount.load(std::memory_order_acquire) == 0u)) {
++        NMV2WsStageScope wsFfi(kWsFfi);
++        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        wsFfi.stop(true);
++        if (crc == NM_V2_OK) {
++            logPassEmitPeriodic();
++            const uint64_t nowNs = nm_v2_uptime_ns();
++            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
++                ? (nowNs + 3000ULL * 1000ULL * 1000ULL) : UINT64_MAX;
++            [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
++        }
++        return crc;
++    }
+     const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&
+                                pthread_equal(pthread_self(), gNmCpuProf.mainTid);
+     const uint64_t tSeeds0 = profCommitSub ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+     NMV2WsStageScope wsSeeds(kWsSeeds);
+     uint64_t usedRoots[128];
+     const uint32_t nRoots = nm_v2_batch_import_roots(_dev, batch, usedRoots, 128);
++    // P1-3A Fast-path 2: Batch touches zero imported roots -> skip _ioSurfaceRootCond scan entirely.
++    if (nRoots == 0u) {
++        wsSeeds.stop();
++        NMV2WsStageScope wsFfi(kWsFfi);
++        const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
++        wsFfi.stop(true);
++        if (crc == NM_V2_OK) {
++            logPassEmitPeriodic();
++            const uint64_t nowNs = nm_v2_uptime_ns();
++            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
++                ? (nowNs + 3000ULL * 1000ULL * 1000ULL) : UINT64_MAX;
++            [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
++        }
++        return crc;
++    }
+     if (nRoots > 1 && nRoots <= 128) std::sort(usedRoots, usedRoots + nRoots);
+     auto used = [&](uint64_t tok) {
+         return nRoots > 128 || std::binary_search(usedRoots, usedRoots + nRoots, tok);
+@@ -9790,32 +9861,30 @@ nmv2_ios_root_unlocked:
+     uint32_t stackCount = 0u;
+     std::vector<NmV2ImportSeed> heapSeeds;
+     [_ioSurfaceRootCond lock];
+-    for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+-        if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+-        if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
+-            continue;
+-        }
+-        if (!used(r->_res.token_id) || r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
+-            continue;
+-        }
+-        NmV2ImportSeed entry{};
+-        entry.token_id = r->_res.token_id;
+-        entry.seed = IOSurfaceGetSeed(r->_iosurface);
+-        entry.reserved = 0u;
+-        if (heapSeeds.empty() && stackCount < 128u) {
+-            stackSeeds[stackCount++] = entry;
+-        } else {
+-            if (heapSeeds.empty()) {
+-                heapSeeds.reserve((size_t)stackCount + 16u);
+-                heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
++    if (_kernelHasSeed) {
++        for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
++            if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
++            if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
++                continue;
++            }
++            if (!used(r->_res.token_id) || r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
++                continue;
++            }
++            NmV2ImportSeed entry{};
++            entry.token_id = r->_res.token_id;
++            entry.seed = IOSurfaceGetSeed(r->_iosurface);
++            entry.reserved = 0u;
++            if (heapSeeds.empty() && stackCount < 128u) {
++                stackSeeds[stackCount++] = entry;
++            } else {
++                if (heapSeeds.empty()) {
++                    heapSeeds.reserve((size_t)stackCount + 16u);
++                    heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
++                }
++                heapSeeds.push_back(entry);
+             }
+-            heapSeeds.push_back(entry);
+         }
+     }
+-    static const bool sDisableManagedNoCopyTag = []() {
+-        const char *e = getenv("NATIVE_METAL_DISABLE_MANAGED_NOCOPY_CPU_TAG");
+-        return e && e[0] != '\0' && e[0] != '0';
+-    }();
+     if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
+         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
+             if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
+@@ -25756,9 +25825,185 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     return cb;
+ }
+ - (void)_waitForPendingSubmissions {
+-    if ([self _isOnSubmitQueue]) return;
++    if ([self _isOnSubmitQueue] || tNMV2ActiveSubmitQueue == (__bridge const void *)self) return;
++    static const bool sDisableDrainInline = []() {
++        const char *e = getenv("NM_V2_DISABLE_DRAIN_INLINE_TAKEOVER");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    static const bool sDisableCbCoalesce = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_CB_COALESCE");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    constexpr NSUInteger kMaxCoalescedFollowers = 11u;
++    constexpr uint32_t kMaxCoalescedOps = 4096u;
++    NMV2DeviceState *st = nm_v2_state(_device);
+     [_queueCond lock];
+     while (_submitExecuting || _readyToSubmit.count > 0) {
++        if (!sDisableDrainInline && !_submitExecuting && _readyToSubmit.count > 0) {
++            NMV2CommandBuffer *head = _readyToSubmit[0];
++            const BOOL headBlocked =
++                head->_hasShadowAtCommit ||
++                ((head->_waitFlagAtCommit || head->_hasSegmentsAtCommit) && !head->_inlineSafeWaitsAtCommit);
++            if (!headBlocked) {
++                _submitExecuting = YES;
++                [_readyToSubmit removeObjectAtIndex:0];
++                _currentExecutingCB = head;
++                NSMutableArray<NMV2CommandBuffer *> *candidates = nil;
++                if (!sDisableCbCoalesce && _readyToSubmit.count > 0 &&
++                    head->_canCoalesceLeaderAtCommit &&
++                    !head->_hasScheduledHandlerAtomic.load(std::memory_order_acquire)) {
++                    uint32_t combinedOps = head->_opCountAtCommit;
++                    uint32_t combinedDraws = head->_drawsAtCommit;
++                    uint32_t combinedDispatches = head->_dispatchesAtCommit;
++                    while (_readyToSubmit.count > 0 &&
++                           (!candidates || candidates.count < kMaxCoalescedFollowers)) {
++                        NMV2CommandBuffer *cand = _readyToSubmit[0];
++                        if (!cand->_canCoalesceFollowerAtCommit ||
++                            cand->_hasShadowAtCommit ||
++                            cand->_hasScheduledHandlerAtomic.load(std::memory_order_acquire)) {
++                            break;
++                        }
++                        const uint32_t candOps = cand->_opCountAtCommit;
++                        if (combinedOps > 0u && combinedOps + candOps > kMaxCoalescedOps) break;
++                        const BOOL candHasTailSignals = cand->_hasTailSignalsAtCommit;
++                        const uint32_t candDraws = cand->_drawsAtCommit;
++                        const uint32_t candDispatches = cand->_dispatchesAtCommit;
++                        if (combinedDraws == 0u && combinedDispatches > 0u &&
++                            candDraws == 0u && candDispatches > 0u) {
++                            break;
++                        }
++                        if (!candidates) {
++                            candidates = [[NSMutableArray alloc] initWithCapacity:8];
++                        }
++                        [_readyToSubmit removeObjectAtIndex:0];
++                        [candidates addObject:cand];
++                        combinedOps += candOps;
++                        combinedDraws += candDraws;
++                        combinedDispatches += candDispatches;
++                        if (candHasTailSignals) break;
++                    }
++                }
++                [_queueCond unlock];
++
++                NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
++                if (st && [head _hasAnyDirectShadowOverlapForDeviceState:st]) {
++                    [_queueCond lock];
++                    if (candidates.count > 0) {
++                        for (NSInteger i = (NSInteger)candidates.count - 1; i >= 0; --i) {
++                            [_readyToSubmit insertObject:candidates[(NSUInteger)i] atIndex:0];
++                        }
++                    }
++                    [_readyToSubmit insertObject:head atIndex:0];
++                    _currentExecutingCB = nil;
++                    _submitExecuting = NO;
++                    if (!_submitWorkerDispatched) {
++                        [self _scheduleSubmitDrainLocked];
++                    }
++                    if (_queueCondWaiters > 0u) [_queueCond broadcast];
++                    goto wait_for_worker;
++                }
++
++                NSMutableArray<NMV2CommandBuffer *> *mergedFollowers = nil;
++                if (candidates.count > 0) {
++                    NSUInteger unmergedStart = candidates.count;
++                    for (NSUInteger i = 0; i < candidates.count; ++i) {
++                        NMV2CommandBuffer *cand = candidates[i];
++                        if ((st && [cand _hasAnyDirectShadowOverlapForDeviceState:st]) ||
++                            !head->_batch || !cand->_batch ||
++                            nm_v2_batch_merge_from(head->_batch, cand->_batch) != NM_V2_OK) {
++                            unmergedStart = i;
++                            break;
++                        }
++                        std::vector<NMV2DirectAccessRecord> candDirect;
++                        std::vector<NmV2ResourceInfo> candDirty;
++                        BOOL candHasGpu = NO;
++                        uint32_t candDraws = 0u, candDispatches = 0u;
++                        NMV2_LOCK(cand) {
++                            candDirect.swap(cand->_curBatchDirectAccesses);
++                            cand->_baldurDirect.indexed = 0;
++                            candDirty.swap(cand->_sharedArenaDirtyBos);
++                            candHasGpu = cand->_hasGpuCommands;
++                            candDraws = cand->_diagDrawCount;
++                            candDispatches = cand->_diagDispatchCount;
++                            cand->_dataArenaChunk = nil;
++                            cand->_dataArenaMarkedForBatch = NO;
++                            cand->_descArenaChunk = nil;
++                            cand->_descArenaMarkedForBatch = NO;
++                            os_unfair_lock_lock(&cand->_cbArenaLocalLock);
++                            cand->_dataArenaOffset = 0ULL;
++                            cand->_descArenaOffset = 0ULL;
++                            cand->_cbDataLocalChunk = nil;
++                            cand->_cbDataLocalCur = 0ULL;
++                            cand->_cbDataLocalEnd = 0ULL;
++                            cand->_cbDescLocalChunk = nil;
++                            cand->_cbDescLocalCur = 0ULL;
++                            cand->_cbDescLocalEnd = 0ULL;
++                            os_unfair_lock_unlock(&cand->_cbArenaLocalLock);
++                        }
++                        NMV2_LOCK(head) {
++                            if (!candDirect.empty()) {
++                                head->_curBatchDirectAccesses.insert(
++                                    head->_curBatchDirectAccesses.end(),
++                                    candDirect.begin(), candDirect.end());
++                            }
++                            if (!candDirty.empty()) {
++                                head->_sharedArenaDirtyBos.insert(
++                                    head->_sharedArenaDirtyBos.end(),
++                                    candDirty.begin(), candDirty.end());
++                            }
++                            if (candHasGpu) head->_hasGpuCommands = YES;
++                            head->_diagDrawCount += candDraws;
++                            head->_diagDispatchCount += candDispatches;
++                        }
++                        if (!mergedFollowers) {
++                            mergedFollowers = [[NSMutableArray alloc] initWithCapacity:candidates.count];
++                        }
++                        [mergedFollowers addObject:cand];
++                    }
++                    if (unmergedStart < candidates.count) {
++                        [_queueCond lock];
++                        for (NSUInteger i = candidates.count; i > unmergedStart; --i) {
++                            [_readyToSubmit insertObject:candidates[i - 1u] atIndex:0];
++                        }
++                        [_queueCond unlock];
++                    }
++                }
++
++                if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
++                [head _executeCommitOnSubmitQueueWithCoalesced:mergedFollowers];
++
++                [_queueCond lock];
++                _currentExecutingCB = nil;
++                _submitExecuting = NO;
++                [_inFlightCommitted removeObject:head];
++                if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
++                if (head->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
++                    _pendingEventWaitSubmitCount -= 1u;
++                }
++                if (head->_submitSeq > _finishedSubmitSeq) {
++                    _finishedSubmitSeq = head->_submitSeq;
++                }
++                for (NMV2CommandBuffer *f in mergedFollowers) {
++                    [_inFlightCommitted removeObject:f];
++                    if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
++                    if (f->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
++                        _pendingEventWaitSubmitCount -= 1u;
++                    }
++                    if (f->_submitSeq > _finishedSubmitSeq) {
++                        _finishedSubmitSeq = f->_submitSeq;
++                    }
++                }
++                if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
++                    [self _scheduleSubmitDrainLocked];
++                }
++                if (_queueCondWaiters > 0u) [_queueCond broadcast];
++                continue;
++            }
++            if (!_submitWorkerDispatched) {
++                [self _scheduleSubmitDrainLocked];
++            }
++        }
++    wait_for_worker:
+         _queueCondWaiters += 1u;
+         NMV2WsStageScope wsDrainWait(kWsDrainWait);
+         [_queueCond wait];
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 91c5b3c..bf2c0df 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -104,6 +104,7 @@ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint6
+ uint32_t nm_v2_device_status_flags(NmV2Device *dev);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ int32_t nm_v2_device_dpu_ubwc_scanout_mode(NmV2Device *dev);
++uint32_t nm_v2_device_kernel_has_seed(NmV2Device *dev);
+ 
+ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 82ab3ef..b34e862 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -486,6 +486,22 @@ struct Pm4RingArena {
+ // SAFETY: Access to `Pm4RingArena` is strictly serialized under `XnuAdrenoBackend` (`&mut self`).
+ unsafe impl Send for Pm4RingArena {}
+ 
++/// Prepared raw unnamed BO free (IB pool eviction, retired PM4 ring, or quarantined raw BO)
++/// executed outside `DeviceInner::lock()` while keeping IOVA reserved until kernel `BO_FREE` succeeds.
++pub struct PreparedRawBoFree {
++    pub handle: u64,
++    pub cpu_token: Option<u32>,
++    pub cpu_ptr: Option<*mut u8>,
++    pub iova: u64,
++    pub size_bytes: u64,
++    pub as_generation: u64,
++    pub is_ib: bool,
++    pub raw_quarantine_id: u64,
++    pub raw_quarantine_token: Option<NmResourceToken>,
++}
++
++unsafe impl Send for PreparedRawBoFree {}
++
+ #[inline]
+ fn arm64_release_store_barrier() {
+     fence(Ordering::Release);
+@@ -534,6 +550,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     retired_ib_bos: Vec<PooledIbBo>,
+     quarantined_ibs: Vec<PooledIbBo>,
+     quarantined_raw_bos: BTreeMap<u64, QuarantinedRawBo>,
++    deferred_raw_frees: VecDeque<PreparedRawBoFree>,
++    deferred_raw_free_bytes: u64,
++    defer_raw_bo_frees: bool,
+     last_failed_rollback_token: Option<NmResourceToken>,
+     retired_ib_bytes: u64,
+     max_pooled_ib_bytes: u64,
+@@ -730,6 +749,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             retired_ib_bos: Vec::new(),
+             quarantined_ibs: Vec::new(),
+             quarantined_raw_bos: BTreeMap::new(),
++            deferred_raw_frees: VecDeque::new(),
++            deferred_raw_free_bytes: 0,
++            defer_raw_bo_frees: false,
+             last_failed_rollback_token: None,
+             retired_ib_bytes: 0,
+             max_pooled_ib_bytes,
+@@ -1087,6 +1109,185 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             && Self::skip_wc_import_maint_enabled()
+     }
+ 
++    pub fn supports_submit_manifest_seed(&self) -> bool {
++        (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0
++    }
++
++    pub fn set_defer_raw_bo_frees(&mut self, enabled: bool) {
++        self.defer_raw_bo_frees = enabled;
++    }
++
++    pub fn has_deferred_raw_frees(&self) -> bool {
++        !self.deferred_raw_frees.is_empty()
++    }
++
++    pub fn deferred_raw_free_count(&self) -> usize {
++        self.deferred_raw_frees.len()
++    }
++
++    pub fn deferred_raw_free_bytes(&self) -> u64 {
++        self.deferred_raw_free_bytes
++    }
++
++    pub fn has_quarantined_raw_frees(&self) -> bool {
++        !self.quarantined_ibs.is_empty() || !self.quarantined_raw_bos.is_empty()
++    }
++
++    pub fn take_deferred_raw_frees(&mut self, max: usize) -> Vec<PreparedRawBoFree> {
++        let n = self.deferred_raw_frees.len().min(max);
++        let mut out = Vec::with_capacity(n);
++        for _ in 0..n {
++            if let Some(p) = self.deferred_raw_frees.pop_front() {
++                self.deferred_raw_free_bytes =
++                    self.deferred_raw_free_bytes.saturating_sub(p.size_bytes);
++                out.push(p);
++            }
++        }
++        out
++    }
++
++    pub fn take_quarantined_raw_frees(&mut self, max: usize) -> Vec<PreparedRawBoFree> {
++        let mut out = Vec::new();
++        while out.len() < max {
++            let Some(b) = self.quarantined_ibs.pop() else {
++                break;
++            };
++            out.push(PreparedRawBoFree {
++                handle: b.handle,
++                cpu_token: if b.cpu_token != 0 { Some(b.cpu_token) } else { None },
++                cpu_ptr: if !b.cpu_ptr.is_null() { Some(b.cpu_ptr) } else { None },
++                iova: b.iova,
++                size_bytes: b.size_bytes,
++                as_generation: b.as_generation,
++                is_ib: true,
++                raw_quarantine_id: 0,
++                raw_quarantine_token: None,
++            });
++        }
++        while out.len() < max {
++            let Some((id, q)) = self.quarantined_raw_bos.pop_first() else {
++                break;
++            };
++            let (iova, size_bytes) = q.iova_range.unwrap_or((0, 0));
++            out.push(PreparedRawBoFree {
++                handle: q.handle,
++                cpu_token: if q.cpu_token != 0 { Some(q.cpu_token) } else { None },
++                cpu_ptr: if !q.cpu_ptr.is_null() { Some(q.cpu_ptr) } else { None },
++                iova,
++                size_bytes,
++                as_generation: self.address_space_generation,
++                is_ib: false,
++                raw_quarantine_id: id,
++                raw_quarantine_token: Some(q.token),
++            });
++        }
++        out
++    }
++
++    pub fn finish_free_raw_bo(
++        &mut self,
++        prep: PreparedRawBoFree,
++        outcome: PreparedBoFreeOutcome,
++    ) -> Result<(), XnuAdrenoError> {
++        match outcome.result {
++            Ok(()) => {
++                if prep.size_bytes > 0 {
++                    self.iova_alloc.free(prep.iova, prep.size_bytes);
++                }
++                Ok(())
++            }
++            Err(e) => {
++                if prep.is_ib {
++                    self.quarantined_ibs.push(PooledIbBo {
++                        handle: prep.handle,
++                        iova: prep.iova,
++                        size_bytes: prep.size_bytes,
++                        as_generation: prep.as_generation,
++                        cpu_token: outcome.rem_cpu_token,
++                        cpu_ptr: outcome.rem_cpu_ptr,
++                        retired_at: Instant::now(),
++                    });
++                } else {
++                    let qid = if prep.raw_quarantine_id != 0 {
++                        prep.raw_quarantine_id
++                    } else {
++                        prep.handle
++                    };
++                    let qtok = prep.raw_quarantine_token.unwrap_or(NmResourceToken {
++                        id: qid,
++                        generation: 0,
++                        kind: 0,
++                        flags: 0,
++                    });
++                    self.quarantined_raw_bos.insert(
++                        qid,
++                        QuarantinedRawBo {
++                            token: qtok,
++                            handle: prep.handle,
++                            cpu_token: outcome.rem_cpu_token,
++                            cpu_ptr: outcome.rem_cpu_ptr,
++                            iova_range: if prep.size_bytes > 0 {
++                                Some((prep.iova, prep.size_bytes))
++                            } else {
++                                None
++                            },
++                        },
++                    );
++                }
++                Err(e)
++            }
++        }
++    }
++
++    pub fn drain_deferred_raw_frees_sync(&mut self) {
++        while let Some(p) = self.deferred_raw_frees.pop_front() {
++            self.deferred_raw_free_bytes =
++                self.deferred_raw_free_bytes.saturating_sub(p.size_bytes);
++            let range = if p.size_bytes > 0 {
++                Some((p.iova, p.size_bytes))
++            } else {
++                None
++            };
++            if let Some((rem_tok, rem_ptr)) =
++                self.cleanup_raw_bo_step(p.handle, p.cpu_token, p.cpu_ptr, range)
++            {
++                if p.is_ib {
++                    self.quarantined_ibs.push(PooledIbBo {
++                        handle: p.handle,
++                        iova: p.iova,
++                        size_bytes: p.size_bytes,
++                        as_generation: p.as_generation,
++                        cpu_token: rem_tok,
++                        cpu_ptr: rem_ptr,
++                        retired_at: Instant::now(),
++                    });
++                } else {
++                    let qid = if p.raw_quarantine_id != 0 {
++                        p.raw_quarantine_id
++                    } else {
++                        p.handle
++                    };
++                    let qtok = p.raw_quarantine_token.unwrap_or(NmResourceToken {
++                        id: qid,
++                        generation: 0,
++                        kind: 0,
++                        flags: 0,
++                    });
++                    self.quarantined_raw_bos.insert(
++                        qid,
++                        QuarantinedRawBo {
++                            token: qtok,
++                            handle: p.handle,
++                            cpu_token: rem_tok,
++                            cpu_ptr: rem_ptr,
++                            iova_range: range,
++                        },
++                    );
++                }
++            }
++        }
++    }
++
+     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
+         let mut p = NativeAdrenoAbiParams::default();
+         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
+@@ -1115,7 +1316,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     fn retry_quarantined_ibs(&mut self) {
+-        if self.quarantined_ibs.is_empty() {
++        if self.defer_raw_bo_frees || self.quarantined_ibs.is_empty() {
+             return;
+         }
+         let pending: Vec<PooledIbBo> = self.quarantined_ibs.drain(..).collect();
+@@ -1139,18 +1340,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         let to_free: Vec<PooledIbBo> = self.retired_ib_bos.drain(..).collect();
+         self.retired_ib_bytes = 0;
+         for b in to_free {
+-            if let Some((rem_tok, rem_ptr)) = self.cleanup_raw_bo_step(
++            self.release_or_quarantine_ib(
+                 b.handle,
+                 Some(b.cpu_token),
+                 Some(b.cpu_ptr),
+-                Some((b.iova, b.size_bytes)),
+-            ) {
+-                self.quarantined_ibs.push(PooledIbBo {
+-                    cpu_token: rem_tok,
+-                    cpu_ptr: rem_ptr,
+-                    ..b
+-                });
+-            }
++                b.iova,
++                b.size_bytes,
++                b.as_generation,
++            );
+         }
+     }
+ 
+@@ -1808,6 +2005,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         size_bytes: u64,
+         as_generation: u64,
+     ) {
++        if self.defer_raw_bo_frees {
++            self.deferred_raw_free_bytes = self.deferred_raw_free_bytes.saturating_add(size_bytes);
++            self.deferred_raw_frees.push_back(PreparedRawBoFree {
++                handle,
++                cpu_token,
++                cpu_ptr,
++                iova,
++                size_bytes,
++                as_generation,
++                is_ib: true,
++                raw_quarantine_id: 0,
++                raw_quarantine_token: None,
++            });
++            return;
++        }
+         let range = if size_bytes > 0 { Some((iova, size_bytes)) } else { None };
+         if let Some((rem_tok, rem_ptr)) = self.cleanup_raw_bo_step(handle, cpu_token, cpu_ptr, range) {
+             self.quarantined_ibs.push(PooledIbBo {
+@@ -2379,7 +2591,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     pub fn retry_quarantined_raw_bos(&mut self) {
+-        if self.quarantined_raw_bos.is_empty() {
++        if self.defer_raw_bo_frees || self.quarantined_raw_bos.is_empty() {
+             return;
+         }
+         let entries = core::mem::take(&mut self.quarantined_raw_bos);
+@@ -4813,35 +5025,47 @@ unsafe impl Send for PreparedBoFreeOutcome {}
+ /// Step 2 of unlocked kernel BO free (macOS Tunnel mode): executes `IOConnectUnmapMemory64`,
+ /// `BO_CPU_UNMAP`, and `BO_FREE` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+-pub fn execute_prepared_free_bo_tunnel_raw(
++fn execute_free_handle_tunnel_raw(
+     connect: u32,
+     selector: u32,
+-    prep: &PreparedBoFree,
++    handle: u64,
++    cpu_token: Option<u32>,
++    cpu_ptr: Option<*mut u8>,
+ ) -> PreparedBoFreeOutcome {
+-    let mut rem_tok = prep.cpu_token.unwrap_or(0);
+-    let mut rem_ptr = prep.cpu_ptr.unwrap_or(core::ptr::null_mut());
++    let mut rem_tok = cpu_token.unwrap_or(0);
++    let mut rem_ptr = cpu_ptr.unwrap_or(core::ptr::null_mut());
+     if rem_tok != 0 {
+         if !rem_ptr.is_null() {
+-            let _ = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr);
++            if let Err(e) = crate::transport::iokit::unmap_cpu_view_raw(connect, rem_tok, rem_ptr) {
++                return PreparedBoFreeOutcome {
++                    result: Err(e),
++                    rem_cpu_token: rem_tok,
++                    rem_cpu_ptr: rem_ptr,
++                };
++            }
+             rem_ptr = core::ptr::null_mut();
+         }
+         let unmap_req = NativeAdrenoAbiBoCpuUnmap {
+-            handle: prep.handle,
++            handle,
+             token: rem_tok,
+             reserved: 0,
+         };
+-        let _ = crate::transport::iokit::call_tunnel_raw(
++        if let Err(e) = crate::transport::iokit::call_tunnel_raw(
+             connect,
+             selector,
+             method::BO_CPU_UNMAP,
+             as_bytes(&unmap_req),
+             &mut [],
+-        );
++        ) {
++            return PreparedBoFreeOutcome {
++                result: Err(e),
++                rem_cpu_token: rem_tok,
++                rem_cpu_ptr: core::ptr::null_mut(),
++            };
++        }
+         rem_tok = 0;
+     }
+-    let free_req = NativeAdrenoAbiBoFree {
+-        handle: prep.handle,
+-    };
++    let free_req = NativeAdrenoAbiBoFree { handle };
+     let result = crate::transport::iokit::call_tunnel_raw(
+         connect,
+         selector,
+@@ -4857,6 +5081,24 @@ pub fn execute_prepared_free_bo_tunnel_raw(
+     }
+ }
+ 
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++pub fn execute_prepared_free_bo_tunnel_raw(
++    connect: u32,
++    selector: u32,
++    prep: &PreparedBoFree,
++) -> PreparedBoFreeOutcome {
++    execute_free_handle_tunnel_raw(connect, selector, prep.handle, prep.cpu_token, prep.cpu_ptr)
++}
++
++#[cfg(any(target_os = "macos", target_os = "ios"))]
++pub fn execute_prepared_raw_bo_free_tunnel_raw(
++    connect: u32,
++    selector: u32,
++    prep: &PreparedRawBoFree,
++) -> PreparedBoFreeOutcome {
++    execute_free_handle_tunnel_raw(connect, selector, prep.handle, prep.cpu_token, prep.cpu_ptr)
++}
++
+ /// Prepared kernel submission payload handed across the unlocked `IOKit` submit ioctl window.
+ pub struct PreparedKernelSubmit {
+     sub: NativeAdrenoAbiSubmit,
+@@ -5248,6 +5490,8 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
+         for t in tokens {
+             let _ = self.free_bo(t);
+         }
++        self.defer_raw_bo_frees = false;
++        self.drain_deferred_raw_frees_sync();
+         while let Some(ib) = self.pending_ibs.pop_front() {
+             self.cleanup_raw_bo(ib.handle, ib.cpu_token, ib.cpu_ptr, Some((ib.iova, ib.size_bytes)));
+         }
+@@ -5943,6 +6187,55 @@ mod tests {
+     use crate::transport::MockXnuTransport;
+     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+ 
++    #[test]
++    fn p0_2_raw_bo_deferred_queue_and_iova_isolation() {
++        let tr = MockXnuTransport::default();
++        let mut be = XnuAdrenoBackend::new(tr, 1).expect("init");
++        assert!(!be.supports_submit_manifest_seed());
++        be.set_defer_raw_bo_frees(true);
++        let free_before = be.free_iova_bytes();
++        let va = be.alloc_iova(65536, 4096).expect("alloc_iova");
++        assert_eq!(be.free_iova_bytes(), free_before - 65536);
++
++        // Defer IB free: IOVA MUST remain reserved until kernel BO_FREE succeeds.
++        be.release_or_quarantine_ib(0x9001, Some(7), None, va, 65536, 1);
++        assert!(be.has_deferred_raw_frees());
++        assert_eq!(be.deferred_raw_free_count(), 1);
++        assert_eq!(be.deferred_raw_free_bytes(), 65536);
++        assert_eq!(be.free_iova_bytes(), free_before - 65536);
++
++        let taken = be.take_deferred_raw_frees(8);
++        assert_eq!(taken.len(), 1);
++        assert!(!be.has_deferred_raw_frees());
++        assert_eq!(be.free_iova_bytes(), free_before - 65536);
++
++        // Simulated BO_CPU_UNMAP failure keeps rem_cpu_token=7 and quarantines IOVA.
++        let fail_outcome = PreparedBoFreeOutcome {
++            result: Err(XnuAdrenoError::IoKitError {
++                method: method::BO_CPU_UNMAP,
++                status: -536870187,
++            }),
++            rem_cpu_token: 7,
++            rem_cpu_ptr: core::ptr::null_mut(),
++        };
++        assert!(be.finish_free_raw_bo(taken.into_iter().next().unwrap(), fail_outcome).is_err());
++        assert!(be.has_quarantined_raw_frees());
++        assert_eq!(be.free_iova_bytes(), free_before - 65536);
++
++        // Retry quarantined entry preserves cpu_token=7; success reclaims IOVA.
++        let retry = be.take_quarantined_raw_frees(8);
++        assert_eq!(retry.len(), 1);
++        assert_eq!(retry[0].cpu_token, Some(7));
++        let ok_outcome = PreparedBoFreeOutcome {
++            result: Ok(()),
++            rem_cpu_token: 0,
++            rem_cpu_ptr: core::ptr::null_mut(),
++        };
++        assert!(be.finish_free_raw_bo(retry.into_iter().next().unwrap(), ok_outcome).is_ok());
++        assert!(!be.has_quarantined_raw_frees());
++        assert_eq!(be.free_iova_bytes(), free_before);
++    }
++
+     #[test]
+     fn a840_m1_backend_admits_reported_chip_and_honors_va_coherency() {
+         let mut tr = MockXnuTransport::default();
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 146caa2..09f61c0 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -529,6 +529,8 @@ struct DeviceInner {
+     cache: CacheOwnershipTracker,
+     last_submitted_fence: u64,
+     last_completed_fence: u64,
++    /// Number of unlocked kernel SUBMIT ioctls currently in flight (protects unleased Tier-2 BOs).
++    submits_in_flight: u32,
+     start_time: std::time::Instant,
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+@@ -547,6 +549,10 @@ struct DeviceInner {
+     /// kept mapped in SMMU until `retire_fence` completes so Tier-2 bindless shaders referencing
+     /// them via `gpuAddress`/`gpuResourceID` can never hit a use-after-unmap translation fault.
+     pending_fence_bo_frees: std::collections::VecDeque<(u64, NmResourceToken)>,
++    /// Non-`ex` retired root BOs decoupled from `_rtCompletionExecutor` for background unlocked `BO_FREE`.
++    /// Entries remain in `backend.bos` (IOVA reserved) until prepared for `BO_FREE`.
++    ready_deferred_bo_frees: std::collections::VecDeque<(NmResourceToken, u64)>,
++    ready_deferred_bo_bytes: u64,
+     /// Root BOs that returned `NM_V2_DESTROY_PENDING` or `FAILED` from `nm_v2_resource_destroy_ex`.
+     pending_ex_roots: BTreeSet<ExRootKey>,
+     /// Root BOs from `pending_ex_roots` whose kernel `BO_FREE` subsequently succeeded on retire/retry.
+@@ -832,6 +838,122 @@ impl DeviceInner {
+         }
+     }
+ 
++    fn enqueue_deferred_bo_free(&mut self, tok: NmResourceToken) -> u64 {
++        if self.ready_deferred_bo_frees.iter().any(|(t, _)| *t == tok) {
++            return 0;
++        }
++        let sz = self
++            .backend
++            .bo_descriptor(tok)
++            .map(|d| d.gpu_addr.size_bytes)
++            .unwrap_or(0);
++        self.ready_deferred_bo_frees.push_back((tok, sz));
++        self.ready_deferred_bo_bytes = self.ready_deferred_bo_bytes.saturating_add(sz);
++        sz
++    }
++
++    fn remove_deferred_bo_free(&mut self, tok: NmResourceToken) -> bool {
++        if let Some(pos) = self.ready_deferred_bo_frees.iter().position(|(t, _)| *t == tok) {
++            if let Some((_, sz)) = self.ready_deferred_bo_frees.remove(pos) {
++                self.ready_deferred_bo_bytes = self.ready_deferred_bo_bytes.saturating_sub(sz);
++            }
++            return true;
++        }
++        false
++    }
++
++    fn prepare_deferred_bo_frees_into(
++        &mut self,
++        max: usize,
++        out: &mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
++    ) {
++        let mut taken = 0usize;
++        while taken < max {
++            let Some((tok, sz)) = self.ready_deferred_bo_frees.pop_front() else {
++                break;
++            };
++            self.ready_deferred_bo_bytes = self.ready_deferred_bo_bytes.saturating_sub(sz);
++            self.note_lrz_bo_freed(tok);
++            if let Ok(prep) = self.backend.prepare_free_bo(tok) {
++                out.push((prep, true));
++                taken += 1;
++            } else if self.backend.bo_descriptor(tok).is_some() {
++                self.queue_failed_bo_free(tok);
++            }
++        }
++    }
++
++    fn prepare_pending_retries_and_aux_into(
++        &mut self,
++        out: &mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
++    ) {
++        let retries = core::mem::take(&mut self.pending_bo_free_retries);
++        for tok in retries {
++            self.note_lrz_bo_freed(tok);
++            if let Ok(prep) = self.backend.prepare_free_bo(tok) {
++                out.push((prep, true));
++            } else if self.backend.bo_descriptor(tok).is_some() {
++                self.pending_bo_free_retries.push(tok);
++            }
++        }
++        if !self.pending_lrz_bo_frees.is_empty()
++            && self.lrz_commit_pins == 0
++            && self.submitted_fences.is_empty()
++        {
++            let lrz_pending = core::mem::take(&mut self.pending_lrz_bo_frees);
++            for tok in lrz_pending {
++                if let Ok(prep) = self.backend.prepare_free_bo(tok) {
++                    out.push((prep, false));
++                } else {
++                    self.pending_lrz_bo_frees.push(tok);
++                }
++            }
++        }
++        if !self.pending_vsc_bo_frees.is_empty()
++            && self.vsc_commit_pins == 0
++            && self.submitted_fences.is_empty()
++        {
++            let vsc_pending = core::mem::take(&mut self.pending_vsc_bo_frees);
++            for tok in vsc_pending {
++                if let Ok(prep) = self.backend.prepare_free_bo(tok) {
++                    out.push((prep, false));
++                } else {
++                    self.pending_vsc_bo_frees.push(tok);
++                }
++            }
++        }
++    }
++
++    fn drain_deferred_bo_frees_sync(&mut self) {
++        while let Some((tok, sz)) = self.ready_deferred_bo_frees.pop_front() {
++            self.ready_deferred_bo_bytes = self.ready_deferred_bo_bytes.saturating_sub(sz);
++            self.note_lrz_bo_freed(tok);
++            if self.backend.free_bo(tok).is_ok() {
++                self.cleanup_freed_root_metadata(tok, true);
++            } else if self.backend.bo_descriptor(tok).is_some() {
++                self.queue_failed_bo_free(tok);
++            }
++        }
++    }
++
++    fn should_wake_bg_free_worker(&self, newly_deferred_large: bool) -> bool {
++        const DEFERRED_BO_FREE_MAX_COUNT: usize = 64;
++        const DEFERRED_BO_FREE_MAX_BYTES: u64 = 32 * 1024 * 1024;
++        let count = self.ready_deferred_bo_frees.len() + self.backend.deferred_raw_free_count();
++        if count == 0 {
++            return false;
++        }
++        let bytes = self
++            .ready_deferred_bo_bytes
++            .saturating_add(self.backend.deferred_raw_free_bytes());
++        let client_idle =
++            self.submits_in_flight == 0 && self.last_submitted_fence <= self.last_completed_fence;
++        newly_deferred_large
++            || client_idle
++            || count >= DEFERRED_BO_FREE_MAX_COUNT
++            || bytes >= DEFERRED_BO_FREE_MAX_BYTES
++    }
++
+     fn retry_pending_bo_frees(&mut self) {
+         if self.pending_bo_free_retries.is_empty() {
+             return;
+@@ -911,47 +1033,42 @@ impl DeviceInner {
+     fn finish_retired_tokens_collecting(
+         &mut self,
+         retired_tokens: Vec<NmResourceToken>,
+-        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
+     ) {
++        let _ = self.finish_retired_tokens_mode(retired_tokens, unlocked_frees, false);
++    }
++
++    fn finish_retired_tokens_mode(
++        &mut self,
++        retired_tokens: Vec<NmResourceToken>,
++        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        defer_non_ex: bool,
++    ) -> bool {
++        const DEFERRED_BO_FREE_LARGE_BO_BYTES: u64 = 8 * 1024 * 1024;
++        let mut saw_large_deferred = false;
+         if unlocked_frees.is_none() {
+             self.retry_pending_bo_frees();
+             self.drain_pending_lrz_bo_frees();
+             self.drain_pending_vsc_bo_frees();
+-        } else {
++        } else if !defer_non_ex {
+             if let Some(ref mut out) = unlocked_frees {
+-                let retries = core::mem::take(&mut self.pending_bo_free_retries);
+-                for tok in retries {
++                self.prepare_pending_retries_and_aux_into(out);
++            }
++        } else if let Some(ref mut out) = unlocked_frees {
++            // In deferred completion mode, only retry ex-tracked BOs inline; non-ex retries run on bg worker.
++            let retries = core::mem::take(&mut self.pending_bo_free_retries);
++            for tok in retries {
++                if self.pending_ex_roots.contains(&ex_root_key(tok)) {
+                     self.note_lrz_bo_freed(tok);
+                     if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+                         out.push((prep, true));
+                     } else if self.backend.bo_descriptor(tok).is_some() {
+                         self.pending_bo_free_retries.push(tok);
+                     }
+-                }
+-                if !self.pending_lrz_bo_frees.is_empty()
+-                    && self.lrz_commit_pins == 0
+-                    && self.submitted_fences.is_empty()
+-                {
+-                    let lrz_pending = core::mem::take(&mut self.pending_lrz_bo_frees);
+-                    for tok in lrz_pending {
+-                        if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+-                            out.push((prep, false));
+-                        } else {
+-                            self.pending_lrz_bo_frees.push(tok);
+-                        }
+-                    }
+-                }
+-                if !self.pending_vsc_bo_frees.is_empty()
+-                    && self.vsc_commit_pins == 0
+-                    && self.submitted_fences.is_empty()
+-                {
+-                    let vsc_pending = core::mem::take(&mut self.pending_vsc_bo_frees);
+-                    for tok in vsc_pending {
+-                        if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+-                            out.push((prep, false));
+-                        } else {
+-                            self.pending_vsc_bo_frees.push(tok);
+-                        }
++                } else {
++                    let sz = self.enqueue_deferred_bo_free(tok);
++                    if sz >= DEFERRED_BO_FREE_LARGE_BO_BYTES {
++                        saw_large_deferred = true;
+                     }
+                 }
+             }
+@@ -970,6 +1087,11 @@ impl DeviceInner {
+                 if self.pending_ex_roots.remove(&key) {
+                     self.retired_freed_ex_roots.insert(key);
+                 }
++            } else if defer_non_ex && !self.pending_ex_roots.contains(&ex_root_key(tok)) {
++                let sz = self.enqueue_deferred_bo_free(tok);
++                if sz >= DEFERRED_BO_FREE_LARGE_BO_BYTES {
++                    saw_large_deferred = true;
++                }
+             } else if let Some(ref mut out) = unlocked_frees {
+                 self.note_lrz_bo_freed(tok);
+                 if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+@@ -1005,6 +1127,7 @@ impl DeviceInner {
+                 }
+             }
+         }
++        saw_large_deferred
+     }
+ 
+     fn finish_retired_tokens(&mut self, retired_tokens: Vec<NmResourceToken>) {
+@@ -1042,8 +1165,23 @@ impl DeviceInner {
+         &mut self,
+         fence_value: u64,
+         fallback_fence: NmFenceToken,
+-        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
+     ) {
++        let _ = self.retire_completed_fences_up_to_mode(
++            fence_value,
++            fallback_fence,
++            unlocked_frees,
++            false,
++        );
++    }
++
++    fn retire_completed_fences_up_to_mode(
++        &mut self,
++        fence_value: u64,
++        fallback_fence: NmFenceToken,
++        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        defer_non_ex: bool,
++    ) -> bool {
+         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+         let keys_to_drain: Vec<u64> = self
+             .submitted_fences
+@@ -1097,8 +1235,11 @@ impl DeviceInner {
+         self.last_completed_fence = self.last_completed_fence.max(fence_value);
+         self.retired_fence
+             .fetch_max(self.last_completed_fence, Ordering::Release);
+-        self.finish_retired_tokens_collecting(all_retired, unlocked_frees.as_deref_mut());
+-        self.drain_retired_fence_bo_frees_collecting(false, unlocked_frees);
++        let large1 =
++            self.finish_retired_tokens_mode(all_retired, unlocked_frees.as_deref_mut(), defer_non_ex);
++        let large2 =
++            self.drain_retired_fence_bo_frees_mode(false, unlocked_frees, defer_non_ex);
++        large1 || large2
+     }
+ 
+     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
+@@ -1108,31 +1249,46 @@ impl DeviceInner {
+     fn drain_retired_fence_bo_frees_collecting(
+         &mut self,
+         force_all: bool,
+-        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
+     ) {
++        let _ = self.drain_retired_fence_bo_frees_mode(force_all, unlocked_frees, false);
++    }
++
++    fn drain_retired_fence_bo_frees_mode(
++        &mut self,
++        force_all: bool,
++        mut unlocked_frees: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        defer_non_ex: bool,
++    ) -> bool {
++        const DEFERRED_BO_FREE_LARGE_BO_BYTES: u64 = 8 * 1024 * 1024;
++        let mut saw_large = false;
+         while let Some(&(retire_fence, _)) = self.pending_fence_bo_frees.front() {
+             if !force_all && retire_fence > self.last_completed_fence {
+                 break;
+             }
+             if let Some((_, tok)) = self.pending_fence_bo_frees.pop_front() {
++                if defer_non_ex && !self.pending_ex_roots.contains(&ex_root_key(tok)) {
++                    let sz = self.enqueue_deferred_bo_free(tok);
++                    if sz >= DEFERRED_BO_FREE_LARGE_BO_BYTES {
++                        saw_large = true;
++                    }
++                    continue;
++                }
+                 self.note_lrz_bo_freed(tok);
+                 if let Some(ref mut out) = unlocked_frees {
+                     if let Ok(prep) = self.backend.prepare_free_bo(tok) {
+-                        out.push((prep, false));
++                        out.push((prep, true));
+                     } else {
+                         self.queue_failed_bo_free(tok);
+                     }
+                 } else if self.backend.free_bo(tok).is_ok() {
+-                    self.tiled_sample_counts.remove(&tok.id);
+-                    self.root_cpu_write_gen.remove(&tok.id);
+-                    self.root_cleaned_cpu_gen.remove(&tok.id);
+-                    self.root_dirty_byte_range.remove(&tok.id);
+-                    self.cache.remove(tok);
++                    self.cleanup_freed_root_metadata(tok, true);
+                 } else {
+                     self.queue_failed_bo_free(tok);
+                 }
+             }
+         }
++        saw_large
+     }
+ 
+     fn drain_retired_fence_bo_frees(&mut self, force_all: bool) {
+@@ -1288,9 +1444,31 @@ pub struct NmV2CachedRenderPipeline {
+     inner: Arc<metal_plan::PrebuiltRenderPipeline>,
+ }
+ 
++#[derive(Default)]
++struct BgFreeCtl {
++    wake_pending: bool,
++    stop: bool,
++}
++
+ pub struct NmV2Device {
++    core: Arc<NmV2DeviceCore>,
++    bg_free_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
++}
++
++impl core::ops::Deref for NmV2Device {
++    type Target = NmV2DeviceCore;
++    #[inline]
++    fn deref(&self) -> &Self::Target {
++        &self.core
++    }
++}
++
++pub struct NmV2DeviceCore {
+     device_id: u64,
+     chip_id: u32,
++    kernel_has_seed: bool,
++    disable_deferred_bo_free: bool,
++    bg_free_ctl: (Mutex<BgFreeCtl>, std::sync::Condvar),
+     next_batch_id: AtomicU64,
+     /// Monotonic view/subresource token sequence shared by locked & deferred heap sub-alloc paths.
+     next_view_seq: AtomicU64,
+@@ -1342,7 +1520,63 @@ pub struct NmV2Device {
+     inner: Mutex<DeviceInner>,
+ }
+ 
+-impl NmV2Device {
++impl NmV2DeviceCore {
++    fn wake_bg_free_worker(&self) {
++        if let Ok(mut ctl) = self.bg_free_ctl.0.lock() {
++            if !ctl.stop {
++                ctl.wake_pending = true;
++                self.bg_free_ctl.1.notify_one();
++            }
++        }
++    }
++
++    #[inline]
++    fn run_unlocked_raw_bo_frees(
++        &self,
++        preps: Vec<backend_xnu_adreno::PreparedRawBoFree>,
++    ) -> bool {
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        if !preps.is_empty() {
++            if let Some((connect, selector)) = self.wait_fence_handle {
++                return finish_unlocked_raw_bo_frees(self, connect, selector, preps);
++            }
++        }
++        #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
++        let _ = preps;
++        false
++    }
++
++    fn reclaim_retired_pools_unlocked<'a>(
++        &'a self,
++        mut g: std::sync::MutexGuard<'a, DeviceInner>,
++    ) -> Result<std::sync::MutexGuard<'a, DeviceInner>, i32> {
++        if self.has_unlocked_free_tunnel() {
++            let mut frees = Vec::new();
++            let mut raw_frees;
++            self.drain_pending_destroys(&mut g, false, Some(&mut frees));
++            g.poll_status_page_retire_collecting(Some(&mut frees));
++            g.backend.purge_ib_pool();
++            g.prepare_deferred_bo_frees_into(usize::MAX, &mut frees);
++            g.prepare_pending_retries_and_aux_into(&mut frees);
++            g.drain_retired_fence_bo_frees_collecting(false, Some(&mut frees));
++            raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++            raw_frees.extend(g.backend.take_quarantined_raw_frees(usize::MAX));
++            drop(g);
++            let _ = self.run_unlocked_bo_frees(frees);
++            let _ = self.run_unlocked_raw_bo_frees(raw_frees);
++            self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)
++        } else {
++            self.drain_pending_destroys(&mut g, false, None);
++            g.poll_status_page_retire();
++            g.backend.purge_ib_pool();
++            g.drain_deferred_bo_frees_sync();
++            g.backend.retry_quarantined_raw_bos();
++            g.retry_pending_bo_frees();
++            g.drain_retired_fence_bo_frees(false);
++            Ok(g)
++        }
++    }
++
+     fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
+         // Pop under `self.pools` in O(1), then initialize/attach leases outside the lock so
+         // `nm_v2_batch_create` on worker threads never contends with `checkin_plan`'s reset/free.
+@@ -1606,19 +1840,31 @@ impl NmV2Device {
+         &self,
+         g: &mut DeviceInner,
+         defer_bo_frees: bool,
+-        mut out_unlocked: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        out_unlocked: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
+     ) {
++        let _ = self.drain_pending_destroys_mode(g, defer_bo_frees, out_unlocked, false);
++    }
++
++    fn drain_pending_destroys_mode(
++        &self,
++        g: &mut DeviceInner,
++        defer_bo_frees: bool,
++        mut out_unlocked: Option<&mut Vec<(backend_xnu_adreno::PreparedBoFree, bool)>>,
++        defer_non_ex: bool,
++    ) -> bool {
++        const DEFERRED_BO_FREE_LARGE_BO_BYTES: u64 = 8 * 1024 * 1024;
++        let mut saw_large = false;
+         self.drain_pending_heap_ops(g);
+         if !self.has_pending_destroys.load(Ordering::Acquire) {
+-            return;
++            return false;
+         }
+         let toks = {
+             let Ok(mut pd) = self.pending_destroys.lock() else {
+-                return;
++                return false;
+             };
+             self.has_pending_destroys.store(false, Ordering::Release);
+             if pd.is_empty() {
+-                return;
++                return false;
+             }
+             core::mem::take(&mut *pd)
+         };
+@@ -1647,35 +1893,28 @@ impl NmV2Device {
+                     g.tiled_sample_counts.remove(&token_id);
+                     g.cache.remove(tok);
+                 } else {
+-                    let retire_fence = g.last_submitted_fence;
++                    let retire_fence = g
++                        .last_submitted_fence
++                        .saturating_add(u64::from(g.submits_in_flight));
+                     if retire_fence > g.last_completed_fence || defer_bo_frees {
+                         g.pending_fence_bo_frees.push_back((retire_fence, tok));
++                    } else if defer_non_ex && !g.pending_ex_roots.contains(&key) {
++                        let sz = g.enqueue_deferred_bo_free(tok);
++                        if sz >= DEFERRED_BO_FREE_LARGE_BO_BYTES {
++                            saw_large = true;
++                        }
+                     } else if let Some(ref mut list) = out_unlocked {
+                         g.note_lrz_bo_freed(tok);
+                         if let Ok(prep) = g.backend.prepare_free_bo(tok) {
+-                            list.push((prep, false));
+-                            g.tiled_sample_counts.remove(&token_id);
+-                            g.root_cpu_write_gen.remove(&token_id);
+-                            g.root_cleaned_cpu_gen.remove(&token_id);
+-                            g.root_dirty_byte_range.remove(&token_id);
+-                            g.cache.remove(tok);
+-                            if g.pending_ex_roots.remove(&key) {
+-                                g.retired_freed_ex_roots.insert(key);
+-                            }
++                            // Bug #2 fix: defer metadata/ex-receipt cleanup until kernel BO_FREE succeeds!
++                            list.push((prep, true));
+                         } else {
+                             g.queue_failed_bo_free(tok);
+                         }
+                     } else {
+                         g.note_lrz_bo_freed(tok);
+                         if g.backend.free_bo(tok).is_ok() {
+-                            g.tiled_sample_counts.remove(&token_id);
+-                            g.root_cpu_write_gen.remove(&token_id);
+-                            g.root_cleaned_cpu_gen.remove(&token_id);
+-                            g.root_dirty_byte_range.remove(&token_id);
+-                            g.cache.remove(tok);
+-                            if g.pending_ex_roots.remove(&key) {
+-                                g.retired_freed_ex_roots.insert(key);
+-                            }
++                            g.cleanup_freed_root_metadata(tok, true);
+                         } else {
+                             g.queue_failed_bo_free(tok);
+                         }
+@@ -1690,6 +1929,7 @@ impl NmV2Device {
+                 }
+             }
+         }
++        saw_large
+     }
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+         self.drain_pending_heap_ops(g);
+@@ -1802,9 +2042,16 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+     };
+     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
+     let chip_id = backend.device_info().chip_id;
++    let kernel_has_seed = backend.supports_submit_manifest_seed();
++    let disable_deferred_bo_free = std::env::var("NM_V2_DISABLE_DEFERRED_BO_FREE")
++        .map(|v| !v.is_empty() && v != "0")
++        .unwrap_or(false);
++    let mut backend = backend;
+     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let wait_fence_handle = backend.transport().wait_fence_handle();
+     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++    backend.set_defer_raw_bo_frees(wait_fence_handle.is_some());
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let queue_id = backend.queue_id() as u32;
+     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     let status_page_ptr = backend.status_page_raw_ptr();
+@@ -1822,9 +2069,12 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         ..BatchPools::default()
+     }));
+     let retired_fence = Arc::new(AtomicU64::new(0));
+-    let dev = Box::new(NmV2Device {
++    let core = Arc::new(NmV2DeviceCore {
+         device_id,
+         chip_id,
++        kernel_has_seed,
++        disable_deferred_bo_free,
++        bg_free_ctl: (Mutex::new(BgFreeCtl::default()), std::sync::Condvar::new()),
+         next_batch_id: AtomicU64::new(1),
+         next_view_seq: AtomicU64::new(1),
+         submitted_fence: AtomicU64::new(0),
+@@ -1863,6 +2113,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             ),
+             last_submitted_fence: 0,
+             last_completed_fence: 0,
++            submits_in_flight: 0,
+             start_time: std::time::Instant::now(),
+             telemetry: DeviceTelemetry::default(),
+             view_to_root: metal_plan::FxHashMap::default(),
+@@ -1871,6 +2122,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             submitted_fences: BTreeMap::new(),
+             pending_bo_free_retries: Vec::new(),
+             pending_fence_bo_frees: std::collections::VecDeque::new(),
++            ready_deferred_bo_frees: std::collections::VecDeque::new(),
++            ready_deferred_bo_bytes: 0,
+             pending_ex_roots: BTreeSet::new(),
+             retired_freed_ex_roots: BTreeSet::new(),
+             root_cpu_write_gen: metal_plan::FxHashMap::default(),
+@@ -1906,9 +2159,82 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             last_frozen_as_gen: 0,
+         }),
+     });
++    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++    let bg_handle = if !disable_deferred_bo_free && wait_fence_handle.is_some() && status_page_ptr.is_none() {
++        let worker_core = Arc::clone(&core);
++        std::thread::Builder::new()
++            .name("NmV2BgFreeWorker".to_string())
++            .spawn(move || bg_free_worker_loop(worker_core))
++            .ok()
++    } else {
++        None
++    };
++    #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
++    let bg_handle: Option<std::thread::JoinHandle<()>> = None;
++    let dev = Box::new(NmV2Device {
++        core,
++        bg_free_thread: Mutex::new(bg_handle),
++    });
+     Box::into_raw(dev)
+ }
+ 
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++fn bg_free_worker_loop(core: Arc<NmV2DeviceCore>) {
++    const BATCH: usize = 16;
++    let Some((connect, selector)) = core.wait_fence_handle else {
++        return;
++    };
++    loop {
++        let should_stop = {
++            let Ok(mut ctl) = core.bg_free_ctl.0.lock() else {
++                return;
++            };
++            while !ctl.wake_pending && !ctl.stop {
++                ctl = match core.bg_free_ctl.1.wait(ctl) {
++                    Ok(g) => g,
++                    Err(_) => return,
++                };
++            }
++            ctl.wake_pending = false;
++            ctl.stop
++        };
++        if should_stop {
++            return;
++        }
++        loop {
++            if let Ok(ctl) = core.bg_free_ctl.0.lock() {
++                if ctl.stop {
++                    return;
++                }
++            }
++            let mut preps: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
++            let mut raw_preps: Vec<backend_xnu_adreno::PreparedRawBoFree> = Vec::new();
++            let mut more_work = false;
++            if let Ok(mut g) = core.inner.lock() {
++                g.prepare_deferred_bo_frees_into(BATCH, &mut preps);
++                raw_preps = g.backend.take_deferred_raw_frees(BATCH);
++                if preps.is_empty() && raw_preps.is_empty() {
++                    g.prepare_pending_retries_and_aux_into(&mut preps);
++                    raw_preps = g.backend.take_quarantined_raw_frees(BATCH);
++                } else {
++                    more_work = !g.ready_deferred_bo_frees.is_empty()
++                        || g.backend.has_deferred_raw_frees();
++                }
++            } else {
++                return;
++            }
++            if preps.is_empty() && raw_preps.is_empty() {
++                break;
++            }
++            let _ = finish_unlocked_bo_frees(&core, connect, selector, preps);
++            let _ = finish_unlocked_raw_bo_frees(&core, connect, selector, raw_preps);
++            if !more_work {
++                break;
++            }
++        }
++    }
++}
++
+ /// Create a NativeAdrenoMetalV2 device bound to XNU `AGXAccelerator` `io_service_t`.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_create(
+@@ -1961,9 +2287,34 @@ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
+         if !dev.is_null() {
+             unsafe {
+                 let d = Box::from_raw(dev);
++                if let Ok(mut ctl) = d.bg_free_ctl.0.lock() {
++                    ctl.stop = true;
++                    d.bg_free_ctl.1.notify_all();
++                }
++                if let Ok(mut slot) = d.bg_free_thread.lock() {
++                    if let Some(handle) = slot.take() {
++                        let _ = handle.join();
++                    }
++                }
++                let mut unlocked_frees = Vec::new();
++                let mut raw_frees = Vec::new();
+                 if let Ok(mut g) = d.inner.lock() {
+-                    d.drain_pending_destroys(&mut g, false, None);
++                    if d.has_unlocked_free_tunnel() {
++                        d.drain_pending_destroys(&mut g, false, Some(&mut unlocked_frees));
++                        g.prepare_deferred_bo_frees_into(usize::MAX, &mut unlocked_frees);
++                        g.drain_retired_fence_bo_frees_collecting(true, Some(&mut unlocked_frees));
++                        g.prepare_pending_retries_and_aux_into(&mut unlocked_frees);
++                        raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++                        raw_frees.extend(g.backend.take_quarantined_raw_frees(usize::MAX));
++                    } else {
++                        d.drain_pending_destroys(&mut g, false, None);
++                        g.drain_deferred_bo_frees_sync();
++                        g.drain_retired_fence_bo_frees(true);
++                        g.backend.drain_deferred_raw_frees_sync();
++                    }
+                 }
++                let _ = d.run_unlocked_bo_frees(unlocked_frees);
++                let _ = d.run_unlocked_raw_bo_frees(raw_frees);
+                 drop(d);
+             }
+         }
+@@ -2156,14 +2507,25 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64)
+         if dev.is_null() {
+             return NM_V2_ERR_INVALID_ARG;
+         }
++        let d = unsafe { &*dev };
++        let mut unlocked_frees = Vec::new();
++        let mut raw_frees = Vec::new();
+         let target_fence = {
+-            let d = unsafe { &*dev };
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
+-            g.poll_status_page_retire();
+-            g.retry_pending_bo_frees();
+-            g.drain_retired_fence_bo_frees(false);
++            if d.has_unlocked_free_tunnel() {
++                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
++                g.prepare_deferred_bo_frees_into(usize::MAX, &mut unlocked_frees);
++                g.prepare_pending_retries_and_aux_into(&mut unlocked_frees);
++                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
++                raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++            } else {
++                g.poll_status_page_retire();
++                g.drain_deferred_bo_frees_sync();
++                g.retry_pending_bo_frees();
++                g.drain_retired_fence_bo_frees(false);
++            }
+             if g.lifecycle.inflight_count() == 0 && g.last_completed_fence >= g.last_submitted_fence
+             {
+                 0
+@@ -2171,6 +2533,8 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64)
+                 g.last_submitted_fence
+             }
+         };
++        let _ = d.run_unlocked_bo_frees(unlocked_frees);
++        let _ = d.run_unlocked_raw_bo_frees(raw_frees);
+         if target_fence == 0 {
+             return NM_V2_OK;
+         }
+@@ -2291,44 +2655,80 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
+-        let Ok(mut g) = d.inner.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+-        d.drain_pending_destroys(&mut g, false, None);
+-        g.poll_status_page_retire();
+-        g.backend.purge_ib_pool();
+-        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        let mut unlocked_frees = Vec::new();
++        let mut raw_frees = Vec::new();
+         {
+-            let _ = g.backend.sweep_idle_pools(std::time::Duration::ZERO);
+-        }
+-        g.backend.retry_quarantined_raw_bos();
+-        g.retry_pending_bo_frees();
+-        g.drain_pending_lrz_bo_frees();
+-        g.drain_pending_vsc_bo_frees();
+-        g.drain_retired_fence_bo_frees(false);
+-        if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
+-            if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+-                if g.backend.free_bo(tok).is_err() {
+-                    g.queue_failed_bo_free(tok);
++            let Ok(mut g) = d.inner.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            let unlocked = d.has_unlocked_free_tunnel();
++            d.drain_pending_destroys(
++                &mut g,
++                false,
++                if unlocked { Some(&mut unlocked_frees) } else { None },
++            );
++            if unlocked {
++                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
++            } else {
++                g.poll_status_page_retire();
++            }
++            g.backend.purge_ib_pool();
++            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++            {
++                let _ = g.backend.sweep_idle_pools(std::time::Duration::ZERO);
++            }
++            if unlocked {
++                g.prepare_deferred_bo_frees_into(usize::MAX, &mut unlocked_frees);
++                g.prepare_pending_retries_and_aux_into(&mut unlocked_frees);
++                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
++                raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++                raw_frees.extend(g.backend.take_quarantined_raw_frees(usize::MAX));
++            } else {
++                g.backend.retry_quarantined_raw_bos();
++                g.drain_deferred_bo_frees_sync();
++                g.retry_pending_bo_frees();
++                g.drain_pending_lrz_bo_frees();
++                g.drain_pending_vsc_bo_frees();
++                g.drain_retired_fence_bo_frees(false);
++            }
++            if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
++                if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
++                    if unlocked {
++                        if let Ok(prep) = g.backend.prepare_free_bo(tok) {
++                            unlocked_frees.push((prep, false));
++                        } else {
++                            g.queue_lrz_bo_free(tok);
++                        }
++                    } else if g.backend.free_bo(tok).is_err() {
++                        g.queue_failed_bo_free(tok);
++                    }
++                    g.lrz_last_used = None;
+                 }
+-                g.lrz_last_used = None;
+             }
+-        }
+-        if g.submitted_fences.is_empty() && g.vsc_commit_pins == 0 {
+-            if let Some((_, tok, _, _)) = g.vsc_bo.take() {
+-                if g.backend.free_bo(tok).is_err() {
+-                    g.queue_vsc_bo_free(tok);
++            if g.submitted_fences.is_empty() && g.vsc_commit_pins == 0 {
++                if let Some((_, tok, _, _)) = g.vsc_bo.take() {
++                    if unlocked {
++                        if let Ok(prep) = g.backend.prepare_free_bo(tok) {
++                            unlocked_frees.push((prep, false));
++                        } else {
++                            g.queue_vsc_bo_free(tok);
++                        }
++                    } else if g.backend.free_bo(tok).is_err() {
++                        g.queue_vsc_bo_free(tok);
++                    }
++                    g.vsc_last_used = None;
+                 }
+-                g.vsc_last_used = None;
++            }
++            if let Ok(mut p) = g.pools.lock() {
++                p.plan_pool = Vec::new();
++                p.wire_buf_pool = Vec::new();
++                p.prepared_vecs_pool = Vec::new();
++                p.prepare_scratch_pool = Vec::new();
++                p.lease_set_pool = Vec::new();
+             }
+         }
+-        if let Ok(mut p) = g.pools.lock() {
+-            p.plan_pool = Vec::new();
+-            p.wire_buf_pool = Vec::new();
+-            p.prepared_vecs_pool = Vec::new();
+-            p.prepare_scratch_pool = Vec::new();
+-            p.lease_set_pool = Vec::new();
+-        }
++        let _ = d.run_unlocked_bo_frees(unlocked_frees);
++        let _ = d.run_unlocked_raw_bo_frees(raw_frees);
+         NM_V2_OK
+     })
+ }
+@@ -2351,6 +2751,7 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+         }
+         let d = unsafe { &*dev };
+         let mut unlocked_frees = Vec::new();
++        let mut raw_frees = Vec::new();
+         let mut next_ms: Option<u64> = None;
+         {
+             let mut g = if max_idle_ms == 0 {
+@@ -2370,17 +2771,25 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                     Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
+                 }
+             };
++            let unlocked = d.has_unlocked_free_tunnel();
+             d.drain_pending_destroys(
+                 &mut g,
+                 false,
+-                if d.has_unlocked_free_tunnel() {
++                if unlocked {
+                     Some(&mut unlocked_frees)
+                 } else {
+                     None
+                 },
+             );
+-            g.poll_status_page_retire();
+-            g.drain_retired_fence_bo_frees(false);
++            if unlocked {
++                g.poll_status_page_retire_collecting(Some(&mut unlocked_frees));
++                g.prepare_deferred_bo_frees_into(usize::MAX, &mut unlocked_frees);
++                g.drain_retired_fence_bo_frees_collecting(false, Some(&mut unlocked_frees));
++            } else {
++                g.poll_status_page_retire();
++                g.drain_deferred_bo_frees_sync();
++                g.drain_retired_fence_bo_frees(false);
++            }
+             let ttl = if max_idle_ms == 0 {
+                 std::time::Duration::ZERO
+             } else {
+@@ -2402,13 +2811,20 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+             }
+             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+             let _ = ttl;
+-            g.backend.retry_quarantined_raw_bos();
+-            g.retry_pending_bo_frees();
+-            g.drain_pending_lrz_bo_frees();
+-            g.drain_pending_vsc_bo_frees();
++            if unlocked {
++                g.prepare_pending_retries_and_aux_into(&mut unlocked_frees);
++                raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++                raw_frees.extend(g.backend.take_quarantined_raw_frees(usize::MAX));
++            } else {
++                g.backend.retry_quarantined_raw_bos();
++                g.retry_pending_bo_frees();
++                g.drain_pending_lrz_bo_frees();
++                g.drain_pending_vsc_bo_frees();
++            }
+             if !g.pending_bo_free_retries.is_empty()
+                 || !g.pending_lrz_bo_frees.is_empty()
+                 || !g.pending_vsc_bo_frees.is_empty()
++                || !g.ready_deferred_bo_frees.is_empty()
+             {
+                 fold_ms(500);
+             }
+@@ -2425,7 +2841,14 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                         .unwrap_or(lrz_ttl);
+                     if elapsed >= lrz_ttl {
+                         if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+-                            if g.backend.free_bo(tok).is_err() {
++                            if unlocked {
++                                if let Ok(prep) = g.backend.prepare_free_bo(tok) {
++                                    unlocked_frees.push((prep, false));
++                                } else {
++                                    g.queue_lrz_bo_free(tok);
++                                    fold_ms(500);
++                                }
++                            } else if g.backend.free_bo(tok).is_err() {
+                                 g.queue_lrz_bo_free(tok);
+                                 fold_ms(500);
+                             }
+@@ -2451,7 +2874,14 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                         .unwrap_or(vsc_ttl);
+                     if elapsed >= vsc_ttl {
+                         if let Some((_, tok, _, _)) = g.vsc_bo.take() {
+-                            if g.backend.free_bo(tok).is_err() {
++                            if unlocked {
++                                if let Ok(prep) = g.backend.prepare_free_bo(tok) {
++                                    unlocked_frees.push((prep, false));
++                                } else {
++                                    g.queue_vsc_bo_free(tok);
++                                    fold_ms(500);
++                                }
++                            } else if g.backend.free_bo(tok).is_err() {
+                                 g.queue_vsc_bo_free(tok);
+                                 fold_ms(500);
+                             }
+@@ -2465,7 +2895,7 @@ pub extern "C" fn nm_v2_device_sweep_idle_pools(
+                 }
+             }
+         }
+-        if d.run_unlocked_bo_frees(unlocked_frees) {
++        if d.run_unlocked_bo_frees(unlocked_frees) || d.run_unlocked_raw_bo_frees(raw_frees) {
+             next_ms = Some(next_ms.map_or(500, |cur| cur.min(500)));
+         }
+         if !out_next_retry_ms.is_null() {
+@@ -2574,28 +3004,55 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
+             }
+         }
+         let d = unsafe { &*dev };
+-        let Ok(mut g) = d.inner.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+-        match g.backend.has_memory_pressure() {
+-            Ok(pressure) => {
+-                if pressure {
+-                    g.retry_pending_bo_frees();
+-                    if !out_under_pressure.is_null() {
+-                        unsafe {
+-                            *out_under_pressure = 1;
++        let mut unlocked_frees = Vec::new();
++        let mut raw_frees = Vec::new();
++        let rc = {
++            let Ok(mut g) = d.inner.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            match g.backend.has_memory_pressure() {
++                Ok(pressure) => {
++                    if pressure {
++                        if d.has_unlocked_free_tunnel() {
++                            g.prepare_deferred_bo_frees_into(usize::MAX, &mut unlocked_frees);
++                            g.prepare_pending_retries_and_aux_into(&mut unlocked_frees);
++                            raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++                            raw_frees.extend(g.backend.take_quarantined_raw_frees(usize::MAX));
++                        } else {
++                            g.drain_deferred_bo_frees_sync();
++                            g.retry_pending_bo_frees();
++                        }
++                        if !out_under_pressure.is_null() {
++                            unsafe {
++                                *out_under_pressure = 1;
++                            }
+                         }
+                     }
++                    NM_V2_OK
+                 }
+-                NM_V2_OK
++                Err(_) => NM_V2_ERR_BACKEND,
+             }
+-            Err(_) => NM_V2_ERR_BACKEND,
+-        }
++        };
++        let _ = d.run_unlocked_bo_frees(unlocked_frees);
++        let _ = d.run_unlocked_raw_bo_frees(raw_frees);
++        rc
+     })
+ }
+ 
+ /// Queries DPU UBWC 4.0 scanout mode (0=unset/off, 1=apps, 2=all) via `NativeAdreno` IOKit
+ /// `QUERY` (`params_flags` bits 10..11), avoiding `sysctl-read` sandbox denials on iOS.
++/// Lock-free query of whether the kernel driver advertises `NativeAdrenoParamsSubmitManifestSeed`
++/// (bit 4). Allows ObjC++ to skip redundant `IOSurfaceGetSeed()` and `_ioSurfaceRootCond` scans on
++/// kernels such as BaldurA840Uc that do not consume submit-manifest CPU tags.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_kernel_has_seed(dev: *mut NmV2Device) -> u32 {
++    if dev.is_null() {
++        return 0;
++    }
++    let d = unsafe { &*dev };
++    u32::from(d.kernel_has_seed)
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_dpu_ubwc_scanout_mode(dev: *mut NmV2Device) -> i32 {
+     if dev.is_null() {
+@@ -2853,16 +3310,18 @@ fn resource_alloc_impl(
+                             status: K_IORETURN_BAD_ARGUMENT,
+                         }
+                     );
+-                    let res = if is_retryable {
+-                        d.drain_pending_destroys(&mut g1, false, None);
+-                        g1.poll_status_page_retire();
+-                        g1.backend.purge_ib_pool();
+-                        g1.backend.retry_quarantined_raw_bos();
+-                        g1.retry_pending_bo_frees();
+-                        g1.backend.allocate_or_import(&req)
++                    let (mut g1, res) = if is_retryable {
++                        match d.reclaim_retired_pools_unlocked(g1) {
++                            Ok(mut g_reclaimed) => {
++                                let r2 = g_reclaimed.backend.allocate_or_import(&req);
++                                (g_reclaimed, r2)
++                            }
++                            Err(rc) => return rc,
++                        }
+                     } else {
+-                        Err(e)
++                        (g1, Err(e))
+                     };
++                    let _ = &mut g1;
+                     (g1, res)
+                 }
+             }
+@@ -2892,13 +3351,11 @@ fn resource_alloc_impl(
+                         );
+                         return NM_V2_ERR_BACKEND;
+                     }
+-                    // 0-trap reclaim: drain deferred destroys, retire GPU-completed fences, free PendingDestroy
+-                    // BOs, purge IB pool, and retry quarantined frees before giving up or blocking.
+-                    d.drain_pending_destroys(&mut g, false, None);
+-                    g.poll_status_page_retire();
+-                    g.backend.purge_ib_pool();
+-                    g.backend.retry_quarantined_raw_bos();
+-                    g.retry_pending_bo_frees();
++                    // 0-trap reclaim (unlocked): drain deferred destroys, deferred BOs, IB pool, and retries.
++                    g = match d.reclaim_retired_pools_unlocked(g) {
++                        Ok(g_reclaimed) => g_reclaimed,
++                        Err(rc) => return rc,
++                    };
+                     g.backend.allocate_or_import(&req)
+                 }
+             };
+@@ -2946,7 +3403,9 @@ fn resource_alloc_impl(
+                 let should_drain = (is_import_alias_conflict || is_reclaimable_oom)
+                     && (g.registry.has_pending_destroy()
+                         || g.lifecycle.inflight_count() > 0
+-                        || !g.pending_fence_bo_frees.is_empty())
++                        || !g.pending_fence_bo_frees.is_empty()
++                        || !g.ready_deferred_bo_frees.is_empty()
++                        || g.backend.has_deferred_raw_frees())
+                     && g.last_submitted_fence > 0;
+                 if !should_drain {
+                     g.last_error = format!(
+@@ -2964,20 +3423,22 @@ fn resource_alloc_impl(
+                 if wrc == NM_V2_ERR_FAULT {
+                     return NM_V2_ERR_FAULT;
+                 }
+-                let Ok(mut g2) = d.inner.lock() else {
+-                    return NM_V2_ERR_FAULT;
++                let g2 = match d.inner.lock() {
++                    Ok(guard) => guard,
++                    Err(_) => return NM_V2_ERR_FAULT,
+                 };
+                 if wrc != NM_V2_OK {
++                    let mut g2 = g2;
+                     g2.last_error = format!(
+                         "deferred drain wait failed rc={} before alloc retry (fence={})",
+                         wrc, drain_fence
+                     );
+                     return wrc;
+                 }
+-                g2.backend.purge_ib_pool();
+-                g2.backend.retry_quarantined_raw_bos();
+-                g2.retry_pending_bo_frees();
+-                g2.drain_retired_fence_bo_frees(false);
++                let mut g2 = match d.reclaim_retired_pools_unlocked(g2) {
++                    Ok(g_reclaimed) => g_reclaimed,
++                    Err(rc) => return rc,
++                };
+                 match g2.backend.allocate_or_import(&req) {
+                     Ok(desc) => (g2, desc),
+                     Err(e2) => {
+@@ -4110,9 +4571,36 @@ pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
+     })
+ }
+ 
++#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++fn finish_unlocked_raw_bo_frees(
++    d: &NmV2DeviceCore,
++    connect: u32,
++    selector: u32,
++    preps: Vec<backend_xnu_adreno::PreparedRawBoFree>,
++) -> bool {
++    if preps.is_empty() {
++        return false;
++    }
++    let mut results = Vec::with_capacity(preps.len());
++    for prep in preps {
++        let outcome =
++            backend_xnu_adreno::execute_prepared_raw_bo_free_tunnel_raw(connect, selector, &prep);
++        results.push((prep, outcome));
++    }
++    let mut any_failed = false;
++    if let Ok(mut g) = d.inner.lock() {
++        for (prep, outcome) in results {
++            if g.backend.finish_free_raw_bo(prep, outcome).is_err() {
++                any_failed = true;
++            }
++        }
++    }
++    any_failed
++}
++
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ fn finish_unlocked_bo_frees(
+-    d: &NmV2Device,
++    d: &NmV2DeviceCore,
+     connect: u32,
+     selector: u32,
+     preps: Vec<(backend_xnu_adreno::PreparedBoFree, bool)>,
+@@ -4233,6 +4721,29 @@ fn resource_destroy_impl(
+     let mut target_prep: Option<(backend_xnu_adreno::PreparedBoFree, Option<usize>)> = None;
+     let mut immediate_ret: Option<(i32, u32)> = None;
+ 
++    // 0. If this token was queued for background non-ex BO_FREE and a caller now polls `destroy_ex`,
++    // pull it out of `ready_deferred_bo_frees` and execute immediate unlocked BO_FREE.
++    if track_ex_status && !is_view && g.remove_deferred_bo_free(tok) {
++        g.note_lrz_bo_freed(tok);
++        if tunnel_handle.is_some() {
++            if let Ok(prep) = g.backend.prepare_free_bo(tok) {
++                target_prep = Some((prep, None));
++            } else {
++                g.queue_failed_bo_free(tok);
++                g.pending_ex_roots.insert(key);
++                immediate_ret = Some((NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED));
++            }
++        } else if g.backend.free_bo(tok).is_ok() {
++            g.cleanup_freed_root_metadata(tok, false);
++            g.pending_ex_roots.remove(&key);
++            g.retired_freed_ex_roots.remove(&key);
++            immediate_ret = Some((NM_V2_OK, NM_V2_DESTROY_FREED));
++        } else {
++            g.queue_failed_bo_free(tok);
++            g.pending_ex_roots.insert(key);
++            immediate_ret = Some((NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED));
++        }
++    } else
+     // 1. If a previous kernel BO_FREE failed for this exact token, retry `free_bo()` directly.
+     if let Some(pos) = g.pending_bo_free_retries.iter().position(|t| *t == tok) {
+         g.note_lrz_bo_freed(tok);
+@@ -4290,7 +4801,9 @@ fn resource_destroy_impl(
+                 } else {
+                     let mut deferred_for_fence = false;
+                     if !track_ex_status {
+-                        let retire_fence = g.last_submitted_fence;
++                        let retire_fence = g
++                            .last_submitted_fence
++                            .saturating_add(u64::from(g.submits_in_flight));
+                         if retire_fence > g.last_completed_fence {
+                             g.pending_fence_bo_frees.push_back((retire_fence, tok));
+                             deferred_for_fence = true;
+@@ -11965,10 +12478,15 @@ fn batch_commit_impl(
+                         core::ffi::CStr::from_ptr(p).to_str().unwrap_or("")
+                     }
+                 };
++                let mut err_frees = Vec::new();
+                 if let Ok(mut g) = d.inner.lock() {
+                     if pin_in_phase1 {
+                         let freed = g.registry.unpin_prepared_leases(&frozen.leases);
+-                        g.finish_retired_tokens(freed);
++                        if d.has_unlocked_free_tunnel() {
++                            g.finish_retired_tokens_collecting(freed, Some(&mut err_frees));
++                        } else {
++                            g.finish_retired_tokens(freed);
++                        }
+                     }
+                     g.last_error = format!(
+                         "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+@@ -11981,6 +12499,7 @@ fn batch_commit_impl(
+                         frozen.telemetry.sysmem_pass_count
+                     );
+                 }
++                let _ = d.run_unlocked_bo_frees(err_frees);
+                 d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+                 d.checkin_prepared_vecs(recycled_vecs);
+                 return NM_V2_ERR_EMIT;
+@@ -12824,6 +13343,7 @@ fn batch_commit_impl(
+                         }
+                     };
+                     drop(borrowed_pm4);
++                    g.submits_in_flight = g.submits_in_flight.saturating_add(1);
+                     drop(g);
+                     let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
+                         connect, selector, &prep,
+@@ -12832,6 +13352,7 @@ fn batch_commit_impl(
+                         Ok(guard) => guard,
+                         Err(_) => return NM_V2_ERR_FAULT,
+                     };
++                    g.submits_in_flight = g.submits_in_flight.saturating_sub(1);
+                     let r = g.backend.finish_prepared_submit(prep, outcome);
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 unlocked submit_ib_segments_with_manifest returned {:?}", r);
+@@ -12840,8 +13361,11 @@ fn batch_commit_impl(
+                         Ok(f) => (f, true),
+                         Err(e) => {
+                             let freed = g.registry.unpin_prepared_leases(prepared_submit.leases());
+-                            g.finish_retired_tokens(freed);
++                            let mut err_frees = Vec::new();
++                            g.finish_retired_tokens_collecting(freed, Some(&mut err_frees));
+                             g.last_error = format!("submit_ibs failed: {:?}", e);
++                            drop(g);
++                            let _ = d.run_unlocked_bo_frees(err_frees);
+                             return NM_V2_ERR_BACKEND;
+                         }
+                     }
+@@ -13492,22 +14016,48 @@ pub extern "C" fn nm_v2_wait_fence(
+                     as_gen,
+                     retire_to,
+                 );
++                let defer_non_ex = !d.disable_deferred_bo_free && d.status_page_ptr.is_none();
+                 let mut unlocked_frees: Vec<(backend_xnu_adreno::PreparedBoFree, bool)> = Vec::new();
+-                d.drain_pending_destroys(&mut g, false, Some(&mut unlocked_frees));
+-                g.retire_completed_fences_up_to_collecting(retire_to, fence, Some(&mut unlocked_frees));
++                let mut raw_frees: Vec<backend_xnu_adreno::PreparedRawBoFree> = Vec::new();
++                let large1 = d.drain_pending_destroys_mode(
++                    &mut g,
++                    false,
++                    Some(&mut unlocked_frees),
++                    defer_non_ex,
++                );
++                let large2 = g.retire_completed_fences_up_to_mode(
++                    retire_to,
++                    fence,
++                    Some(&mut unlocked_frees),
++                    defer_non_ex,
++                );
+                 g.last_completed_fence = g.last_completed_fence.max(retire_to);
++                let should_wake_bg = if defer_non_ex {
++                    g.should_wake_bg_free_worker(large1 || large2)
++                } else {
++                    raw_frees = g.backend.take_deferred_raw_frees(usize::MAX);
++                    false
++                };
+                 if poll_err {
+                     g.sync_registry_generation();
+                     d.retired_fence.store(0, Ordering::Release);
+                     drop(g);
++                    if should_wake_bg {
++                        d.wake_bg_free_worker();
++                    }
+                     let _ = finish_unlocked_bo_frees(d, connect, selector, unlocked_frees);
++                    let _ = finish_unlocked_raw_bo_frees(d, connect, selector, raw_frees);
+                     return NM_V2_ERR_FAULT;
+                 }
+                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
+                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                 g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+                 drop(g);
++                if should_wake_bg {
++                    d.wake_bg_free_worker();
++                }
+                 let _ = finish_unlocked_bo_frees(d, connect, selector, unlocked_frees);
++                let _ = finish_unlocked_raw_bo_frees(d, connect, selector, raw_frees);
+                 return NM_V2_OK;
+             }
+             // Mailbox fallback: poll in short <=2ms slices bounded by remaining deadline,
+@@ -13829,6 +14379,106 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+     }
+ }
+ 
++#[cfg(test)]
++mod r150_sync_fastpath_tests {
++    use super::*;
++
++    #[test]
++    fn p1_3a_kernel_has_seed_reflects_backend_flag() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        assert!(!dev.is_null());
++        // Default MockXnuTransport does not advertise SUBMIT_MANIFEST_SEED.
++        assert_eq!(nm_v2_device_kernel_has_seed(dev), 0);
++        assert_eq!(nm_v2_device_kernel_has_seed(core::ptr::null_mut()), 0);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn p0_2_tier2_submits_in_flight_delays_unleased_destroy_and_defer_preserves_ex() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let d = unsafe { &*dev };
++
++        // Allocate two owned buffers (no explicit leases).
++        let mut r1 = NmV2ResourceInfo::default();
++        let mut r2 = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, 0, 65536, 4096, 0, 0, 0, 0, 0, &mut r1),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_alloc(dev, 0, 65536, 4096, 0, 0, 0, 0, 0, &mut r2),
++            NM_V2_OK
++        );
++        let tok1 = token_from_raw(r1.token_id, r1.token_generation, r1.token_kind, r1.token_flags);
++        let tok2 = token_from_raw(r2.token_id, r2.token_generation, r2.token_kind, r2.token_flags);
++
++        // Simulate an in-flight unlocked submit ioctl while last_submitted_fence == last_completed_fence == 0.
++        {
++            let mut g = d.inner.lock().unwrap();
++            g.submits_in_flight = 1;
++        }
++        assert_eq!(
++            nm_v2_resource_destroy(dev, r1.token_id, r1.token_generation, r1.token_kind, r1.token_flags),
++            NM_V2_OK
++        );
++        {
++            let mut g = d.inner.lock().unwrap();
++            // tok1 MUST NOT have been freed while submits_in_flight > 0; must be queued at fence 1!
++            assert!(g.backend.bo_descriptor(tok1).is_some());
++            assert_eq!(g.pending_fence_bo_frees.len(), 1);
++            assert_eq!(g.pending_fence_bo_frees[0], (1, tok1));
++            g.submits_in_flight = 0;
++
++            // Retiring fence 1 in defer_non_ex mode moves non-ex tok1 to ready_deferred_bo_frees
++            // (still resident in backend.bos, NOT freed synchronously on completion thread).
++            g.last_submitted_fence = 1;
++            g.last_completed_fence = 1;
++            let mut unlocked = Vec::new();
++            let _ = g.drain_retired_fence_bo_frees_mode(false, Some(&mut unlocked), true);
++            assert!(unlocked.is_empty());
++            assert_eq!(g.ready_deferred_bo_frees.len(), 1);
++            assert_eq!(g.ready_deferred_bo_frees[0].0, tok1);
++            assert!(g.backend.bo_descriptor(tok1).is_some());
++
++            // Meanwhile, an ex-tracked root tok2 MUST NOT be deferred; it stays in unlocked_frees
++            // and never prematurely marks retired_freed_ex_roots before BO_FREE succeeds!
++            g.pending_ex_roots.insert(ex_root_key(tok2));
++            g.pending_fence_bo_frees.push_back((1, tok2));
++            let _ = g.drain_retired_fence_bo_frees_mode(false, Some(&mut unlocked), true);
++            assert_eq!(unlocked.len(), 1);
++            assert_eq!(unlocked[0].0.token, tok2);
++            assert!(!g.retired_freed_ex_roots.contains(&ex_root_key(tok2)));
++            // Put tok2 back cleanly via finish_free_bo(Ok) and verify ex receipt is now published!
++            let ok = backend_xnu_adreno::PreparedBoFreeOutcome {
++                result: Ok(()),
++                rem_cpu_token: 0,
++                rem_cpu_ptr: core::ptr::null_mut(),
++            };
++            assert!(g.backend.finish_free_bo(unlocked.pop().unwrap().0, ok).is_ok());
++            g.cleanup_freed_root_metadata(tok2, true);
++            assert!(g.retired_freed_ex_roots.contains(&ex_root_key(tok2)));
++        }
++
++        // Calling destroy_ex on tok1 pulls it out of ready_deferred_bo_frees and frees it cleanly.
++        let mut status = 99u32;
++        assert_eq!(
++            nm_v2_resource_destroy_ex(
++                dev,
++                r1.token_id,
++                r1.token_generation,
++                r1.token_kind,
++                r1.token_flags,
++                &mut status
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(status, NM_V2_DESTROY_FREED);
++        nm_v2_device_destroy(dev);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

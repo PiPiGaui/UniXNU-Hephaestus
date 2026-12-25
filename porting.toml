@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R150 adds opt-in NativeMetal patches (--owned-cache, --visual-fixes, --sync-fastpath) and probe telemetry on top of R137. Built signed arm64e 4096-page base150 and full150 bundles (zero Vulkan deps). Host checks passed: schemas, ASan/UBSan pm4_a8xx_test and pm4_a740_test, 123 Rust tests, differential ObjC++ matrix vs base150 (0 regressions: A840 50/54, A740 53/54) and 12/12 R139 working-set cases. Not deployed or device-verified. See records/2026-12-25-r150.md.",
   "R149 observed two unexpected boot transitions on R145. Both display processes now use the compatibility driver. Eight trials showed no gain from panel IRQ waits. The independent control tool now targets the built-in screen. See records/2026-12-25-r149.md.",
   "R148 requires a preceding matched marker for complete DP timing batches. In eight dual 120 moves/s trials on R145, serial and shared maintenance plus copy measured 85.21 and 85.09 external confirmations/s. No new underruns. Serial remains the default. See records/2026-12-25-r148.md.",
   "R147 groups external confirmation gaps by preceding GPU policy and primary retirement observations. The standalone probe ran on R145. Twelve 4K120 tests recorded 6485 flips without new underruns. Long gaps occurred both within and above the GPU cap. See records/2026-12-25-r147.md.",

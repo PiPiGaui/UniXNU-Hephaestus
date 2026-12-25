@@ -1,0 +1,206 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 85503ca..eafbd86 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7921,8 +7921,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 cs.full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
+                 cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
+                 cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
++                const uint32_t max_cs_bs = writer.is_a8xx() ? 64u : 63u;
+                 if (cs.constlen_vec4s > 512u || cs.full_regs > 63u ||
+-                    cs.half_regs > 63u || cs.branchstack > 63u) {
++                    cs.half_regs > 63u || cs.branchstack > max_cs_bs) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+                 cs.shader_token = shader_desc.token;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index b8071bb..43be4f0 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2912,9 +2912,10 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
+     // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
+     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
++    const uint32_t max_cs_bs = is_a8xx() ? 64u : 63u;
+     if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
+         state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
+-        state.half_regs > 63u || state.branchstack > 63u) {
++        state.half_regs > 63u || state.branchstack > max_cs_bs) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+index 6aba526..b53d654 100644
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -1516,5 +1516,48 @@ int main(int argc, char **argv) {
+                 seg.words.size(), checked, g_cp_protect_hit_count);
+     test_m210_sysmem_fb_fetch_packs_a8xx();
+     test_m42_mip_pitch_and_ccu();
++    // Baldur R150: Compute SP_CS_CNTL_0.BRANCHSTACK is a 7-bit field (0x000fe000, shift 13).
++    // A840 permits branchstack=64 (matching VS/PS) and rejects 65; A740 remains capped at 63.
++    {
++        nm::pm4::IbLimits a8_lim{};
++        a8_lim.chip_id = NM_ADRENO840_CHIP_ID;
++        a8_lim.max_dwords_per_ib = 4096;
++        a8_lim.max_bo_refs_per_ib = 64;
++        a8_lim.max_relocs_per_ib = 64;
++        a8_lim.max_segments = 4;
++        nm::pm4::IbWriter w8(a8_lim);
++        assert(w8.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
++        nm::pm4::PersistentComputeState cs64{};
++        cs64.valid = true;
++        cs64.shader_va = 0x0000000108400000ULL;
++        cs64.constlen_vec4s = 4;
++        cs64.full_regs = 8;
++        cs64.half_regs = 4;
++        cs64.branchstack = 64;
++        cs64.instrlen = 1;
++        cs64.shared_size_blocks = 1;
++        cs64.thread128 = true;
++        cs64.compiled_thread128 = true;
++        assert(w8.emit_compute_pipeline_state(cs64) == NM_EMIT_OK);
++        nm::pm4::SegmentedBatch s8{};
++        assert(w8.finish(s8) == NM_EMIT_OK);
++        uint32_t cs_cntl0 = 0u;
++        assert(last_reg_value_m22(s8.words, 0xa9b0u, &cs_cntl0));
++        assert(((cs_cntl0 & 0x000fe000u) >> 13u) == 64u);
++
++        nm::pm4::IbWriter w8_bad(a8_lim);
++        assert(w8_bad.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
++        cs64.branchstack = 65;
++        assert(w8_bad.emit_compute_pipeline_state(cs64) == NM_EMIT_ERR_INVALID_ARGUMENT);
++
++        nm::pm4::IbLimits a7_lim = a8_lim;
++        a7_lim.chip_id = 0x43050a01u;
++        nm::pm4::IbWriter w7(a7_lim);
++        assert(w7.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
++        cs64.branchstack = 63;
++        assert(w7.emit_compute_pipeline_state(cs64) == NM_EMIT_OK);
++        cs64.branchstack = 64;
++        assert(w7.emit_compute_pipeline_state(cs64) == NM_EMIT_ERR_INVALID_ARGUMENT);
++    }
+     return 0;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 08782f0..f2f2db7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3870,6 +3870,9 @@ struct NMV2InFlightDirectLease {
+     BOOL gpuSubmitted; // #510 P5-2: set right before nm_v2_batch_commit for BOTH read & write leases (strict DAG vs _activeCpuPrepHolds)
+     std::vector<NMV2PhysRange> readRanges;
+     std::vector<NMV2PhysRange> writeRanges;
++    // Baldur R150: GPU-written non-coherent direct IOSurface tokens to invalidate for direct
++    // IOSurfaceLock(ReadOnly) readers (e.g. WebKit Canvas 2D getImageData / loginwindow) on retire.
++    std::vector<NmV2ResourceInfo> writeIosTokens;
+ };
+ 
+ struct NMV2CommittedDirectWrite {
+@@ -9649,13 +9652,30 @@ nmv2_ios_root_unlocked:
+                 _directLeasePool.pop_back();
+                 lease.readRanges.clear();
+                 lease.writeRanges.clear();
++                lease.writeIosTokens.clear();
+             }
+             lease.leaseId = 0ULL;
+             lease.gpuSubmitted = NO;
+             for (const NMV2DirectAccessRecord &d : directAccesses) {
+                 if (d.range.byteExtent == 0ULL) continue;
+-                if (d.isWrite) lease.writeRanges.push_back(d.range);
+-                else lease.readRanges.push_back(d.range);
++                if (d.isWrite) {
++                    lease.writeRanges.push_back(d.range);
++                    if (d.token.token_id != 0ULL &&
++                        d.token.token_kind == NM_RES_EXTERNAL_IOSURFACE &&
++                        d.token.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                        BOOL dup = NO;
++                        for (const NmV2ResourceInfo &ex : lease.writeIosTokens) {
++                            if (ex.token_id == d.token.token_id &&
++                                ex.token_generation == d.token.token_generation) {
++                                dup = YES;
++                                break;
++                            }
++                        }
++                        if (!dup) lease.writeIosTokens.push_back(d.token);
++                    }
++                } else {
++                    lease.readRanges.push_back(d.range);
++                }
+             }
+             if (!lease.writeRanges.empty() || !lease.readRanges.empty()) {
+                 leaseId = ++_nextDirectLeaseId;
+@@ -9986,6 +10006,11 @@ nmv2_ios_root_unlocked:
+ 
+ - (void)_endInFlightDirectLease:(uint64_t)leaseId fenceRetired:(BOOL)fenceRetired {
+     if (leaseId == 0ULL || !_shadowCond) return;
++    static const bool sDisableDirectIosCompleteInv = []() {
++        const char *e = getenv("BALDUR_DISABLE_DIRECT_IOS_COMPLETE_INV");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    std::vector<NmV2ResourceInfo> writeIosToInv;
+     // #510 P5-5: Only acquire `_directCommitLock` on the rare `!fenceRetired` hang/fault path so
+     // quarantine publication is strictly serialized against `_commitBatchWithDirectLease:`!
+     if (!fenceRetired && _directCommitLock) {
+@@ -9994,6 +10019,13 @@ nmv2_ios_root_unlocked:
+     [_shadowCond lock];
+     for (size_t i = 0; i < _inFlightDirectLeases.size(); ++i) {
+         if (_inFlightDirectLeases[i].leaseId == leaseId) {
++            if (fenceRetired && _inFlightDirectLeases[i].gpuSubmitted &&
++                !_inFlightDirectLeases[i].writeIosTokens.empty() &&
++                !sDisableDirectIosCompleteInv &&
++                nm_v2_is_a840_chip(_devInfo.chip_id) &&
++                !nm_v2_is_window_server_proc()) {
++                writeIosToInv.swap(_inFlightDirectLeases[i].writeIosTokens);
++            }
+             if (!fenceRetired) {
+                 // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
+                 // ranges against future shadow imports/uploads/writebacks until device teardown!
+@@ -10019,6 +10051,7 @@ nmv2_ios_root_unlocked:
+                 recycled.gpuSubmitted = NO;
+                 recycled.readRanges.clear();
+                 recycled.writeRanges.clear();
++                recycled.writeIosTokens.clear();
+                 _directLeasePool.push_back(std::move(recycled));
+             }
+             _inFlightDirectLeases.erase(_inFlightDirectLeases.begin() + (ptrdiff_t)i);
+@@ -10030,6 +10063,14 @@ nmv2_ios_root_unlocked:
+     if (!fenceRetired && _directCommitLock) {
+         [_directCommitLock unlock];
+     }
++    // Execute ARM64 dc civac outside _shadowCond strictly before command buffer completion
++    // is published so direct IOSurfaceLock(ReadOnly) readers never observe stale CPU L1/L2 lines.
++    if (!writeIosToInv.empty() && _dev) {
++        for (const NmV2ResourceInfo &tok : writeIosToInv) {
++            (void)nm_v2_resource_prepare_cpu_read(
++                _dev, tok.token_id, tok.token_generation, tok.token_kind, tok.token_flags);
++        }
++    }
+ }
+ 
+ - (void)_retireOrDeferDirectLease:(uint64_t)leaseId
+@@ -28328,8 +28369,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             const uint64_t t0 = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)
+                 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+             NMV2WsStageScope wsFence(kWsSubmitFence);
+-            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            const int32_t capWrc = nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+             wsFence.stop();
++            static const bool sDisableDirectCapInv = []() {
++                const char *e = getenv("BALDUR_DISABLE_DIRECT_IOS_COMPLETE_INV");
++                return e && e[0] != '\0' && e[0] != '0';
++            }();
++            if (capWrc == NM_V2_OK && !sDisableDirectCapInv &&
++                nm_v2_is_a840_chip(st->_devInfo.chip_id) && !tailDirectAccesses.empty()) {
++                for (const NMV2DirectAccessRecord &d : tailDirectAccesses) {
++                    if (d.isWrite && d.token.token_id != 0ULL &&
++                        d.token.token_kind == NM_RES_EXTERNAL_IOSURFACE &&
++                        d.token.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
++                        (void)nm_v2_resource_prepare_cpu_read(
++                            st->_dev, d.token.token_id, d.token.token_generation,
++                            d.token.token_kind, d.token.token_flags);
++                    }
++                }
++            }
+             if (__builtin_expect(t0 != 0ULL, 0)) {
+                 gNmCpuProf.capWaitCount.fetch_add(1u, std::memory_order_relaxed);
+                 const uint64_t stopNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

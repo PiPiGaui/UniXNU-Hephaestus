@@ -221,6 +221,12 @@ def main():
                         help="sample CPU-side WindowServer packet counts (includes --ws-timeline)")
     parser.add_argument("--submission-timing", action="store_true",
                         help="include CPU phase diagnostics for isolated probes (BALDUR_NATIVE_PHASES=1)")
+    parser.add_argument("--owned-cache", action="store_true",
+                        help="use WC+NC dsb sy instead of per-line dc cvac/civac on BaldurA840 owned BOs and narrow Layer 1 clean rules")
+    parser.add_argument("--visual-fixes", action="store_true",
+                        help="allow A840 compute branchstack=64 and invalidate non-WS GPU-written direct IOSurfaces on fence retire")
+    parser.add_argument("--sync-fastpath", action="store_true",
+                        help="unlock BO_FREE with deferred non-ex worker, skip unused IOSurfaceGetSeed, inline drain takeover, and fix dual-display CA pacing")
     args = parser.parse_args()
     if args.buffer_shape and args.descriptor_snapshot:
         parser.error("--buffer-shape and --descriptor-snapshot select different descriptor caches")
@@ -278,6 +284,12 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-buffer-shape.patch", cwd=src)
     if args.descriptor_snapshot:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-descriptor-snapshot.patch", cwd=src)
+    if args.owned_cache:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-owned-cache.patch", cwd=src)
+    if args.visual_fixes:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-visual-fixes.patch", cwd=src)
+    if args.sync_fastpath:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-sync-fastpath.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
     run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "
@@ -290,7 +302,7 @@ def main():
     for source, target in (("baldur-native-probe.mm", "baldur-native-probe"), ("baldur-gpu-rotate.mm", "rotate-ab")):
         run("xcrun", "--sdk", "macosx", "clang++", "-target", "arm64e-apple-macos27.0",
             "-O2", "-std=c++17", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal",
-            "-framework", "IOKit", "-I", args.tree / "drivers/GopFramebuffer", "-DBALDUR_NATIVE_STANDALONE=1",
+            "-framework", "IOKit", "-framework", "IOSurface", "-I", args.tree / "drivers/GopFramebuffer", "-DBALDUR_NATIVE_STANDALONE=1",
             DEVICE / "scripts" / source, "-o", target)
         run("codesign", "--force", "--sign", "-", "--pagesize", "4096", target)
         run("codesign", "--verify", "--strict", target)
