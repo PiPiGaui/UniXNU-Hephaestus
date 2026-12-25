@@ -13,6 +13,9 @@
 #include "BaldurRotationStats.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <cstdio>
@@ -978,6 +981,75 @@ static LocalPage *showLocalPage(NSWindow *window) {
 
 static int desktopSession(unsigned seconds);
 
+// Bound the publication of confirmed external flips with two successful
+// counter reads. Never assume the display updated at the polling instant.
+// This diagnostic process runs one window test, then exits.
+static std::atomic<bool> windowReconfigured{false};
+static void watchWindowDisplay(CGDirectDisplayID, CGDisplayChangeSummaryFlags, void *) {
+    windowReconfigured.store(true);
+}
+
+struct LatchTrace {
+    struct Edge { uint64_t before, after, lo, hi; };
+    std::vector<Edge> edges;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+    uint64_t first = 0, last = 0, prior = 0, widest = 0;
+    unsigned reads = 0, failed = 0;
+    bool valid = true;
+    void sample() {
+        char text[2048];
+        size_t size = sizeof(text);
+        const uint64_t a = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        int rc = sysctlbyname("hw.baldur_dvfs",text,&size,nullptr,0);
+        const uint64_t b = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (rc || !size || size > sizeof(text) || text[size-1] || strncmp(text,"ready=1 ",8)) {
+            ++failed;
+            return;
+        }
+        const char *key = strstr(text," dp_latches=");
+        if (!key || key[12]<'0' || key[12]>'9') { ++failed; return; }
+        char *end = nullptr;
+        errno = 0;
+        const uint64_t count = strtoull(key+12,&end,10);
+        if (errno || (*end && *end!=' ')) { ++failed; return; }
+        if (!a || b<a || (reads && (a<prior || count<last))) { valid=false; return; }
+        if (!reads) first=count;
+        else {
+            widest=std::max(widest,b-prior);
+            if (count>last) edges.push_back({last,count,prior,b});
+        }
+        last=count;
+        prior=a;
+        ++reads;
+    }
+    bool start(unsigned seconds) {
+        if (CGDisplayRegisterReconfigurationCallback(watchWindowDisplay,nullptr)!=kCGErrorSuccess)
+            return false;
+        edges.reserve((seconds+2)*256);
+        worker=std::thread([this] {
+            while (!stop.load()) {
+                sample();
+                usleep(1000);
+            }
+            sample(); // Entirely after the final main-thread snapshot.
+        });
+        return true;
+    }
+    bool finish() {
+        stop.store(true);
+        worker.join();
+        CGDisplayRemoveReconfigurationCallback(watchWindowDisplay,nullptr);
+        return valid && reads && !windowReconfigured.load();
+    }
+    void emit() const {
+        printf("latch-trace first=%llu last=%llu reads=%u failed=%u widest_ns=%llu edges=%zu\n",
+               first,last,reads,failed,widest,edges.size());
+        for (const auto &q : edges)
+            printf("latch-edge before=%llu after=%llu lo=%llu hi=%llu\n",q.before,q.after,q.lo,q.hi);
+    }
+};
+
 static int64_t eventThreadNs() {
     timespec t{};
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return -1;
@@ -986,7 +1058,7 @@ static int64_t eventThreadNs() {
 
 static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdrop, unsigned pace,
                       NSRect cover, NSRect region, const char *material, bool over, bool steps,
-                      bool checkSession, NSSize size, bool webkit, bool eventCPU) {
+                      bool checkSession, NSSize size, bool webkit, bool eventCPU, bool latchTiming) {
     if (checkSession && desktopSession(0)) return 75;
     // One warm-up second and five seconds for launch and cleanup.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(seconds+6+(webkit ? 10 : 0))*NSEC_PER_SEC),
@@ -1136,6 +1208,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (steps) track.reserve(size_t((seconds+1)*hz)+1);
     std::vector<double> ticks,moves,flushes;
     for (auto *a : {&ticks,&moves,&flushes}) a->reserve(size_t((seconds+1)*hz)+1);
+    LatchTrace trace;
+    if (latchTiming && !trace.start(seconds)) return 4;
     const WindowClock startClock = steps ? windowClock() : WindowClock{};
     const double begin=ms(),end=begin+(seconds+1)*1000.;
     double next=begin,last=0;
@@ -1207,6 +1281,7 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     const WindowClock stopClock = steps ? windowClock() : WindowClock{};
     NSDictionary *lastFence = readCounters("hw.baldur_gpu_irq");
     NSDictionary *lastPool = readPool();
+    if (latchTiming && !trace.finish()) valid=false;
     const pid_t after = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     printf("window focus_same=%d\n",front>0 && after>0 ? int(front==after) : -1);
     [w orderOut:nil];
@@ -1226,8 +1301,8 @@ static int moveWindow(bool external, bool shadow, unsigned seconds, bool backdro
     if (valid && !ticks.empty()) {
         const DisplayCounts from = displayCounts(first), to = displayCounts(finalCounts);
         reportCounts("window-loop",from,to);
-        // DPU batch IDs use the cumulative latch count. Bracket those batches
-        // with the exact delta snapshots, excluding process launch and warm-up.
+        if (latchTiming) trace.emit();
+        // Cumulative confirmed flips. A modeset can reset stream-local batch IDs.
         if (steps && from.us && to.us > from.us && to.dp >= from.dp)
             printf("window-dp begin=%lld end=%lld\n",from.dp,to.dp);
         const long long gpuUs=reportWindowGPU(first,finalCounts);
@@ -2038,7 +2113,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             // effect in front so its source changes during movement.
             const char *material = nullptr;
             bool over = false, steps = false, checkSession = false, webkit = false;
-            bool eventCPU = false;
+            bool eventCPU = false, latchTiming = false;
             NSSize size = NSZeroSize;
             bool shadow = true, timed = false, backdrop = false;
             unsigned pace = 0;
@@ -2046,6 +2121,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             for (int i=2; i<argc; ++i) {
                 if (shadow && !strcmp(argv[i],"no-shadow")) shadow = false;
                 else if (!steps && !strcmp(argv[i],"--steps")) steps = true;
+                else if (!latchTiming && !strcmp(argv[i],"--latch-timing")) latchTiming = true;
                 else if (!eventCPU && !strcmp(argv[i],"--event-cpu")) eventCPU = true;
                 else if (!webkit && !strcmp(argv[i],"--webkit")) webkit = true;
                 else if (!size.width && !strncmp(argv[i],"--size=",7)) {
@@ -2079,9 +2155,10 @@ int main(int argc, char **argv) { @autoreleasepool {
                 } else return 2;
             }
             if ((over && !material) || (material && NSIsEmptyRect(cover)) ||
-                (steps && seconds>120) || (eventCPU && !steps)) return 2;
+                (steps && seconds>120) || (eventCPU && !steps) ||
+                (latchTiming && (!steps || strcmp(argv[1],"external-window")))) return 2;
             return moveWindow(!strcmp(argv[1],"external-window"),shadow,seconds,backdrop,pace,
-                              cover,region,material,over,steps,checkSession,size,webkit,eventCPU);
+                              cover,region,material,over,steps,checkSession,size,webkit,eventCPU,latchTiming);
         }
         if (!strcmp(argv[1],"ext-pacing") && argc==3 && (!strcmp(argv[2],"0") || !strcmp(argv[2],"1")))
             return requestDisplay(CFSTR("BaldurExtPacing"),unsigned(argv[2][0]-'0'));

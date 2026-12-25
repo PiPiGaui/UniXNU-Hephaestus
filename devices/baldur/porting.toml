@@ -327,6 +327,7 @@ procedure = [
   "Match local gen80200 files against the TB323FU hashes. Stage the Turnip inputs in the framework checkout, then check the GPU archive, firmware load, submission and fence results.",
 ]
 findings = [
+  "R142 bounds external flip confirmation intervals on R140. At 4K120, 379 of 1034 intervals reached 12.5 ms with two moving windows and 232 of 1193 with one. No new underruns. This measures driver confirmation, not visible pixels. See records/2026-12-25-r142.md.",
   "R141 pairs the slowest event per move with thread CPU time and brackets external latch counts. Tested on R140 with 227 paired samples in four of eight control runs. The startup stall remains open. See records/2026-12-25-r141.md.",
   "R140 adds optional joined copy helpers after full cache maintenance. Both sanitizer runs passed 13 groups. Verified boot_b readback and native desktop. Sixteen dual-screen WebKit runs recorded 8120 latches at 4K120 without underruns. The copy helper showed inconsistent gains across test orders. Restored both defaults. See records/2026-12-25-r140.md.",
   "R139 host tests verify texture purge, invalidation and restore on A840 and A740 against RAM and VA limits. 36 cases and 13 related checks passed across three builds. No tablet change. See records/2026-12-25-r139.md.",

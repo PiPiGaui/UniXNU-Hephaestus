@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Compare AppKit move intervals and optional rotation service handoffs.
 
-Run panel-window or external-window with --steps. For the internal display,
-supply --rotation from BALDUR_ROTATE_TRACE=1 on the same boot and during
-the same test. Add BALDUR_ROTATE_CARD=1 for R84 default panel-window
+Run panel-window or external-window with --steps. Add --event-cpu for
+thread times, or --latch-timing for external confirmation intervals only.
+For the internal display, supply --rotation from BALDUR_ROTATE_TRACE=1
+on the same boot and during the same test. Add BALDUR_ROTATE_CARD=1 for R84 default panel-window
 edge samples. Use --iomfb separately for a ktrace trace -f S0x3180
 --ndjson capture with the R75 internal screen only. --match-iomfb pairs
 one R83 window log with a shorter capture inside its measured interval
@@ -274,6 +275,77 @@ def window_pool(lines):
               f" relock_ms={wait/1e6:.3f} overlap={overlap}")
 
 
+def latch_report(lines, begin, end, steps=None):
+    """Bound adjacent counter publications. A jump shares one observation window."""
+    info = one(lines, "latch-trace ")
+    first, last, reads, failed, widest, count = [
+        int(info[k]) for k in ("first", "last", "reads", "failed", "widest_ns", "edges")]
+    edges = samples(lines, "latch-edge ", "before after lo hi")
+    if (one(lines, "window id=")["builtin"] != "0" or
+            not 0 <= first <= begin <= end <= last or not 0 <= count < reads or
+            end-begin > 121_000 or  # --steps is limited to 120 s at up to 1000 Hz
+            failed < 0 or widest < 0 or count != len(edges)):
+        raise ValueError("missing or invalid latch coverage")
+    # A backwards clock/count, missing edge, or a reset must not turn into
+    # a large interval. The two reads for consecutive edges may overlap.
+    prev = first
+    left = right = jumps = 0
+    bounds = []
+    for edge in edges:
+        a, b, lo, hi = [edge[k] for k in ("before", "after", "lo", "hi")]
+        if (a != prev or b <= a or not 0 < lo <= hi or hi-lo > widest or
+                lo < left or hi < right):
+            raise ValueError("invalid latch observation")
+        prev, left, right = b, lo, hi
+        n = min(end, b) - max(begin, a)
+        if n > 0:
+            if b-a > 1:
+                jumps += 1
+            bounds.extend([(lo, hi)] * n)
+    if prev != last or len(bounds) != end-begin:
+        raise ValueError("incomplete latch series")
+    widths = [hi-lo for lo, hi in bounds]
+    print(f"latch-observed n={len(bounds)} reads={reads} failed={failed} jumps={jumps}"
+          f" widest_read_ms={widest/1e6:.3f} widest_edge_ms={max(widths, default=0)/1e6:.3f}")
+    if len(bounds) < 2:
+        return
+    lower, upper = [], []
+    for (lo, hi), (next_lo, next_hi) in zip(bounds, bounds[1:]):
+        lower.append(max(0, next_lo-hi))
+        upper.append(next_hi-lo)
+    # The move and confirmation probes share CLOCK_UPTIME_RAW. Count only
+    # complete move-to-flush calls inside the guaranteed part of each gap.
+    # A completed AppKit call alone says nothing about composited content.
+    mode = one(lines, "window id=")
+    if steps and mode.get("source") == "active-mode":
+        hz = float(mode["hz"])
+        if not 0 < hz <= 1000:
+            raise ValueError("invalid display refresh rate")
+        starts = [a["move"] for a in steps]
+        ends = [a["done"] for a in steps]
+        for periods in (1.5, 2.5):
+            threshold = periods*1e9/hz
+            inside = [bisect_right(ends, bounds[i+1][0]) - bisect_left(starts, bounds[i][1])
+                      for i, gap in enumerate(lower) if gap >= threshold]
+            possible = sum(v >= threshold for v in upper)
+            print(f"latch-late periods={periods} gaps={len(inside)}..{possible}"
+                  f" move_ge1={sum(v >= 1 for v in inside)} move_ge2={sum(v >= 2 for v in inside)}")
+    lower.sort()
+    upper.sort()
+    n = len(lower)
+    tail = (n+99)//100
+    # No point estimates. Inversion reverses the inequalities for low 1%.
+    def rate(values):
+        total = sum(values[-tail:])
+        return f"{tail*1e9/total:.2f}" if total else "unbounded"
+    def interval(i):
+        return f"{lower[i]/1e6:.3f}..{upper[i]/1e6:.3f}"
+    stats = " ".join(f"p{p}_ms={interval((p*n-1)//100)}" for p in (50, 95, 99))
+    print(f"latch-gaps n={n} {stats} max_ms={interval(-1)}"
+          f" low1={rate(upper)}..{rate(lower)}"
+          f" ge48={n-bisect_left(lower,48_000_000)}..{n-bisect_left(upper,48_000_000)}")
+
+
 def event_cpu_report(name, rows):
     # One event per gap at most. A shorter event with higher CPU never
     # replaces the event selected by the probe on elapsed time.
@@ -299,7 +371,8 @@ def report(path, rotation, markers=None, profile=None):
             one(lines, "window focus_same=")["focus_same"] != "1" or
             one(lines, "window calls=")["valid"] != "1" or display["valid"] != "1"):
         raise ValueError("missing steps, invalid counters or foreground changed")
-    if any(line.startswith("window-dp ") for line in lines):
+    has_trace = any(line.startswith(("latch-trace ", "latch-edge ")) for line in lines)
+    if has_trace or any(line.startswith("window-dp ") for line in lines):
         limits = one(lines, "window-dp ")
         begin, end = int(limits["begin"]), int(limits["end"])
         if begin < 0 or end < begin or end - begin != int(display["dp_latches"]):
@@ -354,6 +427,8 @@ def report(path, rotation, markers=None, profile=None):
                 raise ValueError("check trace for gaps, mirrored output, audits or fallback")
         segment = rows[left:right]
     print(f"{path.name} panel_swaps={display['panel_swaps']} dp_latches={display['dp_latches']}")
+    if has_trace:
+        latch_report(lines, begin, end, x[:-1])
     window_load(lines, display)
     window_dvfs(lines, display)
     window_pool(lines)
