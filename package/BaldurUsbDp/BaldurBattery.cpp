@@ -126,6 +126,8 @@ SYSCTL_PROC(_hw, OID_AUTO, baldur_pd_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
 // Called by the single battery worker, outside the GLINK receive callback.
 // Missing fields: charging/external -1, voltage 0, current INT32_MIN.
 // Keep the last valid sample across a failed read. A measured 0% is valid.
+extern "C" void baldur_cpufreq_wake_now(void) __attribute__((weak_import));
+
 extern "C" int baldur_battery_publish(int percent, int charging, int external,
                                       int millivolts, int milliamps)
 {
@@ -151,7 +153,11 @@ extern "C" int baldur_battery_publish(int percent, int charging, int external,
     }
     source->publish(percent, charging, external, millivolts, milliamps);
     if (external >= 0) {
-        __atomic_store_n(&gBaldurExtPower, external ? 1 : 0, __ATOMIC_RELEASE);
+        const int nextExt = external ? 1 : 0;
+        const int prevExt = __atomic_exchange_n(&gBaldurExtPower, nextExt, __ATOMIC_ACQ_REL);
+        if (prevExt != nextExt && &baldur_cpufreq_wake_now) {
+            baldur_cpufreq_wake_now();
+        }
     }
     return 0;
 }

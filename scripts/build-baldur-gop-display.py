@@ -270,22 +270,45 @@ public:
   return next;
  }}
  // Tail queue: head {display['head']}, tail pointer {display['tail']}, each request's next {request['next']} and previous link {request['prev']};
- // the head moves to the current-swap slot {display['current']} for the original completion body.
+ // macOS 27 urgent cursor swaps (req+0x6d4==1) use TAILQ_INSERT_HEAD, pushing an in-flight
+ // swap behind head. Walk up to 64 hops, verify BSD TAILQ invariants, and unlink from any
+ // position into current_swap ({display['current']}) so fast cursor drag never deadlocks.
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
   auto bytes=reinterpret_cast<const unsigned char *>(request);
-  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  const void *current=nullptr,*head=nullptr,*tail=nullptr;
   memcpy(&current,self+{display['current']},8);memcpy(&head,self+{display['head']},8);memcpy(&tail,self+{display['tail']},8);
-  if(!request || current || head!=request)return false;
+  if(!request || current || !head)return false;
+  const unsigned char *cursor=reinterpret_cast<const unsigned char *>(head);
+  const void *expectedPrev=self+{display['head']};
+  bool found=false;
+  for(unsigned hops=0;cursor && hops<64u;++hops) {{
+   const void *curPrev=nullptr,*curNext=nullptr;
+   memcpy(&curPrev,cursor+{request['prev']},8);
+   memcpy(&curNext,cursor+{request['next']},8);
+   if(curPrev!=expectedPrev)return false;
+   if(cursor==bytes) {{found=true;break;}}
+   expectedPrev=cursor+{request['next']};
+   cursor=reinterpret_cast<const unsigned char *>(curNext);
+  }}
+  if(!found)return false;
+  const void *next=nullptr,*previous=nullptr;
   memcpy(&next,bytes+{request['next']},8);memcpy(&previous,bytes+{request['prev']},8);
-  if(previous!=self+{display['head']})return false;
+  if(previous!=expectedPrev)return false;
   if(next) {{
-   const void *link=self+{display['head']};
-   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{request['prev']},&link,8);
-  }} else if(tail!=bytes+{request['next']})return false;
+   const void *nextPrev=nullptr;
+   memcpy(&nextPrev,reinterpret_cast<const unsigned char *>(next)+{request['prev']},8);
+   if(nextPrev!=bytes+{request['next']})return false;
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{request['prev']},&previous,8);
+  }} else {{
+   if(tail!=bytes+{request['next']})return false;
+   memcpy(self+{display['tail']},&previous,8);
+  }}
+  memcpy(const_cast<void *>(previous),&next,8);
+  const void *nullPtr=nullptr;
+  memcpy(const_cast<unsigned char *>(bytes)+{request['next']},&nullPtr,8);
+  memcpy(const_cast<unsigned char *>(bytes)+{request['prev']},&nullPtr,8);
   memcpy(self+{display['current']},&request,8);
-  if(next) {{memcpy(self+{display['head']},&next,8);}}
-  else {{const void *empty=nullptr,*emptyTail=self+{display['head']};memcpy(self+{display['head']},&empty,8);memcpy(self+{display['tail']},&emptyTail,8);}}
   return true;
  }}
 '''
@@ -1301,21 +1324,149 @@ def add_landscape_mode(text):
     board_hook('            native_legacy_power_transition(ordinal!=0);\n',
                '            if(ordinal==0)tbEnterPanelStandby();\n'
                '            native_legacy_power_transition(ordinal!=0);\n')
+    # Upgrade validated[] from 8 unlocked slots (which evict validated[0] and
+    # deadlock no_head when WindowServer render + urgent cursor threads race
+    # outside IOCommandGate) to 64 lock-free CAS slots with >10s zombie reclaim.
+    board_hook(
+        '    const OriginalLegacySwapRequest *validated[8]={};\n'
+        '    bool isValidated(const OriginalLegacySwapRequest *request) const {\n'
+        '        if(!request)return false;\n'
+        '        for(auto entry: validated)if(entry==request)return true;\n'
+        '        return false;\n'
+        '    }\n'
+        '    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}\n'
+        '    uint64_t traceRequestIds[8];\n'
+        '    uint64_t traceNextRequest=0;\n'
+        '    uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}\n'
+        '    uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor\'s call to the original C2 out of the binding check\'s window\n'
+        '    uint64_t validatedAtMach[8];   // no initializer: mach_absolute_time() when request was validated\n'
+        '    uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {\n'
+        '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];\n'
+        '        return 0;\n'
+        '    }\n'
+        '    static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}\n'
+        '    unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}\n'
+        '    void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}',
+        '    static constexpr unsigned kValidatedCap=64u;\n'
+        '    static const OriginalLegacySwapRequest *kValidatedBusy() {return reinterpret_cast<const OriginalLegacySwapRequest *>(uintptr_t(1u));}\n'
+        '    const OriginalLegacySwapRequest *validated[kValidatedCap];   // no initializer: IOKit zero-inits; keeps C2 constructor <0x60 B\n'
+        '    bool isValidated(const OriginalLegacySwapRequest *request) const {\n'
+        '        if(!request || request==kValidatedBusy())return false;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i)if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request)return true;\n'
+        '        return false;\n'
+        '    }\n'
+        '    void removeValidated(const OriginalLegacySwapRequest *request) {\n'
+        '        if(!request || request==kValidatedBusy())return;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i) {\n'
+        '            const OriginalLegacySwapRequest *exp=request;\n'
+        '            if(__atomic_compare_exchange_n(&validated[i],&exp,kValidatedBusy(),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {\n'
+        '                __atomic_store_n(&validatedAt[i],0ULL,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&validatedAtMach[i],0ULL,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&traceRequestIds[i],0ULL,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&validated[i],nullptr,__ATOMIC_RELEASE);\n'
+        '            }\n'
+        '        }\n'
+        '    }\n'
+        '    uint64_t traceRequestIds[kValidatedCap];\n'
+        '    uint64_t traceNextRequest=0;\n'
+        '    uint64_t traceId(const OriginalLegacySwapRequest *r) {\n'
+        '        if(!r || r==kValidatedBusy())return 0;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i)if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==r){\n'
+        '            uint64_t id=__atomic_load_n(&traceRequestIds[i],__ATOMIC_RELAXED);\n'
+        '            if(!id){id=__atomic_add_fetch(&traceNextRequest,1ULL,__ATOMIC_RELAXED);__atomic_store_n(&traceRequestIds[i],id,__ATOMIC_RELAXED);}\n'
+        '            return id;\n'
+        '        }\n'
+        '        return 0;\n'
+        '    }\n'
+        '    uint64_t validatedAt[kValidatedCap];\n'
+        '    uint64_t validatedAtMach[kValidatedCap];\n'
+        '    uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {\n'
+        '        if(!request || request==kValidatedBusy())return 0;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i)if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request)return __atomic_load_n(&validatedAtMach[i],__ATOMIC_RELAXED);\n'
+        '        return 0;\n'
+        '    }\n'
+        '    static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}\n'
+        '    unsigned validatedCount() const {\n'
+        '        unsigned n=0;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i){const auto *e=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);if(e && e!=kValidatedBusy())++n;}\n'
+        '        return n;\n'
+        '    }\n'
+        '    void stat(unsigned index) {__atomic_fetch_add(&native_legacy_swapstat[index],1U,__ATOMIC_RELAXED);}')
+    board_hook(
+        '    uint64_t sinceValidated(const OriginalLegacySwapRequest *request) const {\n'
+        '        for(unsigned i=0;i<8;++i)if(validated[i]==request && validatedAt[i])return nowUs()-validatedAt[i];\n'
+        '        return 0;\n'
+        '    }',
+        '    uint64_t sinceValidated(const OriginalLegacySwapRequest *request) const {\n'
+        '        if(!request || request==kValidatedBusy())return 0;\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i)if(__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE)==request){\n'
+        '            const uint64_t at=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);\n'
+        '            return at?nowUs()-at:0;\n'
+        '        }\n'
+        '        return 0;\n'
+        '    }')
+    board_hook(
+        '    void addValidated(const OriginalLegacySwapRequest *request) {\n'
+        '        if(isValidated(request))return;\n'
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}\n'
+        '        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;\n'
+        '    }',
+        '    bool addValidated(const OriginalLegacySwapRequest *request) {\n'
+        '        if(!request || request==kValidatedBusy())return false;\n'
+        '        if(isValidated(request))return true;\n'
+        '        const uint64_t us=nowUs(),mt=mach_absolute_time();\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i) {\n'
+        '            const OriginalLegacySwapRequest *exp=nullptr;\n'
+        '            if(__atomic_compare_exchange_n(&validated[i],&exp,kValidatedBusy(),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {\n'
+        '                __atomic_store_n(&validatedAt[i],us,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&validatedAtMach[i],mt,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&traceRequestIds[i],0ULL,__ATOMIC_RELAXED);\n'
+        '                __atomic_store_n(&validated[i],request,__ATOMIC_RELEASE);\n'
+        '                return true;\n'
+        '            }\n'
+        '        }\n'
+        '        /* All 64 slots full: reclaim only stale >10s zombies (2x 5s cancel timeout). */\n'
+        '        for(unsigned i=0;i<kValidatedCap;++i) {\n'
+        '            const OriginalLegacySwapRequest *cur=__atomic_load_n(&validated[i],__ATOMIC_ACQUIRE);\n'
+        '            const uint64_t at=__atomic_load_n(&validatedAt[i],__ATOMIC_RELAXED);\n'
+        '            if(cur && cur!=kValidatedBusy() && at && us>at+10000000ULL) {\n'
+        '                const OriginalLegacySwapRequest *exp=cur;\n'
+        '                if(__atomic_compare_exchange_n(&validated[i],&exp,kValidatedBusy(),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {\n'
+        '                    __atomic_store_n(&validatedAt[i],us,__ATOMIC_RELAXED);\n'
+        '                    __atomic_store_n(&validatedAtMach[i],mt,__ATOMIC_RELAXED);\n'
+        '                    __atomic_store_n(&traceRequestIds[i],0ULL,__ATOMIC_RELAXED);\n'
+        '                    __atomic_store_n(&validated[i],request,__ATOMIC_RELEASE);\n'
+        '                    return true;\n'
+        '                }\n'
+        '            }\n'
+        '        }\n'
+        '        return false;\n'
+        '    }')
+    board_hook(
+        '        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}',
+        '        for(unsigned i=0;i<kValidatedCap;++i){__atomic_store_n(&validatedAt[i],0ULL,__ATOMIC_RELAXED);__atomic_store_n(&validatedAtMach[i],0ULL,__ATOMIC_RELAXED);__atomic_store_n(&traceRequestIds[i],0ULL,__ATOMIC_RELAXED);__atomic_store_n(&validated[i],nullptr,__ATOMIC_RELEASE);}')
+    board_hook(
+        '            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}',
+        '            if(!addValidated(request)){accepted=false;reason=6;}\n'
+        '            else{stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}}')
     board_hook('            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
                '            if(!(word(kRequestMasks)&1u))surface=nullptr;\n'
                '            const bool pair=tbPlaneValidate(request,surfaces);\n'
-               '            if((tbPlane().cursor || tbPlane().multiLayer) && tbPlaneOnlyExtra(word(kRequestMasks))) {\n'
+               '            if((tbPlane().cursor || tbPlane().multiLayer) && (tbPlaneOnlyExtra(word(kRequestMasks)) || tbPlaneBgOnly(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8)))) {\n'
                '                surface=nullptr;reason=6;accepted=pair;\n'
                '            } else if(pair && !surface && !(word(kRequestMasks)&1u) && (word(kRequestMasks)&0xeu)) {\n'
                '                reason=6;accepted=true;\n'
                '            } else if(surface && surface->metaCast("IOSurface") && (pair || (!surfaces[1] && !surfaces[2] && !surfaces[3] &&\n'
                '               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))))) {')
+    board_hook('               word(kRequestDims)==width && word(kRequestDims+4)==height && native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {',
+               '               word(kRequestDims)==width && word(kRequestDims+4)==height && (word(kRequestMasks)&1u) && native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {')
     board_hook('                   native_legacy_rect_in_bounds(dstRect,width,height) &&\n',
                '                   native_legacy_rect_in_bounds(dstRect,width,height) &&\n'
                '                   !(tbPlane().multiLayer && tbPlane().advertised && !native_legacy_is_full_rect(dstRect,width,height)) &&\n')
     board_hook('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);',
-               '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
+               '            if(gPanelBlanked && !pendingSwapRequest() && &sheng_display_standby_notify)sheng_display_standby_notify(true);')
     add_dp_mirror(board_hook)
     add_panel_timing(board_hook)
     add_hw_pace(board_hook)

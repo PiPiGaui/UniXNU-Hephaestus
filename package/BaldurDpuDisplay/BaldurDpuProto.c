@@ -168,17 +168,21 @@ baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count
                        bool shared, bool dma4_ready, bool int2_ready,
                        struct baldur_dpu_scene_plan *out)
 {
-	if (!out || count > BALDUR_DPU_MAX_EXTRA_LAYERS || (count > 0U && !layers)) {
+	if (!out) {
 		return false;
 	}
-	*out = (struct baldur_dpu_scene_plan){0};
+	struct baldur_dpu_scene_plan tmp = {0};
 	for (unsigned e = 0U; e < BALDUR_DPU_MAX_EXTRA_LAYERS; ++e) {
-		out->extra[e].pipe[0]   = BALDUR_SSPP_NONE;
-		out->extra[e].pipe[1]   = BALDUR_SSPP_NONE;
-		out->extra[e].lm_sel[0] = BALDUR_DPU_LM_EMPTY;
-		out->extra[e].lm_sel[1] = BALDUR_DPU_LM_EMPTY;
-		out->extra[e].lm_op     = BALDUR_DPU_BLEND_PREMULTI;
-		out->extra[e].lm_alpha  = BALDUR_DPU_CONST_ALPHA_OPAQUE;
+		tmp.extra[e].pipe[0]   = BALDUR_SSPP_NONE;
+		tmp.extra[e].pipe[1]   = BALDUR_SSPP_NONE;
+		tmp.extra[e].lm_sel[0] = BALDUR_DPU_LM_EMPTY;
+		tmp.extra[e].lm_sel[1] = BALDUR_DPU_LM_EMPTY;
+		tmp.extra[e].lm_op     = BALDUR_DPU_BLEND_PREMULTI;
+		tmp.extra[e].lm_alpha  = BALDUR_DPU_CONST_ALPHA_OPAQUE;
+	}
+	*out = tmp;
+	if (count > BALDUR_DPU_MAX_EXTRA_LAYERS || (count > 0U && !layers)) {
+		return false;
 	}
 	if (count == 0U) {
 		return true;
@@ -245,7 +249,7 @@ baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count
 			if ((pl == BALDUR_SSPP_DMA4 || pr == BALDUR_SSPP_DMA4) && !dma4_ready) continue;
 			if ((baldur_dpu_sspp_needs_int2(pl) || baldur_dpu_sspp_needs_int2(pr)) && !int2_ready) continue;
 			used_ids |= (1U << pl) | (1U << pr);
-			struct baldur_dpu_layer_plan *lp = &out->extra[e];
+			struct baldur_dpu_layer_plan *lp = &tmp.extra[e];
 			lp->pipe[0] = pl;
 			lp->pipe[1] = pr;
 			lp->lm_side[0] = 0U;
@@ -280,7 +284,7 @@ baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count
 			if (pid == BALDUR_SSPP_DMA4 && !dma4_ready) continue;
 			if (baldur_dpu_sspp_needs_int2(pid) && !int2_ready) continue;
 			used_ids |= (1U << pid);
-			struct baldur_dpu_layer_plan *lp = &out->extra[e];
+			struct baldur_dpu_layer_plan *lp = &tmp.extra[e];
 			lp->pipe[0] = pid;
 			lp->pipe[1] = BALDUR_SSPP_NONE;
 			lp->lm_side[0] = side;
@@ -295,15 +299,15 @@ baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count
 
 	/* Pass 3: populate LM selectors, blend ops, and CTL active/flush bitmasks. */
 	for (unsigned e = 0U; e < count; ++e) {
-		struct baldur_dpu_layer_plan *lp = &out->extra[e];
+		struct baldur_dpu_layer_plan *lp = &tmp.extra[e];
 		if (lp->pipe_count == 0U) continue;
 		const struct baldur_dpu_layer_req *r = &layers[e];
 		lp->iova       = r->iova;
 		lp->stride     = r->stride;
 		lp->opaque_rgb = r->opaque_rgb;
-		lp->lm_op      = r->blend_mode == 1U ? BALDUR_DPU_BLEND_OPAQUE : BALDUR_DPU_BLEND_PREMULTI;
+		lp->lm_op      = (r->opaque_rgb || r->blend_mode == 1U) ? BALDUR_DPU_BLEND_OPAQUE : BALDUR_DPU_BLEND_PREMULTI;
 		lp->lm_alpha   = BALDUR_DPU_CONST_ALPHA_OPAQUE;
-		out->extra_count++;
+		tmp.extra_count++;
 
 		if (lp->pipe_count == 2U) {
 			const uint8_t sl = baldur_dpu_sspp_src_sel(lp->pipe[0]);
@@ -330,20 +334,21 @@ baldur_dpu_plan_layers(const struct baldur_dpu_layer_req *layers, unsigned count
 
 		for (unsigned p = 0U; p < lp->pipe_count; ++p) {
 			const uint8_t pid = lp->pipe[p];
-			out->active_pipe_mask |= baldur_dpu_sspp_fetch_bit(pid);
-			out->pipe_flush_mask  |= baldur_dpu_sspp_flush_bit(pid);
-			if (pid == BALDUR_SSPP_DMA4) out->used_dma4 = 1U;
-			if (baldur_dpu_sspp_needs_int2(pid)) out->used_int2 = 1U;
+			tmp.active_pipe_mask |= baldur_dpu_sspp_fetch_bit(pid);
+			tmp.pipe_flush_mask  |= baldur_dpu_sspp_flush_bit(pid);
+			if (pid == BALDUR_SSPP_DMA4) tmp.used_dma4 = 1U;
+			if (baldur_dpu_sspp_needs_int2(pid)) tmp.used_int2 = 1U;
 		}
 	}
 
 	/* Hard safety invariant: NEVER touch DP pipes (DMA2/3), ABL pipes (VIG0/1), or unpowered INT2. */
-	if ((out->active_pipe_mask & (BALDUR_DPU_DP_PIPE_MASK | BALDUR_DPU_FETCH_VIG01_MASK)) != 0U) {
+	if ((tmp.active_pipe_mask & (BALDUR_DPU_DP_PIPE_MASK | BALDUR_DPU_FETCH_VIG01_MASK)) != 0U) {
 		return false;
 	}
-	if (!int2_ready && (out->active_pipe_mask & BALDUR_DPU_INT2_PIPE_MASK) != 0U) {
+	if (!int2_ready && (tmp.active_pipe_mask & BALDUR_DPU_INT2_PIPE_MASK) != 0U) {
 		return false;
 	}
+	*out = tmp;
 	return true;
 }
 

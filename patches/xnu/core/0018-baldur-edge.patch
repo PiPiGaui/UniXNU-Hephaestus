@@ -219,7 +219,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  				}
  			}
 +#if defined(BCM2837) && !SCHED_TEST_HARNESS
-+			if (bucket <= TH_BUCKET_SHARE_IN &&
++			if (bucket < TH_BUCKET_SHARE_IN &&
 +			    steal_from_pset->pset_type == PSET_AMP_P &&
 +			    idle_pset->pset_type == PSET_AMP_E) {
 +				const uint32_t bmode = os_atomic_load(&baldur_edge_active_mode, relaxed);
@@ -258,14 +258,17 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  	/*
  	 * Iterate over all psets without acquiring pset locks, and racily
-@@ -5909,6 +6075,23 @@ sched_edge_migration_check(pset_id_t pset_id, processor_set_t preferred_pset,
+@@ -5909,6 +6075,27 @@ sched_edge_migration_check(pset_id_t pset_id, processor_set_t preferred_pset,
  	if (edge.sce_migration_allowed == false) {
  		return false;
  	}
 +#if defined(BCM2837) && !SCHED_TEST_HARNESS
-+	/* R161: bypass the dst_load==0 fast-escape for UI/interactive buckets on Prime
-+	 * until Prime is genuinely saturated so E-core idleness never drags UI off Prime. */
-+	if (thread->th_sched_bucket <= TH_BUCKET_SHARE_IN &&
++	/* R161/R162: bypass the dst_load==0 fast-escape for UI/interactive buckets on Prime
++	 * until Prime is genuinely saturated so E-core idleness never drags UI off Prime.
++	 * Use pre-enqueue depth (< p_cap) for IN so 3rd..8th IN threads spill cleanly to E. */
++	if ((thread->th_sched_bucket <= TH_BUCKET_SHARE_IN ||
++	     (thread->th_sched_bucket == TH_BUCKET_SHARE_DF &&
++	      baldur_edge_want_prime(thread->thread_group, thread->th_sched_bucket))) &&
 +	    preferred_pset->pset_type == PSET_AMP_P &&
 +	    dst_pset->pset_type == PSET_AMP_E) {
 +		const uint32_t bmode = os_atomic_load(&baldur_edge_active_mode, relaxed);
@@ -273,7 +276,8 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 +			const uint32_t p_cap = (uint32_t)MAX(pset_available_cpu_count(preferred_pset), 0);
 +			const uint32_t p_depth = os_atomic_load(&preferred_pset->pset_runnable_depth[thread->th_sched_bucket], relaxed);
 +			const uint32_t thresh = (bmode == 2U) ? (p_cap + 1U) : p_cap;
-+			if (p_depth <= thresh) {
++			if ((thread->th_sched_bucket == TH_BUCKET_SHARE_IN && !shared_rsrc_thread)
++			    ? (p_depth < p_cap) : (p_depth <= thresh)) {
 +				return false;
 +			}
 +		}
@@ -282,7 +286,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
  	if (dst_load == 0
  #if CONFIG_SCHED_PERF_ISLANDS
-@@ -6581,6 +6764,25 @@ sched_edge_cpu_init_completed(void)
+@@ -6581,6 +6768,25 @@ sched_edge_cpu_init_completed(void)
  				 * values when deciding to enforce performance islands for certain buckets.
  				 */
  #endif /* CONFIG_SCHED_PERF_ISLANDS */
@@ -308,7 +312,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  				sched_edge_config_set(src_pset_id, dst_pset_id, bucket, edge_config);
  				if (edge_config.sce_migration_allowed) {
  					src_pset->max_parallel_cores[bucket] += dst_pset->cpu_set_count;
-@@ -6599,7 +6801,58 @@ sched_edge_cpu_init_completed(void)
+@@ -6599,7 +6805,58 @@ sched_edge_cpu_init_completed(void)
  	assert(sched_edge_config_verify());
  #endif /* DEVELOPMENT || DEBUG */
  	splx(s);
@@ -367,7 +371,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  static bool
  sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
-@@ -6621,7 +6874,11 @@ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
+@@ -6621,7 +6878,11 @@ sched_edge_thread_eligible_for_pset(thread_t thread, processor_set_t pset)
  extern int sched_amp_spill_deferred_ipi;
  extern int sched_amp_pcores_preempt_immediate_ipi;
  
@@ -379,7 +383,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  
  sched_ipi_type_t
  sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched_ipi_event_t event)
-@@ -6667,7 +6924,8 @@ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sche
+@@ -6667,7 +6928,8 @@ sched_edge_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sche
  				 */
  				uint64_t avg_execution_time_us =
  				    os_atomic_load(&preferred_pset->pset_execution_time[thread->th_sched_bucket].pset_avg_thread_execution_time, relaxed);

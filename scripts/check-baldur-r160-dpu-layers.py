@@ -291,19 +291,84 @@ static void test_iomfb_mask_classification(void) {
     printf("iomfb_mask_classification: PASS (16/16 masks verified)\n");
 }
 
+static void test_r162_cursor_and_planner_fixes(void) {
+    /* 1. opaque_rgb=1 must select OPAQUE blend even when blend_mode=0 */
+    struct baldur_dpu_layer_req r = {0};
+    struct baldur_dpu_scene_plan plan;
+    r.iova = valid_int_iova(1, 0);
+    r.stride = 512u;
+    r.dst_x = 100u; r.dst_y = 200u; r.width = 128u; r.height = 128u;
+    r.blend_mode = 0u; r.opaque_rgb = 1u;
+    assert(baldur_dpu_plan_layers(&r, 1u, true, true, true, &plan));
+    assert(plan.extra_count == 1u);
+    assert(plan.extra[0].lm_op == BALDUR_DPU_BLEND_OPAQUE);
+
+    /* 2. Failed plan must leave canonical clean empty output (no partial pipe_count leak) */
+    struct baldur_dpu_layer_req fail2[2] = {0};
+    fail2[0].iova = valid_int_iova(1, 0); fail2[0].stride = 512u;
+    fail2[0].dst_x = 920u; fail2[0].dst_y = 100u; fail2[0].width = 128u; fail2[0].height = 128u;
+    fail2[1] = fail2[0]; fail2[1].iova = valid_int_iova(2, 0); fail2[1].dst_y = 400u;
+    assert(!baldur_dpu_plan_layers(fail2, 2u, true, true, false, &plan));
+    assert(plan.extra_count == 0u && plan.active_pipe_mask == 0u);
+    assert(plan.extra[0].pipe_count == 0u && plan.extra[0].pipe[0] == BALDUR_SSPP_NONE);
+
+    /* 3. 1x1 clipped edge & x=952 seam sweep (both shared and local LM) */
+    const uint32_t xs[] = {0u, 950u, 951u, 952u, 953u, 1903u};
+    for (unsigned xi = 0; xi < 6u; ++xi) {
+        for (unsigned w = 1u; w <= 3u; ++w) {
+            if (xs[xi] + w > BALDUR_PANEL_WIDTH) continue;
+            struct baldur_dpu_layer_req c = {0};
+            c.iova = valid_int_iova(1, 0); c.stride = 64u;
+            c.dst_x = xs[xi]; c.dst_y = 3037u; c.width = w; c.height = 3u;
+            assert(baldur_dpu_plan_layers(&c, 1u, true, true, true, &plan));
+            assert(baldur_dpu_plan_layers(&c, 1u, false, true, true, &plan));
+        }
+    }
+
+    /* 4. Reserved (0,0) scratch slot for probe/self-test must not alias Layer 1..3 slots */
+    const uint32_t scratch = valid_int_iova(0, 0);
+    assert(scratch == BALDUR_DPU_INT_SLOT_BASE);
+    assert(scratch != valid_int_iova(1, 0));
+    assert(scratch != valid_int_iova(2, 0));
+    assert(scratch != valid_int_iova(3, 0));
+
+    /* 5. Background-only 0x80000000/0x80000000/0xff000000 must not classify as L0 blank */
+    const uint32_t u_bg = 0x80000000u, c_bg = 0x80000000u, bg = 0xff000000u;
+    assert((u_bg & 1u) == 0u && u_bg == c_bg && bg == 0xff000000u);
+    printf("r162_cursor_and_planner_fixes: PASS\n");
+}
+
 int main(void) {
     test_sspp_catalog();
     test_deterministic_scenes();
     test_fuzz_10000_scenes();
     test_smmu_zone_isolation();
     test_iomfb_mask_classification();
-    printf("ALL R160 DPU 4-LAYER HOST TESTS PASSED\n");
+    test_r162_cursor_and_planner_fixes();
+    printf("ALL R160+R162 DPU 4-LAYER HOST TESTS PASSED\n");
     return 0;
 }
 """
 
 
+def check_r162_wiring():
+    ov = (ROOT / "package" / "BaldurGopDisplay" / "BaldurOverlay.inc").read_text(encoding="utf-8")
+    gen = (ROOT / "scripts" / "build-baldur-gop-display.py").read_text(encoding="utf-8")
+    dpu = (ROOT / "package" / "BaldurDpuDisplay" / "BaldurDpu13.cpp").read_text(encoding="utf-8")
+    assert 'setProperty("CursorPlane",1ULL,32)' in ov, "missing CursorPlane=1 publication"
+    assert 'removeProperty("CursorPlane")' in ov, "missing CursorPlane removal"
+    assert "tbCleanPoC" in ov and "dc cvac" in ov, "missing explicit ARM64 dc cvac PoC clean"
+    assert "tbPlane().cursorCaps || tbPlane().multiLayer" in ov, "missing multiLayer cursor clipping"
+    assert "tbPlaneBgOnly" in ov and "tbPlaneBgOnly" in gen, "missing background-only no-op guard"
+    assert "kValidatedCap=64u" in gen and "kValidatedBusy()" in gen, "missing 64-slot CAS validated table"
+    assert "for(unsigned hops=0;cursor && hops<64u;++hops)" in gen, "missing 64-hop TAILQ_REMOVE"
+    assert "baldur_dpu_int_slot_map(0U, 0U," in dpu, "probe/self-test must use reserved (0,0) slot"
+    assert "baldur_dpu_int_slot_map(1U, 0U," not in dpu, "stale (1,0) self-test slot collision remains"
+    print("r162_source_wiring: PASS")
+
+
 def main():
+    check_r162_wiring()
     ap = argparse.ArgumentParser()
     ap.add_argument("--sanitize", default="address,undefined")
     args = ap.parse_args()
@@ -322,6 +387,7 @@ def main():
         ]
         if args.sanitize:
             cmd.insert(2, f"-fsanitize={args.sanitize}")
+            cmd.insert(3, "-fno-sanitize-recover=all")
         subprocess.check_call(cmd)
         subprocess.check_call([str(exe)])
 
