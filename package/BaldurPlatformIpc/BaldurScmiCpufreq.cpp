@@ -739,9 +739,23 @@ baldur_cpufreq_schedule_start(void)
 extern "C" void
 baldur_cpufreq_kick_touch(void)
 {
-	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE) || !gCf.govCall || gCf.gov.mode == 0U) return;
 	uint64_t nowAbs = 0ULL;
 	clock_get_uptime(&nowAbs);
+	/* R165: Decouple GPU interactive touch pre-boost from CPU governor readiness
+	 * and coalesce at 20 ms so the first frame of touch/scroll starts at high GPU/DDR OPP. */
+	static uint64_t gLastGpuTouchKickAbs = 0ULL;
+	if (baldur_a840_kick_touch && !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U)) {
+		const uint64_t lastGpu = __atomic_load_n(&gLastGpuTouchKickAbs, __ATOMIC_RELAXED);
+		uint64_t dtGpuNs = 25000000ULL;
+		if (lastGpu != 0ULL && nowAbs >= lastGpu) {
+			absolutetime_to_nanoseconds(nowAbs - lastGpu, &dtGpuNs);
+		}
+		if (dtGpuNs >= 20000000ULL) {
+			__atomic_store_n(&gLastGpuTouchKickAbs, nowAbs, __ATOMIC_RELAXED);
+			baldur_a840_kick_touch();
+		}
+	}
+	if (!__atomic_load_n(&gCf.ready, __ATOMIC_ACQUIRE) || !gCf.govCall || gCf.gov.mode == 0U) return;
 	uint64_t lastAbs = __atomic_load_n(&gCf.lastTouchKickAbs, __ATOMIC_RELAXED);
 	if (lastAbs != 0ULL && nowAbs >= lastAbs) {
 		uint64_t dtNs = 0ULL;
@@ -750,11 +764,6 @@ baldur_cpufreq_kick_touch(void)
 	}
 	__atomic_store_n(&gCf.lastTouchKickAbs, nowAbs, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&baldur_input_touch_events, 1U, __ATOMIC_RELEASE);
-	/* The same 50 ms coalescing applies to both governors. The GPU thread
-	 * can raise its vote before WindowServer's first submit. */
-	if (baldur_a840_kick_touch && !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U)) {
-		baldur_a840_kick_touch();
-	}
 	__atomic_store_n(&gCf.govRerun, 1U, __ATOMIC_SEQ_CST);
 	(void)thread_call_enter(gCf.govCall);
 }

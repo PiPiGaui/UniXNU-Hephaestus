@@ -1458,6 +1458,7 @@ def add_landscape_mode(text):
     add_panel_edid(board_hook)
     add_external_display(board_hook)
     add_primary_async_and_vbl(board_hook)
+    add_panel_modes(board_hook)
     return text
 
 
@@ -1800,6 +1801,75 @@ def add_primary_async_and_vbl(hook):
          'stopVsync();tbPrimaryStopAsync();tbPlaneStop();tbClearSources();if(logicalPM)')
     hook('        tbPlaneDrop();\n        tbMirrorBlank();\n',
          '        tbPrimaryCancelAsync();\n        tbPlaneDrop();\n        tbMirrorBlank();\n')
+
+
+def add_panel_modes(hook):
+    """Expose discrete built-in panel refresh rates (165/144/120/90/60 Hz, default 165 Hz)
+    to macOS System Settings -> Displays via IOAV TimingElements + DisplayID 2.0 Type VII EDID
+    and route setDigitalOutMode(100, timingID) to SM8850P DPU13+DSI fixed-clock dfps_custom."""
+    hook('extern "C" void native_legacy_cancel_scanout_wait(void);\n',
+         'extern "C" void native_legacy_cancel_scanout_wait(void);\n'
+         'extern "C" void baldur_gop_scanout_rate_reset(void);\n'
+         '#include "BaldurPanelModeData.h"\n')
+    hook('#include "BaldurExternal.inc"',
+         '#include "BaldurExternal.inc"\n#include "BaldurPanelModes.inc"')
+    hook('if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\\n");',
+         'if(valid)tbPanelInitModes();\n'
+         '                if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\\n");')
+    hook('    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;',
+         '    bool publishDisplayAttributes(uint32_t width,uint32_t height) {\n'
+         '        if(!tbExternal)return tbPanelPublishModes(width,height);\n'
+         '        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;')
+    hook('        OSData *data=OSData::withBytes(edid,sizeof(edid));',
+         '        if(!tbExternal && tbPanelModesReady)(void)tbPanelBuildEdid(edid,width,height);\n'
+         '        OSData *data=OSData::withBytes(edid,sizeof(edid));')
+    hook('    void startVsync() {\n'
+         '        unsigned hz=native_legacy_refresh_hz();',
+         '    void startVsync() {\n'
+         '        unsigned hz=(!tbExternal && tbPanelModesReady)?tbPanelActiveHz():native_legacy_refresh_hz();')
+    hook('        unsigned hz=native_legacy_refresh_hz();\n'
+         '        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);',
+         '        unsigned hz=(!tbExternal && tbPanelModesReady)?tbPanelActiveHz():native_legacy_refresh_hz();\n'
+         '        if(primary && hz>=30 && hz<=240)native_legacy_set_refresh_properties(this);')
+    hook('    bool getRefreshAttributes(uint64_t *words,bool fixed) override {\n'
+         '        if(tbExternal){return tbExtRefresh(words,fixed);}\n',
+         '    bool getRefreshAttributes(uint64_t *words,bool fixed) override {\n'
+         '        if(tbExternal){return tbExtRefresh(words,fixed);}\n'
+         '        if(tbPanelModesReady)return tbPanelRefresh(words,fixed);\n')
+    hook('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
+         '        if(tbExternal){return tbExtSelect(colorID,timingID);}\n',
+         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
+         '        if(tbExternal){return tbExtSelect(colorID,timingID);}\n'
+         '        if(tbPanelModesReady)return tbPanelSelect(colorID,timingID);\n')
+    hook('        stopVsync();tbPrimaryStopAsync();tbClearSources();\n',
+         '        tbPanelCleanup();stopVsync();tbPrimaryStopAsync();tbClearSources();\n')
+    hook('stopVsync();tbPrimaryStopAsync();tbPlaneStop();tbClearSources();if(logicalPM)',
+         'tbPanelCleanup();stopVsync();tbPrimaryStopAsync();tbPlaneStop();tbClearSources();if(logicalPM)')
+    hook('extern "C" IOService *baldur_gop_external_allocate(void) {\n'
+         '    auto *display = static_cast<NativeLegacyDisplay *>(native_legacy_display_allocate());\n'
+         '    if (display) display->tbExternal = true;\n'
+         '    return display;\n'
+         '}',
+         'extern "C" IOService *baldur_gop_external_allocate(void) {\n'
+         '    auto *display = static_cast<NativeLegacyDisplay *>(native_legacy_display_allocate());\n'
+         '    if (display) display->tbExternal = true;\n'
+         '    return display;\n'
+         '}\n'
+         'extern "C" void baldur_gop_panel_rate_changed(uint32_t hz,uint32_t generation,int status) {\n'
+         '    NativeLegacyDisplay *d=NativeLegacyDisplay::tbPrimaryPanelSlot();\n'
+         '    if(!d || hz<30U || hz>240U)return;\n'
+         '    struct SyncArgs {uint32_t hz,gen;int status;} args={hz,generation,status};\n'
+         '    if(IOWorkLoop *wl=d->getWorkLoop()) {\n'
+         '        wl->runAction([](OSObject *o,void *a0,void *,void *,void *)->IOReturn {\n'
+         '            auto *a=static_cast<SyncArgs *>(a0);\n'
+         '            static_cast<NativeLegacyDisplay *>(o)->tbPanelReconcileGated(a->hz,a->gen,a->status);\n'
+         '            return kIOReturnSuccess;\n'
+         '        },d,&args);\n'
+         '    } else {\n'
+         '        d->tbPanelReconcileGated(hz,generation,status);\n'
+         '    }\n'
+         '}')
 
 
 def add_dp_mirror(board_hook):

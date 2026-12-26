@@ -911,6 +911,271 @@ baldur_dpu_line_in_unsafe_window(uint32_t line, uint32_t vt, uint32_t guard_end,
 	return (line >= vt - guard_end) || (line < guard_start);
 }
 
+/* Stock TB323FU CSOT NT36523 fixed-link-clock (1,300,490,000 Hz) dfps_custom modes.
+ * Verified against all 25 matching dtbo_a.img overlays and Lenovo msm_drm.ko.
+ *   needed_prefill = 40 * max(hz, 60) / 60;
+ *   start = vbp + vpw;
+ *   fetch_lines = (needed <= start) ? 2 : min(vfp, needed - start); */
+static const struct baldur_dpu_dfps_mode kBaldurDfpsModes[BALDUR_DPU_DFPS_MODE_COUNT] = {
+	/* hz,  hbp, hfp, hpw, vbp, vfp,   vpw, htotal, vtotal, fetch_lines */
+	{ 120U,  64U,  90U, 16U, 330U,    26U, 4U, 424U,  3400U,  2U },
+	{ 165U,  16U,  50U, 16U,  50U,    26U, 4U, 336U,  3120U, 26U },
+	{ 144U,  16U,  50U, 16U,  50U,   481U, 4U, 336U,  3575U, 42U },
+	{  90U, 128U, 218U, 16U,  50U,    26U, 4U, 616U,  3120U,  6U },
+	{  60U,  64U,  90U, 16U, 330U,  3426U, 4U, 424U,  6800U,  2U },
+	{  30U,  64U,  90U, 16U, 330U, 10226U, 4U, 424U, 13600U,  2U },
+};
+
+static inline uint32_t
+dfps_pack(uint32_t hi, uint32_t lo)
+{
+	return ((hi & 0xFFFFU) << 16) | (lo & 0xFFFFU);
+}
+
+const struct baldur_dpu_dfps_mode *
+baldur_dpu_dfps_lookup(uint32_t hz)
+{
+	for (unsigned i = 0U; i < BALDUR_DPU_DFPS_MODE_COUNT; ++i) {
+		if (kBaldurDfpsModes[i].hz == hz) {
+			return &kBaldurDfpsModes[i];
+		}
+	}
+	return NULL;
+}
+
+uint32_t
+baldur_dpu_dfps_snap_hz(uint32_t measured_millihz)
+{
+	if (measured_millihz < 20000U || measured_millihz > 200000U) {
+		return 0U;
+	}
+	uint32_t best_hz = 0U;
+	uint32_t best_diff = 0xFFFFFFFFU;
+	for (unsigned i = 0U; i < BALDUR_DPU_DFPS_MODE_COUNT; ++i) {
+		const uint32_t nom = kBaldurDfpsModes[i].hz * 1000U;
+		const uint32_t diff = (measured_millihz > nom) ? (measured_millihz - nom) : (nom - measured_millihz);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best_hz = kBaldurDfpsModes[i].hz;
+		}
+	}
+	return (best_diff <= 6000U) ? best_hz : 0U;
+}
+
+bool
+baldur_dpu_dfps_validate_baseline(const struct baldur_dpu_dsi_timing dsi[2],
+                                  const struct baldur_dpu_intf_timing intf[2],
+                                  uint32_t *out_w, uint32_t *out_d,
+                                  uint32_t *out_mismatch)
+{
+	uint32_t bad = 0U;
+	if (!dsi || !intf) {
+		if (out_mismatch) *out_mismatch = 0xFFFFFFFFU;
+		return false;
+	}
+	/* Bit 0: DSI0/1 timing registers must agree */
+	if (dsi[0].active_h != dsi[1].active_h ||
+	    dsi[0].active_v != dsi[1].active_v ||
+	    dsi[0].total != dsi[1].total ||
+	    dsi[0].hsync != dsi[1].hsync) {
+		bad |= (1U << 0);
+	}
+	/* Bit 1: INTF1/2 core timing registers must agree and timing engine must be enabled */
+	if (intf[0].timing_en == 0U || intf[1].timing_en == 0U ||
+	    intf[0].hsync_ctl != intf[1].hsync_ctl ||
+	    intf[0].vsync_period != intf[1].vsync_period ||
+	    intf[0].vsync_pulse != intf[1].vsync_pulse ||
+	    intf[0].disp_v_start != intf[1].disp_v_start ||
+	    intf[0].disp_v_end != intf[1].disp_v_end ||
+	    intf[0].disp_hctl != intf[1].disp_hctl ||
+	    intf[0].config != intf[1].config ||
+	    intf[0].config2 != intf[1].config2) {
+		bad |= (1U << 1);
+	}
+
+	const uint32_t ah_lo = dsi[0].active_h & 0xFFFFU;
+	const uint32_t ah_hi = (dsi[0].active_h >> 16) & 0xFFFFU;
+	const uint32_t av_lo = dsi[0].active_v & 0xFFFFU;
+	const uint32_t av_hi = (dsi[0].active_v >> 16) & 0xFFFFU;
+	const uint32_t h_tot = (dsi[0].total & 0xFFFFU) + 1U;
+	const uint32_t v_tot = ((dsi[0].total >> 16) & 0xFFFFU) + 1U;
+	const uint32_t hpw   = ((dsi[0].hsync >> 16) & 0xFFFFU) - (dsi[0].hsync & 0xFFFFU);
+	const uint32_t w     = (ah_hi > ah_lo) ? (ah_hi - ah_lo) : 0U;
+	const uint32_t hbp   = (ah_lo >= hpw) ? (ah_lo - hpw) : 0xFFFFU;
+	const uint32_t hfp   = (h_tot >= ah_hi) ? (h_tot - ah_hi) : 0xFFFFU;
+
+	/* Bit 2: DSI horizontal geometry must match stock 120 Hz DSC W=254, H=424, hpw=16, hbp=64, hfp=90 */
+	if (w != BALDUR_DPU_DFPS_DSC_W || h_tot != 424U || hpw != 16U || hbp != 64U || hfp != 90U) {
+		bad |= (1U << 2);
+	}
+	/* Bit 3: DSI vertical geometry must match stock 120 Hz V=3400, Y=334..3374 */
+	if (v_tot != 3400U || av_lo != 334U || av_hi != (334U + BALDUR_PANEL_HEIGHT)) {
+		bad |= (1U << 3);
+	}
+	/* Bit 4: INTF HSYNC/VSYNC periods and pulse widths must match exact 120 Hz */
+	const uint32_t intf_h = (intf[0].hsync_ctl >> 16) & 0xFFFFU;
+	const uint32_t intf_hpw = intf[0].hsync_ctl & 0xFFFFU;
+	if (intf_h != 424U || intf_hpw != 16U ||
+	    intf[0].vsync_period != (424U * 3400U) ||
+	    intf[0].vsync_pulse != (424U * 4U)) {
+		bad |= (1U << 4);
+	}
+	/* Bit 5: INTF DISPLAY_HCTL and DISPLAY_V_START/END must match exact 120 Hz */
+	const uint32_t skew = intf[0].hsync_skew;
+	const uint32_t exp_hctl = dfps_pack(80U + BALDUR_DPU_DFPS_DSC_W - 1U, 80U);
+	const uint32_t exp_vs   = 334U * 424U + skew;
+	const uint32_t exp_ve   = (334U + BALDUR_PANEL_HEIGHT) * 424U + skew - 1U;
+	if (intf[0].disp_hctl != exp_hctl ||
+	    intf[0].disp_v_start != exp_vs ||
+	    intf[0].disp_v_end != exp_ve) {
+		bad |= (1U << 5);
+	}
+	/* Bit 6: If DATA_HCTL/WIDEBUS enabled in CONFIG2, verify D */
+	uint32_t data_d = BALDUR_DPU_DFPS_WIDEBUS_D;
+	const bool has_data = (intf[0].config2 & (BALDUR_INTF_CFG2_WIDEBUS | BALDUR_INTF_CFG2_DATA_HCTL)) != 0U;
+	if (has_data) {
+		const uint32_t dh_lo = intf[0].disp_data_hctl & 0xFFFFU;
+		const uint32_t dh_hi = (intf[0].disp_data_hctl >> 16) & 0xFFFFU;
+		if (dh_lo != 80U || dh_hi < dh_lo) {
+			bad |= (1U << 6);
+		} else {
+			data_d = (dh_hi - dh_lo) + 1U;
+			if (data_d != BALDUR_DPU_DFPS_WIDEBUS_D && data_d != BALDUR_DPU_DFPS_DSC_W) {
+				bad |= (1U << 6);
+			}
+		}
+	}
+	/* Bit 7: If ACTIVE_H/V enabled in CONFIG, verify borderless match */
+	if ((intf[0].config & BALDUR_INTF_CFG_ACTIVE_H) != 0U && intf[0].act_hctl != intf[0].disp_hctl) {
+		bad |= (1U << 7);
+	}
+	if ((intf[0].config & BALDUR_INTF_CFG_ACTIVE_V) != 0U &&
+	    (intf[0].act_v_start != intf[0].disp_v_start || intf[0].act_v_end != intf[0].disp_v_end)) {
+		bad |= (1U << 7);
+	}
+
+	if (out_w) *out_w = w;
+	if (out_d) *out_d = data_d;
+	if (out_mismatch) *out_mismatch = bad;
+	return bad == 0U;
+}
+
+bool
+baldur_dpu_dfps_plan(const struct baldur_dpu_dsi_timing *base_dsi,
+                     const struct baldur_dpu_intf_timing *base_intf,
+                     uint32_t target_hz,
+                     struct baldur_dpu_dfps_plan *out)
+{
+	if (!base_dsi || !base_intf || !out) {
+		return false;
+	}
+	*out = (struct baldur_dpu_dfps_plan){ 0 };
+	const struct baldur_dpu_dfps_mode *m = baldur_dpu_dfps_lookup(target_hz);
+	if (!m) {
+		return false;
+	}
+
+	const uint32_t ah_lo = base_dsi->active_h & 0xFFFFU;
+	const uint32_t ah_hi = (base_dsi->active_h >> 16) & 0xFFFFU;
+	const uint32_t w = (ah_hi > ah_lo) ? (ah_hi - ah_lo) : 0U;
+	if (w != BALDUR_DPU_DFPS_DSC_W) {
+		return false;
+	}
+
+	const bool has_data = (base_intf->config2 & (BALDUR_INTF_CFG2_WIDEBUS | BALDUR_INTF_CFG2_DATA_HCTL)) != 0U;
+	uint32_t data_d = BALDUR_DPU_DFPS_WIDEBUS_D;
+	if (has_data) {
+		const uint32_t dh_lo = base_intf->disp_data_hctl & 0xFFFFU;
+		const uint32_t dh_hi = (base_intf->disp_data_hctl >> 16) & 0xFFFFU;
+		if (dh_hi < dh_lo) {
+			return false;
+		}
+		data_d = (dh_hi - dh_lo) + 1U;
+	}
+
+	const uint32_t x = m->hpw + m->hbp;
+	const uint32_t y = m->vpw + m->vbp;
+	const uint32_t h = x + w + m->hfp;
+	const uint32_t v = y + BALDUR_PANEL_HEIGHT + m->vfp;
+	if (h != m->htotal || v != m->vtotal) {
+		return false;
+	}
+
+	const uint32_t skew = base_intf->hsync_skew;
+	out->target_hz          = m->hz;
+	out->htotal             = h;
+	out->vtotal             = v;
+	out->fetch_lines        = m->fetch_lines;
+	out->dsi_active_h       = dfps_pack(x + w, x);
+	out->dsi_active_v       = dfps_pack(y + BALDUR_PANEL_HEIGHT, y);
+	out->dsi_total          = dfps_pack(v - 1U, h - 1U);
+	out->intf_hsync_ctl     = dfps_pack(h, m->hpw);
+	out->intf_vsync_period  = h * v;
+	out->intf_vsync_pulse   = h * m->vpw;
+	out->intf_v_start       = y * h + skew;
+	out->intf_v_end         = (y + BALDUR_PANEL_HEIGHT) * h + skew - 1U;
+	out->intf_hctl          = dfps_pack(x + w - 1U, x);
+	out->intf_data_hctl     = dfps_pack(x + data_d - 1U, x);
+	out->has_active_h       = (base_intf->config & BALDUR_INTF_CFG_ACTIVE_H) != 0U;
+	out->has_active_v       = (base_intf->config & BALDUR_INTF_CFG_ACTIVE_V) != 0U;
+	out->has_data_hctl      = has_data;
+	out->has_act_data_hctl  = has_data && (base_intf->act_data_hctl != 0U);
+	out->has_flush_snap     = (base_intf->config & BALDUR_INTF_CFG_FLUSH_SNAPSHOT) != 0U;
+
+	/* Programmable fetch: mandatory for 165/144/90 Hz (short VBP=50) and preserved
+	 * whenever ABL already enabled INTF_CFG_PROG_FETCH. For 120/60/30 Hz with ABL
+	 * CONFIG[31]==0, restore ABL's exact CONFIG/fetch state. */
+	const bool abl_pf = (base_intf->config & BALDUR_INTF_CFG_PROG_FETCH) != 0U;
+	const bool need_pf = abl_pf || (m->fetch_lines > 2U);
+	out->has_prog_fetch = need_pf;
+	out->intf_config = need_pf ? (base_intf->config | BALDUR_INTF_CFG_PROG_FETCH) : base_intf->config;
+	const uint32_t dr_line = v - m->fetch_lines + 1U;
+	out->intf_prog_dr_start    = dr_line;
+	out->intf_prog_fetch_start = dr_line * h + 1U;
+
+	if (out->has_flush_snap) {
+		uint32_t lead = 0U;
+		if (base_intf->vsync_period > base_intf->prog_flush_snap) {
+			lead = base_intf->vsync_period - base_intf->prog_flush_snap;
+		}
+		out->intf_prog_flush_snap = (out->intf_vsync_period > lead)
+		    ? (out->intf_vsync_period - lead) : out->intf_prog_fetch_start;
+	}
+	out->valid = true;
+	return true;
+}
+
+bool
+baldur_dpu_dfps_watchdog_ok(uint32_t target_hz, uint64_t elapsed_us,
+                            uint32_t df1, uint32_t df2,
+                            uint32_t ur1_delta, uint32_t ur2_delta,
+                            uint32_t fifo_err_mask, uint32_t flush_pending)
+{
+	if (target_hz == 0U || elapsed_us < 100000ULL) {
+		return false;
+	}
+	if (ur1_delta != 0U || ur2_delta != 0U) {
+		return false;
+	}
+	if ((fifo_err_mask & BALDUR_DSI_FIFO_VIDEO_ERR_MASK) != 0U) {
+		return false;
+	}
+	if (flush_pending != 0U) {
+		return false;
+	}
+	if (df1 == 0U || df2 == 0U) {
+		return false;
+	}
+	const uint32_t skew = (df1 > df2) ? (df1 - df2) : (df2 - df1);
+	if (skew > 1U) {
+		return false;
+	}
+	const uint64_t expected = ((uint64_t)target_hz * elapsed_us + 500000ULL) / 1000000ULL;
+	const uint32_t diff1 = (df1 > expected) ? (uint32_t)(df1 - expected) : (uint32_t)(expected - df1);
+	const uint32_t diff2 = (df2 > expected) ? (uint32_t)(df2 - expected) : (uint32_t)(expected - df2);
+	return diff1 <= 3U && diff2 <= 3U;
+}
+
 uint16_t
 baldur_bl_nits_to_level(int32_t fixed_nits_16_16, uint32_t max_nits)
 {

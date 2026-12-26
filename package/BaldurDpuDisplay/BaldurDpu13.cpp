@@ -24,6 +24,7 @@
 extern "C" {
 uint64_t mach_continuous_time(void);
 uint32_t baldur_dpu_panel_epoch(void);
+void     baldur_gop_panel_rate_changed(uint32_t hz, uint32_t generation, int status) __attribute__((weak_import));
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
@@ -122,6 +123,28 @@ struct BaldurDpuState {
 	uint32_t  liveVtotal = BALDUR_PANEL_VTOTAL_120HZ;
 	uint32_t  baseHz = 120U;
 	uint32_t  liveHz = 120U;
+	/* R165: Read-only ABL timing snapshot + fixed-clock dfps_custom state */
+	IOLock   *dfpsLock = nullptr;
+	thread_call_t dfpsWatchCall = nullptr;
+	struct baldur_dpu_dsi_timing  ablDsi[2] = {};
+	struct baldur_dpu_intf_timing ablIntf[2] = {};
+	bool      timingCaptured = false;
+	bool      timingCalibrated = false;
+	uint32_t  timingW = 0U;
+	uint32_t  timingD = 0U;
+	uint32_t  timingMismatch = 0U;
+	uint32_t  dfpsTargetHz = 120U;
+	uint32_t  dfpsMeasuredMHz = 0U;
+	uint32_t  dfpsSwitches = 0U;
+	uint32_t  dfpsRollbacks = 0U;
+	uint32_t  dfpsGen = 0U;
+	uint32_t  dfpsCommitBusy = 0U;
+	bool      dfpsWatchActive = false;
+	uint64_t  dfpsWatchStartAbs = 0ULL;
+	uint32_t  dfpsWatchF0[2] = {};
+	uint32_t  dfpsWatchUr0[2] = {};
+	uint32_t  dfpsWatchFifo0[2] = {};
+	char      dfpsNote[64] = "init";
 	char      status[256] = "not-started";
 	char      census[248] = "";
 	uint32_t  censusLen = 0U;
@@ -148,6 +171,7 @@ struct BaldurVsyncIrqState {
 	void *volatile  intCtx = nullptr;
 	volatile uint32_t intWanted = 0U;
 	volatile uint32_t intReady = 0U;
+	volatile uint32_t dfpsWatch = 0U;
 	uint32_t  paceHoldVbls = 0U;
 	bool      intf1Armed = false;
 	thread_call_t paceDisarmCall = nullptr;
@@ -489,7 +513,9 @@ static const char *overlayCheck()
 	if (gDpu.live || __atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE)) {
 		return "power";
 	}
-	if (rd(b, co + BALDUR_DPU_CTL_FLUSH) ||
+	const uint32_t flMask = __atomic_load_n(&gDpu.dfpsCommitBusy, __ATOMIC_ACQUIRE)
+	    ? ~BALDUR_DPU_FLUSH_INTF_SUMMARY : ~0U;
+	if ((rd(b, co + BALDUR_DPU_CTL_FLUSH) & flMask) != 0U ||
 	    rd(b, co + BALDUR_DPU_CTL_PIPE_ACTIVE) != pipes ||
 	    rd(b, co + BALDUR_DPU_CTL_FETCH_ACTIVE) != pipes ||
 	    rd(b, co + BALDUR_DPU_CTL_LAYER_ACTIVE) != r.mixers ||
@@ -760,7 +786,9 @@ layersCheckLocked(bool requireSmmu)
 	if ((gLayers.activePipeMask & BALDUR_DPU_DP_PIPE_MASK) != 0U) {
 		return "dp-iso";
 	}
-	if (rd(b, co + BALDUR_DPU_CTL_FLUSH) ||
+	const uint32_t flMask = __atomic_load_n(&gDpu.dfpsCommitBusy, __ATOMIC_ACQUIRE)
+	    ? ~BALDUR_DPU_FLUSH_INTF_SUMMARY : ~0U;
+	if ((rd(b, co + BALDUR_DPU_CTL_FLUSH) & flMask) != 0U ||
 	    rd(b, co + BALDUR_DPU_CTL_PIPE_ACTIVE) != pipes ||
 	    rd(b, co + BALDUR_DPU_CTL_FETCH_ACTIVE) != pipes ||
 	    rd(b, co + BALDUR_DPU_CTL_LAYER_ACTIVE) != r.mixers ||
@@ -1304,6 +1332,11 @@ void updateMdssIrqMaskLocked(void)
 		    __atomic_load_n(&gIrq.paceHoldVbls, __ATOMIC_ACQUIRE) != 0U) {
 			mask |= BALDUR_DPU_IRQ_INTF1_VSYNC;
 		}
+		if (__atomic_load_n(&gIrq.dfpsWatch, __ATOMIC_ACQUIRE) != 0U) {
+			mask |= (BALDUR_DPU_IRQ_INTF1_VSYNC |
+			         BALDUR_DPU_IRQ_INTF1_UNDERRUN |
+			         BALDUR_DPU_IRQ_INTF2_UNDERRUN);
+		}
 		if (__atomic_load_n(&gIrq.extOwnedByDp, __ATOMIC_ACQUIRE) != 0U) {
 			mask |= BALDUR_DPU_IRQ_INTF0_VSYNC;
 		} else if (__atomic_load_n(&gIrq.extWanted, __ATOMIC_ACQUIRE) != 0U) {
@@ -1552,20 +1585,358 @@ bool panelAwake(void)
 	       !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U);
 }
 
+void readDsiTiming(uintptr_t va, struct baldur_dpu_dsi_timing *out)
+{
+	out->hw_version = rd(va, BALDUR_DSI_HW_VERSION_OFF);
+	out->ctrl       = rd(va, BALDUR_DSI_CTRL_OFF);
+	out->status     = rd(va, BALDUR_DSI_STATUS_OFF);
+	out->fifo_status= rd(va, BALDUR_DSI_FIFO_STATUS_OFF);
+	out->video_ctrl = rd(va, BALDUR_DSI_VIDEO_MODE_CTRL_OFF);
+	out->data_ctrl  = rd(va, BALDUR_DSI_VIDEO_DATA_CTRL_OFF);
+	out->active_h   = rd(va, BALDUR_DSI_ACTIVE_H_OFF);
+	out->active_v   = rd(va, BALDUR_DSI_ACTIVE_V_OFF);
+	out->total      = rd(va, BALDUR_DSI_TOTAL_OFF);
+	out->hsync      = rd(va, BALDUR_DSI_HSYNC_OFF);
+	out->vsync_hpos = rd(va, BALDUR_DSI_VSYNC_HPOS_OFF);
+	out->vsync_vpos = rd(va, BALDUR_DSI_VSYNC_VPOS_OFF);
+	out->db_mode    = rd(va, BALDUR_DSI_TIMING_DB_MODE_OFF);
+	out->comp_ctrl  = rd(va, BALDUR_DSI_VIDEO_COMP_CTRL_OFF);
+}
+
+void readIntfTiming(uintptr_t mdssVa, uint32_t intfOff, struct baldur_dpu_intf_timing *out)
+{
+	out->timing_en        = rd(mdssVa, intfOff + BALDUR_DPU_INTF_TIMING_EN);
+	out->config           = rd(mdssVa, intfOff + BALDUR_DPU_INTF_CONFIG);
+	out->config2          = rd(mdssVa, intfOff + BALDUR_DPU_INTF_CONFIG2);
+	out->hsync_ctl        = rd(mdssVa, intfOff + BALDUR_DPU_INTF_HSYNC_CTL);
+	out->vsync_period     = rd(mdssVa, intfOff + BALDUR_DPU_INTF_VSYNC_PERIOD_F0);
+	out->vsync_pulse      = rd(mdssVa, intfOff + BALDUR_DPU_INTF_VSYNC_PULSE_F0);
+	out->disp_v_start     = rd(mdssVa, intfOff + BALDUR_DPU_INTF_DISP_V_START_F0);
+	out->disp_v_end       = rd(mdssVa, intfOff + BALDUR_DPU_INTF_DISP_V_END_F0);
+	out->act_v_start      = rd(mdssVa, intfOff + BALDUR_DPU_INTF_ACT_V_START_F0);
+	out->act_v_end        = rd(mdssVa, intfOff + BALDUR_DPU_INTF_ACT_V_END_F0);
+	out->disp_hctl        = rd(mdssVa, intfOff + BALDUR_DPU_INTF_DISP_HCTL);
+	out->act_hctl         = rd(mdssVa, intfOff + BALDUR_DPU_INTF_ACT_HCTL);
+	out->disp_data_hctl   = rd(mdssVa, intfOff + BALDUR_DPU_INTF_DISP_DATA_HCTL);
+	out->act_data_hctl    = rd(mdssVa, intfOff + BALDUR_DPU_INTF_ACT_DATA_HCTL);
+	out->hsync_skew       = rd(mdssVa, intfOff + BALDUR_DPU_INTF_HSYNC_SKEW);
+	out->polarity_ctl     = rd(mdssVa, intfOff + BALDUR_DPU_INTF_POLARITY_CTL);
+	out->prog_fetch_start = rd(mdssVa, intfOff + BALDUR_DPU_INTF_PROG_FETCH_START);
+	out->prog_flush_snap  = rd(mdssVa, intfOff + BALDUR_DPU_INTF_PROG_FLUSH_SNAP);
+	out->prog_dr_start    = rd(mdssVa, intfOff + BALDUR_DPU_INTF_PROG_DR_START);
+	out->avr_control      = rd(mdssVa, intfOff + BALDUR_DPU_INTF_AVR_CONTROL);
+}
+
+void setDfpsWatchIrq(bool on)
+{
+	__atomic_store_n(&gIrq.dfpsWatch, on ? 1U : 0U, __ATOMIC_RELEASE);
+	if (gIrq.lock && __atomic_load_n(&gIrq.spiAttached, __ATOMIC_ACQUIRE)) {
+		IOLockLock(gIrq.lock);
+		updateMdssIrqMaskLocked();
+		IOLockUnlock(gIrq.lock);
+	}
+}
+
+bool waitActiveScanlineWindow(uint32_t lo, uint32_t hi, uint32_t timeoutUs)
+{
+	const uint64_t t0 = mach_absolute_time();
+	for (;;) {
+		const uint32_t line = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_LINE_COUNT) & 0xFFFFU;
+		if (line >= lo && line <= hi) {
+			return true;
+		}
+		uint64_t dtNs = 0ULL;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
+		if (dtNs >= (uint64_t)timeoutUs * 1000ULL) {
+			return false;
+		}
+		IODelay(20);
+	}
+}
+
+/* Stage & trigger an atomic fixed-link-clock dfps_custom update across DSI0/1 + INTF1/2.
+ * Caller holds gDpu.dfpsLock (and gLayers.lock if allocated). No IOLock(gIrq.lock) held. */
+bool dfpsCommitPlanLocked(const struct baldur_dpu_dfps_plan *p, bool restoreAblRaw)
+{
+	if (!gDpu.mdss.va || gDpu.ctlIdx < 0 || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
+		return false;
+	}
+	if (!panelAwake() || !mdssClocksAlive()) {
+		return false;
+	}
+	const uint32_t intfActive = rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_INTF_ACTIVE);
+	if (intfActive != ((1U << 1) | (1U << 2))) {
+		return false;
+	}
+	/* Wait for any prior CTL flush to retire before staging timing registers. */
+	for (unsigned w = 0U; w < 200U; ++w) {
+		if (rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH) == 0U) break;
+		IODelay(100);
+	}
+	if (rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH) != 0U) {
+		return false;
+	}
+	/* Enter common active scanline window [512..1535] well away from VBlank latch. */
+	if (!waitActiveScanlineWindow(512U, 1535U, 40000U)) {
+		return false;
+	}
+
+	const uint32_t f0_1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	const uint32_t f0_2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	const uint32_t intfBases[2] = { BALDUR_DPU_INTF1_BASE, BALDUR_DPU_INTF2_BASE };
+
+	/* Phase B: Enable DSI timing double-buffer (master DSI0 first) and stage shadow banks. */
+	wr(gDpu.dsi[0].va, BALDUR_DSI_TIMING_DB_MODE_OFF, 1U);
+	wr(gDpu.dsi[1].va, BALDUR_DSI_TIMING_DB_MODE_OFF, 1U);
+
+	for (unsigned i = 0U; i < 2U; ++i) {
+		if (restoreAblRaw) {
+			wr(gDpu.dsi[i].va, BALDUR_DSI_ACTIVE_H_OFF, gDpu.ablDsi[i].active_h);
+			wr(gDpu.dsi[i].va, BALDUR_DSI_ACTIVE_V_OFF, gDpu.ablDsi[i].active_v);
+			wr(gDpu.dsi[i].va, BALDUR_DSI_TOTAL_OFF,    gDpu.ablDsi[i].total);
+		} else {
+			wr(gDpu.dsi[i].va, BALDUR_DSI_ACTIVE_H_OFF, p->dsi_active_h);
+			wr(gDpu.dsi[i].va, BALDUR_DSI_ACTIVE_V_OFF, p->dsi_active_v);
+			wr(gDpu.dsi[i].va, BALDUR_DSI_TOTAL_OFF,    p->dsi_total);
+		}
+	}
+
+	for (unsigned i = 0U; i < 2U; ++i) {
+		const uint32_t ib = intfBases[i];
+		if (restoreAblRaw) {
+			const auto &a = gDpu.ablIntf[i];
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_HSYNC_CTL,       a.hsync_ctl);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_VSYNC_PERIOD_F0, a.vsync_period);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_VSYNC_PULSE_F0,  a.vsync_pulse);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_V_START_F0, a.disp_v_start);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_V_END_F0,   a.disp_v_end);
+			if (a.config & BALDUR_INTF_CFG_ACTIVE_V) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_V_START_F0, a.act_v_start);
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_V_END_F0,   a.act_v_end);
+			}
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_HCTL, a.disp_hctl);
+			if (a.config & BALDUR_INTF_CFG_ACTIVE_H) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_HCTL, a.act_hctl);
+			}
+			if (a.config2 & (BALDUR_INTF_CFG2_WIDEBUS | BALDUR_INTF_CFG2_DATA_HCTL)) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_DATA_HCTL, a.disp_data_hctl);
+				if (a.act_data_hctl != 0U) {
+					wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_DATA_HCTL, a.act_data_hctl);
+				}
+			}
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_FETCH_START, a.prog_fetch_start);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_DR_START,    a.prog_dr_start);
+			if (a.config & BALDUR_INTF_CFG_FLUSH_SNAPSHOT) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_FLUSH_SNAP, a.prog_flush_snap);
+			}
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_CONFIG, a.config);
+		} else {
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_HSYNC_CTL,       p->intf_hsync_ctl);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_VSYNC_PERIOD_F0, p->intf_vsync_period);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_VSYNC_PULSE_F0,  p->intf_vsync_pulse);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_V_START_F0, p->intf_v_start);
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_V_END_F0,   p->intf_v_end);
+			if (p->has_active_v) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_V_START_F0, p->intf_v_start);
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_V_END_F0,   p->intf_v_end);
+			}
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_HCTL, p->intf_hctl);
+			if (p->has_active_h) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_HCTL, p->intf_hctl);
+			}
+			if (p->has_data_hctl) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_DISP_DATA_HCTL, p->intf_data_hctl);
+				if (p->has_act_data_hctl) {
+					wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_ACT_DATA_HCTL, p->intf_data_hctl);
+				}
+			}
+			if (p->has_prog_fetch) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_FETCH_START, p->intf_prog_fetch_start);
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_DR_START,    p->intf_prog_dr_start);
+			} else {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_FETCH_START, gDpu.ablIntf[i].prog_fetch_start);
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_DR_START,    gDpu.ablIntf[i].prog_dr_start);
+			}
+			if (p->has_flush_snap) {
+				wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_PROG_FLUSH_SNAP, p->intf_prog_flush_snap);
+			}
+			wr(gDpu.mdss.va, ib + BALDUR_DPU_INTF_CONFIG, p->intf_config);
+		}
+	}
+
+	/* Recheck scanline before firing the 4-write atomic commit in case of preemption. */
+	const uint32_t preTrigLine = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_LINE_COUNT) & 0xFFFFU;
+	if (preTrigLine < 256U || preTrigLine > 2400U) {
+		(void)waitActiveScanlineWindow(512U, 1535U, 40000U);
+	}
+
+	/* Phase C: Trigger one shared shadow commit (DSI timing flush + CTL INTF summary flush). */
+	__atomic_store_n(&gDpu.dfpsCommitBusy, 1U, __ATOMIC_RELEASE);
+	wr(gDpu.dsi[0].va, BALDUR_DSI_TIMING_FLUSH_OFF, 1U);
+	wr(gDpu.dsi[1].va, BALDUR_DSI_TIMING_FLUSH_OFF, 1U);
+	wr(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_INTF_FLUSH, intfActive);
+	wr(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH, BALDUR_DPU_FLUSH_INTF_SUMMARY);
+
+	/* Wait for CTL_FLUSH retirement AND at least 2 frame advances on both INTF1 + INTF2. */
+	bool retired = false;
+	for (unsigned w = 0U; w < 120U; ++w) {
+		IOSleep(1);
+		if (!panelAwake() || !mdssClocksAlive()) break;
+		const uint32_t fl = rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH);
+		const uint32_t f1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+		const uint32_t f2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+		if (fl == 0U && (uint32_t)(f1 - f0_1) >= 2U && (uint32_t)(f2 - f0_2) >= 2U) {
+			retired = true;
+			break;
+		}
+	}
+	__atomic_store_n(&gDpu.dfpsCommitBusy, 0U, __ATOMIC_RELEASE);
+
+	/* Wait > 1 prog-fetch interval then restore ABL's original DSI DB modes (master first). */
+	IODelay(400);
+	if (panelAwake() && mdssClocksAlive()) {
+		wr(gDpu.dsi[0].va, BALDUR_DSI_TIMING_DB_MODE_OFF, gDpu.ablDsi[0].db_mode);
+		wr(gDpu.dsi[1].va, BALDUR_DSI_TIMING_DB_MODE_OFF, gDpu.ablDsi[1].db_mode);
+	}
+	return retired;
+}
+
+void dfpsWatchdogWorker(thread_call_param_t, thread_call_param_t param1)
+{
+	const uint32_t wantGen = (uint32_t)(uintptr_t)param1;
+	if (!gDpu.dfpsLock) return;
+	IOLockLock(gDpu.dfpsLock);
+	if (!gDpu.dfpsWatchActive || gDpu.dfpsGen != wantGen) {
+		IOLockUnlock(gDpu.dfpsLock);
+		return;
+	}
+	gDpu.dfpsWatchActive = false;
+
+	if (!panelAwake() || !mdssClocksAlive() || !gDpu.mdss.va || !gDpu.dsi[0].va || !gDpu.dsi[1].va) {
+		snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "watch-skip-sleep");
+		IOLockUnlock(gDpu.dfpsLock);
+		setDfpsWatchIrq(false);
+		return;
+	}
+
+	const uint64_t nowAbs = mach_absolute_time();
+	uint64_t dtNs = 0ULL;
+	absolutetime_to_nanoseconds(nowAbs - gDpu.dfpsWatchStartAbs, &dtNs);
+	const uint64_t dtUs = dtNs / 1000ULL;
+	const uint32_t f1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	const uint32_t f2 = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	const uint32_t df1 = f1 - gDpu.dfpsWatchF0[0];
+	const uint32_t df2 = f2 - gDpu.dfpsWatchF0[1];
+	const uint32_t ur1 = __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED) - gDpu.dfpsWatchUr0[0];
+	const uint32_t ur2 = __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED) - gDpu.dfpsWatchUr0[1];
+	const uint32_t fifo0 = rd(gDpu.dsi[0].va, BALDUR_DSI_FIFO_STATUS_OFF);
+	const uint32_t fifo1 = rd(gDpu.dsi[1].va, BALDUR_DSI_FIFO_STATUS_OFF);
+	const uint32_t fifoNew = ((fifo0 & ~gDpu.dfpsWatchFifo0[0]) | (fifo1 & ~gDpu.dfpsWatchFifo0[1])) &
+	                         BALDUR_DSI_FIFO_VIDEO_ERR_MASK;
+	const uint32_t fl = rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH);
+	const uint32_t mhz = (dtUs >= 50000ULL) ? (uint32_t)(((uint64_t)df1 * 1000000000ULL + dtUs / 2ULL) / dtUs) : 0U;
+	gDpu.dfpsMeasuredMHz = mhz;
+
+	const bool ok = baldur_dpu_dfps_watchdog_ok(gDpu.dfpsTargetHz, dtUs, df1, df2, ur1, ur2, fifoNew, fl);
+	if (ok) {
+		snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "ok(df=%u/%u,%u.%03uHz,ur=%u/%u)",
+		         df1, df2, mhz / 1000U, mhz % 1000U, ur1, ur2);
+		baldur_boot_log("baldur-dpu: dfps verified %uHz meas=%u.%03uHz df=%u/%u ur=%u/%u fifo=%x\r\n",
+		                gDpu.dfpsTargetHz, mhz / 1000U, mhz % 1000U, df1, df2, ur1, ur2, fifoNew);
+		IOLockUnlock(gDpu.dfpsLock);
+		setDfpsWatchIrq(false);
+		return;
+	}
+
+	/* Auto-rollback to immutable ABL 120 Hz timing image! */
+	gDpu.dfpsRollbacks++;
+	baldur_boot_log("baldur-dpu: dfps WATCHDOG ROLLBACK target=%uHz df=%u/%u ur=%u/%u fifo=%x fl=%x -> 120Hz\r\n",
+	                gDpu.dfpsTargetHz, df1, df2, ur1, ur2, fifoNew, fl);
+	if (gLayers.lock) IOLockLock(gLayers.lock);
+	const bool rec = dfpsCommitPlanLocked(nullptr, true);
+	if (gLayers.lock) IOLockUnlock(gLayers.lock);
+	if (rec) {
+		gDpu.liveVtotal = BALDUR_PANEL_VTOTAL_120HZ;
+		__atomic_store_n(&gDpu.liveHz, 120U, __ATOMIC_RELEASE);
+		gDpu.dfpsTargetHz = 120U;
+		snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "rollback-120(df=%u/%u,ur=%u/%u,f=%x)",
+		         df1, df2, ur1, ur2, fifoNew);
+	} else {
+		snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "RECOVERY_FAILED(df=%u/%u,ur=%u/%u,f=%x)",
+		         df1, df2, ur1, ur2, fifoNew);
+	}
+	const uint32_t notifyGen = gDpu.dfpsGen;
+	const uint32_t notifyHz  = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+	IOLockUnlock(gDpu.dfpsLock);
+	setDfpsWatchIrq(false);
+	if (rec && baldur_gop_panel_rate_changed) {
+		baldur_gop_panel_rate_changed(notifyHz, notifyGen, -1);
+	}
+}
+
+void capturePanelTiming(void)
+{
+	if (!gDpu.mdss.va || gDpu.timingCaptured) {
+		return;
+	}
+	(void)mapMmio(gDpu.dispCc, BALDUR_DISPCC_PA, BALDUR_DISPCC_SIZE);
+	(void)mapMmio(gDpu.gccDispAhb, BALDUR_GCC_PA + 0x27000ULL, 0x1000ULL);
+	if (!mdssClocksAlive()) {
+		return;
+	}
+	if (!mapMmio(gDpu.dsi[0], BALDUR_DSI0_PA, BALDUR_DSI_SIZE) ||
+	    !mapMmio(gDpu.dsi[1], BALDUR_DSI1_PA, BALDUR_DSI_SIZE)) {
+		return;
+	}
+	if (!gDpu.dfpsLock) {
+		gDpu.dfpsLock = IOLockAlloc();
+	}
+	if (!gDpu.dfpsWatchCall) {
+		gDpu.dfpsWatchCall = thread_call_allocate(&dfpsWatchdogWorker, nullptr);
+	}
+	readDsiTiming(gDpu.dsi[0].va, &gDpu.ablDsi[0]);
+	readDsiTiming(gDpu.dsi[1].va, &gDpu.ablDsi[1]);
+	readIntfTiming(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE, &gDpu.ablIntf[0]);
+	readIntfTiming(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE, &gDpu.ablIntf[1]);
+	gDpu.timingCaptured = true;
+	gDpu.timingCalibrated = baldur_dpu_dfps_validate_baseline(
+	    gDpu.ablDsi, gDpu.ablIntf, &gDpu.timingW, &gDpu.timingD, &gDpu.timingMismatch);
+	snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "%s(bad=0x%x)",
+	         gDpu.timingCalibrated ? "calibrated" : "uncalibrated", gDpu.timingMismatch);
+	baldur_boot_log("baldur-dpu: ABL timing cal=%u bad=0x%x W=%u D=%u dsi0=%x/%x/%x/%x intf1=cfg:%x/%x hs:%x vp:%x vs:%x/%x hc:%x dh:%x pf:%x dr:%x\r\n",
+	                (unsigned)gDpu.timingCalibrated, gDpu.timingMismatch, gDpu.timingW, gDpu.timingD,
+	                gDpu.ablDsi[0].active_h, gDpu.ablDsi[0].active_v, gDpu.ablDsi[0].total, gDpu.ablDsi[0].hsync,
+	                gDpu.ablIntf[0].config, gDpu.ablIntf[0].config2, gDpu.ablIntf[0].hsync_ctl,
+	                gDpu.ablIntf[0].vsync_period, gDpu.ablIntf[0].disp_v_start, gDpu.ablIntf[0].disp_v_end,
+	                gDpu.ablIntf[0].disp_hctl, gDpu.ablIntf[0].disp_data_hctl,
+	                gDpu.ablIntf[0].prog_fetch_start, gDpu.ablIntf[0].prog_dr_start);
+}
+
 void probeLiveTimingAndRefresh(void)
 {
 	if (!gDpu.mdss.va) {
 		return;
 	}
+	capturePanelTiming();
+
+	const uint64_t t0 = mach_absolute_time();
 	const uint32_t f0 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
 	IOSleep(200);
 	const uint32_t f1 = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
-	const uint32_t measured = (f1 > f0) ? (f1 - f0) * 5U : 120U;
-	if (measured >= 25U && measured <= 180U) {
-		gDpu.baseHz = measured;
-		gDpu.liveHz = measured;
+	const uint64_t t1 = mach_absolute_time();
+	uint64_t dtNs = 0ULL;
+	absolutetime_to_nanoseconds(t1 - t0, &dtNs);
+	const uint32_t df = f1 - f0;
+	const uint32_t measMHz = (dtNs >= 50000000ULL && df > 0U)
+	    ? (uint32_t)(((uint64_t)df * 1000000000000ULL + dtNs / 2ULL) / dtNs) : 120000U;
+	gDpu.dfpsMeasuredMHz = measMHz;
+	const uint32_t snapped = baldur_dpu_dfps_snap_hz(measMHz);
+	if (snapped != 0U) {
+		gDpu.baseHz = snapped;
+		gDpu.liveHz = snapped;
+		gDpu.dfpsTargetHz = snapped;
 	}
-	if (mapMmio(gDpu.dsi[0], BALDUR_DSI0_PA, BALDUR_DSI_SIZE)) {
+	if (gDpu.dsi[0].va) {
 		const uint32_t tot = rd(gDpu.dsi[0].va, BALDUR_DSI_REG_TOTAL);
 		const uint32_t vt = ((tot >> 16) & 0xFFFFU) + 1U;
 		if (vt >= BALDUR_PANEL_HEIGHT + 30U && vt <= 20000U) {
@@ -1573,81 +1944,216 @@ void probeLiveTimingAndRefresh(void)
 			gDpu.liveVtotal = vt;
 		}
 	}
-	baldur_boot_log("baldur-dpu: live timing baseHz=%u baseVtotal=%u (INTF1 f=%u->%u)\r\n",
-	                gDpu.baseHz, gDpu.baseVtotal, f0, f1);
+	baldur_boot_log("baldur-dpu: live timing baseHz=%u meas=%u.%03uHz baseVtotal=%u (INTF1 f=%u->%u)\r\n",
+	                gDpu.baseHz, measMHz / 1000U, measMHz % 1000U, gDpu.baseVtotal, f0, f1);
 
-	/* Keep the ABL's 120 Hz mode intact. The 200 ms census can see 25
-	 * boundaries (125 Hz estimate) and must not stretch the stock mode.
-	 * Only explicitly requested lower rates use the VFP-only path. */
-	uint32_t wantHz = 0U;
-	if (PE_parse_boot_argn("vsync", &wantHz, sizeof(wantHz)) &&
-	    wantHz >= 30U && wantHz < 120U && wantHz < gDpu.baseHz) {
-		(void)baldur_dpu_set_refresh_hz(wantHz);
+	/* Default directly to true 165 Hz when calibrated (with 500 ms watchdog
+	 * auto-rollback to ABL 120 Hz); override with dpu-refresh=120 or dpu-refresh=0. */
+	uint32_t wantHz = 165U;
+	(void)PE_parse_boot_argn("dpu-refresh", &wantHz, sizeof(wantHz));
+	if (wantHz != 0U && baldur_dpu_dfps_lookup(wantHz) != nullptr && wantHz != gDpu.liveHz) {
+		(void)baldur_dpu_refresh_set_ex(wantHz, false);
 	}
 }
 
 } /* namespace */
 
+extern "C" int
+baldur_dpu_refresh_set_ex(uint32_t target_hz, bool notify_gop)
+{
+	if (!baldur_dpu_dfps_lookup(target_hz)) {
+		return EINVAL;
+	}
+	if (!gDpu.mdss.va || gDpu.ctlIdx < 0 || !gDpu.timingCaptured || !gDpu.timingCalibrated || !gDpu.dfpsLock) {
+		return ENOTSUP;
+	}
+	if (!panelAwake() || !mdssClocksAlive()) {
+		return EIO;
+	}
+
+	struct baldur_dpu_dfps_plan plan = {};
+	if (!baldur_dpu_dfps_plan(&gDpu.ablDsi[0], &gDpu.ablIntf[0], target_hz, &plan)) {
+		return EINVAL;
+	}
+
+	IOLockLock(gDpu.dfpsLock);
+	if (gDpu.liveHz == target_hz && !gDpu.dfpsWatchActive) {
+		IOLockUnlock(gDpu.dfpsLock);
+		return 0;
+	}
+	/* Cancel any pending prior watchdog before committing the new timing. */
+	const uint32_t gen = ++gDpu.dfpsGen;
+	gDpu.dfpsWatchActive = false;
+	if (gDpu.dfpsWatchCall) {
+		(void)thread_call_cancel(gDpu.dfpsWatchCall);
+	}
+
+	setDfpsWatchIrq(true);
+	const uint32_t ur0_1 = __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED);
+	const uint32_t ur0_2 = __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED);
+	const uint32_t fifo0_0 = rd(gDpu.dsi[0].va, BALDUR_DSI_FIFO_STATUS_OFF);
+	const uint32_t fifo0_1 = rd(gDpu.dsi[1].va, BALDUR_DSI_FIFO_STATUS_OFF);
+
+	if (gLayers.lock) IOLockLock(gLayers.lock);
+	const bool restoreAbl = (target_hz == 120U);
+	const bool retired = dfpsCommitPlanLocked(&plan, restoreAbl);
+	if (gLayers.lock) IOLockUnlock(gLayers.lock);
+
+	const uint32_t ur1 = __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED) - ur0_1;
+	const uint32_t ur2 = __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED) - ur0_2;
+	const uint32_t fifoNew = ((rd(gDpu.dsi[0].va, BALDUR_DSI_FIFO_STATUS_OFF) & ~fifo0_0) |
+	                          (rd(gDpu.dsi[1].va, BALDUR_DSI_FIFO_STATUS_OFF) & ~fifo0_1)) &
+	                         BALDUR_DSI_FIFO_VIDEO_ERR_MASK;
+
+	if (!retired || ur1 != 0U || ur2 != 0U || fifoNew != 0U) {
+		gDpu.dfpsRollbacks++;
+		bool rec = restoreAbl && retired;
+		if (!restoreAbl) {
+			if (gLayers.lock) IOLockLock(gLayers.lock);
+			rec = dfpsCommitPlanLocked(nullptr, true);
+			if (gLayers.lock) IOLockUnlock(gLayers.lock);
+		}
+		if (rec) {
+			gDpu.liveVtotal = BALDUR_PANEL_VTOTAL_120HZ;
+			__atomic_store_n(&gDpu.liveHz, 120U, __ATOMIC_RELEASE);
+			gDpu.dfpsTargetHz = 120U;
+			snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "imm-rollback(ret=%u,ur=%u/%u,f=%x)",
+			         (unsigned)retired, ur1, ur2, fifoNew);
+		} else {
+			snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "IMM_RECOVERY_FAILED(ret=%u,ur=%u/%u,f=%x)",
+			         (unsigned)retired, ur1, ur2, fifoNew);
+		}
+		const uint32_t liveNow = __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+		IOLockUnlock(gDpu.dfpsLock);
+		setDfpsWatchIrq(false);
+		baldur_boot_log("baldur-dpu: dfps IMMEDIATE ROLLBACK target=%uHz ret=%u rec=%u ur=%u/%u fifo=%x\r\n",
+		                target_hz, (unsigned)retired, (unsigned)rec, ur1, ur2, fifoNew);
+		if (notify_gop && rec && baldur_gop_panel_rate_changed) {
+			baldur_gop_panel_rate_changed(liveNow, gen, -1);
+		}
+		return EIO;
+	}
+
+	gDpu.liveVtotal = plan.vtotal;
+	__atomic_store_n(&gDpu.liveHz, target_hz, __ATOMIC_RELEASE);
+	gDpu.dfpsTargetHz = target_hz;
+	gDpu.dfpsSwitches++;
+
+	/* Arm 500 ms continuous soak watchdog (frame rate + zero underrun + FIFO health). */
+	gDpu.dfpsWatchStartAbs = mach_absolute_time();
+	gDpu.dfpsWatchF0[0] = rd(gDpu.mdss.va, BALDUR_DPU_INTF1_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	gDpu.dfpsWatchF0[1] = rd(gDpu.mdss.va, BALDUR_DPU_INTF2_BASE + BALDUR_DPU_INTF_FRAME_COUNT);
+	gDpu.dfpsWatchUr0[0] = __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED);
+	gDpu.dfpsWatchUr0[1] = __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED);
+	gDpu.dfpsWatchFifo0[0] = rd(gDpu.dsi[0].va, BALDUR_DSI_FIFO_STATUS_OFF);
+	gDpu.dfpsWatchFifo0[1] = rd(gDpu.dsi[1].va, BALDUR_DSI_FIFO_STATUS_OFF);
+	gDpu.dfpsWatchActive = true;
+	snprintf(gDpu.dfpsNote, sizeof(gDpu.dfpsNote), "soaking-%uHz", target_hz);
+	if (gDpu.dfpsWatchCall) {
+		uint64_t dl = 0ULL;
+		clock_interval_to_deadline(500U, NSEC_PER_MSEC, &dl);
+		(void)thread_call_enter1_delayed(gDpu.dfpsWatchCall, (thread_call_param_t)(uintptr_t)gen, dl);
+	} else {
+		gDpu.dfpsWatchActive = false;
+		setDfpsWatchIrq(false);
+	}
+	IOLockUnlock(gDpu.dfpsLock);
+	baldur_boot_log("baldur-dpu: dfps switched -> %uHz (H=%u V=%u pf=%u dsi_tot=%x intf_vp=%x pf_start=%x dr=%x)\r\n",
+	                target_hz, plan.htotal, plan.vtotal, plan.fetch_lines,
+	                plan.dsi_total, plan.intf_vsync_period, plan.intf_prog_fetch_start, plan.intf_prog_dr_start);
+	if (notify_gop && baldur_gop_panel_rate_changed) {
+		baldur_gop_panel_rate_changed(target_hz, gen, 0);
+	}
+	return 0;
+}
+
+extern "C" int
+baldur_dpu_refresh_set(uint32_t target_hz)
+{
+	return baldur_dpu_refresh_set_ex(target_hz, true);
+}
+
 extern "C" bool
 baldur_dpu_set_refresh_hz(uint32_t target_hz)
 {
-	if (!gDpu.mdss.va || gDpu.ctlIdx < 0) {
-		return false;
-	}
-	if (!mapMmio(gDpu.dsi[0], BALDUR_DSI0_PA, BALDUR_DSI_SIZE) ||
-	    !mapMmio(gDpu.dsi[1], BALDUR_DSI1_PA, BALDUR_DSI_SIZE)) {
-		return false;
-	}
-	IOLock *lock = gIrq.lock;
-	if (lock) {
-		IOLockLock(lock);
-	}
-	if (!panelAwake() || !mdssClocksAlive()) {
-		if (lock) IOLockUnlock(lock);
-		return false;
-	}
-	const uint32_t newVt = baldur_dpu_compute_vfp_vtotal(gDpu.baseVtotal, gDpu.baseHz, target_hz);
-	if (newVt == gDpu.liveVtotal) {
-		if (lock) IOLockUnlock(lock);
-		return true;
-	}
+	return baldur_dpu_refresh_set_ex(target_hz, false) == 0;
+}
 
-	/* Patch 0065/0110 sequence:
-	 * 1) Update DSI_TOTAL.V_TOTAL on both bonded DSI0 + DSI1 hosts
-	 * 2) Update INTF_VSYNC_PERIOD_F0 = vtotal * (INTF_HSYNC_CTL >> 16) on INTF_1 + INTF_2
-	 * 3) Flush INTF_1 + INTF_2 via CTL_INTF_FLUSH (0x110) + CTL_FLUSH (BIT 31 | BIT 17) */
-	for (unsigned i = 0U; i < 2U; ++i) {
-		uint32_t tot = rd(gDpu.dsi[i].va, BALDUR_DSI_REG_TOTAL);
-		tot = (tot & 0x0000FFFFU) | (((newVt - 1U) & 0xFFFFU) << 16);
-		wr(gDpu.dsi[i].va, BALDUR_DSI_REG_TOTAL, tot);
-	}
-	const uint32_t intfBases[2] = { BALDUR_DPU_INTF1_BASE, BALDUR_DPU_INTF2_BASE };
-	for (unsigned i = 0U; i < 2U; ++i) {
-		const uint32_t hsyncPeriod = rd(gDpu.mdss.va, intfBases[i] + BALDUR_DPU_INTF_HSYNC_CTL) >> 16;
-		if (hsyncPeriod != 0U) {
-			wr(gDpu.mdss.va, intfBases[i] + BALDUR_DPU_INTF_VSYNC_PERIOD_F0, newVt * hsyncPeriod);
-		}
-	}
-	const uint32_t intfActive = rd(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_INTF_ACTIVE);
-	const uint32_t intfMask = intfActive ? intfActive : ((1U << 1) | (1U << 2));
-	wr(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_INTF_FLUSH, intfMask);
-	wr(gDpu.mdss.va, gDpu.ctlOff + BALDUR_DPU_CTL_FLUSH,
-	   BALDUR_DPU_FLUSH_INTF_SUMMARY | BALDUR_DPU_FLUSH_CTL);
+extern "C" uint32_t
+baldur_dpu_refresh_get(void)
+{
+	return __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+}
 
-	gDpu.liveVtotal = newVt;
-	gDpu.liveHz = (uint32_t)(((uint64_t)gDpu.baseHz * gDpu.baseVtotal + (newVt / 2U)) / newVt);
-	if (lock) {
-		IOLockUnlock(lock);
-	}
-	baldur_boot_log("baldur-dpu: seamless VFP switch vtotal=%u->%u target=%uHz live=%uHz\r\n",
-	                gDpu.baseVtotal, gDpu.liveVtotal, target_hz, gDpu.liveHz);
-	return true;
+extern "C" bool
+baldur_dpu_dfps_ready(void)
+{
+	return gDpu.timingCaptured && gDpu.timingCalibrated;
+}
+
+extern "C" uint32_t
+baldur_dpu_dfps_gen(void)
+{
+	return __atomic_load_n(&gDpu.dfpsGen, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t
+baldur_dpu_dfps_rollbacks(void)
+{
+	return __atomic_load_n(&gDpu.dfpsRollbacks, __ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t
 baldur_dpu_live_hz(void)
 {
-	return gDpu.liveHz;
+	return __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE);
+}
+
+extern "C" size_t
+baldur_dpu_format_timing(char *buf, size_t cap)
+{
+	if (!buf || !cap) return 0U;
+	if (!gDpu.timingCaptured) {
+		int n = snprintf(buf, cap, "uncaptured");
+		return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+	}
+	const auto &d0 = gDpu.ablDsi[0];
+	const auto &d1 = gDpu.ablDsi[1];
+	const auto &i1 = gDpu.ablIntf[0];
+	const auto &i2 = gDpu.ablIntf[1];
+	int n = snprintf(buf, cap,
+	    "cal=%u bad=0x%x W=%u D=%u "
+	    "dsi0(ver=%x ctrl=%x st=%x fifo=%x vctl=%x ah=%x av=%x tot=%x hs=%x vs=%x/%x db=%x cmp=%x) "
+	    "dsi1(ah=%x av=%x tot=%x hs=%x db=%x) "
+	    "intf1(en=%x cfg=%x cfg2=%x hs=%x vp=%x vpw=%x dvs=%x dve=%x avs=%x ave=%x dhc=%x ahc=%x ddh=%x adh=%x skw=%x pf=%x snap=%x dr=%x avr=%x) "
+	    "intf2(cfg=%x cfg2=%x hs=%x vp=%x dhc=%x ddh=%x pf=%x dr=%x)",
+	    (unsigned)gDpu.timingCalibrated, gDpu.timingMismatch, gDpu.timingW, gDpu.timingD,
+	    d0.hw_version, d0.ctrl, d0.status, d0.fifo_status, d0.video_ctrl,
+	    d0.active_h, d0.active_v, d0.total, d0.hsync, d0.vsync_hpos, d0.vsync_vpos, d0.db_mode, d0.comp_ctrl,
+	    d1.active_h, d1.active_v, d1.total, d1.hsync, d1.db_mode,
+	    i1.timing_en, i1.config, i1.config2, i1.hsync_ctl, i1.vsync_period, i1.vsync_pulse,
+	    i1.disp_v_start, i1.disp_v_end, i1.act_v_start, i1.act_v_end,
+	    i1.disp_hctl, i1.act_hctl, i1.disp_data_hctl, i1.act_data_hctl,
+	    i1.hsync_skew, i1.prog_fetch_start, i1.prog_flush_snap, i1.prog_dr_start, i1.avr_control,
+	    i2.config, i2.config2, i2.hsync_ctl, i2.vsync_period, i2.disp_hctl, i2.disp_data_hctl,
+	    i2.prog_fetch_start, i2.prog_dr_start);
+	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+}
+
+extern "C" size_t
+baldur_dpu_format_dfps_status(char *buf, size_t cap)
+{
+	if (!buf || !cap) return 0U;
+	int n = snprintf(buf, cap,
+	    "cal=%u bad=0x%x base=%uHz live=%uHz target=%uHz meas=%u.%03uHz vt=%u sw=%u rb=%u ur=%u/%u note=%s",
+	    (unsigned)gDpu.timingCalibrated, gDpu.timingMismatch, gDpu.baseHz,
+	    __atomic_load_n(&gDpu.liveHz, __ATOMIC_ACQUIRE), gDpu.dfpsTargetHz,
+	    gDpu.dfpsMeasuredMHz / 1000U, gDpu.dfpsMeasuredMHz % 1000U,
+	    gDpu.liveVtotal, gDpu.dfpsSwitches, gDpu.dfpsRollbacks,
+	    __atomic_load_n(&gIrq.panelRawUr[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&gIrq.panelRawUr[1], __ATOMIC_RELAXED),
+	    gDpu.dfpsNote);
+	return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
 }
 
 extern "C" bool
@@ -1709,8 +2215,9 @@ baldur_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint
 	         vig[0].addr, vig[1].addr, current0, current1);
 	__atomic_store_n(&gDpu.censusLen, (uint32_t)strlen(gDpu.census), __ATOMIC_RELEASE);
 
-	probeLiveTimingAndRefresh();
+	capturePanelTiming();
 	ensureVsyncIrqAttached();
+	probeLiveTimingAndRefresh();
 
 	if (baldur_apps_smmu_lock() != 0) {
 		snprintf(gDpu.status, sizeof(gDpu.status), "refused:smmu-lock");

@@ -510,13 +510,13 @@ struct Rotator {
     id<MTLBuffer> slots;
     uint32_t dstPitch = 0;
     Kernel kernel = defaultKernel;
-    // The presenter keeps six task mappings. Retain only the four most recent
-    // GPU imports. A virtual address alone can refer to a new mapping later.
+    // The presenter keeps six task mappings. Retain all six GPU imports so
+    // triple-buffered WindowServer surfaces never thrash the import cache.
     struct Entry {
         uint32_t mapping;
         uint64_t address, bytes, used;
         id<MTLBuffer> buffer;
-    } sources[4] = {};
+    } sources[6] = {};
     ExitTrace releasing{"rotator-fields-releasing"};
     uint64_t serial = 0, imports = 0;
 

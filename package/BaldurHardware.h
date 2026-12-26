@@ -105,19 +105,21 @@
 #define BALDUR_PANEL_RST_PMIC_GPIO       10U
 
 /*
- * Verified CSOT NT36523 video-mode horizontal/vertical timings (per 952-px link):
- *   - 120 Hz (ABL default): HFP=90, HS=16, HBP=64 (htotal=1122/link), VFP=26,  VS=4, VBP=330 (vtotal=3400)
- *   -  90 Hz (vendor):      HFP=218,HS=16, HBP=128(htotal=1314/link), VFP=26,  VS=4, VBP=50  (vtotal=3120)
- *   - 164 Hz (clean 165-class, 0 underruns, 0 touch resets):
- *                           HFP=90, HS=16, HBP=64 (htotal=1122/link), VFP=26,  VS=4, VBP=50  (vtotal=3120)
- *   - 144 Hz (in-place VFP from 164 Hz clock, 0 underruns):
- *                           HFP=90, HS=16, HBP=64 (htotal=1122/link), VFP=459, VS=4, VBP=50  (vtotal=3553)
- *   -  60 Hz (in-place VFP from 120 Hz clock): VFP=3426 (vtotal=6800)
- *   -  30 Hz (in-place VFP from 120 Hz clock): VFP=10226 (vtotal=13600)
+ * Verified CSOT NT36523 video-mode dfps_custom timings (per 952-px link, fixed
+ * DSI PHY clock 1,300,490,000 Hz across all 6 modes from stock TB323FU dtbo_a.img;
+ * DSC v1.2 10 bpc -> 8 bpp, 2x476x20 slices/link -> W=254 timing clocks, D=159 widebus):
+ *   - 120 Hz (ABL default): HFP=90,  HS=16, HBP=64  (H=424), VFP=26,    VS=4, VBP=330 (V=3400)
+ *   - 165 Hz (stock dfps):  HFP=50,  HS=16, HBP=16  (H=336), VFP=26,    VS=4, VBP=50  (V=3120)
+ *   - 144 Hz (stock dfps):  HFP=50,  HS=16, HBP=16  (H=336), VFP=481,   VS=4, VBP=50  (V=3575)
+ *   -  90 Hz (stock dfps):  HFP=218, HS=16, HBP=128 (H=616), VFP=26,    VS=4, VBP=50  (V=3120)
+ *   -  60 Hz (stock dfps):  HFP=90,  HS=16, HBP=64  (H=424), VFP=3426,  VS=4, VBP=330 (V=6800)
+ *   -  30 Hz (stock dfps):  HFP=90,  HS=16, HBP=64  (H=424), VFP=10226, VS=4, VBP=330 (V=13600)
  */
+#define BALDUR_PANEL_VTOTAL_165HZ        3120U
 #define BALDUR_PANEL_VTOTAL_164HZ        3120U
-#define BALDUR_PANEL_VTOTAL_144HZ        3553U
+#define BALDUR_PANEL_VTOTAL_144HZ        3575U
 #define BALDUR_PANEL_VTOTAL_120HZ        3400U
+#define BALDUR_PANEL_VTOTAL_90HZ         3120U
 #define BALDUR_PANEL_VTOTAL_60HZ         6800U
 #define BALDUR_PANEL_VTOTAL_30HZ         13600U
 
