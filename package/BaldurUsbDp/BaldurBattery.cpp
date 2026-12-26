@@ -95,6 +95,20 @@ OSDefineMetaClassAndStructors(BaldurBattery, IOPMPowerSource)
 // The firmware and the single GLINK worker retain ownership of all values.
 static BaldurBattery *source;
 static int baldurPdAuto;
+static int gBaldurExtPower = -1; /* -1=unknown(treat as AC at boot), 0=battery, 1=external(AC/charging/bypass) */
+static int gBaldurPdBypass = 0;  /* 1=PD auto-bypass holding/limited */
+
+extern "C" int
+baldur_power_source_state(void)
+{
+    return __atomic_load_n(&gBaldurExtPower, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int
+baldur_power_bypass_active(void)
+{
+    return __atomic_load_n(&gBaldurPdBypass, __ATOMIC_ACQUIRE);
+}
 static int pdAutoControl SYSCTL_HANDLER_ARGS
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -136,6 +150,9 @@ extern "C" int baldur_battery_publish(int percent, int charging, int external,
         battery->release(); // The permanent platform attachment retains it.
     }
     source->publish(percent, charging, external, millivolts, milliamps);
+    if (external >= 0) {
+        __atomic_store_n(&gBaldurExtPower, external ? 1 : 0, __ATOMIC_RELEASE);
+    }
     return 0;
 }
 

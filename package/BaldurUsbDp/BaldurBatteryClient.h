@@ -25,6 +25,7 @@ baldur_battery_soccp_tick(int up, unsigned pdSinks)
     static unsigned ticks, samples;
     static uint32_t lastScreenOff = 0U;
     if (!up && source) source->removeProperty("BaldurPower");
+    if (!up) __atomic_store_n(&gBaldurPdBypass, 0, __ATOMIC_RELEASE);
     bool enable = __atomic_load_n(&baldurPdAuto, __ATOMIC_ACQUIRE) == 1;
     const uint32_t screenOff = __atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U;
     /* DEF-PD-04: while screen-off below 80% SoC, allow normal fast charge overnight. */
@@ -42,6 +43,9 @@ baldur_battery_soccp_tick(int up, unsigned pdSinks)
     }
     lastScreenOff = screenOff;
     if (gCharger.tick(up, baldur_soccp_send, enable, pdSinks)) {
+        const bool bypassOn = gCharger.state &&
+            (strcmp(gCharger.state, "holding") == 0 || strcmp(gCharger.state, "limited") == 0);
+        __atomic_store_n(&gBaldurPdBypass, bypassOn ? 1 : 0, __ATOMIC_RELEASE);
         const int rc = baldur_battery_publish(gCharger.percent, gCharger.charging,
             gCharger.external, gCharger.millivolts, gCharger.milliamps);
         ++samples;
