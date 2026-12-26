@@ -2120,7 +2120,8 @@ void btWorkerThread(void *arg, wait_result_t) {
 					qbt_fail(st->core, -ETIMEDOUT);
 				}
 			}
-			if (st->service && st->watchOp && nowNs(nullptr) >= checkReplyAt) {
+			if (st->service && st->watchOp && checkReplyAt && nowNs(nullptr) >= checkReplyAt) {
+				checkReplyAt = 0ULL; /* Expired; keep watchOp for close-time recovery. */
 				/* Keep the first slow command visible even after bluetoothd has restarted. */
 				if (!slowTx) {
 					slowTx = st->watchOp;
@@ -2240,7 +2241,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 		                   ? qbt_geni_deadline(&st->geni) : UINT64_MAX;
 		if (gdl < dl) dl = gdl;
 		if (st->scanReplyBy && st->scanReplyBy < dl) dl = st->scanReplyBy;
-		if (st->watchOp && checkReplyAt && checkReplyAt < dl) dl = checkReplyAt;
+		if (st->service && st->watchOp && checkReplyAt && checkReplyAt < dl) dl = checkReplyAt;
 		if (st->service && st->powered && !st->stage1Only) {
 			/* Bound a missed completion IRQ without delaying any earlier protocol timer. */
 			const uint64_t now = nowNs(nullptr);

@@ -12,6 +12,11 @@
     <true/>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>BALDUR_ROTATE_QOS</key>
+        <string>interactive</string>
+    </dict>
     <key>StandardErrorPath</key>
     <string>/var/log/baldur-rotate.log</string>
 </dict>

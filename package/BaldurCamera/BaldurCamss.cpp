@@ -402,7 +402,7 @@ baldur_cam_trigger_probe(int mode)
 	uint32_t hwVer = 0U, cciRc = 0U, ownMask = 0U;
 	uint16_t chipId = 0U;
 	uint32_t saved115 = 0U, saved116 = 0U;
-	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoOn = false, gpioDriven = false;
+	bool mmVoted = false, clksOn = false, pinsMuxed = false, isoTried = false, rstTried = false;
 
 	if (!mapWin(mmio.gcc, BALDUR_GCC_PA, BALDUR_GCC_SIZE) ||
 	    !mapWin(mmio.camcc, BALDUR_CAMCC_PA, BALDUR_CAMCC_SIZE) ||
@@ -422,8 +422,10 @@ baldur_cam_trigger_probe(int mode)
 	clksOn = true;
 
 	step = "tlmm-cci2";
-	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SDA_GPIO, 1U, 3U, 0U, true, &saved115) != 0 ||
-	    baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SCL_GPIO, 1U, 3U, 0U, true, &saved116) != 0) {
+	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SDA_GPIO, 1U, 3U, 0U, true, &saved115) != 0)
+		goto teardown;
+	if (baldur_tlmm_config_i2c_func(BALDUR_CAM_FRONT_CCI_SCL_GPIO, 1U, 3U, 0U, true, &saved116) != 0) {
+		(void)baldur_tlmm_restore_cfg(BALDUR_CAM_FRONT_CCI_SDA_GPIO, saved115);
 		goto teardown;
 	}
 	pinsMuxed = true;
@@ -431,13 +433,16 @@ baldur_cam_trigger_probe(int mode)
 	step = "sensor-power";
 	/* Assert RST LOW before raising isolated VANA/VDIG/VIO + 19.2 MHz MCLK. */
 	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
-	gpioDriven = true;
+	rstTried = true;
+	if (rstRc != 0) goto teardown;
+	isoTried = true;
 	isoRc = baldur_rpmh_vote_cam_front_isolated_rails(true);
 	if (isoRc != 0) goto teardown;
-	isoOn = true;
 	mclkRc = baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, BALDUR_SPMI_GPIO_FUNC2, true);
+	if (mclkRc != 0) goto teardown;
 	IOSleep(2);
 	rstRc = baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x80U, true);
+	if (rstRc != 0) goto teardown;
 	IOSleep(5);
 
 	step = "cci2-reset";
@@ -459,13 +464,15 @@ baldur_cam_trigger_probe(int mode)
 	}
 
 teardown:
-	if (gpioDriven) {
+	if (isoTried && isoRc == 0) {
 		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, true);
 		IOSleep(1);
 		(void)baldur_spmi_config_gpio_ex(0U, kPmkGpio8Ppid, 0U, 0x00U, false);
+	}
+	if (rstTried) {
 		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, false);
 	}
-	if (isoOn) {
+	if (isoTried) {
 		(void)baldur_rpmh_vote_cam_front_isolated_rails(false);
 	}
 	if (pinsMuxed) {

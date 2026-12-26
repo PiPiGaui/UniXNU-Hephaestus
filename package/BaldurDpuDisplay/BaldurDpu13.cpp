@@ -228,6 +228,7 @@ struct MultiLayerState {
 	uint32_t activeIdMask = 0U;   /* 1U << sspp_id for currently staged pipes */
 	uint32_t touchedMask = 0U;
 	uint32_t clkForcedMask = 0U;  /* 1U << sspp_id for pipes with CLK_CTRL forced on */
+	IOBufferMemoryDescriptor *heldScratch = nullptr;
 	uint32_t savedClk[BALDUR_SSPP_COUNT] = {};
 	bool     savedValid = false;
 	uint32_t savedBlend[2][BALDUR_DPU_LM_STAGES][3] = {};
@@ -875,12 +876,24 @@ ssppClockEnableLocked(uint8_t pid)
 	return true;
 }
 
+static bool
+int2Powered(void)
+{
+	if (!panelAwake() || !mdssClocksAlive() || !gDpu.dispCc.va) return false;
+	const uint32_t v = rd(gDpu.dispCc.va, BALDUR_DPU_DISPCC_INT2_GDSCR);
+	return v != ~0U && (v & (1U << 31)) != 0U;
+}
+
 static void
 ssppClockRestoreRetiredLocked(uint32_t retiredIds)
 {
 	const uintptr_t b = gDpu.mdss.va;
 	for (uint8_t pid = 0; pid < BALDUR_SSPP_COUNT; ++pid) {
 		if (!(retiredIds & (1U << pid)) || !(gLayers.clkForcedMask & (1U << pid))) continue;
+		if (baldur_dpu_sspp_needs_int2(pid) && !int2Powered()) {
+			gLayers.clkForcedMask &= ~(1U << pid);
+			continue;
+		}
 		const uint32_t base = baldur_dpu_sspp_mdss_base(pid);
 		if (base) {
 			wr(b, base + BALDUR_DPU_SSPP_CMN_CLK_CTRL, gLayers.savedClk[pid]);
@@ -932,6 +945,9 @@ commitLayersLocked(const struct baldur_dpu_scene_plan *plan, uint32_t flushBits,
 	for (unsigned t = 0; t < 45U; ++t) {
 		IOSleep(1);
 		if (__atomic_load_n(&gIrq.sleeping, __ATOMIC_ACQUIRE) || !mdssClocksAlive()) {
+			break;
+		}
+		if (plan && plan->used_int2 && !int2Powered()) {
 			break;
 		}
 		if (gDpu.cbVa && (rd(gDpu.cbVa, 0x58U) & BALDUR_DPU_SMMU_FSR_FAULT) != 0U) {
@@ -1010,6 +1026,12 @@ dropLayersLocked(void)
 		ssppClockRestoreRetiredLocked(prevIds | gLayers.clkForcedMask);
 		const char *why = layersCheckLocked(false);
 		if (!why) {
+			if (auto *buf = gLayers.heldScratch) {
+				baldur_dpu_int_slot_unmap(0U, 0U);
+				gLayers.heldScratch = nullptr;
+				buf->complete(kIODirectionInOut);
+				buf->release();
+			}
 			gLayers.touchedMask = 0U;
 			gLayers.savedValid = false;
 			gLayers.disables++;
@@ -1039,6 +1061,9 @@ presentLayersLocked(const struct baldur_dpu_layer_req *layers, unsigned count,
 	}
 	if (const char *why = layersCheckLocked(true)) {
 		return why;
+	}
+	if (plan.used_int2 && !int2Powered()) {
+		return "int2-off";
 	}
 	if (!gLayers.activePipeMask) {
 		saveLayersStagesLocked();
@@ -1887,12 +1912,15 @@ extSmmuEnsureLock(void)
 	if (l) return l;
 	IOLock *fresh = IOLockAlloc();
 	if (!fresh) return nullptr;
+	IOLockLock(fresh);
 	IOLock *exp = nullptr;
 	if (__atomic_compare_exchange_n(&gDpu.extSmmuLock, &exp, fresh, false,
 	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		baldur_dpu_zc_init(&gDpu.zc);
+		IOLockUnlock(fresh);
 		return fresh;
 	}
+	IOLockUnlock(fresh);
 	IOLockFree(fresh);
 	return exp;
 }
@@ -2138,8 +2166,8 @@ baldur_dpu_int_smmu_acquire(void)
 	return ok;
 }
 
-extern "C" void
-baldur_dpu_int_smmu_release(void)
+static void
+releaseInternalLocked(void)
 {
 	IOLock *l = __atomic_load_n(&gDpu.extSmmuLock, __ATOMIC_ACQUIRE);
 	if (!l) return;
@@ -2160,6 +2188,15 @@ baldur_dpu_int_smmu_release(void)
 	}
 	dpuSmmuReleaseLocked(kSmmuUserIntLayers);
 	IOLockUnlock(l);
+}
+
+extern "C" void
+baldur_dpu_int_smmu_release(void)
+{
+	if (!gLayers.lock) return;
+	IOLockLock(gLayers.lock);
+	if (dropLayersLocked()) releaseInternalLocked();
+	IOLockUnlock(gLayers.lock);
 }
 
 extern "C" bool
@@ -2868,7 +2905,7 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 	 * NEVER collides with persistent Layer 1..3 desktop/cursor SMMU slots. */
 	uint32_t probeIova = 0U;
 	if (!baldur_dpu_int_slot_map(0U, 0U, probe_pages, probe_page_count, &probeIova)) {
-		baldur_dpu_int_smmu_release();
+		releaseInternalLocked();
 		gLayers.status = "probe-map";
 		IOLockUnlock(gLayers.lock);
 		return false;
@@ -2921,9 +2958,15 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 		}
 	}
 
+	if (!dropLayersLocked()) {
+		gLayers.failed = true;
+		gLayers.status = "probe-drop-fail";
+		IOLockUnlock(gLayers.lock);
+		return false;
+	}
 	baldur_dpu_int_slot_unmap(0U, 0U);
 	if (!gLayers.dma01Ready) {
-		baldur_dpu_int_smmu_release();
+		releaseInternalLocked();
 		gLayers.status = why1 ? why1 : "probe-fail";
 	} else {
 		/* Reset probe counters so runtime telemetry reflects real desktop frames. */
@@ -3035,7 +3078,7 @@ baldur_dpu_layers_enable_set(int enable)
 			rc = ENOMEM;
 		} else {
 			IOLockLock(gLayers.lock);
-			if (gLayers.activePipeMask != 0U) {
+			if (gLayers.activePipeMask != 0U || gLayers.heldScratch != nullptr || gLayers.failed) {
 				rc = EBUSY;
 			} else {
 				/* Dedicated unused Layer 0 scratch slot (0,0) at 0x48000000:
@@ -3064,6 +3107,7 @@ baldur_dpu_layers_enable_set(int enable)
 					if (!dropped) {
 						if (rc == 0) rc = EIO;
 						/* Never unmap or free backing pages while hardware may still fetch them. */
+						gLayers.heldScratch = buf;
 						keepBufPinned = true;
 					} else {
 						baldur_dpu_int_slot_unmap(0U, 0U);

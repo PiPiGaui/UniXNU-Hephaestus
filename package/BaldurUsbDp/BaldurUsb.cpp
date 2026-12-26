@@ -1038,6 +1038,8 @@ struct UsbTree {
 	unsigned ports, hubs, devices, interfaces, hid;
 };
 
+static constexpr unsigned kHostIdle = ~0U;
+
 // GPIO30 selects a single upstream USB2 path. A DP sink can advertise UFP
 // without enumerating anything (R46: 0x406b0000, PORTSC 0x0e0002a0).
 // Try a new UCSI hint once, then allow the ordinary 2.5 s scan on both
@@ -1047,7 +1049,8 @@ static unsigned hostConnector(unsigned current, unsigned requested, const UsbTre
 {
 	// Also protect the interval between port reset and IOService publication.
 	const auto busy = [](uint32_t p) { return (p & 1U) && (p & 0x12U); }; // CCS && (PED || PR)
-	if (tree.devices || tree.hubs || tree.interfaces || tree.hid || busy(port1) || busy(port2)) {
+	if (requested == kHostIdle || tree.devices || tree.hubs || tree.interfaces ||
+	    tree.hid || busy(port1) || busy(port2)) {
 		lastHint = 0U; // reconsider the remaining partner on detach
 		return current;
 	}
@@ -1411,8 +1414,8 @@ struct SoccpPan {
 bool gSoccpPan = false, gSoccpBattery = false;
 bool gSoccpUcsi = false, gSharedDp = false;
 uint32_t gSharedHostReady = 0U;
-// Only the SoCCP worker owns the UCSI state. Publish a connector number
-// (1 or 2) to the host worker, which owns the physical GPIO30 switch.
+// SoCCP publishes 0 (scan), 1/2 (try connector), or kHostIdle (hold).
+// Only the host worker drives GPIO30.
 uint32_t gHostConnector = 0;
 SoccpPan *gSoccpSender = nullptr; /* available only inside the battery tick */
 
@@ -1515,7 +1518,10 @@ void soccpReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
 			// Prefer the powered side dock when both are present. The host
 			// worker alone decides whether the current route is free.
 			const unsigned pick = host1 ? 2U : host0 ? 1U : 0U;
-			if (__atomic_exchange_n(&gHostConnector, pick, __ATOMIC_ACQ_REL) != pick ||
+			const bool idle = !pick && a.valid && b.valid &&
+			    (!a.connected || !a.usb) && (!b.connected || !b.usb);
+			const unsigned hint = idle ? kHostIdle : pick;
+			if (__atomic_exchange_n(&gHostConnector, hint, __ATOMIC_ACQ_REL) != hint ||
 			    a.status != s->lastPort0 || b.status != s->lastPort1) {
 				s->lastPort0 = a.status;
 				s->lastPort1 = b.status;

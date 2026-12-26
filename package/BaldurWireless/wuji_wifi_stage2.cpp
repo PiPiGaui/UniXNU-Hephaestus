@@ -388,7 +388,9 @@ int initDmaArena() {
 		return rc;
 	}
 	cacheCleanInv(gS2.dmaVa, WUJI_WIFI_DMA_MSI_SINK_BYTES);
+	IOLockLock(gS2.dmaLock);
 	gS2.dmaReady = true;
+	IOLockUnlock(gS2.dmaLock);
 	wuji_wifi_stage2_logf(6, "wuji: wifi: DMA arena 0x%llx (%u MiB Normal-NC) ready",
 	                      static_cast<unsigned long long>(WUJI_WIFI_DMA_BASE_PA),
 	                      WUJI_WIFI_DMA_ARENA_BYTES >> 20);
@@ -447,14 +449,14 @@ void imsiDelayUs(void *, uint32_t us) {
 void workerSleepMs(unsigned ms) {
 	if (ms == 0U) return;
 	if (__atomic_exchange_n(&gS2.wakeFlag, 0U, __ATOMIC_ACQ_REL) != 0U) return;
-	assert_wait_timeout(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gS2.wakeFlag)),
-	                    THREAD_UNINT, ms, NSEC_PER_MSEC);
+	const event_t ev = reinterpret_cast<event_t>(const_cast<uint32_t *>(&gS2.wakeFlag));
+	if (assert_wait_timeout(ev, THREAD_UNINT, ms, NSEC_PER_MSEC) != THREAD_WAITING)
+		return;
 	if (__atomic_exchange_n(&gS2.wakeFlag, 0U, __ATOMIC_ACQ_REL) != 0U) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 		return;
 	}
 	thread_block(THREAD_CONTINUE_NULL);
-	__atomic_store_n(&gS2.wakeFlag, 0U, __ATOMIC_RELEASE);
 }
 
 /* ---- lx_platform & nw_board Callbacks ---- */
@@ -463,7 +465,8 @@ void pSleepMs(unsigned int ms) { IOSleep(ms); }
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 
 void pPoll() {
-	nw_wifi_irq_mode((gS2.imsi.state == WUJI_IMSI_ARMED && !gS2.imsi.storm_tripped) ? 1 : 0);
+	nw_wifi_irq_mode((gS2.imsi.state == WUJI_IMSI_ARMED &&
+	                  !__atomic_load_n(&gS2.imsi.storm_tripped, __ATOMIC_ACQUIRE)) ? 1 : 0);
 	uint32_t vecs = wuji_wifi_imsi_take_pending(&gS2.imsi);
 	if (vecs != 0U) {
 		nw_wifi_irq_pending(vecs);
@@ -504,15 +507,20 @@ void pFree(void *p) {
 	}
 }
 
+wuji_wifi_dma_arena dmaSnapshot() {
+	wuji_wifi_dma_arena d{};
+	if (!__atomic_load_n(&gS2.running, __ATOMIC_ACQUIRE) || !gS2.dmaLock) return d;
+	IOLockLock(gS2.dmaLock);
+	if (gS2.dmaReady) d = gS2.dmaArena;
+	IOLockUnlock(gS2.dmaLock);
+	return d;
+}
+
 void *pDmaAlloc(size_t n, uint64_t *bus) {
 	void *cpu = nullptr;
 	uint64_t iova = 0ULL;
-	if (!gS2.dmaReady) {
-		if (bus) *bus = 0ULL;
-		return nullptr;
-	}
 	IOLockLock(gS2.dmaLock);
-	int rc = wuji_wifi_dma_alloc(&gS2.dmaArena, n, &cpu, &iova);
+	int rc = gS2.dmaReady ? wuji_wifi_dma_alloc(&gS2.dmaArena, n, &cpu, &iova) : -ENXIO;
 	IOLockUnlock(gS2.dmaLock);
 	if (rc != 0 || !cpu) {
 		if (bus) *bus = 0ULL;
@@ -524,29 +532,26 @@ void *pDmaAlloc(size_t n, uint64_t *bus) {
 }
 
 void pDmaFree(size_t n, void *p, uint64_t bus) {
-	if (!p || !gS2.dmaReady) return;
+	if (!p) return;
 	IOLockLock(gS2.dmaLock);
-	(void)wuji_wifi_dma_free(&gS2.dmaArena, n, p, bus);
+	if (gS2.dmaReady && wuji_wifi_dma_free(&gS2.dmaArena, n, p, bus) != 0)
+		++gS2.dmaArena.free_failures;
 	IOLockUnlock(gS2.dmaLock);
 }
 
 uint64_t pDmaMap(void *p, size_t n, int dir) {
-	if (!p || !gS2.dmaReady) return 0ULL;
+	if (!p) return 0ULL;
 	uint64_t iova = 0ULL;
 	IOLockLock(gS2.dmaLock);
-	int rc = wuji_wifi_dma_map(&gS2.dmaArena, p, n, dir, &iova);
+	int rc = gS2.dmaReady ? wuji_wifi_dma_map(&gS2.dmaArena, p, n, dir, &iova) : -ENXIO;
 	IOLockUnlock(gS2.dmaLock);
 	if (rc != 0) return 0ULL;
 	dsbSy();
 	return iova;
 }
 
-void pDmaSync(uint64_t bus, size_t n, int dir) {
-	if (!gS2.dmaReady || bus == 0ULL || n == 0U) return;
-	/* Normal-NC DMA memory requires only a full-system barrier (no cache clean/inv). */
-	if (wuji_wifi_dma_bus_valid(&gS2.dmaArena, bus, n, dir) == 0) {
-		dsbSy();
-	}
+void pDmaSync(uint64_t bus, size_t n, int) {
+	if (bus && n) dsbSy();
 }
 
 int pFwGet(const char *name, const uint8_t **data, size_t *size) {
@@ -1025,7 +1030,7 @@ void stage2Worker(void *, wait_result_t) {
 				}
 			}
 
-			if (gS2.imsi.storm_tripped && !gS2.stormLogged) {
+			if (__atomic_load_n(&gS2.imsi.storm_tripped, __ATOMIC_ACQUIRE) && !gS2.stormLogged) {
 				gS2.stormLogged = true;
 				wuji_wifi_stage2_logf(3, "wuji: wifi: iMSI empty-IRQ storm guard tripped (>= %u); falling back to polling",
 				                      WUJI_IMSI_EMPTY_STORM_LIMIT);
@@ -1033,34 +1038,47 @@ void stage2Worker(void *, wait_result_t) {
 			}
 
 			if (!busy) {
-				if (gS2.imsi.state == WUJI_IMSI_ARMED && !gS2.imsi.storm_tripped) {
+				if (gS2.imsi.state == WUJI_IMSI_ARMED &&
+				    !__atomic_load_n(&gS2.imsi.storm_tripped, __ATOMIC_ACQUIRE)) {
 					unsigned w = nw_wifi_wait_ms(1000U);
 					if (w > 0U) workerSleepMs(w);
 				} else {
 					IOSleep(1);
 				}
-				sliceStart = nowNs();
-			} else if (nowNs() - sliceStart >= 2000000ULL) {
+			}
+			if (nowNs() - sliceStart >= 2000000ULL) {
 				thread_yield_to_preemption();
 				sliceStart = nowNs();
 			}
 
 			uint64_t curMs = nowMs();
+			const uint32_t msiCount = __atomic_load_n(&gS2.imsi.irq_count, __ATOMIC_RELAXED);
+			const uint32_t msiSeen  = __atomic_load_n(&gS2.imsi.seen_bits, __ATOMIC_RELAXED);
 			bool stageChanged = (nw_wifi_stats.stage != lastLoggedStage);
-			bool statsChanged = (gS2.imsi.irq_count != lastLoggedMsi ||
+			bool statsChanged = (msiCount != lastLoggedMsi ||
 			                     nw_wifi_stats.scans != lastLoggedScans ||
 			                     nw_wifi_stats.bss_seen != lastLoggedBss);
 			if (stageChanged || (curMs >= nextLogMs && (statsChanged || lastLoggedMsi == 0U || gS2.diagLog))) {
 				lastLoggedStage = nw_wifi_stats.stage;
-				lastLoggedMsi   = gS2.imsi.irq_count;
+				lastLoggedMsi   = msiCount;
 				lastLoggedScans = nw_wifi_stats.scans;
 				lastLoggedBss   = nw_wifi_stats.bss_seen;
 				nextLogMs       = curMs + (nw_wifi_stats.stage < 4U ? 30000ULL : 120000ULL);
-				wuji_wifi_stage2_logf(6, "wuji: wifi: stage=%u err=%d msi=%u seen=0x%08x scans=%u bss=%u dma=%u/%uKiB",
-				                      nw_wifi_stats.stage, nw_wifi_stats.last_err,
-				                      gS2.imsi.irq_count, gS2.imsi.seen_bits,
-				                      nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
-				                      gS2.dmaArena.used_bytes >> 10, gS2.dmaArena.peak_bytes >> 10);
+				const auto d = dmaSnapshot();
+				nw_buffer_stats b{};
+				nw_wifi_buffer_stats_get(&b);
+				wuji_wifi_stage2_logf(6,
+				    "wuji: wifi: stage=%u err=%d msi=%u seen=0x%08x scans=%u bss=%u dma=%u/%uKiB peak=%uKiB",
+				    nw_wifi_stats.stage, nw_wifi_stats.last_err,
+				    msiCount, msiSeen, nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
+				    d.used_bytes >> 10, d.arena_bytes >> 10, d.peak_bytes >> 10);
+				wuji_wifi_stage2_logf(6,
+				    "wuji: wifi: live=%u blocks=%u/%u oom=%llu badfree=%llu buf_fail=%llu cached=%llu",
+				    d.live_allocs, d.block_count, d.capacity,
+				    static_cast<unsigned long long>(d.alloc_failures),
+				    static_cast<unsigned long long>(d.free_failures),
+				    static_cast<unsigned long long>(b.allocation_failures),
+				    static_cast<unsigned long long>(b.pool_cached_blocks));
 			}
 		}
 	}
@@ -1146,6 +1164,8 @@ int wuji_wifi_stage2_start(unsigned mode, const struct wuji_wifi_pcie_handoff *h
 		return -EINVAL;
 	}
 	ensureLocks();
+	if (!gS2.lock || !gS2.dmaLock || !gS2.fwLock || !gS2.ctlLock)
+		return -ENOMEM;
 	IOLockLock(gS2.lock);
 	if (__atomic_load_n(&gS2.running, __ATOMIC_ACQUIRE)) {
 		IOLockUnlock(gS2.lock);
@@ -1184,6 +1204,7 @@ int wuji_wifi_stage2_start(unsigned mode, const struct wuji_wifi_pcie_handoff *h
 
 void wuji_wifi_stage2_stop(const char *reason) {
 	ensureLocks();
+	if (!gS2.lock) return;
 	IOLockLock(gS2.lock);
 	if (!__atomic_load_n(&gS2.running, __ATOMIC_ACQUIRE)) {
 		IOLockUnlock(gS2.lock);
@@ -1230,13 +1251,17 @@ size_t wuji_wifi_stage2_format_status(char *buf, size_t len) {
 		nw_wifi_control_stats_get(&cs);
 	}
 	const char *st = gS2.stageStr[0] ? gS2.stageStr : "idle";
+	const auto d = dmaSnapshot();
 	int r = snprintf(buf, len,
 	    "\r\n[wuji-wifi-s2] m=%u st=%s err=%d nw=%u(%d) msi=%u(e=%u,s=%u,0x%x) "
-	    "lun4=%s(%u) dma=%u/%uK sc=%u bss=%u ctl=%llu(%llu/%llu)\r\n",
+	    "lun4=%s(%u) dma=%u/%uK peak=%uK sc=%u bss=%u ctl=%llu(%llu/%llu)\r\n",
 	    gS2.mode, st, gS2.lastErr, nw_wifi_stats.stage, nw_wifi_stats.last_err,
-	    gS2.imsi.irq_count, gS2.imsi.empty_count, gS2.imsi.storm_tripped, gS2.imsi.seen_bits,
+	    __atomic_load_n(&gS2.imsi.irq_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gS2.imsi.empty_count, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gS2.imsi.storm_tripped, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gS2.imsi.seen_bits, __ATOMIC_RELAXED),
 	    gS2.fatMounted ? gS2.modemSlot : "none", gS2.fwCacheCount,
-	    gS2.dmaArena.used_bytes >> 10, gS2.dmaArena.peak_bytes >> 10,
+	    d.used_bytes >> 10, d.arena_bytes >> 10, d.peak_bytes >> 10,
 	    nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
 	    static_cast<unsigned long long>(cs.active_session),
 	    static_cast<unsigned long long>(cs.connections),

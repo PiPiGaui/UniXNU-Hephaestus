@@ -23,6 +23,10 @@ uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern int baldur_power_source_state(void) __attribute__((weak_import));
 extern int baldur_power_bypass_active(void) __attribute__((weak_import));
+extern void baldur_battery_last_mv_ma(int *mv, int *ma) __attribute__((weak_import));
+extern int32_t baldur_a840_temp_dc(void) __attribute__((weak_import));
+extern uint32_t baldur_a840_thermal_tier(void) __attribute__((weak_import));
+extern uint32_t baldur_a840_cap_mhz(void) __attribute__((weak_import));
 extern uint32_t baldur_edge_active_mode __attribute__((weak_import));
 extern void baldur_edge_apply_mode(uint32_t mode) __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
@@ -70,7 +74,7 @@ struct BaldurCpuFreqState {
 	volatile uint32_t   govRunning;
 	volatile uint32_t   govRerun;
 	uint64_t            lastTouchKickAbs;
-	uint64_t            sampleAt, reportAt, readAtUs;
+	uint64_t            sampleAt, reportAt, readAtUs, flightAt;
 	bool                haveVote[WUJI_SCMI_MAX_DOMAINS];
 	uint64_t            lastIdle[WUJI_CPUFREQ_NUM_CPUS];
 	uint64_t            lastPanelSwaps;
@@ -137,10 +141,17 @@ int pdpScmiXfer(void *ctx, uint32_t header,
 {
 	BaldurCpuFreqState *s = static_cast<BaldurCpuFreqState *>(ctx);
 	if (!s || !s->txBase || !s->shm || tx_nwords > 20U) return -1;
+	const auto fail = [header](int rc) {
+		static uint32_t errors;
+		const uint32_t n = __atomic_add_fetch(&errors, 1U, __ATOMIC_RELAXED);
+		if ((n & (n - 1U)) == 0U)
+			baldur_boot_log("BALDUR-CPUFREQ: PDP #%u hdr=%x rc=%d\n", n, header, rc);
+		return rc;
+	};
 
 	for (unsigned w = 0; w < 500U; w++) {
 		if (s->shm->channel_status & WUJI_SCMI_SHMEM_STAT_FREE) break;
-		if (w == 499U) return -2;
+		if (w == 499U) return fail(-2);
 		IODelay(20);
 	}
 
@@ -164,11 +175,12 @@ int pdpScmiXfer(void *ctx, uint32_t header,
 		IODelay(20);
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	if (!(st & WUJI_SCMI_SHMEM_STAT_FREE)) return -3;
-	if (st & WUJI_SCMI_SHMEM_STAT_ERROR) return -4;
+	if (!(st & WUJI_SCMI_SHMEM_STAT_FREE)) return fail(-3);
+	if (st & WUJI_SCMI_SHMEM_STAT_ERROR) return fail(-4);
 
 	uint32_t len = s->shm->length;
-	if (len < 4U || len > WUJI_PDP_SCMI_SHMEM_SIZE - 0x14U) return -5;
+	if (len < 8U || (len & 3U) || len > WUJI_PDP_SCMI_SHMEM_SIZE - 0x18U ||
+	    s->shm->msg_header != header) return fail(-5);
 	uint32_t nw = (len - 4U) / 4U;
 	if (nw > rx_cap) nw = rx_cap;
 	for (uint32_t i = 0U; i < nw; i++) rx_words[i] = s->shm->msg_payload[i];
@@ -180,15 +192,18 @@ int applyDomainPerf(uint32_t d, uint32_t arg, const struct wuji_scmi_transport *
 {
 	if (d >= WUJI_SCMI_MAX_DOMAINS) return -1;
 	const struct wuji_scmi_fastchannel *fc = &gCf.domains[d].fc_set;
-	if (fc->valid && gCf.fcSetVal[d].va32 != nullptr) {
+	const bool dbOk = !fc->has_db ||
+	    (fc->db_width == 3U && gCf.fcSetDb[d].va64 != nullptr) ||
+	    (fc->db_width != 3U && !(fc->db_addr & 3ULL) && gCf.fcSetDb[d].va32 != nullptr);
+	if (fc->valid && !(fc->chan_addr & 3ULL) && dbOk && gCf.fcSetVal[d].va32 != nullptr) {
 		*gCf.fcSetVal[d].va32 = arg;
 		__asm__ volatile("dsb sy" ::: "memory");
-		if (fc->has_db && gCf.fcSetDb[d].va32 != nullptr) {
-			if (fc->db_width == 1U && gCf.fcSetDb[d].va64 != nullptr) {
+		if (fc->has_db) {
+			if (fc->db_width == 3U && gCf.fcSetDb[d].va64 != nullptr) {
 				uint64_t dbv = fc->db_set_mask;
 				if (fc->db_preserve_mask) dbv |= (*gCf.fcSetDb[d].va64 & fc->db_preserve_mask);
 				*gCf.fcSetDb[d].va64 = dbv;
-			} else {
+			} else if (gCf.fcSetDb[d].va32 != nullptr) {
 				uint32_t dbv  = (uint32_t)fc->db_set_mask;
 				uint32_t pres = (uint32_t)fc->db_preserve_mask;
 				if (pres) dbv |= (*gCf.fcSetDb[d].va32 & pres);
@@ -375,9 +390,7 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	const uint32_t reqProf = baldur_sched_profile_get();
 	const int extState = baldur_power_source_state ? baldur_power_source_state() : -1;
 	const int bypassOn = baldur_power_bypass_active ? baldur_power_bypass_active() : 0;
-	const uint8_t effMode = (reqProf == WUJI_SCHED_PROFILE_AUTO)
-	    ? ((extState == 0) ? (uint8_t)WUJI_SCHED_PROFILE_BATTERY : (uint8_t)WUJI_SCHED_PROFILE_AC)
-	    : (uint8_t)reqProf;
+	const uint8_t effMode = baldur_sched_resolve(reqProf, extState);
 	if (effMode == WUJI_SCHED_PROFILE_BATTERY) {
 		tflags |= WUJI_THERM_ON_BATTERY;
 	} else if (effMode == WUJI_SCHED_PROFILE_LEGACY) {
@@ -566,6 +579,18 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		__atomic_store_n(&gCpuBelowUs[d], belowUs[d], __ATOMIC_RELEASE);
 	}
 	__atomic_store_n(&gCpuFreqAt, sample, __ATOMIC_RELEASE);
+
+	if (now - gCf.flightAt >= 1000ULL) {
+		int bMv = 0, bMa = 0;
+		if (&baldur_battery_last_mv_ma) baldur_battery_last_mv_ma(&bMv, &bMa);
+		const int32_t gpuDc = &baldur_a840_temp_dc ? baldur_a840_temp_dc() : -1000;
+		const uint32_t gpuTier = &baldur_a840_thermal_tier ? baldur_a840_thermal_tier() : 0U;
+		const uint32_t gpuCap = &baldur_a840_cap_mhz ? baldur_a840_cap_mhz() : 0U;
+		baldur_flight_record_heartbeat(now, maxTemp, gpuDc,
+		    gCf.domains[0].cur_mhz, gCf.domains[1].cur_mhz, gpuCap,
+		    gCf.gov.therm_tier, gpuTier, bMv, bMa, extState, effMode);
+		gCf.flightAt = now;
+	}
 
 	if (gCf.gov.mode == 3U && now - gCf.reportAt >= 6000ULL && !(tflags & WUJI_THERM_SCREEN_OFF)) {
 		// Sampled firmware levels, not cycle counts. gap and kick measure governor dispatch.

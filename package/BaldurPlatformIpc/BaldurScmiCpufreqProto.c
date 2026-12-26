@@ -469,7 +469,8 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (num_domains > WUJI_SCMI_MAX_DOMAINS) num_domains = WUJI_SCMI_MAX_DOMAINS;
 
 	const bool screen_off = (thermal_flags & WUJI_THERM_SCREEN_OFF) != 0U;
-	const bool adaptive = g->mode == 3U && !g->legacy_boost;
+	const uint32_t mode = __atomic_load_n(&g->mode, __ATOMIC_ACQUIRE);
+	const bool adaptive = mode == 3U && !g->legacy_boost;
 	const bool on_battery = (thermal_flags & WUJI_THERM_ON_BATTERY) != 0U;
 	const bool legacy_prof = (thermal_flags & WUJI_THERM_PROFILE_LEGACY) != 0U;
 	g->eff_power_mode = legacy_prof ? WUJI_SCHED_PROFILE_LEGACY
@@ -522,18 +523,23 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		}
 	}
 
-	/* The hottest CPU sensor drives all tiers. Only the first pair moves. */
-	const int32_t tier1_enter_dc = (g->tier1_c >= WUJI_THERM_TIER1_MIN_C && g->tier1_c <= WUJI_THERM_TIER1_MAX_C)
-	    ? g->tier1_c * 10 : WUJI_THERM_TIER1_ENTER_DC;
-	const int32_t tier1_clear_dc = tier1_enter_dc - (WUJI_THERM_TIER1_ENTER_DC - WUJI_THERM_TIER1_CLEAR_DC);
+	/* The hottest CPU sensor drives all tiers (dynamic 55..120 C, strictly <125 C critical). */
+	int32_t trips[3];
+	wuji_therm_compute_trips(g->tier1_c, trips);
+	const int32_t tier1_enter_dc = trips[0];
+	const int32_t tier1_clear_dc = trips[0] - WUJI_THERM_HYST_DC;
+	const int32_t tier2_enter_dc = trips[1];
+	const int32_t tier2_clear_dc = trips[1] - WUJI_THERM_HYST_DC;
+	const int32_t tier3_enter_dc = trips[2];
+	const int32_t tier3_clear_dc = trips[2] - WUJI_THERM_HYST_DC;
 	const bool flag_emerg = (thermal_flags & WUJI_THERM_EMERGENCY) != 0U;
 	const bool flag_lim   = (thermal_flags & WUJI_THERM_LIMITED) != 0U;
 	uint8_t tier = (g->therm_tier > 3U) ? 3U : g->therm_tier;
 
 	/* Escalate immediately when entering a hotter tier or thermal flag is asserted. */
-	if (flag_emerg || cpu_temp_dc >= WUJI_THERM_TIER3_ENTER_DC) {
+	if (flag_emerg || cpu_temp_dc >= tier3_enter_dc) {
 		tier = 3U;
-	} else if (cpu_temp_dc >= WUJI_THERM_TIER2_ENTER_DC) {
+	} else if (cpu_temp_dc >= tier2_enter_dc) {
 		if (tier < 2U) tier = 2U;
 	} else if (flag_lim || cpu_temp_dc >= tier1_enter_dc) {
 		if (tier < 1U) tier = 1U;
@@ -543,10 +549,10 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	 * cooling observation may relax a limit, including a multi-tier drop. */
 	const uint8_t hot_tier = tier;
 	const bool measured = cpu_temp_dc != WUJI_TSENS_INVALID_DC;
-	if (tier == 3U && !flag_emerg && cpu_temp_dc <= WUJI_THERM_TIER3_CLEAR_DC) {
+	if (tier == 3U && !flag_emerg && cpu_temp_dc <= tier3_clear_dc) {
 		tier = 2U;
 	}
-	if (tier == 2U && cpu_temp_dc <= WUJI_THERM_TIER2_CLEAR_DC) {
+	if (tier == 2U && cpu_temp_dc <= tier2_clear_dc) {
 		tier = 1U;
 	}
 	if (tier == 1U && !flag_lim && cpu_temp_dc <= tier1_clear_dc) {
@@ -613,12 +619,21 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	 * frame delivery / Prime saturation needs it. Never sacrifice frame rate for power. */
 	const uint32_t prime_busy_in = (num_domains > 1U && cluster_busy_pm != NULL)
 	    ? ((cluster_busy_pm[1] > 1000U) ? 1000U : (uint32_t)cluster_busy_pm[1]) : 0U;
-	if (!on_battery || legacy_prof || screen_off || tier != 0U) {
+	if (!on_battery || legacy_prof || screen_off || tier != 0U ||
+	    !measured || cpu_temp_dc >= tier1_clear_dc) {
 		g->batt_unlock_until_ms = 0ULL;
 	} else if (gpu_heavy ||
 	           (prime_busy_in >= 650U && (disp_active || ext_active || touch_active || gpu_active)) ||
 	           prime_busy_in >= 850U) {
 		g->batt_unlock_until_ms = now_ms + 200ULL;
+	} else if (adaptive && measured && disp_active &&
+	           num_domains > 0U && cluster_busy_pm != NULL &&
+	           g->disp_hold_until_ms > g->batt_unlock_until_ms &&
+	           (cluster_busy_pm[0] >= WUJI_CPUFREQ_BUSY_HISPEED_PM ||
+	            (g->batt_unlock_until_ms != 0ULL && now_ms <= g->batt_unlock_until_ms &&
+	             cluster_busy_pm[0] >= 550U))) {
+		/* Share the last swap/latch deadline so video soft-decode on E-cores unlocks smoothly. */
+		g->batt_unlock_until_ms = g->disp_hold_until_ms;
 	}
 	const bool batt_small_unlocked = !screen_off && on_battery && !legacy_prof && tier == 0U &&
 	    g->batt_unlock_until_ms != 0ULL && now_ms <= g->batt_unlock_until_ms;
@@ -644,9 +659,9 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 		if (busy > 1000U) busy = 1000U;
 		g->last_busy_pm[d] = (uint16_t)busy;
 
-		if (g->mode == 0U) {
+		if (mode == 0U) {
 			want = cur;
-		} else if (g->mode == 1U) {
+		} else if (mode == 1U) {
 			want = top;
 		} else if (screen_off) {
 			/* Standby: keep flr=0 and ignore CPU busy_pm boost for minimal idle power. */
@@ -743,7 +758,7 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 					if (inter_floor > low)
 						inter_floor = low + (inter_floor - low) * load / (500U - WUJI_CPUFREQ_BUSY_MIN_PM);
 				}
-			} else if (g->mode == 3U) {
+			} else if (mode == 3U) {
 				if (touch_active || gpu_heavy || busy >= 700U) demand = top;
 			} else if (d == 0U && !touch_active && !gpu_active) {
 				uint32_t bg_d0_cap = (top * 65U) / 100U;
@@ -777,22 +792,22 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 
 		/* Hard cap on battery small cluster when not unlocked (applies even on screen-off
 		 * so E-cores never linger above cap before thermal enforcement). */
-		if (g->mode >= 2U && d == 0U && on_battery && !legacy_prof && !batt_small_unlocked) {
+		if (mode >= 2U && d == 0U && on_battery && !legacy_prof && !batt_small_unlocked) {
 			uint32_t scap = (top * batt_cap_pct) / 100U;
 			if (want > scap) want = scap;
 		}
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
 		if (dtier == 3U) {
-			/* >= 101 C or WUJI_THERM_EMERGENCY (clears <= 98 C): 35% d0 / 25% d1 */
-			uint32_t cap = (d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U);
+			/* Tier 3 (>= 120 C default / <= 124 C max or EMERGENCY): Battery OPP0, AC 35% d0 / 25% d1 */
+			uint32_t cap = on_battery ? 0U : ((d == 0U) ? ((top * 35U) / 100U) : ((top * 25U) / 100U));
 			if (want > cap) want = cap;
 		} else if (dtier == 2U) {
-			/* >= 98 C (clears <= 95 C): 55% d0 / 42% d1 */
+			/* Tier 2 (default 115 C): 55% d0 / 42% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 55U) / 100U) : ((top * 42U) / 100U);
 			if (want > cap) want = cap;
 		} else if (dtier == 1U) {
-			/* Adjustable first tier (default 95 C) or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
+			/* Adjustable Tier 1 (55..120 C, default 110 C) or WUJI_THERM_LIMITED: 70% d0 / 55% d1 */
 			uint32_t cap = (d == 0U) ? ((top * 70U) / 100U) : ((top * 55U) / 100U);
 			if (want > cap) want = cap;
 		}
@@ -878,7 +893,7 @@ baldur_thermal_limit_ctrl SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, baldur_thermal_limit_ctrl, "I",
-    "This boot only: CPU/GPU Tier-1 throttle threshold in C (55..95, 0=default 95C)");
+    "This boot only: CPU/GPU Tier-1 throttle threshold in C (55..120, 0=default 110C)");
 
 static int
 baldur_cpufreq_mode_ctrl SYSCTL_HANDLER_ARGS
@@ -948,6 +963,36 @@ baldur_edge_fixpri_ctrl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_edge_fixpri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, baldur_edge_fixpri_ctrl, "I",
     "This boot only: route user-space FIXPRI threads to Prime cluster (0=E, 1=Prime)");
+
+enum { BALDUR_PM_AUTO = 0, BALDUR_PM_LOW = 1, BALDUR_PM_HIGH = 2 };
+static int g_baldur_power_mode = BALDUR_PM_AUTO;
+
+static int
+baldur_power_mode_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int v = __atomic_load_n(&g_baldur_power_mode, __ATOMIC_ACQUIRE), changed = 0;
+	if (req->newptr && req->newlen != sizeof(v)) return EINVAL;
+	int err = sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err || !changed) return err;
+	if (v < BALDUR_PM_AUTO || v > BALDUR_PM_HIGH) return EINVAL;
+	if (__atomic_exchange_n(&g_baldur_power_mode, v, __ATOMIC_ACQ_REL) != v)
+		baldur_cpufreq_wake_now();
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_power_mode_ctrl, "I", "macOS power mode (0=auto, 1=low, 2=high)");
+
+uint8_t
+baldur_sched_resolve(uint32_t profile, int external)
+{
+	if (profile != WUJI_SCHED_PROFILE_AUTO) return (uint8_t)profile;
+	int pm = __atomic_load_n(&g_baldur_power_mode, __ATOMIC_ACQUIRE);
+	if (pm == BALDUR_PM_LOW) return WUJI_SCHED_PROFILE_BATTERY;
+	if (pm == BALDUR_PM_HIGH) return WUJI_SCHED_PROFILE_AC;
+	return external == 0 ? WUJI_SCHED_PROFILE_BATTERY : WUJI_SCHED_PROFILE_AC;
+}
 
 static uint32_t g_baldur_sched_profile = WUJI_SCHED_PROFILE_AUTO;
 static uint32_t g_baldur_batt_small_cap_pct = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;

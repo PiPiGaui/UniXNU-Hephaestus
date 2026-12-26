@@ -1206,6 +1206,8 @@ sync_playback_clock(WujiAudioState *st)
 	}
 }
 
+static void handle_async_answer(WujiAudioState *st, const struct wuji_ar_answer &a);
+
 static bool
 start_output_path(WujiAudioState *st, bool for_tone)
 {
@@ -1280,6 +1282,8 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		wuji_boot_log("wuji-audio: AW88480 start_amps failed rc=%d L(sysst=0x%04x,flt=0x%x) R(sysst=0x%04x,flt=0x%x)\r\n",
 		              amp_rc, (unsigned)as.left_sysst, (unsigned)as.left_faults,
 		              (unsigned)as.right_sysst, (unsigned)as.right_faults);
+		st->running     = false;
+		st->toneRunning = false;
 		(void)wuji_aw88480_drv_stop_amps();
 		(void)run_graph_cmd_pair(st, WUJI_AR_OP_GRAPH_STOP);
 		if (st->prmClkHeld) {
@@ -1292,13 +1296,13 @@ start_output_path(WujiAudioState *st, bool for_tone)
 		struct wuji_ar_answer a;
 		uint64_t drainEnd = now_ms() + 100ULL;
 		while (st->inFlight > 0U && now_ms() < drainEnd) {
-			if (pop_rx_answer(st, &a, 20U) && a.opcode == WUJI_AR_OP_WRITE_DONE) {
+			if (!pop_rx_answer(st, &a, 20U)) continue;
+			if (a.opcode == WUJI_AR_OP_READ_DONE) handle_async_answer(st, a);
+			else if (a.opcode == WUJI_AR_OP_WRITE_DONE) {
 				if (st->inFlight > 0U) st->inFlight--;
 				st->periodsDone++;
 			}
 		}
-		st->running     = false;
-		st->toneRunning = false;
 		st->inFlight    = 0U;
 		return false;
 	}
@@ -1346,7 +1350,9 @@ stop_output_path(WujiAudioState *st)
 	struct wuji_ar_answer a;
 	uint64_t drainEnd = now_ms() + 100ULL;
 	while (st->inFlight > 0U && now_ms() < drainEnd) {
-		if (pop_rx_answer(st, &a, 20U) && a.opcode == WUJI_AR_OP_WRITE_DONE) {
+		if (!pop_rx_answer(st, &a, 20U)) continue;
+		if (a.opcode == WUJI_AR_OP_READ_DONE) handle_async_answer(st, a);
+		else if (a.opcode == WUJI_AR_OP_WRITE_DONE) {
 			if (st->inFlight > 0U) st->inFlight--;
 		}
 	}

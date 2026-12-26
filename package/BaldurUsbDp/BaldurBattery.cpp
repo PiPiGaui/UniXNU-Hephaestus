@@ -97,6 +97,8 @@ static BaldurBattery *source;
 static int baldurPdAuto;
 static int gBaldurExtPower = -1; /* -1=unknown(treat as AC at boot), 0=battery, 1=external(AC/charging/bypass) */
 static int gBaldurPdBypass = 0;  /* 1=PD auto-bypass holding/limited */
+static int gBaldurBattMv = 0;
+static int gBaldurBattMa = INT32_MIN;
 
 extern "C" int
 baldur_power_source_state(void)
@@ -108,6 +110,13 @@ extern "C" int
 baldur_power_bypass_active(void)
 {
     return __atomic_load_n(&gBaldurPdBypass, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void
+baldur_battery_last_mv_ma(int *mv, int *ma)
+{
+    if (mv) *mv = __atomic_load_n(&gBaldurBattMv, __ATOMIC_ACQUIRE);
+    if (ma) *ma = __atomic_load_n(&gBaldurBattMa, __ATOMIC_ACQUIRE);
 }
 static int pdAutoControl SYSCTL_HANDLER_ARGS
 {
@@ -151,7 +160,8 @@ extern "C" int baldur_battery_publish(int percent, int charging, int external,
         source = battery;
         battery->release(); // The permanent platform attachment retains it.
     }
-    source->publish(percent, charging, external, millivolts, milliamps);
+    if (millivolts > 0) __atomic_store_n(&gBaldurBattMv, millivolts, __ATOMIC_RELEASE);
+    if (milliamps != INT32_MIN) __atomic_store_n(&gBaldurBattMa, milliamps, __ATOMIC_RELEASE);
     if (external >= 0) {
         const int nextExt = external ? 1 : 0;
         const int prevExt = __atomic_exchange_n(&gBaldurExtPower, nextExt, __ATOMIC_ACQ_REL);
@@ -159,6 +169,7 @@ extern "C" int baldur_battery_publish(int percent, int charging, int external,
             baldur_cpufreq_wake_now();
         }
     }
+    source->publish(percent, charging, external, millivolts, milliamps);
     return 0;
 }
 

@@ -215,8 +215,8 @@ uint32_t             gCachedScanGen = 0U;
 uint64_t             gScanStartMs = 0ULL;
 wuji_wifi_air_state  gAir;
 uint64_t             gLinkUpMs = 0ULL;
-uint64_t             gLastTxMs = 0ULL;
 uint64_t             gNextKeepaliveMs = 0ULL;
+uint32_t             gGatewayIp4 = 0U; /* Host-order IPv4 default gateway learned from DHCP opt 3 */
 int8_t               gLastLinkUp = -1;
 thread_call_t        gCachedScanCall = nullptr;
 
@@ -224,6 +224,7 @@ thread_call_t        gCachedScanCall = nullptr;
 mbuf_t   gRxHead = nullptr;
 mbuf_t   gRxTail = nullptr;
 mbuf_t   gRxSpare = nullptr;
+unsigned gRxSkipRefills = 0U;
 uint32_t gRxPendingPkts = 0U;
 uint32_t gRxPendingBytes = 0U;
 uint32_t gRxFrames = 0U;
@@ -307,8 +308,8 @@ void postLink(bool up) {
 	gLastLinkUp = next;
 	const uint64_t now = continuousMs();
 	__atomic_store_n(&gLeaseState, up ? 10u : 0u, __ATOMIC_RELEASE);
+	if (!up) __atomic_store_n(&gGatewayIp4, 0U, __ATOMIC_RELEASE);
 	gLinkUpMs = up ? now : 0ULL;
-	__atomic_store_n(&gLastTxMs, up ? now : 0ULL, __ATOMIC_RELAXED);
 	gNextKeepaliveMs = up ? (now + 25000ULL) : 0ULL;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	baldur_ethernet_wifi_link(up);
@@ -599,7 +600,7 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 		       eth[0], eth[1], eth[2], eth[3], eth[4], eth[5],
 		       info.ip_src[0], info.ip_src[1], info.ip_src[2], info.ip_src[3]);
 	}
-	if (out || (info.dhcp_msg_type != 2U && info.dhcp_msg_type != 5U) || idx >= 24U) return;
+	if (out || (info.dhcp_msg_type != 2U && info.dhcp_msg_type != 5U)) return;
 
 	size_t ihl = static_cast<size_t>(eth[14] & 0x0FU) * 4U;
 	size_t hdr = 14U + ihl + 8U;
@@ -610,7 +611,7 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 	char opts[128];
 	opts[0] = '\0';
 	int at = 0;
-	for (size_t o = 240U; o < bl && at >= 0 && at < static_cast<int>(sizeof(opts)) - 24; ) {
+	for (size_t o = 240U; o < bl; ) {
 		uint8_t code = b[o];
 		if (code == 255U) break;
 		if (code == 0U) { o++; continue; }
@@ -618,20 +619,28 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 		uint8_t olen = b[o + 1U];
 		if (o + 2U + olen > bl) break;
 		const uint8_t *v = b + o + 2U;
-		if ((code == 1U || code == 3U || code == 6U || code == 54U) && olen >= 4U) {
-			for (unsigned i = 0U; i + 4U <= olen && at < static_cast<int>(sizeof(opts)) - 24; i += 4U) {
-				at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at),
-				               " %u=%u.%u.%u.%u", code, v[i], v[i + 1U], v[i + 2U], v[i + 3U]);
+		if (code == 3U && olen >= 4U && info.dhcp_msg_type == 5U) {
+			uint32_t gw = (static_cast<uint32_t>(v[0]) << 24) |
+			              (static_cast<uint32_t>(v[1]) << 16) |
+			              (static_cast<uint32_t>(v[2]) << 8) | v[3];
+			if (gw != 0U) __atomic_store_n(&gGatewayIp4, gw, __ATOMIC_RELEASE);
+		}
+		if (idx < 24U) {
+			if ((code == 1U || code == 3U || code == 6U || code == 54U) && olen >= 4U) {
+				for (unsigned i = 0U; i + 4U <= olen && at < static_cast<int>(sizeof(opts)) - 24; i += 4U) {
+					at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at),
+					               " %u=%u.%u.%u.%u", code, v[i], v[i + 1U], v[i + 2U], v[i + 3U]);
+				}
+			} else if (code == 51U && olen == 4U) {
+				uint32_t lease = (static_cast<uint32_t>(v[0]) << 24) |
+				                 (static_cast<uint32_t>(v[1]) << 16) |
+				                 (static_cast<uint32_t>(v[2]) << 8) | v[3];
+				at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at), " 51=%u", lease);
 			}
-		} else if (code == 51U && olen == 4U) {
-			uint32_t lease = (static_cast<uint32_t>(v[0]) << 24) |
-			                 (static_cast<uint32_t>(v[1]) << 16) |
-			                 (static_cast<uint32_t>(v[2]) << 8) | v[3];
-			at += snprintf(opts + at, sizeof(opts) - static_cast<size_t>(at), " 51=%u", lease);
 		}
 		o += 2U + static_cast<size_t>(olen);
 	}
-	if (opts[0] != '\0') {
+	if (idx < 24U && opts[0] != '\0') {
 		netLog(6, "dhcp %s type=%u opts%s", dir, info.dhcp_msg_type, opts);
 	}
 }
@@ -667,8 +676,10 @@ void freeMbufChain(mbuf_t m) {
 }
 
 void flushRx() {
-	if (!gRxHead || !gIf) return;
+	ifnet_t const ifp = gIf;
+	if (!gRxHead || !ifp) return;
 	mbuf_t pkts = gRxHead;
+	mbuf_t tail = gRxTail;
 	uint32_t count = gRxPendingPkts;
 	uint32_t bytes = gRxPendingBytes;
 	gRxHead = gRxTail = nullptr;
@@ -678,20 +689,30 @@ void flushRx() {
 	struct ifnet_stat_increment_param inc{};
 	inc.packets_in = count;
 	inc.bytes_in   = bytes;
-	errno_t err = ifnet_input(gIf, pkts, &inc);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	const bool manualRx = (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK) &&
+	                      !(ifnet_eflags(ifp) & IFEF_TXSTART);
+#else
+	constexpr bool manualRx = false;
+#endif
+	errno_t err = ifnet_input_extended(ifp, pkts, tail, &inc);
 	if (err != 0) {
 		__atomic_fetch_add(&gRxErrors, count, __ATOMIC_RELAXED);
-		gRxLastError = err;
+		__atomic_store_n(&gRxLastError, err, __ATOMIC_RELAXED);
 	} else {
+		if (manualRx) (void)ifnet_stat_increment_in(ifp, count, bytes, 0U);
 		__atomic_fetch_add(&gRxFrames, count, __ATOMIC_RELAXED);
 	}
 }
 
-mbuf_t allocRxMbuf(size_t len) {
-	if (len <= 2048U) {
-		if (!gRxSpare) {
+mbuf_t allocRxMbuf(size_t len, bool tryBulk = true) {
+	if (tryBulk && len <= 2048U) {
+		if (gRxSkipRefills) {
+			--gRxSkipRefills;
+		} else if (!gRxSpare) {
 			unsigned chunks = 1U;
-			(void)mbuf_allocpacket_list(16U, MBUF_DONTWAIT, 2048U, &chunks, &gRxSpare);
+			if (mbuf_allocpacket_list(16U, MBUF_DONTWAIT, 2048U, &chunks, &gRxSpare) != 0)
+				gRxSkipRefills = 15U;
 		}
 		if (gRxSpare) {
 			mbuf_t m = gRxSpare;
@@ -701,11 +722,12 @@ mbuf_t allocRxMbuf(size_t len) {
 		}
 	}
 	mbuf_t m = nullptr;
-	if (mbuf_allocpacket(MBUF_DONTWAIT, len, nullptr, &m) != 0) return nullptr;
+	if (mbuf_allocpacket_list(1U, MBUF_DONTWAIT, len, nullptr, &m) != 0) return nullptr;
 	return m;
 }
 
 void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
+	if (!gStarted) return;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	if (!gIf) gIf = baldur_ethernet_ifnet();
 #endif
@@ -714,7 +736,7 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 	mbuf_t m = allocRxMbuf(length + kAlign);
 	if (!m && gRxHead) {
 		flushRx();
-		m = allocRxMbuf(length + kAlign);
+		m = allocRxMbuf(length + kAlign, false);
 	}
 	if (!m) {
 		__atomic_fetch_add(&gRxNoBuffer, 1U, __ATOMIC_RELAXED);
@@ -767,7 +789,7 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 		gRxHead = gRxTail = m;
 	}
 	gRxPendingPkts++;
-	gRxPendingBytes += static_cast<uint32_t>(length);
+	gRxPendingBytes += static_cast<uint32_t>(length - 14U);
 	if (gRxPendingPkts >= 64U) {
 		flushRx();
 	}
@@ -794,11 +816,12 @@ errno_t ifOutput(ifnet_t, mbuf_t m) {
 	size_t len = mbuf_pkthdr_len(m);
 	if (len >= 14U && len <= 2000U) {
 		noteMbuf(m, len, true);
-		/* Tap outbound BPF before transferring mbuf ownership to async TX worker. */
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+		/* IONetworkInterface already taps outbound BPF on macOS. */
 		if (gIf) bpf_tap_out(gIf, DLT_EN10MB, m, nullptr, 0U);
+#endif
 		int txRc = nw_wifi_tx_packet(m, len, mbufReadCb, mbufReleaseCb);
 		if (txRc == 0) {
-			__atomic_store_n(&gLastTxMs, continuousMs(), __ATOMIC_RELAXED);
 			__atomic_fetch_add(&gTxFrames, 1U, __ATOMIC_RELAXED);
 			if (gIf) ifnet_stat_increment_out(gIf, 1U, static_cast<uint32_t>(len), 0U);
 			wuji_wifi_stage2_wake();
@@ -2015,6 +2038,7 @@ void wuji_wifi_net_stop(void) {
 	postLink(false);
 	freeMbufChain(gRxHead);
 	gRxHead = gRxTail = nullptr;
+	gRxPendingPkts = gRxPendingBytes = gRxSkipRefills = 0U;
 	freeMbufChain(gRxSpare);
 	gRxSpare = nullptr;
 }
@@ -2029,8 +2053,7 @@ static void maybeSendKeepalive(uint64_t now) {
 	if (sKeepaliveCfg == 0 || !gIf || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0U) {
 		return;
 	}
-	const uint64_t lastTx = __atomic_load_n(&gLastTxMs, __ATOMIC_RELAXED);
-	if ((lastTx != 0ULL && now < lastTx + 25000ULL) || now < gNextKeepaliveMs) {
+	if (now < gNextKeepaliveMs) {
 		return;
 	}
 	gNextKeepaliveMs = now + 5000ULL;
@@ -2053,7 +2076,8 @@ static void maybeSendKeepalive(uint64_t now) {
 	}
 	if ((ip4[0] | ip4[1] | ip4[2] | ip4[3]) == 0U) return;
 
-	/* 42-byte Gratuitous ARP Request keeps AP ARP cache & WCN7860 STA link alive */
+	/* 42-byte Gratuitous ARP Request keeps AP ARP cache & WCN7860 STA link alive
+	 * even when continuous IPv6 or LAN traffic is flowing (R163 fix). */
 	uint8_t garp[42];
 	memset(garp, 0xFF, 6U);
 	memcpy(garp + 6U, gMac, 6U);
@@ -2067,7 +2091,19 @@ static void maybeSendKeepalive(uint64_t now) {
 	memset(garp + 32U, 0x00, 6U);
 	memcpy(garp + 38U, ip4, 4U);
 	if (nw_wifi_tx(garp, sizeof(garp)) == 0) {
-		__atomic_store_n(&gLastTxMs, now, __ATOMIC_RELAXED);
+		/* Also send RFC 826 broadcast ARP probe to the learned DHCP gateway so routers
+		 * that age out STA entries (e.g. MiWiFi) unconditionally recreate our entry and reply. */
+		const uint32_t gw = __atomic_load_n(&gGatewayIp4, __ATOMIC_ACQUIRE);
+		if (gw != 0U) {
+			uint8_t gwIp[4] = {
+				static_cast<uint8_t>(gw >> 24), static_cast<uint8_t>(gw >> 16),
+				static_cast<uint8_t>(gw >> 8),  static_cast<uint8_t>(gw)
+			};
+			if (memcmp(gwIp, ip4, 4U) != 0) {
+				memcpy(garp + 38U, gwIp, 4U);
+				(void)nw_wifi_tx(garp, sizeof(garp));
+			}
+		}
 		gNextKeepaliveMs = now + 25000ULL;
 	}
 }
@@ -2136,7 +2172,7 @@ size_t wuji_wifi_net_format_status(char *buf, size_t len) {
 	    st.phy_mode, st.bw_code, st.mcs, st.nss,
 	    st.tx_rate_100kbps / 10U, st.tx_rate_100kbps % 10U,
 	    __atomic_load_n(&gRxFrames, __ATOMIC_RELAXED),
-	    __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED), gRxLastError,
+	    __atomic_load_n(&gRxErrors, __ATOMIC_RELAXED), __atomic_load_n(&gRxLastError, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gRxNoBuffer, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gTxFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gTxRefused, __ATOMIC_RELAXED),

@@ -58,6 +58,7 @@ struct wuji_wifi_dma_arena {
 	uint32_t                    used_bytes;
 	uint32_t                    peak_bytes;
 	uint64_t                    alloc_failures;
+	uint64_t                    free_failures;
 };
 
 /*

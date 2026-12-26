@@ -28,6 +28,7 @@ extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void baldur_fp_publish_platform_properties(void) __attribute__((weak_import));
 extern "C" void baldur_platform_ipc_start(void) __attribute__((weak_import));
 extern "C" size_t baldur_get_boot_reset_reason(char *buf, size_t cap) __attribute__((weak_import));
+extern "C" size_t baldur_get_last_flight(char *buf, size_t cap) __attribute__((weak_import));
 extern "C" void baldur_dpu_display_init(void) __attribute__((weak_import));
 extern "C" void baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void baldur_wifi_start(void) __attribute__((weak_import));
@@ -257,6 +258,12 @@ extern "C" void native_baldur_services_start(void)
         char ponBuf[256] = {};
         if (baldur_get_boot_reset_reason(ponBuf, sizeof(ponBuf)) > 0U) {
             resources->setProperty("BaldurBootResetReason", ponBuf);
+        }
+    }
+    if (baldur_get_last_flight) {
+        char fltBuf[1024] = {};
+        if (baldur_get_last_flight(fltBuf, sizeof(fltBuf)) > 0U) {
+            resources->setProperty("BaldurLastFlight", fltBuf);
         }
     }
 

@@ -27,6 +27,7 @@ struct TbPlane {
     bool enabled, active, pulse, testNext, remove, advertised, verified, cursor;
     bool probe, cursorCaps;
     /* R160 multi-layer (up to 4 total layers: Layer 0 VIG0/1 + Layers 1..3) */
+    IOBufferMemoryDescriptor *probeBuf;
     bool multiLayer, smmuAcquired;
     unsigned maxLayers;
     baldur_dpu_layer_caps caps;
@@ -211,9 +212,11 @@ static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
 void tbPlaneStop() {
     auto &p=tbPlane();if(p.owner!=this)return;
     tbPlaneDrop();
+    if(p.multiLayer && p.active){p.owner=nullptr;return;}
     if((p.multiLayer || p.smmuAcquired) && !p.active) {
         tbLayersReleasePools();
         if(p.smmuAcquired) {
+            if(p.probeBuf){p.probeBuf->complete(kIODirectionInOut);p.probeBuf->release();p.probeBuf=nullptr;}
             baldur_dpu_int_smmu_release();
             p.smmuAcquired=false;
         }
@@ -264,9 +267,16 @@ void tbProbeMultiLayers() {
             ok=baldur_dpu_layers_probe_pipes(pages,pageCount);
         }
     }
+    if(!ok && !baldur_dpu_layers_disable()) {
+        p.enabled=false;p.active=p.smmuAcquired=true;p.probeBuf=buf;
+        tbPublishLayersCount(1u,false);
+        tbPlaneReport("probe-drop-wait");
+        return;
+    }
     buf->complete(kIODirectionInOut);
     buf->release();
     if(!ok || !baldur_dpu_layers_caps(&p.caps) || p.caps.max_layers<2u) {
+        baldur_dpu_int_smmu_release();
         p.enabled=false;p.multiLayer=false;p.smmuAcquired=false;
         tbPublishLayersCount(1u,false);
         tbPlaneReport("probe-fallback-1");
@@ -299,6 +309,9 @@ void tbPlaneStart() {
     static_assert(BALDUR_DPU_OVERLAY_FIRST>=BALDUR_GOP_FB_PHYS+BALDUR_GOP_PANEL_HEIGHT*BALDUR_GOP_PANEL_STRIDE,"GOP overlap");
     static_assert(BALDUR_DPU_OVERLAY_FIRST+2*BALDUR_DPU_OVERLAY_SLOT_BYTES<=BALDUR_GOP_FB_PHYS+BALDUR_GOP_FB_APERTURE,"outside splash");
     auto &p=tbPlane();auto *wl=getWorkLoop();
+    if(primary && !p.owner && p.multiLayer && p.active) {
+        p.owner=this;tbPlaneStop();if(p.active){tbPublishLayersCount(1u,false);return;}
+    }
     baldur_dpu_layer_caps caps={};
     if(!p.owner && wl && primary && tbLandscape && !tbHalfSize && fenceTimer && !tbGopConsoleKeep() &&
        baldur_dpu_layers_caps(&caps) && caps.max_layers>=2u) {
