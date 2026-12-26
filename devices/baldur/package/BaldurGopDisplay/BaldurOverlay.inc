@@ -27,7 +27,7 @@ struct TbPlane {
     bool enabled, active, pulse, testNext, remove, advertised, verified, cursor;
     bool probe, cursorCaps;
     /* R160 multi-layer (up to 4 total layers: Layer 0 VIG0/1 + Layers 1..3) */
-    bool multiLayer;
+    bool multiLayer, smmuAcquired;
     unsigned maxLayers;
     baldur_dpu_layer_caps caps;
     TbLayerPool pools[BALDUR_DPU_MAX_EXTRA_LAYERS];
@@ -44,6 +44,30 @@ static uint32_t tbPlaneWord(const OriginalLegacySwapRequest *r,unsigned offset) 
 }
 static bool tbPlaneOnlySecond(uint32_t mask) { return (mask&3u)==2u; }
 static bool tbPlaneOnlyExtra(uint32_t mask) { return (mask&0xfu)!=0u && (mask&1u)==0u; }
+static bool tbPlaneBgOnly(uint32_t u,uint32_t c,uint32_t bg) {
+    return u==0x80000000U && c==0x80000000U && bg==0xff000000U;
+}
+// Explicit ARM64 PoC cache maintenance: XNU flush_dcache64() degrades to a bare
+// dsb sy under __ARM_COHERENT_IO__, which leaves CPU-written cursor pixels in
+// L1/L2 invisible to non-coherent DPU SMMU DMA. Always clean by CTR_EL0 stride.
+static void tbCleanPoC(uintptr_t va,uint32_t bytes,bool invalidate) {
+    if(!va || !bytes)return;
+    uint64_t ctr=0;
+    __asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));
+    uintptr_t step=uintptr_t(4u)<<((ctr>>16)&0xfu);
+    if(step<64u)step=64u;
+    const uintptr_t start=va & ~(step-1u);
+    const uintptr_t end=va+bytes;
+    __asm__ volatile("dsb ish" ::: "memory");
+    if(invalidate) {
+        for(uintptr_t p=start;p<end;p+=step)
+            __asm__ volatile("dc civac, %0"::"r"(p):"memory");
+    } else {
+        for(uintptr_t p=start;p<end;p+=step)
+            __asm__ volatile("dc cvac, %0"::"r"(p):"memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
 static bool tbPlaneHasUpdatedExtra(uint32_t mask,OSObject **s) {
     for(unsigned i=1u;i<4u;++i)if((mask&(1u<<i)) && s[i])return true;
     return false;
@@ -62,11 +86,15 @@ void tbPublishLayersCount(unsigned maxLayers,bool cursor=false) {
     OSNumber *count=OSNumber::withNumber(multi?uint64_t(maxLayers):1ULL,32);
     bool ok=layers && count && layers->setObject("MaxNumLayers",count);
     if(multi) {
+        /* macOS 27 (26C5035r) QuartzCore IOMFBDisplay checks IsVirtualDevice and
+         * reads top-level "CursorPlane" to bind hardware cursor swaps. Without it
+         * cursor_layer stays 0, misrouting 128x128 cursors onto Layer 0 (invisible
+         * cursor + screen-blank flicker on cursor hide). Bind cursor to Layer 1! */
+        ok=ok && setProperty("CursorPlane",1ULL,32);
         if(p.multiLayer) {
-            /* Keep Layer 0 strictly full-frame (3040x1904) and do NOT advertise
-             * IOMFBRGBSupportsCursorOnSCLregionKey / FullFrameRequired=No: macOS 27
-             * WindowServer otherwise places 128x128 cursors onto Layer 0 (flicker)
-             * and hits set_cursor_surface / display unreadiness stalls (R38/R160b). */
+            /* Keep Layer 0 strictly full-frame (3040x1904); CursorPlane=1 routes
+             * 128x128 BGRA cursors to Layer 1 (DMA4 / DMA0+1) cleanly without
+             * hitting R38/R160b set_cursor_surface / Layer 0 partial stalls. */
             ok=ok && layers->setObject("FullFrameRequired",kOSBooleanTrue) &&
                 setProperty("IOMFBRGBMultiPlaneSupportKey",kOSBooleanTrue);
         } else if(cursor) {
@@ -76,6 +104,7 @@ void tbPublishLayersCount(unsigned maxLayers,bool cursor=false) {
         }
         ok=ok && setProperty("IOMFBDisableFlip",kOSBooleanTrue) && setProperty("SupportRelbufInfoCb",1ULL,32);
     } else if(p.owner==this) {
+        removeProperty("CursorPlane");
         removeProperty("IOMFBDisableFlip");
         if(p.cursor || p.multiLayer) {
             removeProperty("IOMFBRGBMultiPlaneSupportKey");
@@ -182,9 +211,12 @@ static void tbEndTest(OSObject *owner,IOTimerEventSource *) {
 void tbPlaneStop() {
     auto &p=tbPlane();if(p.owner!=this)return;
     tbPlaneDrop();
-    if(p.multiLayer) {
+    if((p.multiLayer || p.smmuAcquired) && !p.active) {
         tbLayersReleasePools();
-        baldur_dpu_int_smmu_release();
+        if(p.smmuAcquired) {
+            baldur_dpu_int_smmu_release();
+            p.smmuAcquired=false;
+        }
     }
     if(p.timer){if(auto *w=getWorkLoop())w->removeEventSource(p.timer);OSSafeReleaseNULL(p.timer);}
     OSSafeReleaseNULL(p.map);p={};
@@ -227,8 +259,7 @@ void tbProbeMultiLayers() {
     bool ok=false;
     if(va) {
         bzero(va,probeBytes);
-        flush_dcache64((addr64_t)va,probeBytes,false);
-        __asm__ volatile("dsb sy" ::: "memory");
+        tbCleanPoC(reinterpret_cast<uintptr_t>(va),probeBytes,false);
         if(tbExtract4kPages(buf,probeBytes,pages,16u,&pageCount)) {
             ok=baldur_dpu_layers_probe_pipes(pages,pageCount);
         }
@@ -236,12 +267,13 @@ void tbProbeMultiLayers() {
     buf->complete(kIODirectionInOut);
     buf->release();
     if(!ok || !baldur_dpu_layers_caps(&p.caps) || p.caps.max_layers<2u) {
-        p.enabled=false;p.multiLayer=false;
+        p.enabled=false;p.multiLayer=false;p.smmuAcquired=false;
         tbPublishLayersCount(1u,false);
         tbPlaneReport("probe-fallback-1");
         return;
     }
     p.verified=true;
+    p.smmuAcquired=true;
     p.maxLayers=p.caps.max_layers;
     tbPublishLayersCount(p.maxLayers,false);
     tbPlaneReport(p.advertised?"multi-ready":"multi-unavailable");
@@ -332,7 +364,7 @@ bool tbPlaneLayoutAt(const OriginalLegacySwapRequest *r,OSObject *s,unsigned lay
     auto *b=reinterpret_cast<const uint8_t *>(r);
     memcpy(g.src,b+kRequestRect0+16u*layer,16);memcpy(g.dst,b+kRequestRect1+16u*layer,16);
     auto *a=g.src,*d=g.dst;
-    if(tbPlane().cursorCaps) {
+    if(tbPlane().cursorCaps || tbPlane().multiLayer) {
         if(!tbClipCursor(g))return false;
         if(g.hidden)return true;
     }
@@ -385,15 +417,26 @@ bool tbPlaneValidate(const OriginalLegacySwapRequest *r,OSObject **s) {
         }
         if(!p.advertised || !p.enabled || p.owner!=this || !tbLandscape || tbHalfSize ||
            ((u&0x80000000U) ? bgColor!=0xff000000U : bgColor!=0U) ||
-           ((u|c)&~0x8000000fu) || (c&~u) || !(u&0xfu) ||
-           ((u&1u) && !s[0]) ||
-           (s[0] && !(u&1u) && !tbPlaneOnlyExtra(u)) ||
+           ((u|c)&~0x8000000fu) || (c&~u) ||
            dimW!=BALDUR_GOP_PANEL_HEIGHT || dimH!=BALDUR_GOP_PANEL_WIDTH ||
            opt0 || opt1 || opt2) {
             if(anyExtraBit && diagRej<12u) {
                 ++diagRej;
                 printf("BALDUR GopDisplay: layers hdr-rej#%u u=%x c=%x bg=%x opt=%x/%x/%x s=%u/%u/%u/%u dim=%ux%u\n",
                        diagRej,u,c,bgColor,opt0,opt1,opt2,s[0]?1u:0u,s[1]?1u:0u,s[2]?1u:0u,s[3]?1u:0u,dimW,dimH);
+            }
+            return false;
+        }
+        /* Background-only pseudo-layer swap (0x80000000/0x80000000/0xff000000):
+         * accept as zero-cost no-op so it never falls into full-screen blank. */
+        if(tbPlaneBgOnly(u,c,bgColor)) {
+            return true;
+        }
+        if(!(u&0xfu) || ((u&1u) && !s[0]) || (s[0] && !(u&1u) && !tbPlaneOnlyExtra(u))) {
+            if(anyExtraBit && diagRej<12u) {
+                ++diagRej;
+                printf("BALDUR GopDisplay: layers mask-rej#%u u=%x c=%x s=%u/%u/%u/%u\n",
+                       diagRej,u,c,s[0]?1u:0u,s[1]?1u:0u,s[2]?1u:0u,s[3]?1u:0u);
             }
             return false;
         }
@@ -530,7 +573,7 @@ bool tbLayerCopySlot(const OriginalLegacySwapRequest *r,OSObject *s,unsigned lay
     auto *m=tbMapSource(g.mem);
     if(!m || !m->getVirtualAddress() || m->getLength()<g.mem->getLength())return false;
     auto base=(uintptr_t)m->getVirtualAddress()+g.base+g.pitch*g.src[1];
-    flush_dcache64((addr64_t)base,(unsigned)(g.pitch*g.src[3]),false);
+    tbCleanPoC(base,(uint32_t)(g.pitch*g.src[3]),true);
     const uint32_t *src=reinterpret_cast<const uint32_t *>(base)+g.src[0];
     const auto *d=g.dst;
     const uint32_t stride=(d[3]*4u+63u)&~63u;
@@ -553,8 +596,7 @@ bool tbLayerCopySlot(const OriginalLegacySwapRequest *r,OSObject *s,unsigned lay
             }
         }
     }
-    flush_dcache64((addr64_t)sl->va,needBytes,false);
-    __asm__ volatile("dsb sy" ::: "memory");
+    tbCleanPoC(sl->va,needBytes,false);
     tbMakeRotatedLayerReq(g,sl->iova,outReq);
     outSlotIdx=slotIdx;
     return true;
@@ -605,7 +647,7 @@ bool tbPlaneCopy(const OriginalLegacySwapRequest *r,OSObject *s,bool test,bool t
 }
 void tbPlaneFault() {
     auto &p=tbPlane();p.pending=nullptr;p.enabled=false;
-    tbPlaneReport("fallback");p.active=true;tbPlaneDrop();p.multiLayer=false;tbPublishLayersCount(1u,false);
+    tbPlaneReport("fallback");p.active=true;tbPlaneDrop();tbPublishLayersCount(1u,false);
 }
 void tbPlaneCommit(const OriginalLegacySwapRequest *r) {
     auto &p=tbPlane();if(p.pending!=r || p.owner!=this)return;
@@ -670,6 +712,10 @@ bool tbPlaneKick(const OriginalLegacySwapRequest *r) {
     if(!owner)return false;
     const auto mask=tbPlaneWord(r,kRequestMasks);
     if(p.multiLayer) {
+        if(tbPlaneBgOnly(mask,tbPlaneWord(r,kRequestMasks+4),tbPlaneWord(r,kRequestMasks+8))) {
+            transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,r,0);
+            finishTransfer(r,false,mach_absolute_time());return true;
+        }
         const bool asleep=tbPlaneAsleep();
         const bool layersEn=p.enabled && p.advertised && !asleep && baldur_dpu_layers_enable_get()!=0;
         if(!layersEn) {

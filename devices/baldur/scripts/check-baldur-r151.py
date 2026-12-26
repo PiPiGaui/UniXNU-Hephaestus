@@ -184,11 +184,12 @@ int main(void) {
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 6600, 0, 0, 500,
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_p850, out);
         assert(g.batt_small_unlocked == 1U && out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
-        /* 5e. Thermal wall >= 95C overrides battery unlock strictly */
+        /* 5e. Thermal wall >= 95C clears battery unlock hold AND overrides cap strictly */
         g.dom_temp_dc[0] = 955; g.dom_temp_dc[1] = 955;
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 6650, 0, 0, 955,
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_EXT_ACTIVE, busy_fps, out);
-        assert(g.therm_tier == 1U && out[0] <= (g.max_idx[0] * 70U) / 100U && out[1] <= (g.max_idx[1] * 55U) / 100U);
+        assert(g.therm_tier == 1U && g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL &&
+               out[0] <= (g.max_idx[0] * 70U) / 100U && out[1] <= (g.max_idx[1] * 55U) / 100U);
         /* 5f. Custom small-core cap bounds (0->65, 10->40, 150->100, 50->50) */
         wuji_cpufreq_gov_init(&g, 3, doms, 2);
         g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
@@ -201,10 +202,12 @@ int main(void) {
         g.batt_small_cap_pct = 50U;
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 7100, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
         assert(out[0] == (g.max_idx[0] * 50U) / 100U);
-        /* 5g. Screen off clears unlock hold */
+        /* 5g. Screen off clears unlock hold AND still clamps saturated E-core to battery cap */
+        g.cur_idx[0] = g.max_idx[0];
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 7150, 0, 0, 500,
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_SCREEN_OFF, busy_fps, out);
-        assert(g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL);
+        assert(g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL &&
+               out[0] <= (g.max_idx[0] * 50U) / 100U);
         /* 5h. Legacy R160 profile flag reports mode=3 and matches R160 threshold */
         wuji_cpufreq_gov_init(&g, 3, doms, 2);
         g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
@@ -322,7 +325,23 @@ int main() {
         assert(strcmp(p.policy(), "restoring") == 0);
     }
 
-    puts("PASS BATTERY PD Protocol (DEF-PD-01 orphan recovery, DEF-PD-02 JEITA clamp, <-500mA fast-restore, adapter-weak, sinks==3)");
+    /* 6. R162: physical detach (path==0, heavy discharge <-500 mA) must NOT incur fake cooldown */
+    {
+        BaldurBatteryProtocol p = {};
+        p.enabled = true;
+        p.path = 0;
+        p.ownerPath = 1;
+        p.bootChecked = true;
+        p.saved = 5000000u;
+        set_base(p, 100000, 5000000, 3000, -1800, 0, 0);
+        p.external = 0; p.charging = 0;
+        p.raw[BaldurBatteryProtocol::Online] = 0u;
+        const char *st = p.policy();
+        assert(strcmp(st, "restoring") == 0);
+        assert(p.deficit == 0u && p.deficitTrips == 0u && p.cooldown == 0u);
+    }
+
+    puts("PASS BATTERY PD Protocol (DEF-PD-01 orphan recovery, DEF-PD-02 JEITA clamp, <-500mA fast-restore, adapter-weak, sinks==3, detach-no-cooldown)");
     return 0;
 }
 """

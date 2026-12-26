@@ -96,19 +96,24 @@ struct BaldurBatteryProtocol {
             if (!enabled || !fast || path != ownerPath)
                 restoring = true;
             // A sustained deficit means the adapter cannot cover this load.
-            // Fast-restore immediately on heavy discharge (<-500 mA) to prevent brownout.
-            if (milliamps != INT32_MIN && milliamps < -500) {
-                deficit = 3;
-            } else if (milliamps != INT32_MIN && milliamps < -300) {
-                ++deficit;
+            // Only count deficit while actively holding/limiting on the same fast PD path,
+            // never during physical detach/restore (avoids fake 62s cooldown on replug).
+            if (!restoring && fast && path == ownerPath) {
+                if (milliamps != INT32_MIN && milliamps < -500) {
+                    deficit = 3;
+                } else if (milliamps != INT32_MIN && milliamps < -300) {
+                    ++deficit;
+                } else {
+                    deficit = 0;
+                }
+                if (deficit >= 3) {
+                    restoring = true;
+                    if (deficitTrips < 5u) ++deficitTrips;
+                    const unsigned shift = deficitTrips > 1u ? (deficitTrips - 1u < 4u ? deficitTrips - 1u : 4u) : 0u;
+                    cooldown = 12u << shift;
+                }
             } else {
                 deficit = 0;
-            }
-            if (deficit >= 3) {
-                restoring = true;
-                if (deficitTrips < 5u) ++deficitTrips;
-                const unsigned shift = deficitTrips > 1u ? (deficitTrips - 1u < 4u ? deficitTrips - 1u : 4u) : 0u;
-                cooldown = 12u << shift;
             }
             if (restoring) {
                 held = 0;

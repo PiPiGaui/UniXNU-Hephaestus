@@ -1002,15 +1002,16 @@ dropLayersLocked(void)
 		emptyPlan.extra[e].lm_sel[0] = BALDUR_DPU_LM_EMPTY;
 		emptyPlan.extra[e].lm_sel[1] = BALDUR_DPU_LM_EMPTY;
 	}
-	gLayers.activePipeMask = 0U;
-	gLayers.activeIdMask = 0U;
-	gLayers.cur = emptyPlan;
 	const bool ok = commitLayersLocked(&emptyPlan, 0U, true);
 	if (ok) {
+		gLayers.activePipeMask = 0U;
+		gLayers.activeIdMask = 0U;
+		gLayers.cur = emptyPlan;
 		ssppClockRestoreRetiredLocked(prevIds | gLayers.clkForcedMask);
 		const char *why = layersCheckLocked(false);
 		if (!why) {
 			gLayers.touchedMask = 0U;
+			gLayers.savedValid = false;
 			gLayers.disables++;
 			gLayers.status = "idle";
 			return true;
@@ -2853,7 +2854,7 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 	}
 	IOLockLock(gLayers.lock);
 	if (gLayers.probed) {
-		const bool ok = gLayers.dma01Ready && !gLayers.failed;
+		const bool ok = gLayers.dma01Ready && !gLayers.failed && baldur_dpu_int_smmu_acquire();
 		IOLockUnlock(gLayers.lock);
 		return ok;
 	}
@@ -2863,8 +2864,10 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 		IOLockUnlock(gLayers.lock);
 		return false;
 	}
+	/* Use reserved unused Layer 0 scratch slot (0,0) at 0x48000000 so probe/self-test
+	 * NEVER collides with persistent Layer 1..3 desktop/cursor SMMU slots. */
 	uint32_t probeIova = 0U;
-	if (!baldur_dpu_int_slot_map(1U, 0U, probe_pages, probe_page_count, &probeIova)) {
+	if (!baldur_dpu_int_slot_map(0U, 0U, probe_pages, probe_page_count, &probeIova)) {
 		baldur_dpu_int_smmu_release();
 		gLayers.status = "probe-map";
 		IOLockUnlock(gLayers.lock);
@@ -2918,7 +2921,7 @@ baldur_dpu_layers_probe_pipes(const uint64_t *probe_pages, uint32_t probe_page_c
 		}
 	}
 
-	baldur_dpu_int_slot_unmap(1U, 0U);
+	baldur_dpu_int_slot_unmap(0U, 0U);
 	if (!gLayers.dma01Ready) {
 		baldur_dpu_int_smmu_release();
 		gLayers.status = why1 ? why1 : "probe-fail";
@@ -2950,7 +2953,20 @@ baldur_dpu_layers_present(const struct baldur_dpu_layer_req *layers, unsigned co
 		return false;
 	}
 	IOLockLock(gLayers.lock);
-	const char *why = presentLayersLocked(layers, count, gLayers.dma4Ready, gLayers.int2Ready);
+	if (!__atomic_load_n(&gLayers.enabled, __ATOMIC_ACQUIRE)) {
+		const bool ok = dropLayersLocked();
+		IOLockUnlock(gLayers.lock);
+		return ok;
+	}
+	bool liveInt2 = gLayers.int2Ready;
+	if (liveInt2 && gDpu.dispCc.va && mdssClocksAlive()) {
+		const uint32_t gdsc = rd(gDpu.dispCc.va, BALDUR_DPU_DISPCC_INT2_GDSCR);
+		gDpu.int2Gdsc = gdsc;
+		if ((gdsc & (1U << 31)) == 0U) {
+			liveInt2 = false;
+		}
+	}
+	const char *why = presentLayersLocked(layers, count, gLayers.dma4Ready, liveInt2);
 	IOLockUnlock(gLayers.lock);
 	return !why;
 }
@@ -3014,6 +3030,7 @@ baldur_dpu_layers_enable_set(int enable)
 			if (n != 16U) pagesOk = false;
 		}
 		int rc = 0;
+		bool keepBufPinned = false;
 		if (!pagesOk) {
 			rc = ENOMEM;
 		} else {
@@ -3021,8 +3038,10 @@ baldur_dpu_layers_enable_set(int enable)
 			if (gLayers.activePipeMask != 0U) {
 				rc = EBUSY;
 			} else {
+				/* Dedicated unused Layer 0 scratch slot (0,0) at 0x48000000:
+				 * never clobbers persistent Layer 1..3 desktop/cursor mappings. */
 				uint32_t iova = 0U;
-				if (!baldur_dpu_int_slot_map(1U, 0U, pages, pageCount, &iova)) {
+				if (!baldur_dpu_int_slot_map(0U, 0U, pages, pageCount, &iova)) {
 					rc = ENOMEM;
 				} else {
 					const unsigned extraCnt = (gLayers.dma4Ready && gLayers.int2Ready) ? 3U : (gLayers.dma4Ready ? 2U : 1U);
@@ -3041,14 +3060,22 @@ baldur_dpu_layers_enable_set(int enable)
 							break;
 						}
 					}
-					if (!dropLayersLocked() && rc == 0) rc = EIO;
-					baldur_dpu_int_slot_unmap(1U, 0U);
+					const bool dropped = dropLayersLocked();
+					if (!dropped) {
+						if (rc == 0) rc = EIO;
+						/* Never unmap or free backing pages while hardware may still fetch them. */
+						keepBufPinned = true;
+					} else {
+						baldur_dpu_int_slot_unmap(0U, 0U);
+					}
 				}
 			}
 			IOLockUnlock(gLayers.lock);
 		}
-		buf->complete(kIODirectionInOut);
-		buf->release();
+		if (!keepBufPinned) {
+			buf->complete(kIODirectionInOut);
+			buf->release();
+		}
 		__atomic_store_n(&gLayers.enabled, 1U, __ATOMIC_RELEASE);
 		return rc;
 	}

@@ -613,13 +613,14 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	 * frame delivery / Prime saturation needs it. Never sacrifice frame rate for power. */
 	const uint32_t prime_busy_in = (num_domains > 1U && cluster_busy_pm != NULL)
 	    ? ((cluster_busy_pm[1] > 1000U) ? 1000U : (uint32_t)cluster_busy_pm[1]) : 0U;
-	if (!screen_off && on_battery && !legacy_prof && tier == 0U &&
-	    (gpu_heavy ||
-	     (prime_busy_in >= 650U && (disp_active || ext_active || touch_active || gpu_active)) ||
-	     prime_busy_in >= 850U)) {
+	if (!on_battery || legacy_prof || screen_off || tier != 0U) {
+		g->batt_unlock_until_ms = 0ULL;
+	} else if (gpu_heavy ||
+	           (prime_busy_in >= 650U && (disp_active || ext_active || touch_active || gpu_active)) ||
+	           prime_busy_in >= 850U) {
 		g->batt_unlock_until_ms = now_ms + 200ULL;
 	}
-	const bool batt_small_unlocked = !screen_off && on_battery && !legacy_prof &&
+	const bool batt_small_unlocked = !screen_off && on_battery && !legacy_prof && tier == 0U &&
 	    g->batt_unlock_until_ms != 0ULL && now_ms <= g->batt_unlock_until_ms;
 	g->batt_small_unlocked = batt_small_unlocked ? 1U : 0U;
 	uint32_t batt_cap_pct = g->batt_small_cap_pct;
@@ -772,11 +773,13 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			} else {
 				want = cur;
 			}
-			/* Hard cap on battery small cluster when not unlocked (prevents lingering above cap). */
-			if (batt_small) {
-				uint32_t scap = (top * batt_cap_pct) / 100U;
-				if (want > scap) want = scap;
-			}
+		}
+
+		/* Hard cap on battery small cluster when not unlocked (applies even on screen-off
+		 * so E-cores never linger above cap before thermal enforcement). */
+		if (g->mode >= 2U && d == 0U && on_battery && !legacy_prof && !batt_small_unlocked) {
+			uint32_t scap = (top * batt_cap_pct) / 100U;
+			if (want > scap) want = scap;
 		}
 
 		/* Thermal wall strictly enforced AFTER all demand and interactive boost calculations. */
