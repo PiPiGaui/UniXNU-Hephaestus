@@ -93,8 +93,7 @@ baldur_dp_dsc_build_pps_8bpc_8bpp(uint8_t pps[128],
                                   uint16_t slice_w,
                                   uint16_t slice_h)
 {
-	if (!pps || width == 0U || height == 0U || slice_w == 0U || slice_h == 0U ||
-	    (width % slice_w) != 0U || (height % slice_h) != 0U || (slice_w % 3U) != 0U) {
+	if (!pps || width != 3840U || height != 2160U || slice_w != 960U || slice_h != 108U) {
 		return false;
 	}
 	memset(pps, 0, 128U);
@@ -113,31 +112,31 @@ baldur_dp_dsc_build_pps_8bpc_8bpp(uint8_t pps[128],
 		2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -12, -12, -12, -12
 	};
 
-	const uint16_t bpp_x16        = 128U;  /* 8.0 bpp in u6.4 */
-	const uint16_t chunk_size     = slice_w; /* slice_w * 8 bits / 8 = slice_w bytes */
-	const uint16_t initial_xmit   = 512U;
-	const uint16_t initial_dec    = 526U;
-	const uint16_t init_scale     = 32U;
-	const uint16_t first_bpg      = 12U;
-	const uint16_t rc_model_sz    = 8192U;
-	const uint16_t initial_off    = 6144U;
+	const uint16_t bpp_x16         = 128U;  /* 8.0 bpp in u6.4 */
+	const uint16_t chunk_size      = slice_w; /* slice_w * 8 bits / 8 = slice_w bytes */
+	const uint16_t initial_xmit    = 512U;
+	const uint16_t init_scale      = 32U;
+	const uint16_t first_bpg       = 12U;
+	const uint16_t rc_model_sz     = 8192U;
+	const uint16_t initial_off     = 6144U;
 	const uint16_t groups_per_line = (uint16_t)((slice_w + 2U) / 3U);
-	const uint16_t nfl_bpg_off    = (uint16_t)(((uint32_t)first_bpg << 11) + slice_h - 1U) / slice_h;
-	const uint32_t num_extra_mux  = 246U;
-	const uint32_t slice_bits     = 8U * (uint32_t)chunk_size * (uint32_t)slice_h;
-	const uint32_t hrd_bits       = rc_model_sz - initial_off + num_extra_mux;
-	const uint32_t total_groups   = (uint32_t)groups_per_line * (uint32_t)slice_h;
-	const uint16_t slice_bpg_off  = (uint16_t)(((hrd_bits << 11) + total_groups - 1U) / total_groups);
-	const uint16_t final_off      = (uint16_t)(rc_model_sz - ((initial_xmit * bpp_x16 + 8U) >> 4) + num_extra_mux);
-	const uint16_t rbs_min        = (uint16_t)(rc_model_sz - initial_off +
-	                                           ((initial_xmit * bpp_x16 + 15U) >> 4) +
-	                                           groups_per_line * first_bpg);
-	(void)slice_bits; (void)rbs_min;
-	const uint16_t scale_dec_int  = (uint16_t)(groups_per_line / (init_scale - 8U));
-	const uint32_t final_scale    = ((uint32_t)rc_model_sz * 8U) / (rc_model_sz - final_off);
-	const uint16_t scale_inc_int  = (final_scale > 9U)
-	    ? (uint16_t)((((uint32_t)final_off << 11) / ((uint32_t)nfl_bpg_off + (uint32_t)slice_bpg_off)) /
-	                 (8U * (final_scale - 9U)))
+	uint32_t extra = 246U;
+	while ((8U * (uint32_t)chunk_size * (uint32_t)slice_h - extra) % 48U != 0U) {
+		--extra;
+	}
+	const uint32_t total_groups    = (uint32_t)groups_per_line * (uint32_t)slice_h;
+	const uint32_t tx_bits         = ((uint32_t)initial_xmit * (uint32_t)bpp_x16) / 16U;
+	const uint16_t initial_dec     = (uint16_t)((rc_model_sz - initial_off + tx_bits +
+	                                             (uint32_t)groups_per_line * first_bpg + 7U) / 8U -
+	                                            initial_xmit);
+	const uint16_t nfl_bpg_off     = (uint16_t)((((uint32_t)first_bpg << 11) + slice_h - 2U) / (slice_h - 1U));
+	const uint16_t slice_bpg_off   = (uint16_t)((((rc_model_sz - initial_off + extra) << 11) + total_groups - 1U) / total_groups);
+	const uint16_t final_off       = (uint16_t)(rc_model_sz - tx_bits + extra);
+	const uint16_t scale_dec_int   = (uint16_t)(groups_per_line / (init_scale - 8U));
+	const uint32_t final_scale     = (8U * (uint32_t)rc_model_sz) / (rc_model_sz - final_off);
+	const uint16_t scale_inc_int   = (final_scale > 9U)
+	    ? (uint16_t)(((uint32_t)final_off << 11) /
+	                 ((final_scale - 9U) * ((uint32_t)nfl_bpg_off + (uint32_t)slice_bpg_off)))
 	    : 0U;
 
 	pps[0]  = 0x12U; /* DSC v1.2 */

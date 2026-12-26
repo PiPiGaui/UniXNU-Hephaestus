@@ -202,7 +202,9 @@ struct WujiBtState {
 	bool     coldHold;
 	bool     btCoexClamp;
 	uint64_t coldHoldUntil;
-	uint32_t activeConns;
+	wuji_bt_links links;
+	wuji_bt_tx_filter wire;
+	uint64_t resumeUntil;
 	bool     ready;
 	uint64_t ibsSleepSuppressed;
 	uint64_t rxWakeInd;
@@ -1044,9 +1046,6 @@ void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4L
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st || !h4 || h4Len < 4U) return;
 	st->lastTxOp = opcode;
-	if (opcode == 0x0C03U) {
-		st->activeConns = 0U;
-	}
 	/* Reset and Read Local Version are the first two commands during macOS startup. */
 	if (opcode == 0x0C03U || opcode == 0x1001U)
 		st->fastPollUntil = nowNs(nullptr) + 1000000000ULL;
@@ -1078,6 +1077,7 @@ void txFilterCmdHookCb(void *ctx, uint16_t opcode, const uint8_t *h4, size_t h4L
  * before forwarding actual controller events to the tty. No H4 prefix here. */
 void traceScanCb(void *ctx, bool tx, uint8_t type, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
+	if (!tx && type == 4U && st->ready) wuji_bt_note_event(&st->links, p, n);
 	if (!st->service || !st->ready || st->scanMode) return;
 	if (tx && type == 1U && n >= 3U) {
 		const uint16_t op = p[0] | (static_cast<uint16_t>(p[1]) << 8);
@@ -1137,22 +1137,11 @@ size_t coreReceiveCb(void *ctx, const uint8_t *bytes, size_t n) {
 			rs = bytes[6];
 			st->lastRxOp = op;
 			st->lastRxStatus = rs;
-			if (op == 0x0C03U && rs == 0x00U) {
-				st->activeConns = 0U;
-			}
 		} else if (evt == 0x0FU && n >= 7U) {
 			op = static_cast<uint16_t>(bytes[5] | (static_cast<uint16_t>(bytes[6]) << 8));
 			rs = bytes[3];
 			st->lastRxOp = op;
 			st->lastRxStatus = rs;
-		} else if (evt == 0x03U && n >= 4U && bytes[3] == 0x00U) {
-			st->activeConns++;
-		} else if (evt == 0x3EU && n >= 5U &&
-		           (bytes[3] == 0x01U || bytes[3] == 0x0AU || bytes[3] == 0x29U) &&
-		           bytes[4] == 0x00U) {
-			st->activeConns++;
-		} else if (evt == 0x05U && n >= 4U && bytes[3] == 0x00U && st->activeConns > 0U) {
-			st->activeConns--;
 		}
 		if (op && op == st->watchOp) st->watchOp = 0U;
 		if (st->tbDiag) {
@@ -1189,14 +1178,16 @@ size_t coreUartWriteCb(void *ctx, const uint8_t *p, size_t n) {
 	WujiBtState *st = static_cast<WujiBtState *>(ctx);
 	if (!st) return 0U;
 	const bool screenOn = (__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) == 0U;
-	const bool awake = st->ibsKeepAwake ||
-	    (st->coldHold && (st->activeConns > 0U || (st->service && screenOn))) ||
-	    (st->coldHoldUntil != 0ULL && nowNs(nullptr) < st->coldHoldUntil);
+	const bool keep = st->ibsKeepAwake || (st->coldHold && (st->links.count || (st->service && screenOn)));
+	const bool awake = wuji_bt_wire_hold(&st->wire, keep, nowNs(nullptr), st->coldHoldUntil,
+	                                     __atomic_load_n(&st->resumeUntil, __ATOMIC_ACQUIRE));
 	if (wuji_bt_should_suppress_ibs_sleep(awake, st->ready && !st->stage1Only && st->powered, p, n)) {
 		st->ibsSleepSuppressed++;
 		return 1U;
 	}
-	return qbt_geni_write(&st->geni, p, n);
+	size_t sent = qbt_geni_write(&st->geni, p, n);
+	if (st->ready && sent) wuji_bt_wire_sent(&st->wire, p, sent);
+	return sent;
 }
 
 bool coreUartDrainedCb(void *ctx) {
@@ -1489,7 +1480,6 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	st->service = false;
 	st->scanReplyBy = 0ULL;
 	st->coldHoldUntil = 0ULL;
-	st->activeConns = 0U;
 
 	int e = 0;
 	if (!st->stage1Only && st->core && st->geni.state != QBT_GENI_OFF) {
@@ -1524,6 +1514,8 @@ int powerOffInternal(WujiBtState *st, const char *reason) {
 	st->stage1Only = false;
 	st->gated      = false;
 	st->ready      = false;
+	st->links = {};
+	wuji_bt_tx_filter_init(&st->wire);
 	resetRxH4Tracker(st);
 	__atomic_store_n(&st->rxWake, 0U, __ATOMIC_RELEASE);
 
@@ -1665,6 +1657,8 @@ int powerOnInternal(WujiBtState *st, bool stage1Only, bool runLoopback,
 	st->stage1Only = stage1Only;
 	st->gated      = true;
 	st->ready      = false;
+	st->links = {};
+	wuji_bt_tx_filter_init(&st->wire);
 	resetRxH4Tracker(st);
 	IOLog("wuji: bt: step=2/wcn-pwr-ok owners=0x%x rails=0x%02x\r\n",
 	      wuji_wcn_power_owners(), wuji_wcn_power_rail_mask());
@@ -1899,7 +1893,7 @@ int runKernelScan(WujiBtState *st) {
 	struct qbt_info info;
 	qbt_get_info(st->core, &info);
 	if (info.state != 2U) return -ENETDOWN;
-	if (qbt_transport_active()) return -EBUSY;
+	if (st->links.count || qbt_transport_active()) return -EBUSY;
 
 	wuji_bt_scan_ring_reset(&st->scanRing);
 	st->scanMode = true;
@@ -2104,7 +2098,7 @@ void btWorkerThread(void *arg, wait_result_t) {
 				 * commands time out. Let the normal fault path drop BT_EN and
 				 * the next tty open load firmware, without waiting for CTS to stall. */
 				st->scanReplyBy = 0ULL;
-				if (recoveriesLeft && st->service && st->clocked && !st->gated &&
+				if (active && !st->links.count && recoveriesLeft && st->service && st->clocked && !st->gated &&
 				    st->geni.state == QBT_GENI_RUN && (st->tbDiag == 4U || qbt_geni_drained(&st->geni))) {
 					--recoveriesLeft;
 					struct qbt_stats stats;
@@ -2416,7 +2410,7 @@ extern "C" size_t wuji_bt_format_status(char *buf, size_t len) {
 	    stats.discovery.inquiry_results,
 	    stats.discovery.le_reports,
 	    stats.discovery.le_extended_reports,
-	    st->activeConns,
+	    st->links.count,
 	    static_cast<unsigned long long>(st->txSpillEvents));
 	return (r > 0) ? (static_cast<size_t>(r) < len ? static_cast<size_t>(r) : len - 1U) : 0U;
 }
@@ -2456,7 +2450,7 @@ extern "C" void wuji_bt_display_power_notify(bool off) {
 		__atomic_store_n(&st->faultLatchUntilNs, 0ULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&st->consecBootFails, 0U, __ATOMIC_RELEASE);
 		if (st->coldHold) {
-			st->coldHoldUntil = nowNs(nullptr) + 15000000000ULL;
+			__atomic_store_n(&st->resumeUntil, nowNs(nullptr) + 15000000000ULL, __ATOMIC_RELEASE);
 		}
 	}
 	wakeWorker(st);

@@ -56,6 +56,18 @@ bool baldur_iris_vpu4x_nv12_layout(uint32_t width,
                                    uint32_t height,
                                    struct baldur_iris_nv12_layout *out);
 
+bool baldur_iris_vpu4x_linear_layout(uint32_t width,
+                                     uint32_t height,
+                                     bool ten_bit,
+                                     struct baldur_iris_nv12_layout *out);
+
+bool baldur_iris_vpu4x_plan_decode_ex(enum baldur_iris_codec codec,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint32_t min_output_count,
+                                      bool ten_bit,
+                                      struct baldur_iris_dec_buf_plan *out);
+
 bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
                                    uint32_t width,
                                    uint32_t height,

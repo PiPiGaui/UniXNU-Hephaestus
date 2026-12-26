@@ -47,15 +47,42 @@ bool baldur_iris_vpu4x_nv12_layout(uint32_t width,
 	return true;
 }
 
-bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
-                                   uint32_t width,
-                                   uint32_t height,
-                                   uint32_t min_output_count,
-                                   struct baldur_iris_dec_buf_plan *out)
+bool baldur_iris_vpu4x_linear_layout(uint32_t width,
+                                     uint32_t height,
+                                     bool ten_bit,
+                                     struct baldur_iris_nv12_layout *out)
+{
+	if (!baldur_iris_vpu4x_nv12_layout(width, height, out)) {
+		return false;
+	}
+	if (ten_bit) {
+		out->y_stride    *= 2U;
+		out->uv_stride   *= 2U;
+		out->y_bytes     *= 2U;
+		out->uv_bytes    *= 2U;
+		out->total_bytes  = align_up(out->y_bytes + out->uv_bytes, 4096U);
+	}
+	return true;
+}
+
+static uint32_t vpu4x_size_dpb_opb(uint32_t height, uint32_t lcu_size, bool ten_bit)
+{
+	const uint32_t max_tile_h = ceil_div(height, lcu_size) * lcu_size + 8U;
+	uint32_t dpb_opb = 3U * ((max_tile_h >> 3) * BALDUR_IRIS_DMA_ALIGN);
+	if (ten_bit) dpb_opb *= 2U;
+	return align_up(dpb_opb, BALDUR_IRIS_DMA_ALIGN) * 2U;
+}
+
+bool baldur_iris_vpu4x_plan_decode_ex(enum baldur_iris_codec codec,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint32_t min_output_count,
+                                      bool ten_bit,
+                                      struct baldur_iris_dec_buf_plan *out)
 {
 	if (!out) return false;
 	memset(out, 0, sizeof(*out));
-	if (!baldur_iris_vpu4x_nv12_layout(width, height, &out->raw)) {
+	if (!baldur_iris_vpu4x_linear_layout(width, height, ten_bit, &out->raw)) {
 		return false;
 	}
 
@@ -79,8 +106,20 @@ bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
 	if (bin_area < 1920U * 1088U) bin_area = 1920U * 1088U;
 	const uint32_t yuv_ref = (bin_area * 3U) >> 1;
 
-	/* Split-mode (OPB_ENABLE=1) internal UBWC NV12 DPB plane sizing (4 KiB aligned). */
-	{
+	/* Split-mode (OPB_ENABLE=1) internal UBWC DPB plane sizing: QC08C (8-bit) or QC10C (10-bit). */
+	if (ten_bit) {
+		const uint32_t y_meta  = align_up(align_up(ceil_div(width, 48U), 64U) *
+		                                  align_up(ceil_div(height, 4U), 16U), 4096U);
+		const uint32_t y_str   = align_up((width * 4U) / 3U, 256U);
+		const uint32_t y_data  = align_up(y_str * align_up(height, 16U), 4096U);
+		const uint32_t uv_meta = align_up(align_up(ceil_div((width + 1U) >> 1, 24U), 64U) *
+		                                  align_up(ceil_div((height + 1U) >> 1, 4U), 16U), 4096U);
+		const uint32_t uv_str  = align_up((width * 4U) / 3U, 256U);
+		const uint32_t uv_data = align_up(uv_str * align_up((height + 1U) >> 1, 16U), 4096U);
+		uint32_t dpb = align_up(y_meta + y_data + uv_meta + uv_data, 4096U);
+		if (dpb < 64U * 1024U) dpb = 64U * 1024U;
+		out->dpb_bytes = dpb;
+	} else {
 		const uint32_t y_data  = align_up(out->raw.y_stride * out->raw.y_scanlines, 4096U);
 		const uint32_t y_meta  = align_up(align_up(ceil_div(width, 32U), 64U) *
 		                                  align_up(ceil_div(height, 8U), 16U), 4096U);
@@ -95,9 +134,9 @@ bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
 
 	switch (codec) {
 	case BALDUR_IRIS_CODEC_H264: {
-		/* PERSIST: 512*288 (slist) + 3328*66 (display_buf) + 32*4096 (SEI) = 498,176 B -> 512 KiB. */
+		/* PERSIST: Kaanapali VPU 4.0 requires >= 0x0C5A00 (809,472 B) for H.264 decode. */
 		out->persist_bytes = align_up(512U * 288U + 3328U * 66U + 32U * 4096U, 4096U);
-		if (out->persist_bytes < 512U * 1024U) out->persist_bytes = 512U * 1024U;
+		if (out->persist_bytes < 0x0C5A00U) out->persist_bytes = align_up(0x0C5A00U, 4096U);
 		/* BIN: HDR + RES cabac bin buffers across 2 VPP pipes (~4x YUV, >= 12 MiB). */
 		uint32_t bin_sz = align_up((yuv_ref * 4U) / pipes, BALDUR_IRIS_DMA_ALIGN) * pipes;
 		out->bin_bytes = align_up(bin_sz, 4096U);
@@ -156,19 +195,137 @@ bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
 		}
 		break;
 	}
-	case BALDUR_IRIS_CODEC_HEVC:
-	case BALDUR_IRIS_CODEC_VP9:
-	case BALDUR_IRIS_CODEC_AV1: {
-		out->persist_bytes = (codec == BALDUR_IRIS_CODEC_AV1) ? (1024U * 1024U) : (512U * 1024U);
+	case BALDUR_IRIS_CODEC_HEVC: {
+		/* Kaanapali VPU 4.0 HEVC (8-bit & Main10): hfi_vpu4x_buffer_persist_h265d(0) = 733,440 B
+		 * (0xB3100, includes NUM_HW_PIC_BUF * SIZE_H265D_ARP + 3D user data) -> 737,280 B 4K-aligned. */
+		out->persist_bytes = align_up(0x0B3100U, 4096U);
 		uint32_t bin_sz = align_up((yuv_ref * 5U) / pipes, BALDUR_IRIS_DMA_ALIGN) * pipes;
 		out->bin_bytes = align_up(bin_sz, 4096U);
-		out->comv_bytes = align_up(mb_w * mb_h * 256U * out_cnt + (64U * 1024U), 4096U);
-		out->non_comv_bytes = align_up(mb_h * 4096U + (512U * 1024U), 4096U);
-		out->line_bytes = align_up(aw * 160U + ah * 96U * pipes + (512U * 1024U), 4096U);
+		out->comv_bytes = align_up(align_up(mb_w * mb_h * 256U, 512U) * (out_cnt + 4U) + 512U, 4096U);
+		/* Exact HFI_BUFFER_NON_COMV_H265D (H265D_MAX_SLICE=3600: BSE + VPP + tile + LCU + HW_PIC + HDR10). */
+		{
+			const uint32_t lcu_grid = (aw / 16U) * (ah / 16U);
+			uint32_t slices = align_up(lcu_grid * 32U, BALDUR_IRIS_DMA_ALIGN);
+			if (slices > 3601U) slices = 3601U;
+			const uint32_t size_bse = 2U * slices * 64U;
+			uint32_t size_vpp = 2U * align_up(slices, 4U) * 256U;
+			if (size_vpp > (1U << 20)) size_vpp = (1U << 20);
+			const uint32_t nc = align_up(size_bse, BALDUR_IRIS_DMA_ALIGN) +
+			                    align_up(size_vpp, BALDUR_IRIS_DMA_ALIGN) +
+			                    align_up(32U * 20U * 22U * 4U, BALDUR_IRIS_DMA_ALIGN) +
+			                    align_up(4U * lcu_grid, BALDUR_IRIS_DMA_ALIGN) +
+			                    align_up(32U * 2048U, BALDUR_IRIS_DMA_ALIGN) +
+			                    4096U;
+			out->non_comv_bytes = align_up(nc, 4096U);
+		}
+		/* Exact max(HFI_BUFFER_LINE_H265D, hfi_vpu4x_buffer_line_h265d) + OPB VPSS line buffer. */
+		{
+			const uint32_t fe_top_data = 640U * (aw + 8U) * 2U;
+			const uint32_t fe_top_ctrl = 64U * (aw / 16U);
+			const uint32_t fe_lft_ctrl = 64U * (ah / 16U);
+			const uint32_t se_top_ctrl = 128U * mb_w;
+			const uint32_t se_lft_ctrl = ((align_up(height, 64U)) / 8U) * 16U;
+			const uint32_t pe_top_data = 384U * mb_w;
+			const uint32_t vsp_top     = ceil_div(width, 64U) * 128U;
+			const uint32_t vsp_lft     = ceil_div(height, 64U) * 128U;
+			const uint32_t recon_dma   = align_up(height, 16U) * 32U;
+			const uint32_t qp_sz       = ceil_div(width, 64U) * ceil_div(height, 64U) * 128U;
+			uint32_t line_iris3 = align_up(fe_top_data, BALDUR_IRIS_DMA_ALIGN) +
+			                      align_up(fe_top_ctrl, BALDUR_IRIS_DMA_ALIGN) +
+			                      align_up(fe_lft_ctrl, BALDUR_IRIS_DMA_ALIGN) * pipes +
+			                      align_up(se_lft_ctrl, BALDUR_IRIS_DMA_ALIGN) * pipes +
+			                      align_up(se_top_ctrl, BALDUR_IRIS_DMA_ALIGN) +
+			                      align_up(pe_top_data, BALDUR_IRIS_DMA_ALIGN) +
+			                      align_up(vsp_top,     BALDUR_IRIS_DMA_ALIGN) +
+			                      align_up(vsp_lft,     BALDUR_IRIS_DMA_ALIGN) * pipes +
+			                      align_up(recon_dma,   BALDUR_IRIS_DMA_ALIGN) * 4U +
+			                      align_up(qp_sz,       BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t h8 = align_up(height, 8U);
+			uint32_t opb_top = align_up((align_up(width, 32U) / 32U) * 256U, BALDUR_IRIS_DMA_ALIGN) + 31U * 256U;
+			if (opb_top < 32U * h8) opb_top = 32U * h8;
+			const uint32_t opb_llb = align_up((h8 / 2U) * 64U, 32U);
+			uint32_t vpss_lb = opb_top * 2U + opb_llb * 2U;
+			if (ten_bit) vpss_lb *= 2U;
+			line_iris3 += vpss_lb;
+
+			const uint32_t lcu = 16U;
+			const uint32_t lcu_h = ceil_div(height, lcu);
+			const uint32_t lcu_w = ceil_div(width, lcu);
+			const uint32_t n_per_pipe = (lcu_h / pipes) + (lcu_h % pipes);
+			const uint32_t fe_left = align_up(BALDUR_IRIS_DMA_ALIGN * n_per_pipe * 24U, BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t dpb_opb = vpu4x_size_dpb_opb(height, lcu, ten_bit) * pipes;
+			const uint32_t se_left4 = align_up((align_up(height, 64U) >> 3) * 64U, BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t vsp_left4 = align_up(ceil_div(height, 64U) * 128U, BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t top_lb4 = align_up(BALDUR_IRIS_DMA_ALIGN * (lcu_w * 24U + 16U) +
+			                                  align_up(aw * 8U, BALDUR_IRIS_DMA_ALIGN) + qp_sz,
+			                                  BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t line_vpu4 = ((align_up(dpb_opb, BALDUR_IRIS_DMA_ALIGN) + se_left4 + vsp_left4) * pipes) +
+			                           fe_left + top_lb4;
+			/* Kaanapali VPU 4.0 HEVC 4K/8K tier floor (per-pipe FE/SE/VSP + top + QP + VPSS). */
+			static const uint32_t fe_tbl[4]   = { 494592U,  740352U, 1575936U, 3148800U };
+			static const uint32_t se_tbl[4]   = {   2672U,    3952U,    8304U,   16496U };
+			static const uint32_t vsp_tbl[4]  = {   2560U,    3840U,    8192U,   16384U };
+			static const uint32_t toph_tbl[4] = { 880640U, 1320960U, 2818048U, 5636096U };
+			static const uint32_t topw_tbl[4] = { 178176U,  266496U,  566784U, 1132032U };
+			const uint32_t iw = (width <= 1280U) ? 0U : (width <= 1920U) ? 1U : (width <= 4096U) ? 2U : 3U;
+			const uint32_t ih = (height <= 1280U) ? 0U : (height <= 1920U) ? 1U : (height <= 4096U) ? 2U : 3U;
+			const uint32_t per_p = align_up(fe_tbl[ih], BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(se_tbl[ih], BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(vsp_tbl[ih], BALDUR_IRIS_DMA_ALIGN);
+			const uint32_t line_iris4 = align_up(per_p * pipes +
+			                                     align_up(toph_tbl[ih], BALDUR_IRIS_DMA_ALIGN) +
+			                                     align_up(topw_tbl[iw], BALDUR_IRIS_DMA_ALIGN) +
+			                                     align_up(qp_sz, BALDUR_IRIS_DMA_ALIGN) +
+			                                     vpss_lb, BALDUR_IRIS_DMA_ALIGN);
+			uint32_t line_sz = line_iris3 > line_vpu4 ? line_iris3 : line_vpu4;
+			if (line_iris4 > line_sz) line_sz = line_iris4;
+			out->line_bytes = align_up(line_sz + (64U * 1024U), 4096U);
+		}
+		break;
+	}
+	case BALDUR_IRIS_CODEC_VP9:
+	case BALDUR_IRIS_CODEC_AV1: {
+		/* Kaanapali VPU 4.0 VP9 (hfi_vpu4x_buffer_persist_vp9d ~18.2 MiB) & AV1 (hfi_buffer_persist_av1d). */
+		if (codec == BALDUR_IRIS_CODEC_VP9) {
+			const uint32_t vp9_comv = ((8192U + 63U) >> 6) * ((4320U + 63U) >> 6) * 8U * 8U * 2U * 8U;
+			const uint32_t vp9_p = align_up(36U * 3840U, BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(vp9_comv, BALDUR_IRIS_DMA_ALIGN) * 2U +
+			                       align_up(34U, BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(3U * 128U, BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(32U * 512U, BALDUR_IRIS_DMA_ALIGN) +
+			                       align_up(32U * 6400U, BALDUR_IRIS_DMA_ALIGN) +
+			                       4096U;
+			out->persist_bytes = align_up(vp9_p, 4096U);
+		} else {
+			out->persist_bytes = align_up(6U * 1024U * 1024U, 4096U);
+		}
+		uint32_t bin_sz = align_up((yuv_ref * 5U) / pipes, BALDUR_IRIS_DMA_ALIGN) * pipes;
+		out->bin_bytes = align_up(bin_sz, 4096U);
+		out->comv_bytes = align_up(mb_w * mb_h * 256U * (out_cnt + 4U) + (64U * 1024U), 4096U);
+		{
+			uint32_t nc = align_up(mb_h * 4096U + (512U * 1024U), 4096U);
+			if (nc < 1024U * 1024U) nc = 1024U * 1024U;
+			out->non_comv_bytes = nc;
+		}
+		{
+			const uint32_t dpb_opb = vpu4x_size_dpb_opb(height, 64U, ten_bit);
+			const uint32_t fe_top = 640U * (aw + 8U) * 2U;
+			const uint32_t base_lb = fe_top + aw * 256U + ah * 256U * pipes + (512U * 1024U);
+			out->line_bytes = align_up(base_lb + dpb_opb * (pipes + 1U), 4096U);
+		}
 		break;
 	}
 	default:
 		return false;
 	}
 	return true;
+}
+
+bool baldur_iris_vpu4x_plan_decode(enum baldur_iris_codec codec,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t min_output_count,
+                                   struct baldur_iris_dec_buf_plan *out)
+{
+	return baldur_iris_vpu4x_plan_decode_ex(codec, width, height, min_output_count, false, out);
 }

@@ -184,7 +184,7 @@ uint32_t baldur_iris_mmu_map_pages(struct baldur_iris_mmu *mmu,
 	}
 
 	if (mapped != page_count) {
-		/* Partial allocation failure: roll back written entries cleanly. */
+		/* Partial allocation failure: roll back written entries, clean cleared L3 PTEs, and sync TLB. */
 		for (uint32_t k = 0U; k < mapped; ++k) {
 			const uint32_t va = base + k * BALDUR_IRIS_MMU_PAGE_SIZE;
 			const uint32_t slot = l3_slot_for_iova(va);
@@ -192,6 +192,15 @@ uint32_t baldur_iris_mmu_map_pages(struct baldur_iris_mmu *mmu,
 			if (l3->va) {
 				l3->va[(va >> 12) & 0x1FFU] = 0ULL;
 				if (l3->live_entries > 0U) l3->live_entries--;
+			}
+		}
+		if (mapped > 0U && mmu->ops.clean_cache) {
+			const uint32_t first_slot = l3_slot_for_iova(base);
+			const uint32_t last_slot = l3_slot_for_iova(base + (mapped - 1U) * BALDUR_IRIS_MMU_PAGE_SIZE);
+			for (uint32_t s = first_slot; s <= last_slot && s < BALDUR_IRIS_MMU_MAX_L3; ++s) {
+				if (mmu->l3[s].va) {
+					mmu->ops.clean_cache(mmu->ops.ctx, mmu->l3[s].va, BALDUR_IRIS_MMU_PAGE_SIZE);
+				}
 			}
 		}
 		if (mmu->ops.tlb_sync) (void)mmu->ops.tlb_sync(mmu->ops.ctx);
@@ -265,8 +274,9 @@ bool baldur_iris_mmu_unmap(struct baldur_iris_mmu *mmu, uint32_t iova)
 			}
 		}
 	}
-	if (mmu->ops.tlb_sync) {
-		(void)mmu->ops.tlb_sync(mmu->ops.ctx);
+	if (mmu->ops.tlb_sync && !mmu->ops.tlb_sync(mmu->ops.ctx)) {
+		/* Quarantine mapping & L3 tables if SMMU TLB invalidation failed. */
+		return false;
 	}
 
 	/* Reclaim any L3 tables that now have zero live entries. */
@@ -289,15 +299,20 @@ bool baldur_iris_mmu_unmap(struct baldur_iris_mmu *mmu, uint32_t iova)
 			freed_any_l3 = true;
 		}
 	}
+	bool l2_sync_ok = true;
 	if (freed_any_l3 && mmu->ops.tlb_sync) {
-		(void)mmu->ops.tlb_sync(mmu->ops.ctx);
+		l2_sync_ok = mmu->ops.tlb_sync(mmu->ops.ctx);
 	}
-	for (uint32_t s = first_slot; s <= last_slot && s < BALDUR_IRIS_MMU_MAX_L3; ++s) {
-		struct baldur_iris_mmu_pt_page *l3 = &mmu->l3[s];
-		if (l3->va && l3->live_entries == 0U) {
-			mmu->ops.free_pt_page(mmu->ops.ctx, l3->handle);
-			memset(l3, 0, sizeof(*l3));
+	if (l2_sync_ok) {
+		for (uint32_t s = first_slot; s <= last_slot && s < BALDUR_IRIS_MMU_MAX_L3; ++s) {
+			struct baldur_iris_mmu_pt_page *l3 = &mmu->l3[s];
+			if (l3->va && l3->live_entries == 0U) {
+				mmu->ops.free_pt_page(mmu->ops.ctx, l3->handle);
+				memset(l3, 0, sizeof(*l3));
+			}
 		}
+	} else {
+		return false;
 	}
 
 	mmu->maps[map_slot].used = false;

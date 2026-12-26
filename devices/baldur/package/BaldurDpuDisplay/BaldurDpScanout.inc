@@ -231,7 +231,7 @@ bool prepare(uintptr_t b)
 			{l + 0x40U, 0x100U}, {l + 0x44U, split ? 0x0302U : 0xC002U}, {l + 0x48U, 0x03FF0000U}
 		};
 		static_assert(2U * (kDmaWords + BALDUR_DPU_LM_STAGES - 1U + sizeof(mixer) / sizeof(Setting))
-		              + 3U + sizeof(route) / sizeof(Setting) <= sizeof(state.words) / sizeof(Word),
+		              + 3U + 23U + sizeof(route) / sizeof(Setting) <= sizeof(state.words) / sizeof(Word),
 		              "DP journal capacity");
 		for (unsigned k = 0; k < kDmaWords; ++k) save(d + kDmaRegs[k], values[k]);
 		for (unsigned k = 1; k < BALDUR_DPU_LM_STAGES; ++k)
@@ -260,7 +260,10 @@ bool prepare(uintptr_t b)
 		const uint32_t picSz    = (uint32_t(v.t.height) << 16) | uint32_t(v.t.width);
 		const uint32_t sliceSz  = (uint32_t(sliceH) << 16) | uint32_t(sliceW);
 		const uint32_t miscSz   = (uint32_t(sliceW) << 16) | 9U;
-		const uint32_t hrdDel   = (526U << 16) | 512U;
+		const auto be16 = [&](unsigned off) -> uint32_t {
+			return (uint32_t(pps[off]) << 8) | uint32_t(pps[off + 1U]);
+		};
+		const uint32_t hrdDel   = (be16(18U) << 16) | be16(16U);
 		const uint32_t flatQp   = (12U << 8) | 3U;
 		for (unsigned idx = 0U; idx < 2U; ++idx) {
 			save(dscBases[idx] + BALDUR_DPU_DSC_COMMON_MODE, 0x00000007U);
@@ -295,6 +298,10 @@ bool active(uintptr_t b)
 {
 	const uint32_t pipes = state.split ? 12U : 4U;
 	const uint32_t pitch = state.currentStride ? state.currentStride : state.plan.pitch();
+	if (state.dsc && (rd(b, ctl + BALDUR_DPU_CTL_DSC_ACTIVE) != BALDUR_DPU_DSC_PAIR_MASK ||
+	                  rd(b, out + 0x60U) != BALDUR_DPU_INTF_CFG2_DSC_WIDE)) {
+		return false;
+	}
 	return rd(b, ctl + BALDUR_DPU_CTL_INTF_ACTIVE) == 1U &&
 	       rd(b, ctl + BALDUR_DPU_CTL_PIPE_ACTIVE) == pipes &&
 	       rd(b, ctl + BALDUR_DPU_CTL_FETCH_ACTIVE) == pipes &&

@@ -208,6 +208,43 @@ static void test_ibs_and_le_mask(void) {
     assert(wuji_bt_hci_widen_le_event_mask(cmd, sizeof(cmd), &orig, &next));
     assert(orig == 0x1FULL);
     assert((next & WUJI_BT_LE_EVENT_MASK_BLE5) == WUJI_BT_LE_EVENT_MASK_BLE5);
+
+    /* R164 (R09): Per-handle link accounting (LE/SCO/Disconnect/Reset) & wire IBS payload guard */
+    struct wuji_bt_links s = {0};
+    uint8_t le[36] = { 0x3E, 34, 0x29, 0, 0x40 };
+    uint8_t sco[19] = { 0x2C, 17, 0, 0x41 };
+    uint8_t dc[] = { 5, 4, 0, 0x41, 0, 19 };
+    uint8_t rst[] = { 14, 4, 1, 3, 12, 1 };
+    uint8_t nocp[] = { 19, 5, 1, 0x40, 0, 1, 0 };
+#define EVENT(e, c) do { wuji_bt_note_event(&s, (e), sizeof(e)); assert(s.count == (c)); } while (0)
+    EVENT(le, 1U); EVENT(le, 1U); EVENT(sco, 2U); EVENT(dc, 1U); EVENT(dc, 1U); EVENT(nocp, 1U);
+    dc[2] = 1; dc[3] = 0x40; EVENT(dc, 1U);
+    dc[2] = 0; EVENT(dc, 0U);
+    EVENT(le, 1U);
+    EVENT(rst, 1U); rst[5] = 0; EVENT(rst, 0U);
+    uint8_t v1[33] = { 62, 31, 10, 0, 0xFF, 14 };
+    uint8_t legacy[21] = { 62, 19, 1, 0, 1 };
+    EVENT(v1, 1U); EVENT(legacy, 2U); EVENT(rst, 0U);
+    wuji_bt_note_event(&s, le, 5U); assert(s.count == 0U);
+    le[4] = 0; le[5] = 15; EVENT(le, 0U);
+#undef EVENT
+    struct wuji_bt_tx_filter w = {0};
+    uint8_t acl[26] = { 2, 64, 0, 21, 0, 17, 0, 6, 0, 4 };
+    acl[25] = 0xFE;
+    wuji_bt_wire_sent(&w, acl, sizeof(acl) - 1U);
+    assert(w.type == 2U && w.body == 1U);
+    assert(!wuji_bt_wire_hold(&w, true, 1, 60, 15));
+    wuji_bt_wire_sent(&w, acl + 25, 1U);
+    assert(w.type == 0U && w.body == 0U);
+    assert(wuji_bt_wire_hold(&w, false, 16, 60, 15) && wuji_bt_wire_hold(&w, false, 61, 60, 75));
+    assert(!wuji_bt_wire_hold(&w, false, 75, 60, 75));
+    struct emit_log log = {0};
+    uint8_t host[] = { 1, 0x35, 12, 5, 1, 64, 0, 1, 0 };
+    assert(wuji_bt_tx_filter_feed(&w, acl, sizeof(acl), false, record_emit, NULL, &log) == 0);
+    assert(wuji_bt_tx_filter_feed(&w, host, sizeof(host), false, record_emit, NULL, &log) == 0);
+    assert(log.out_len == sizeof(acl) + sizeof(host) &&
+           memcmp(log.out, acl, sizeof(acl)) == 0 &&
+           memcmp(log.out + sizeof(acl), host, sizeof(host)) == 0);
 }
 
 int main(void) {
@@ -226,7 +263,7 @@ def check_static_invariants() -> None:
     for needle in (
         "txSpill[2048]",
         "flushTxSpill(",
-        "bytes[3] == 0x29U",
+        "wuji_bt_note_event(&st->links",
         "wuji_bt_display_power_notify",
         "st->btCoexClamp",
         "tb-bt-baud",

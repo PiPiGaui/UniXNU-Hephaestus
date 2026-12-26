@@ -472,7 +472,7 @@ teardown:
 	if (rstTried) {
 		(void)baldur_spmi_config_gpio_ex(0U, kPmhIGpio12Ppid, 0U, 0x00U, false);
 	}
-	if (isoTried) {
+	if (isoTried && isoRc == 0) {
 		(void)baldur_rpmh_vote_cam_front_isolated_rails(false);
 	}
 	if (pinsMuxed) {

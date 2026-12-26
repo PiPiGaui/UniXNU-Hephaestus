@@ -137,7 +137,7 @@ uint32_t baldur_thermal_settings(void);  /* cpu_c | (gpu_c << 8) */
 int32_t  baldur_cpu_temp_dc(void);       /* hottest TSENS point in 0.1 C, -1000 if unavailable */
 uint32_t baldur_cpu_thermal_tier(void);  /* 0..3, latest governor sample */
 
-/* ---- Persistent Warm-Reset Flight Recorder (0xFDEF0000 inside cont_splash gap) ---- */
+/* ---- Persistent Warm-Reset Flight Recorder (0xAF000000 in UEFI NoHob DBI_Dump) ---- */
 size_t baldur_get_last_flight(char *buf, size_t cap);
 void   baldur_flight_record_heartbeat(uint64_t uptime_ms,
                                       int32_t cpu_dc, int32_t gpu_dc,

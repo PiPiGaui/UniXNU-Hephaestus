@@ -3,6 +3,7 @@
 """Build BALDUR SM8850P Iris VPU 4.0 Phase-0 archive (libBaldurVideo.a)."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,8 @@ def main() -> None:
         xnu_work / "osfmk", xnu_work / "libkern",
     ]
 
+    vt_flags = ["-Oz", "-DQCOM_IRIS_HEAP_TABLES=1",
+                "-UQCOM_IRIS_ENABLE_ENCODER", "-UVT_NATIVE_KEXT", "-DVT_NATIVE_KEXT=0"]
     sources = [
         (src_dir / "BaldurIrisClock.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisVpu4x.c", True, ["-Oz"]),
@@ -47,6 +50,9 @@ def main() -> None:
         (src_dir / "BaldurIrisBufVpu4x.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisSession.c", True, ["-Oz"]),
         (src_dir / "BaldurIrisPhase0.cpp", False, ["-Oz"]),
+        (src_dir / "BaldurIrisMedia.cpp", False, vt_flags),
+        (src_dir / "VtHost.cpp", False, vt_flags),
+        (src_dir / "VtParavirt.cpp", False, vt_flags),
     ]
 
     objects: list[Path] = []
@@ -59,6 +65,23 @@ def main() -> None:
         (output / f"{path.stem}.log").write_text(res.stdout)
         if res.returncode:
             raise SystemExit(f"{path.name} compile failed:\n{res.stdout[-6000:]}")
+        if path.name == "VtParavirt.cpp":
+            late = output / "VtParavirt.late.o"
+            objcopy = (
+                shutil.which("llvm-objcopy")
+                or "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+            )
+            subprocess.run(
+                [
+                    objcopy,
+                    "--remove-section=__DATA,__mod_init_func",
+                    "--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp",
+                    str(obj),
+                    str(late),
+                ],
+                check=True,
+            )
+            obj = late
         target.check_object(obj.read_bytes(), path.name)
         objects.append(obj)
 

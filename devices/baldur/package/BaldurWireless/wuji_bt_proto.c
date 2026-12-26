@@ -1034,3 +1034,45 @@ wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,
 	}
 	return 0;
 }
+
+void wuji_bt_note_event(struct wuji_bt_links *s, const uint8_t *p, size_t n) {
+	if (!s || !p || n < 5U || n != 2U + (size_t)p[1]) return;
+	if (p[0] == 0x0EU && n == 6U && rd_le16(p + 3) == 0x0C03U && p[5] == 0U) {
+		memset(s, 0, sizeof(*s));
+		return;
+	}
+	const bool le = (p[0] == 0x3EU);
+	const bool drop = (p[0] == 0x05U);
+	if (le) {
+		if (!((p[2] == 1U && n == 21U) || (p[2] == 10U && n == 33U) || (p[2] == 0x29U && n == 36U))) {
+			return;
+		}
+	} else if (!((drop && n == 6U) || (p[0] == 3U && n == 13U) || (p[0] == 0x2CU && n == 19U))) {
+		return;
+	}
+	if (p[2 + (le ? 1 : 0)] != 0U) return;
+	const unsigned h = (unsigned)rd_le16(p + 3 + (le ? 1 : 0));
+	if (h >= 0xF00U) return;
+	uint32_t *w = &s->bits[h >> 5];
+	const uint32_t m = 1U << (h & 31U);
+	if (drop) {
+		if ((*w & m) != 0U) {
+			*w &= ~m;
+			--s->count;
+		}
+	} else if ((*w & m) == 0U) {
+		*w |= m;
+		++s->count;
+	}
+}
+
+static int wire_sink(void *c, const uint8_t *p, size_t n) {
+	(void)c;
+	(void)p;
+	(void)n;
+	return 0;
+}
+
+void wuji_bt_wire_sent(struct wuji_bt_tx_filter *f, const uint8_t *p, size_t n) {
+	(void)wuji_bt_tx_filter_feed(f, p, n, false, wire_sink, NULL, NULL);
+}

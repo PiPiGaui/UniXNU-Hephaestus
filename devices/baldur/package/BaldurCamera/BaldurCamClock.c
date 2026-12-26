@@ -104,6 +104,27 @@ set_rcg2_xo(const struct baldur_cam_clk_ops *ops,
 	return -1;
 }
 
+static void
+restore_rcg2(const struct baldur_cam_clk_ops *ops,
+             uint32_t cmd_off,
+             uint32_t cfg_off,
+             uint32_t saved_cfg,
+             bool *saved_flag)
+{
+	if (!saved_flag || !*saved_flag) return;
+	uint32_t cur_cmd = ops->camcc_rd32(ops->ctx, cmd_off);
+	if (cur_cmd != 0xFFFFFFFFU) {
+		ops->camcc_wr32(ops->ctx, cfg_off, saved_cfg);
+		ops->camcc_wr32(ops->ctx, cmd_off, cur_cmd | BALDUR_CAM_RCGR_UPDATE);
+		for (unsigned i = 0U; i < 500U; ++i) {
+			uint32_t c = ops->camcc_rd32(ops->ctx, cmd_off);
+			if (c != 0xFFFFFFFFU && (c & BALDUR_CAM_RCGR_UPDATE) == 0U) break;
+			if (ops->udelay) ops->udelay(ops->ctx, 10U);
+		}
+	}
+	*saved_flag = false;
+}
+
 static int
 enable_titan_top_gdsc(const struct baldur_cam_clk_ops *ops,
                       struct baldur_cam_clk_state *st)
@@ -241,12 +262,17 @@ baldur_cam_clk_cci2_disable(const struct baldur_cam_clk_ops *ops,
 	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CCI2_CBCR) != 0U) {
 		cbcr_off(ops, false, BALDUR_CAMCC_CCI_2_CBCR);
 	}
+	/* R164: Restore saved RCG2 configurations before collapsing CAMCC branches/GDSC. */
+	restore_rcg2(ops, BALDUR_CAMCC_CCI_2_CMD_RCGR, BALDUR_CAMCC_CCI_2_CFG_RCGR,
+	             st->saved_cci2_cfg, &st->saved_cci2);
 	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_TOP_AHB) != 0U) {
 		cbcr_off(ops, false, BALDUR_CAMCC_CAM_TOP_AHB_CBCR);
 	}
 	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_CORE_AHB) != 0U) {
 		cbcr_off(ops, false, BALDUR_CAMCC_CORE_AHB_CBCR);
 	}
+	restore_rcg2(ops, BALDUR_CAMCC_SLOW_AHB_CMD_RCGR, BALDUR_CAMCC_SLOW_AHB_CFG_RCGR,
+	             st->saved_slow_ahb_cfg, &st->saved_slow_ahb);
 	if ((st->owned_mask & BALDUR_CAM_CLK_OWN_TITAN_GDSC) != 0U) {
 		uint32_t gdscr = ops->camcc_rd32(ops->ctx, BALDUR_CAMCC_TITAN_TOP_GDSCR);
 		if (gdscr != 0xFFFFFFFFU) {

@@ -59,6 +59,13 @@
 			reg = <0x0 0xfc800000 0x0 0x02b00000>;
 			no-map;
 		};
+
+		/* R164: Carve 64 KiB at 0xAF000000 (inside UEFI NoHob DBI_Dump [0xAA980000, 0xB0000000))
+		 * for warm-reset flight recorder. */
+		flight_recorder@af000000 {
+			reg = <0x0 0xaf000000 0x0 0x10000>;
+			no-map;
+		};
 	};
 };
 

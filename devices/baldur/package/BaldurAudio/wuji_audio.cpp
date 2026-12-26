@@ -144,6 +144,8 @@ struct WujiAudioState {
 	/* ADSP GLINK / AudioReach GPR state */
 	void                      *glinkCh;
 	volatile uint32_t          glinkUp;
+	volatile uint64_t          linkEpoch;
+	uint64_t                   activeEpoch;
 	bool                       spfReady;
 	bool                       graphReady;
 	bool                       prmClkHeld;
@@ -408,6 +410,9 @@ adsp_on_state_cb(void *cb_ctx, bool up)
 	WujiAudioState *st = static_cast<WujiAudioState *>(cb_ctx);
 	if (!st) {
 		return;
+	}
+	if (!up) {
+		__atomic_fetch_add(&st->linkEpoch, 1ULL, __ATOMIC_ACQ_REL);
 	}
 	__atomic_store_n(&st->glinkUp, up ? 1U : 0U, __ATOMIC_RELEASE);
 	wake_worker(st);
