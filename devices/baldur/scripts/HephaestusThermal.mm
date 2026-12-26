@@ -82,7 +82,7 @@ static NSDictionary *transaction(unsigned request) {
             lastError = [NSString stringWithFormat:@"无法读取温控策略（0x%08x）", unsigned(rc)];
             return nil;
         }
-        unsigned want = request == 0 ? 95 | (95 << 8) : request;
+        unsigned want = request == 0 ? 110 | (110 << 8) : request;
         if (request != Query && (want != ([d[@"CPU"] unsignedIntValue] | ([d[@"GPU"] unsignedIntValue] << 8)))) {
             lastError = @"回读的温度和设置不一致，请重新读取。";
             return nil;
@@ -315,11 +315,11 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
     for (int i=0;i<2;i++) {
         CGFloat y = 456 - 106*i;
         label(v,i ? @"GPU   Adreno 840" : @"CPU   Oryon",NSMakeRect(26,y,290,24),16,NSFontWeightSemibold);
-        values[i] = label(v,@"95 °C",NSMakeRect(430,y,90,24),17,NSFontWeightMedium);
+        values[i] = label(v,@"110 °C",NSMakeRect(430,y,90,24),17,NSFontWeightMedium);
         values[i].alignment = NSTextAlignmentRight;
-        sliders[i] = [NSSlider sliderWithValue:95 minValue:55 maxValue:95 target:self action:@selector(changed:)];
+        sliders[i] = [NSSlider sliderWithValue:110 minValue:55 maxValue:120 target:self action:@selector(changed:)];
         sliders[i].frame = NSMakeRect(24,y-33,498,31);
-        sliders[i].numberOfTickMarks = 41;
+        sliders[i].numberOfTickMarks = 66;
         sliders[i].allowsTickMarkValuesOnly = YES;
         [sliders[i] setAccessibilityLabel:i ? @"GPU 调频起点" : @"CPU 调频起点"];
         [v addSubview:sliders[i]];
@@ -341,7 +341,7 @@ static NSTextField *label(NSView *v, NSString *s, NSRect frame, CGFloat pt, CGFl
     NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(26,119,494,1)];
     line.boxType = NSBoxSeparator;
     [v addSubview:line];
-    label(v,@"默认 95 °C，降温 3 °C 后退出第一档。后两档固定为 98 °C 和 101 °C。",
+    label(v,@"默认 110 °C（芯片结温，非机身温度），最高可设 120 °C，硬墙 ≤124 °C。",
           NSMakeRect(26,91,504,20),13,NSFontWeightRegular);
     label(v,@"温控起点保存后开机恢复。恢复默认只重置温度，不改变供电开关。",NSMakeRect(26,69,502,20),13,NSFontWeightRegular);
     message = label(v,@"",NSMakeRect(26,24,320,22),12,NSFontWeightRegular);
@@ -374,7 +374,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             for (unsigned i=0;i<2;i++) {
                 char *end;
                 long c = strtol(argv[i+2], &end, 10);
-                if (*end || c<55 || c>95) { fprintf(stderr,"Expected two integer thresholds (55..95 C).\n");return 2; }
+                if (*end || c<55 || c>120) { fprintf(stderr,"Expected two integer thresholds (55..120 C).\n");return 2; }
                 op |= (unsigned)c << (i*8);
             }
         } else if (argc == 2 && !strcmp(argv[1],"reset")) op = 0;

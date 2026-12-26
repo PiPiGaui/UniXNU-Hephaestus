@@ -60,6 +60,13 @@
 
 static uint8_t ring[BALDUR_USB_RING_BYTES];
 static uint64_t ring_end, tx_cursor, ring_lost;
+/* Always-on 8 KiB lock-free console tail for persistent warm-reset panic flight recorder. */
+#define BALDUR_PANIC_TAIL_BYTES    8192u
+static uint8_t panic_tail[BALDUR_PANIC_TAIL_BYTES];
+static uint32_t panic_tail_pos;
+static volatile uint32_t flight_panic_once;
+extern void baldur_flight_record_panic (const uint8_t *buf, uint32_t pos, uint32_t cap)
+    __attribute__((weak_import));
 static volatile uint32_t ring_lock, dev_lock, panic_once;
 static volatile uint32_t capture, active, thread_running;
 static uint32_t dedicated;
@@ -593,6 +600,8 @@ baldur_usb_cdc_flush (void)
 void
 baldur_usb_cdc_putc (int c)
 {
+  const uint32_t tp = __atomic_fetch_add (&panic_tail_pos, 1u, __ATOMIC_RELAXED);
+  panic_tail[tp & (BALDUR_PANIC_TAIL_BYTES - 1u)] = (uint8_t)c;
   if (!capture) {
     return;
   }
@@ -762,6 +771,12 @@ baldur_usb_cdc_panic (void)
   static const char begin[] = "\r\nBALDUR PANIC BEGIN\r\n";
   static const char end[] = "\r\nBALDUR PANIC END\r\n";
 
+  if (&baldur_flight_record_panic != NULL &&
+      __atomic_exchange_n (&flight_panic_once, 1u, __ATOMIC_ACQ_REL) == 0u) {
+    baldur_flight_record_panic (panic_tail,
+                                __atomic_load_n (&panic_tail_pos, __ATOMIC_ACQUIRE),
+                                BALDUR_PANIC_TAIL_BYTES);
+  }
   if (!capture || !active || __atomic_exchange_n (&panic_once, 1u, __ATOMIC_ACQ_REL) != 0u) {
     return;
   }

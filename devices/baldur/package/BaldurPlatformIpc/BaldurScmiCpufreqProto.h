@@ -60,7 +60,7 @@ struct wuji_scmi_shmem {
 struct wuji_scmi_fastchannel {
 	uint8_t  valid;
 	uint8_t  has_db;
-	uint8_t  db_width;        /* 0=32-bit, 1=64-bit */
+	uint8_t  db_width;        /* SCMI bits [2:1]: 0/1/2/3 = 8/16/32/64 bits */
 	uint8_t  pad;
 	uint32_t attributes;
 	uint32_t rate_limit;
@@ -140,16 +140,36 @@ struct wuji_scmi_transport {
 #define WUJI_CPU_JOINT_DISP_BOOST     (1U << 1)
 #define WUJI_CPU_JOINT_MASK           0x3U
 
-/* First tier is adjustable in whole degrees C (55..95 C). Default 95 C = no throttling below 95 C.
- * All tiers retain 3 C hysteresis; Tier 2/3 remain hard safety walls well below PMIC critical trip. */
+/* First tier is adjustable in whole degrees C (55..120 C; SM8850P hot=120 C,
+ * critical=125 C, HW TSENS reset=130 C). Default 110/115/120 C keeps silicon
+ * strictly below 125 C critical while unlocking full burst headroom. */
 #define WUJI_THERM_TIER1_MIN_C        55U
-#define WUJI_THERM_TIER1_MAX_C        95U
-#define WUJI_THERM_TIER1_ENTER_DC     950  /* default, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
-#define WUJI_THERM_TIER1_CLEAR_DC     920  /* default clear point */
-#define WUJI_THERM_TIER2_ENTER_DC     980  /* >= 98.0 C -> cap 55% d0 / 42% d1 */
-#define WUJI_THERM_TIER2_CLEAR_DC     950  /* <= 95.0 C clears tier 2 -> tier 1 */
-#define WUJI_THERM_TIER3_ENTER_DC     1010 /* >= 101.0 C or WUJI_THERM_EMERGENCY -> cap 35% d0 / 25% d1 */
-#define WUJI_THERM_TIER3_CLEAR_DC     980  /* <= 98.0 C clears tier 3 -> tier 2 */
+#define WUJI_THERM_TIER1_MAX_C        120U
+#define WUJI_THERM_TIER1_ENTER_DC     1100 /* default 110 C, or WUJI_THERM_LIMITED -> cap 70% d0 / 55% d1 */
+#define WUJI_THERM_TIER1_CLEAR_DC     1070 /* default clear point (-3 C) */
+#define WUJI_THERM_TIER2_ENTER_DC     1150 /* default >= 115.0 C -> cap 55% d0 / 42% d1 */
+#define WUJI_THERM_TIER2_CLEAR_DC     1120 /* <= 112.0 C clears tier 2 -> tier 1 */
+#define WUJI_THERM_TIER3_ENTER_DC     1200 /* default >= 120.0 C (Battery OPP0, else 35% d0 / 25% d1) */
+#define WUJI_THERM_TIER3_CLEAR_DC     1170 /* <= 117.0 C clears tier 3 -> tier 2 */
+#define WUJI_THERM_HYST_DC            30   /* 3.0 C hysteresis for all three tiers */
+
+static inline void
+wuji_therm_compute_trips(uint32_t tier1_c, int32_t trips_out[3])
+{
+	if (tier1_c < WUJI_THERM_TIER1_MIN_C || tier1_c > WUJI_THERM_TIER1_MAX_C) {
+		tier1_c = WUJI_THERM_TIER1_ENTER_DC / 10U;
+	}
+	uint32_t t2 = tier1_c + 3U;
+	if (t2 < (WUJI_THERM_TIER2_ENTER_DC / 10U)) t2 = WUJI_THERM_TIER2_ENTER_DC / 10U;
+	if (t2 > 122U) t2 = 122U;
+	uint32_t t3 = tier1_c + 6U;
+	if (t3 < (WUJI_THERM_TIER3_ENTER_DC / 10U)) t3 = WUJI_THERM_TIER3_ENTER_DC / 10U;
+	if (t3 > 124U) t3 = 124U;
+	if (t3 <= t2) t3 = (t2 < 124U) ? (t2 + 1U) : 124U;
+	trips_out[0] = (int32_t)(tier1_c * 10U);
+	trips_out[1] = (int32_t)(t2 * 10U);
+	trips_out[2] = (int32_t)(t3 * 10U);
+}
 
 struct wuji_cpufreq_gov {
 	uint32_t mode;            /* 0=probe-only, 1=max, 2=auto, 3=performance under load */
@@ -238,6 +258,7 @@ uint32_t baldur_cpu_joint_policy_get(void);
 void     baldur_cpu_joint_policy_set(uint32_t value);
 uint32_t baldur_sched_profile_get(void);
 void     baldur_sched_profile_set(uint32_t value);
+uint8_t  baldur_sched_resolve(uint32_t profile, int external);
 uint32_t baldur_batt_small_cap_pct_get(void);
 void     baldur_batt_small_cap_pct_set(uint32_t pct);
 uint32_t baldur_cpufreq_get_mode(void);

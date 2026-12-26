@@ -45,46 +45,46 @@ int main(void) {
     uint16_t busy_mid[2] = {300, 300};
     uint16_t busy_idle[2] = {0, 0};
 
-    /* 1. Default policy=0: no throttling below 95C; legacy global Tier 1 caps BOTH dom0 and dom1 when hottest >= 95C */
+    /* 1. Default policy=0: no throttling below 110C (R163 110/115/120C); legacy global Tier 1 caps BOTH dom0 and dom1 when hottest >= 110C */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
-    assert(g.joint_policy == 0U && g.tier1_c == 95U);
-    g.dom_temp_dc[0] = 880;
-    g.dom_temp_dc[1] = 945;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 900, 0, 0, 945, WUJI_THERM_VALID, busy_hi, out);
+    assert(g.joint_policy == 0U && g.tier1_c == 110U);
+    g.dom_temp_dc[0] = 950;
+    g.dom_temp_dc[1] = 1095;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 900, 0, 0, 1095, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 0U && g.dom_tier[0] == 0U && g.dom_tier[1] == 0U);
     assert(out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
 
-    g.dom_temp_dc[0] = 800;
-    g.dom_temp_dc[1] = 955;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 955, WUJI_THERM_VALID, busy_hi, out);
+    g.dom_temp_dc[0] = 900;
+    g.dom_temp_dc[1] = 1105;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 1105, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U);
     assert(g.dom_tier[0] == 1U && g.dom_tier[1] == 1U);
     assert(out[0] < g.max_idx[0] && out[1] < g.max_idx[1]);
 
-    /* 2. Per-cluster Tier 1 (bit 0): dom1 hot (95.5C), dom0 cool (80C) -> dom0 stays Tier 0! */
+    /* 2. Per-cluster Tier 1 (bit 0): dom1 hot (110.5C), dom0 cool (90C) -> dom0 stays Tier 0! */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
     g.joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
-    g.dom_temp_dc[0] = 800;
-    g.dom_temp_dc[1] = 955;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 955, WUJI_THERM_VALID, busy_hi, out);
+    g.dom_temp_dc[0] = 900;
+    g.dom_temp_dc[1] = 1105;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1000, 0, 0, 1105, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U);
     assert(g.dom_tier[1] == 1U);
-    assert(g.dom_tier[0] == 0U); /* sibling 95.5 - 6.0 = 89.5 < 95.0 */
+    assert(g.dom_tier[0] == 0U); /* sibling 110.5 - 6.0 = 104.5 < 110.0 */
     assert(out[0] == g.max_idx[0]);
     assert(out[1] < g.max_idx[1]);
 
-    /* 2b. Sibling coupling (-6.0 C): dom1 at 97.5C -> eff_dc[0]=91.5C (still T0); dom1 at 98.0C -> global T2 hard wall */
-    g.dom_temp_dc[0] = 800;
-    g.dom_temp_dc[1] = 975;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1100, 0, 0, 975, WUJI_THERM_VALID, busy_hi, out);
+    /* 2b. Sibling coupling (-6.0 C): dom1 at 114.5C -> eff_dc[0]=108.5C (still T0); dom1 at 115.0C -> global T2 hard wall */
+    g.dom_temp_dc[0] = 900;
+    g.dom_temp_dc[1] = 1145;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1100, 0, 0, 1145, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 1U && g.dom_tier[0] == 0U && g.dom_tier[1] == 1U);
 
-    g.dom_temp_dc[0] = 800;
-    g.dom_temp_dc[1] = 980;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1200, 0, 0, 980, WUJI_THERM_VALID, busy_hi, out);
+    g.dom_temp_dc[0] = 900;
+    g.dom_temp_dc[1] = 1150;
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 1200, 0, 0, 1150, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 2U && g.dom_tier[0] == 2U && g.dom_tier[1] == 2U);
 
-    /* 2c. Per-domain R95 dom_hold_cool prevents dom1 from relaxing below Tier 1 (and runtime tier1_c=70 works) */
+    /* 2c. Per-domain R95 dom_hold_cool prevents dom1 from relaxing below Tier 1 (and runtime tier1_c=70 & 120 work) */
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
     g.joint_policy = WUJI_CPU_JOINT_PER_CLUSTER_T1;
     g.tier1_c = 70U;
@@ -100,11 +100,29 @@ int main(void) {
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2200, 0, 0, 650, WUJI_THERM_VALID, busy_hi, out);
     assert(g.dom_tier[1] == 0U);
 
-    /* 2d. Emergency / 101C / Limited / unmeasured are always hard walls */
+    /* 2c-max: R163 tier1_c=120 -> trips 120/122/124 C (strictly < 125C silicon critical) */
+    {
+        int32_t tr[3];
+        wuji_therm_compute_trips(120U, tr);
+        assert(tr[0] == 1200 && tr[1] == 1220 && tr[2] == 1240);
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.tier1_c = 120U;
+        g.dom_temp_dc[0] = 1190; g.dom_temp_dc[1] = 1195;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2210, 0, 0, 1195, WUJI_THERM_VALID, busy_hi, out);
+        assert(g.therm_tier == 0U && out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
+        g.dom_temp_dc[1] = 1240;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 2220, 0, 0, 1240, WUJI_THERM_VALID, busy_hi, out);
+        assert(g.therm_tier == 3U);
+    }
+
+    /* 2d. Emergency / 120C / Limited / unmeasured are always hard walls (and Battery T3 -> OPP0) */
+    wuji_cpufreq_gov_init(&g, 3, doms, 2);
     g.dom_temp_dc[0] = 500;
     g.dom_temp_dc[1] = 500;
-    wuji_cpufreq_gov_step_ex(&g, doms, 2, 2250, 0, 0, 1010, WUJI_THERM_VALID, busy_hi, out);
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 2250, 0, 0, 1200, WUJI_THERM_VALID, busy_hi, out);
     assert(g.therm_tier == 3U && g.dom_tier[0] == 3U && g.dom_tier[1] == 3U);
+    wuji_cpufreq_gov_step_ex(&g, doms, 2, 2260, 0, 0, 1200, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_hi, out);
+    assert(g.therm_tier == 3U && out[0] == 0U && out[1] == 0U);
     wuji_cpufreq_gov_init(&g, 3, doms, 2);
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 2300, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_EMERGENCY, busy_hi, out);
     assert(g.therm_tier == 3U && g.dom_tier[0] == 3U && g.dom_tier[1] == 3U);
@@ -184,9 +202,9 @@ int main(void) {
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 6600, 0, 0, 500,
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_p850, out);
         assert(g.batt_small_unlocked == 1U && out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
-        /* 5e. Thermal wall >= 95C clears battery unlock hold AND overrides cap strictly */
-        g.dom_temp_dc[0] = 955; g.dom_temp_dc[1] = 955;
-        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6650, 0, 0, 955,
+        /* 5e. Thermal wall >= 110C clears battery unlock hold AND overrides cap strictly */
+        g.dom_temp_dc[0] = 1105; g.dom_temp_dc[1] = 1105;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6650, 0, 0, 1105,
                                  WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_EXT_ACTIVE, busy_fps, out);
         assert(g.therm_tier == 1U && g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL &&
                out[0] <= (g.max_idx[0] * 70U) / 100U && out[1] <= (g.max_idx[1] * 55U) / 100U);
@@ -214,6 +232,28 @@ int main(void) {
         wuji_cpufreq_gov_step_ex(&g, doms, 2, 8000, 0, 0, 500,
                                  WUJI_THERM_VALID | WUJI_THERM_PROFILE_LEGACY, busy_bg, out);
         assert(g.eff_power_mode == WUJI_SCHED_PROFILE_LEGACY && out[0] == g.max_idx[0]);
+        /* 5i. R163 Battery E-core video decode unlock (850 enter / 550 renew, tied to DISP_ACTIVE only) */
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.joint_policy = WUJI_CPU_JOINT_MASK;
+        const uint32_t bat = WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY;
+        const uint32_t frame = bat | WUJI_THERM_DISP_ACTIVE;
+        uint16_t e[2] = {849, 0};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9000, 0, 0, 500, frame, e, out);
+        assert(!g.batt_small_unlocked && out[0] == expected_cap);
+        e[0] = 850;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9010, 0, 0, 500, bat, e, out);
+        assert(g.batt_unlock_until_ms == 9200 && out[0] == g.max_idx[0]);
+        e[0] = 549;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9020, 0, 0, 500, frame, e, out);
+        assert(g.batt_unlock_until_ms == 9200);
+        e[0] = 550;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9030, 0, 0, 500, frame, e, out);
+        assert(g.batt_unlock_until_ms == 9230);
+        e[0] = 1000;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9230, 0, 0, 500, bat, e, out);
+        assert(g.batt_small_unlocked && out[0] == g.max_idx[0]);
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 9231, 0, 0, 500, bat | WUJI_THERM_EXT_ACTIVE, e, out);
+        assert(!g.batt_small_unlocked && out[0] == expected_cap);
     }
 
     puts("PASS CPUFREQ Joint DVFS + R161 AC/Battery dual-profile (Prime-first, small cap, FPS unlock, thermal wall, legacy)");
@@ -575,7 +615,7 @@ static const struct { uint32_t hz, level; } gpu_opps[] = {
 static uint32_t fake_tsens5[12];
 static uint64_t fake_clock_ns = 1000000000ULL;
 static int32_t fake_cpu_dc = 500;
-static uint32_t fake_therm_settings = (95u << 8);
+static uint32_t fake_therm_settings = (110u << 8);
 
 static uint64_t mach_absolute_time(void) { fake_clock_ns += 50000000ULL; return fake_clock_ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
@@ -616,68 +656,101 @@ int main(void) {
     gpuss_smooth_enabled = 1u;
     gpu_bw_policy = GPU_BW_POLICY_DDR_DECOUPLE;
 
-    /* Tick 1 & 2: seed IIR at 90.0 C (no throttle below 95 C); DDR at 93.0 C -> cool */
-    set_gpuss_all(900, GPUSS_ALL);
+    /* Tick 1..3: qualify 3 full 11/11 TSENS5 scans & seed IIR at 104.0 C (no throttle below 110 C); DDR at 93.0 C -> cool */
+    set_gpuss_all(1040, GPUSS_ALL);
     set_ddr_ch11(930, true);
     gpu_thermal_sample(&s, top, true);
     gpu_thermal_sample(&s, top, true);
-    assert(s.tier == 0u && s.filt_valid && s.filt_dc == 900);
+    gpu_thermal_sample(&s, top, true);
+    assert(s.gpuss_ready && s.source == 1u && s.tier == 0u && s.filt_valid && s.filt_dc == 1040);
     assert(s.ddr_valid && !s.ddr_hot);
 
-    /* Single-tick spike to 96.0 C smoothed -> (3*900 + 960 + 2)/4 = 915 < 950 => NO Tier 1 chatter! */
-    set_gpuss_all(960, GPUSS_ALL);
+    /* Single-tick spike to 112.0 C smoothed -> (3*1040 + 1120 + 2)/4 = 1060 < 1100 => NO Tier 1 chatter! */
+    set_gpuss_all(1120, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true);
-    assert(s.tier == 0u && s.filt_dc == 915);
+    assert(s.tier == 0u && s.filt_dc == 1060);
 
-    /* Sustained 96.5 C enters Tier 1 with 15-tick dwell */
-    set_gpuss_all(965, GPUSS_ALL);
+    /* Sustained 112.5 C enters Tier 1 with 15-tick dwell */
+    set_gpuss_all(1125, GPUSS_ALL);
     for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
 
-    /* Immediate cooling to 89.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
-    set_gpuss_all(890, GPUSS_ALL);
+    /* Immediate cooling to 104.0 C MUST stay in Tier 1 during 15-tick dwell + 3-tick confirm */
+    set_gpuss_all(1040, GPUSS_ALL);
     for (int k = 0; k < 15; ++k) {
         gpu_thermal_sample(&s, top, true);
         assert(s.tier == 1u);
     }
     /* Incomplete (<11 ch) scan MUST NEVER relax Tier 1 */
-    set_gpuss_all(850, GPUSS_ALL & ~(1u << 3));
+    set_gpuss_all(950, GPUSS_ALL & ~(1u << 3));
     for (int k = 0; k < 5; ++k) {
         gpu_thermal_sample(&s, top, true);
         assert(s.tier == 1u);
     }
-    /* Full 11-ch scan <= 92.0 C relaxes only after 3 consecutive cool ticks */
-    set_gpuss_all(890, GPUSS_ALL);
+    /* Full 11-ch scan <= 107.0 C relaxes only after 3 consecutive cool ticks */
+    set_gpuss_all(1040, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 1u);
     gpu_thermal_sample(&s, top, true); assert(s.tier == 1u && s.cool_streak == 2u);
     gpu_thermal_sample(&s, top, true); assert(s.tier == 0u && s.cool_streak == 0u);
 
-    /* Safety invariant: raw peak >= 98.0 C escalates to Tier 2 with ZERO delay! */
-    set_gpuss_all(985, GPUSS_ALL);
+    /* Safety invariant: direct GPUSS raw peak >= 115.0 C escalates to Tier 2 with ZERO delay! */
+    set_gpuss_all(1155, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true);
     assert(s.tier == 2u);
 
-    /* Safety invariant: raw peak >= 101.0 C escalates to Tier 3 with ZERO delay! */
-    set_gpuss_all(1015, GPUSS_ALL);
+    /* Safety invariant: direct GPUSS raw peak >= 120.0 C escalates to Tier 3 with ZERO delay! */
+    set_gpuss_all(1205, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true);
     assert(s.tier == 3u);
 
-    /* CPU-proxy smoothing (mode 0, source == 2): single spike 90->96C stays Tier 0, sustained enters Tier 1 with dwell */
+    /* CPU-proxy smoothing (mode 0, source == 2): transient spike does NOT falsely slam GPU to 578 MHz! */
     memset(&s, 0, sizeof(s));
     gpuss_request = 0u;
     baldur_screen_state = 0u;
-    fake_cpu_dc = 900;
+    fake_cpu_dc = 1040;
     gpu_thermal_sample(&s, top, true);
-    assert(s.source == 2u && s.tier == 0u && s.cpu_filt_dc == 900);
-    fake_cpu_dc = 960;
+    assert(s.source == 2u && s.tier == 0u && s.cpu_filt_dc == 1040);
+    fake_cpu_dc = 1120;
     gpu_thermal_sample(&s, top, true);
-    assert(s.tier == 0u && s.cpu_filt_dc == 915);
-    fake_cpu_dc = 965;
+    assert(s.tier == 0u && s.cpu_filt_dc == 1060);
+    fake_cpu_dc = 1125;
     for (int k = 0; k < 12 && s.tier == 0u; ++k) gpu_thermal_sample(&s, top, true);
     assert(s.tier == 1u && s.hold_ticks == 15u);
-    fake_cpu_dc = 985;
+    fake_cpu_dc = 1155;
     gpu_thermal_sample(&s, top, true);
+    assert(s.tier == 1u && s.cpu_filt_dc < 1150);
+    for (int k = 0; k < 16 && s.tier < 2u; ++k) gpu_thermal_sample(&s, top, true);
     assert(s.tier == 2u);
+    /* R163 live repro: single CPU spike 105->120.5C smooths to 108.9C < 110C -> GPU stays 1200 MHz! */
+    memset(&s, 0, sizeof(s));
+    fake_cpu_dc = 1050;
+    gpu_thermal_sample(&s, top, false);
+    fake_cpu_dc = 1205;
+    gpu_thermal_sample(&s, top, false);
+    assert(s.source == 2u && s.cpu_filt_dc == 1089 && !s.tier && s.ceiling == top);
+    /* IIR rounding guard: sustained 1150 and 1200 never stick at 1149 or 1199 */
+    for (int trip = 1150; trip <= 1200; trip += 50) {
+        memset(&s, 0, sizeof(s));
+        fake_cpu_dc = trip - 1;
+        gpu_thermal_sample(&s, top, false);
+        fake_cpu_dc = trip;
+        gpu_thermal_sample(&s, top, false);
+        assert(s.cpu_filt_dc == trip && s.tier == (trip == 1150 ? 2u : 3u));
+    }
+    /* Independent GPUSS (mode=2, 3 full scans): cool GPU 78C stays 1200 MHz even during CPU spike! */
+    memset(&s, 0, sizeof(s));
+    gpuss_request = 0x102u;
+    set_gpuss_all(780, GPUSS_ALL);
+    fake_cpu_dc = 1050;
+    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false);
+    gpu_thermal_sample(&s, top, false);
+    fake_cpu_dc = 1205;
+    gpu_thermal_sample(&s, top, false);
+    assert(s.source == 1u && s.cpu_filt_dc == 1089 && !s.tier && s.ceiling == top);
+    set_gpuss_all(1150, GPUSS_ALL);
+    gpu_thermal_sample(&s, top, false);
+    assert(s.source == 1u && s.tier == 2u && gpu_opps[s.ceiling - 1].hz == 826000000u);
     fake_cpu_dc = 500;
 
     /* R158: Panel-asleep active GPU overrides cool OPP0-parked CPU proxy even in default mode=0! */
@@ -686,10 +759,10 @@ int main(void) {
     gpuss_asleep_enabled = 1u;
     baldur_screen_state = 1u;
     fake_cpu_dc = 520;
-    set_gpuss_all(985, GPUSS_ALL);
+    set_gpuss_all(1155, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true);
     assert(s.gpuss.valid && s.tier == 2u);
-    set_gpuss_all(1015, GPUSS_ALL);
+    set_gpuss_all(1205, GPUSS_ALL);
     gpu_thermal_sample(&s, top, true);
     assert(s.tier == 3u);
     baldur_screen_state = 0u;
@@ -704,7 +777,7 @@ int main(void) {
     set_ddr_ch11(955, true); gpu_thermal_sample(&s, top, true); assert(s.ddr_hot);
     set_ddr_ch11(500, false); gpu_thermal_sample(&s, top, true); assert(!s.ddr_valid && s.ddr_hot);
 
-    puts("PASS GPUSS+CPU-Proxy Smoothing & TSENS5 DDR (95/98/101C tiers, IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay T2/T3, DDR 95/92C)");
+    puts("PASS GPUSS+CPU-Proxy Smoothing & TSENS5 DDR (110/115/120C tiers up to 120C, 3-scan qual, IIR, 15-tick dwell, 3-tick confirm, <11ch block, 0-delay GPUSS T2/T3, DDR 95/92C)");
     return 0;
 }
 """

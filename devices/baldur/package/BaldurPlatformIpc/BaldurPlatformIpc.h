@@ -130,12 +130,23 @@ int baldur_ufs_read_wifi_fw(const char *fw_key, uint8_t **out_buf, size_t *out_l
 int baldur_ufs_read_bt_fw(const char *req_name, uint8_t **out_buf, size_t *out_len);
 int baldur_ufs_read_vendor_fw(const char *fw_name, uint8_t **out_buf, size_t *out_len);
 
-/* First thermal tier in whole degrees C. Both values must be 55..95, or
- * (0, 0) to restore 95/95. Invalid pairs leave the live policy unchanged. */
+/* First thermal tier in whole degrees C. Both values must be 55..120, or
+ * (0, 0) to restore 110/110. Invalid pairs leave the live policy unchanged. */
 int      baldur_thermal_configure(uint32_t cpu_c, uint32_t gpu_c);
 uint32_t baldur_thermal_settings(void);  /* cpu_c | (gpu_c << 8) */
 int32_t  baldur_cpu_temp_dc(void);       /* hottest TSENS point in 0.1 C, -1000 if unavailable */
 uint32_t baldur_cpu_thermal_tier(void);  /* 0..3, latest governor sample */
+
+/* ---- Persistent Warm-Reset Flight Recorder (0xFDEF0000 inside cont_splash gap) ---- */
+size_t baldur_get_last_flight(char *buf, size_t cap);
+void   baldur_flight_record_heartbeat(uint64_t uptime_ms,
+                                      int32_t cpu_dc, int32_t gpu_dc,
+                                      uint32_t d0_mhz, uint32_t d1_mhz,
+                                      uint32_t gpu_cap_mhz,
+                                      uint32_t cpu_tier, uint32_t gpu_tier,
+                                      int32_t batt_mv, int32_t batt_ma,
+                                      int ext_pwr, uint32_t eff_mode);
+void   baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring_cap);
 
 /* ---- SM8850P Oryon Dual-Cluster SCMI CPUFreq ---- */
 void   baldur_cpufreq_schedule_start(void);

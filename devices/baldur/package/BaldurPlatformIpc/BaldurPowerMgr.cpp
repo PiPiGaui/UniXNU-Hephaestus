@@ -14,6 +14,9 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#ifdef KERNEL
+#include <sys/sysctl.h>
+#endif
 
 #include "BaldurHardware.h"
 #include "BaldurGccArbiter.h"
@@ -133,6 +136,126 @@ static char     gBootResetReason[256] = {};
 static uint32_t gBootResetLogged = 0U;
 static uint32_t gRscTimeoutCount = 0U;
 static RegWin   gTlmmWin  = {};
+
+/* Persistent 16 KiB Warm-Reset Flight Recorder at 0xFDEF0000 inside cont_splash unused gap
+ * [0xFDEE0000, 0xFDF00000) — strictly above cursor slots (0xFDE20000..0xFDEE0000) and
+ * strictly below DP overlay slot 0 (0xFDF00000). Preserved across warm reset. */
+constexpr uint64_t kFlightRecPa         = 0xFDEF0000ULL;
+constexpr uint32_t kFlightRecSize       = 0x00004000U;
+constexpr uint32_t kFlightMagicLive     = 0x424C4652U; /* "BLFR" */
+constexpr uint32_t kFlightMagicPanic    = 0x424C504EU; /* "BLPN" */
+constexpr uint32_t kFlightVersion       = 1U;
+constexpr uint32_t kFlightPanicCap      = 8192U;
+
+struct BaldurFlightRec {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t seq;
+	uint32_t panic_flag;
+	uint64_t uptime_ms;
+	int32_t  cpu_dc;
+	int32_t  gpu_dc;
+	uint32_t d0_mhz;
+	uint32_t d1_mhz;
+	uint32_t gpu_cap_mhz;
+	uint32_t cpu_tier;
+	uint32_t gpu_tier;
+	int32_t  batt_mv;
+	int32_t  batt_ma;
+	int32_t  ext_pwr;
+	uint32_t eff_mode;
+	uint32_t panic_len;
+	uint32_t checksum;
+	uint32_t reserved[10];
+	char     panic_text[kFlightPanicCap];
+};
+static_assert(sizeof(BaldurFlightRec) <= kFlightRecSize, "Flight recorder exceeds 16 KiB slot");
+
+static RegWin              gFlightWin = {};
+static volatile BaldurFlightRec *gFlightRec = nullptr;
+static BaldurFlightRec     gFlightPrevScratch{};
+static char                gLastFlightSummary[1024] = {};
+
+static uint32_t flightChecksumParts(const BaldurFlightRec &r, const char *text, uint32_t n) {
+	uint32_t h = 0x811C9DC5U;
+	auto mix = [&h](uint32_t v) { h ^= v; h *= 0x01000193U; };
+	mix(r.magic); mix(r.version); mix(r.seq); mix(r.panic_flag);
+	mix(static_cast<uint32_t>(r.uptime_ms));
+	mix(static_cast<uint32_t>(r.uptime_ms >> 32));
+	mix(static_cast<uint32_t>(r.cpu_dc)); mix(static_cast<uint32_t>(r.gpu_dc));
+	mix(r.d0_mhz); mix(r.d1_mhz); mix(r.gpu_cap_mhz);
+	mix(r.cpu_tier); mix(r.gpu_tier);
+	mix(static_cast<uint32_t>(r.batt_mv)); mix(static_cast<uint32_t>(r.batt_ma));
+	mix(static_cast<uint32_t>(r.ext_pwr)); mix(r.eff_mode); mix(r.panic_len);
+	for (uint32_t i = 0; i < n; ++i) {
+		h ^= static_cast<uint8_t>(text[i]);
+		h *= 0x01000193U;
+	}
+	return h;
+}
+
+static void initFlightRecorderOnce() {
+	if (gFlightRec) return;
+	IODeviceMemory *m = IODeviceMemory::withRange(kFlightRecPa, kFlightRecSize);
+	if (!m) return;
+	gFlightWin.map = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+	m->release();
+	if (!gFlightWin.map) return;
+	gFlightWin.va = reinterpret_cast<volatile uint8_t *>(gFlightWin.map->getVirtualAddress());
+	if (!gFlightWin.va) return;
+	auto *rec = reinterpret_cast<volatile BaldurFlightRec *>(gFlightWin.va);
+
+	/* Snapshot previous boot record into BSS (zero stack bloat) before re-arming. */
+	BaldurFlightRec &prev = gFlightPrevScratch;
+	memset(&prev, 0, sizeof(prev));
+	const uint32_t mag = rec->magic;
+	const uint32_t ver = rec->version;
+	if ((mag == kFlightMagicLive || mag == kFlightMagicPanic) && ver == kFlightVersion) {
+		const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(rec);
+		uint8_t *dst = reinterpret_cast<uint8_t *>(&prev);
+		for (size_t i = 0; i < sizeof(prev); ++i) dst[i] = src[i];
+		const uint32_t plen = prev.panic_len <= kFlightPanicCap ? prev.panic_len : 0U;
+		if (prev.panic_len <= kFlightPanicCap && flightChecksumParts(prev, prev.panic_text, plen) == prev.checksum) {
+			const char *kind = (prev.magic == kFlightMagicPanic || prev.panic_flag) ? "panic" : "heartbeat";
+			int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
+			    "prev=%s seq=%u up_ms=%llu cpu_dC=%d gpu_dC=%d d0/d1=%u/%u gpu_cap=%u "
+			    "tier=%u/%u batt=%dmV/%dmA ext=%d eff=%u plen=%u",
+			    kind, prev.seq, (unsigned long long)prev.uptime_ms,
+			    prev.cpu_dc, prev.gpu_dc, prev.d0_mhz, prev.d1_mhz, prev.gpu_cap_mhz,
+			    prev.cpu_tier, prev.gpu_tier, prev.batt_mv, prev.batt_ma,
+			    prev.ext_pwr, prev.eff_mode, prev.panic_len);
+			if (off > 0 && static_cast<size_t>(off) + 8U < sizeof(gLastFlightSummary) &&
+			    prev.panic_flag && prev.panic_len > 0U) {
+				off += snprintf(gLastFlightSummary + off, sizeof(gLastFlightSummary) - static_cast<size_t>(off), " | ");
+				uint32_t avail = static_cast<uint32_t>(sizeof(gLastFlightSummary) - static_cast<size_t>(off) - 1U);
+				uint32_t start = prev.panic_len > avail ? (prev.panic_len - avail) : 0U;
+				for (uint32_t i = start; i < prev.panic_len && static_cast<size_t>(off) + 1U < sizeof(gLastFlightSummary); ++i) {
+					char ch = prev.panic_text[i];
+					if (ch == '\r' || ch == '\n') ch = ' ';
+					else if (ch < 0x20 || ch > 0x7e) ch = '.';
+					gLastFlightSummary[off++] = ch;
+				}
+				gLastFlightSummary[off] = '\0';
+			}
+			baldur_boot_log("BALDUR-FLIGHT: %s\n", gLastFlightSummary);
+		} else {
+			snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=corrupt magic=0x%08x ver=%u", mag, ver);
+		}
+	} else {
+		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x", mag);
+	}
+
+	/* Arm live slot for current boot. */
+	rec->magic = kFlightMagicLive;
+	rec->version = kFlightVersion;
+	rec->seq = 0U;
+	rec->panic_flag = 0U;
+	rec->uptime_ms = 0ULL;
+	rec->panic_len = 0U;
+	rec->checksum = 0U;
+	__asm__ volatile("dsb sy" ::: "memory");
+	__atomic_store_n(&gFlightRec, rec, __ATOMIC_RELEASE);
+}
 static RegWin   gGccWin   = {};
 static RegWin   gSpmiObsWin = {};
 static bool     gSpmiObsIsV8 = false;
@@ -306,7 +429,13 @@ bool rscTransferLocked(volatile uint8_t *rsc, const uint32_t *addrs, const uint3
 		if (rd32(rsc, tcs + offStat) == 1U) { idle = true; break; }
 		IODelay(2);
 	}
-	if (!idle) return false;
+	if (!idle) {
+		const uint32_t n = __atomic_add_fetch(&gRscTimeoutCount, 1U, __ATOMIC_RELAXED);
+		if (n <= 8U || (n % 32U) == 0U) {
+			baldur_boot_log("BALDUR-PWR: RSC busy #%u a0=0x%x\n", n, addrs[0]);
+		}
+		return false;
+	}
 
 	const uint32_t oldIrqEn = rd32(rsc, tcs + offIrqEn);
 	wr32(rsc, tcs + offIrqEn, oldIrqEn & ~1U);
@@ -835,7 +964,119 @@ baldur_log_boot_reset_reason_once(void)
 	         r08[0], r08[1], r08[2], r08[3], r08[4], r08[5], r08[6], r08[7],
 	         rC0[0], rC0[1], rC0[2], rC0[3], rC0[4], rC0[5], rC0[6], rC0[7], rC0[8], rC0[9],
 	         hlosRt, hlosLat, sdam48, (unsigned)(sdam48 >> 1), smSrc, smHi, smLo);
+	initFlightRecorderOnce();
 }
+
+extern "C" size_t
+baldur_get_last_flight(char *buf, size_t cap)
+{
+	if (!buf || cap == 0U || gLastFlightSummary[0] == '\0') {
+		return 0U;
+	}
+	return strlcpy(buf, gLastFlightSummary, cap);
+}
+
+extern "C" void
+baldur_flight_record_heartbeat(uint64_t uptime_ms,
+                               int32_t cpu_dc, int32_t gpu_dc,
+                               uint32_t d0_mhz, uint32_t d1_mhz,
+                               uint32_t gpu_cap_mhz,
+                               uint32_t cpu_tier, uint32_t gpu_tier,
+                               int32_t batt_mv, int32_t batt_ma,
+                               int ext_pwr, uint32_t eff_mode)
+{
+	volatile BaldurFlightRec *rec = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
+	if (!rec || rec->panic_flag) return;
+	const uint32_t seq = rec->seq + 1U;
+	uint32_t h = 0x811C9DC5U;
+	auto mix = [&h](uint32_t v) { h ^= v; h *= 0x01000193U; };
+	mix(kFlightMagicLive); mix(kFlightVersion); mix(seq); mix(0U);
+	mix(static_cast<uint32_t>(uptime_ms));
+	mix(static_cast<uint32_t>(uptime_ms >> 32));
+	mix(static_cast<uint32_t>(cpu_dc)); mix(static_cast<uint32_t>(gpu_dc));
+	mix(d0_mhz); mix(d1_mhz); mix(gpu_cap_mhz);
+	mix(cpu_tier); mix(gpu_tier);
+	mix(static_cast<uint32_t>(batt_mv)); mix(static_cast<uint32_t>(batt_ma));
+	mix(static_cast<uint32_t>(ext_pwr)); mix(eff_mode); mix(0U);
+
+	rec->magic       = kFlightMagicLive;
+	rec->version     = kFlightVersion;
+	rec->seq         = seq;
+	rec->panic_flag  = 0U;
+	rec->uptime_ms   = uptime_ms;
+	rec->cpu_dc      = cpu_dc;
+	rec->gpu_dc      = gpu_dc;
+	rec->d0_mhz      = d0_mhz;
+	rec->d1_mhz      = d1_mhz;
+	rec->gpu_cap_mhz = gpu_cap_mhz;
+	rec->cpu_tier    = cpu_tier;
+	rec->gpu_tier    = gpu_tier;
+	rec->batt_mv     = batt_mv;
+	rec->batt_ma     = batt_ma;
+	rec->ext_pwr     = ext_pwr;
+	rec->eff_mode    = eff_mode;
+	rec->panic_len   = 0U;
+	rec->checksum    = h;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" void
+baldur_flight_record_panic(const uint8_t *ring, uint32_t ring_pos, uint32_t ring_cap)
+{
+	volatile BaldurFlightRec *rec = __atomic_load_n(&gFlightRec, __ATOMIC_ACQUIRE);
+	if (!rec || !ring || ring_cap == 0U || (ring_cap & (ring_cap - 1U)) != 0U) return;
+	const uint32_t mask = ring_cap - 1U;
+	uint32_t n = ring_pos < ring_cap ? ring_pos : ring_cap;
+	if (n > kFlightPanicCap) n = kFlightPanicCap;
+	const uint32_t start = ring_pos - n;
+	const uint32_t seq = rec->seq + 1U;
+	const uint64_t up  = rec->uptime_ms;
+	const int32_t  cdc = rec->cpu_dc, gdc = rec->gpu_dc;
+	const uint32_t d0  = rec->d0_mhz, d1 = rec->d1_mhz, gcap = rec->gpu_cap_mhz;
+	const uint32_t ct  = rec->cpu_tier, gt = rec->gpu_tier, eff = rec->eff_mode;
+	const int32_t  bmv = rec->batt_mv, bma = rec->batt_ma, ext = rec->ext_pwr;
+
+	uint32_t h = 0x811C9DC5U;
+	auto mix = [&h](uint32_t v) { h ^= v; h *= 0x01000193U; };
+	mix(kFlightMagicPanic); mix(kFlightVersion); mix(seq); mix(1U);
+	mix(static_cast<uint32_t>(up)); mix(static_cast<uint32_t>(up >> 32));
+	mix(static_cast<uint32_t>(cdc)); mix(static_cast<uint32_t>(gdc));
+	mix(d0); mix(d1); mix(gcap); mix(ct); mix(gt);
+	mix(static_cast<uint32_t>(bmv)); mix(static_cast<uint32_t>(bma));
+	mix(static_cast<uint32_t>(ext)); mix(eff); mix(n);
+	for (uint32_t i = 0; i < n; ++i) {
+		uint8_t ch = ring[(start + i) & mask];
+		rec->panic_text[i] = static_cast<char>(ch);
+		h ^= ch;
+		h *= 0x01000193U;
+	}
+	rec->magic      = kFlightMagicPanic;
+	rec->version    = kFlightVersion;
+	rec->seq        = seq;
+	rec->panic_flag = 1U;
+	rec->panic_len  = n;
+	rec->checksum   = h;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+#ifdef KERNEL
+static int
+baldur_last_flight_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[1024];
+	size_t n = baldur_get_last_flight(buf, sizeof(buf));
+	if (n == 0U) {
+		const char empty[] = "none";
+		return SYSCTL_OUT(req, empty, sizeof(empty));
+	}
+	return SYSCTL_OUT(req, buf, n + 1U);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_last_flight, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, baldur_last_flight_read, "A",
+    "Persistent previous-boot heartbeat or panic tail captured across warm reset");
+#endif
 
 extern "C" size_t
 baldur_get_boot_reset_reason(char *buf, size_t cap)
