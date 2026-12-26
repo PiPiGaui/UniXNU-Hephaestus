@@ -399,6 +399,8 @@ wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
 	for (size_t z = 0; z < sizeof(*g); z++) ((uint8_t *)g)[z] = 0U;
 	g->mode = mode;
 	g->tier1_c = WUJI_THERM_TIER1_ENTER_DC / 10;
+	g->batt_small_cap_pct = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
+	g->eff_power_mode = WUJI_SCHED_PROFILE_AC;
 	for (uint32_t d = 0U; d < WUJI_SCMI_MAX_DOMAINS; d++) {
 		g->dom_temp_dc[d] = WUJI_TSENS_INVALID_DC;
 	}
@@ -468,6 +470,10 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 
 	const bool screen_off = (thermal_flags & WUJI_THERM_SCREEN_OFF) != 0U;
 	const bool adaptive = g->mode == 3U && !g->legacy_boost;
+	const bool on_battery = (thermal_flags & WUJI_THERM_ON_BATTERY) != 0U;
+	const bool legacy_prof = (thermal_flags & WUJI_THERM_PROFILE_LEGACY) != 0U;
+	g->eff_power_mode = legacy_prof ? WUJI_SCHED_PROFILE_LEGACY
+	    : (on_battery ? WUJI_SCHED_PROFILE_BATTERY : WUJI_SCHED_PROFILE_AC);
 	const bool gpu_was_active = g->gpu_hold_until_ms && now_ms <= g->gpu_hold_until_ms;
 	bool touch_start = false;
 
@@ -553,6 +559,8 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	if (screen_off) {
 		g->disp_hold_until_ms = 0ULL;
 		g->ext_hold_until_ms = 0ULL;
+		g->batt_unlock_until_ms = 0ULL;
+		g->batt_small_unlocked = 0U;
 	} else {
 		if ((thermal_flags & WUJI_THERM_DISP_ACTIVE) != 0U) {
 			g->disp_hold_until_ms = now_ms + 200ULL;
@@ -600,6 +608,25 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 	bool disp_active  = disp_policy && !screen_off && g->disp_hold_until_ms != 0ULL && now_ms <= g->disp_hold_until_ms;
 	bool ext_active   = disp_policy && !screen_off && g->ext_hold_until_ms != 0ULL && now_ms <= g->ext_hold_until_ms;
 
+	/* R161 battery frame-rate-first escape hatch: keep small cluster capped to save
+	 * power while Prime handles UI, but immediately unlock small cluster to 100% whenever
+	 * frame delivery / Prime saturation needs it. Never sacrifice frame rate for power. */
+	const uint32_t prime_busy_in = (num_domains > 1U && cluster_busy_pm != NULL)
+	    ? ((cluster_busy_pm[1] > 1000U) ? 1000U : (uint32_t)cluster_busy_pm[1]) : 0U;
+	if (!screen_off && on_battery && !legacy_prof && tier == 0U &&
+	    (gpu_heavy ||
+	     (prime_busy_in >= 650U && (disp_active || ext_active || touch_active || gpu_active)) ||
+	     prime_busy_in >= 850U)) {
+		g->batt_unlock_until_ms = now_ms + 200ULL;
+	}
+	const bool batt_small_unlocked = !screen_off && on_battery && !legacy_prof &&
+	    g->batt_unlock_until_ms != 0ULL && now_ms <= g->batt_unlock_until_ms;
+	g->batt_small_unlocked = batt_small_unlocked ? 1U : 0U;
+	uint32_t batt_cap_pct = g->batt_small_cap_pct;
+	if (batt_cap_pct == 0U) batt_cap_pct = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
+	if (batt_cap_pct < WUJI_BATT_SMALL_CAP_MIN_PCT) batt_cap_pct = WUJI_BATT_SMALL_CAP_MIN_PCT;
+	if (batt_cap_pct > WUJI_BATT_SMALL_CAP_MAX_PCT) batt_cap_pct = WUJI_BATT_SMALL_CAP_MAX_PCT;
+
 	const uint64_t step_down_ms = (adaptive && (touch_active || disp_active || ext_active)) ? 100ULL : 60ULL;
 	const bool can_step_down = (now_ms >= g->last_step_down_ms + step_down_ms);
 	bool any_step_down = false;
@@ -630,27 +657,41 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				want = cur;
 			}
 		} else {
-			/* R160 non-conservative <95C interactive floors while keeping idle busy<150 at OPP0. */
+			/* R161 dual-profile DVFS:
+			 * - AC / Bypass (!on_battery && !legacy): aggressive 2 Prime + 6 Small release (<95 C).
+			 * - Battery (on_battery && !legacy): Prime stays frame-rate-first, Small capped
+			 *   (default 65%) with automatic 100% FPS-first unlock under Prime/frame pressure.
+			 * - Legacy (legacy_prof): exact R160 floors/thresholds for A/B rollback. */
+			const bool ac_aggr = !legacy_prof && !on_battery;
+			const bool batt_small = !legacy_prof && on_battery && d == 0U && !batt_small_unlocked;
+			const bool batt_prime = !legacy_prof && on_battery && d == 1U;
 			uint32_t inter_floor = 0U;
 			if (gpu_heavy) {
-				inter_floor = adaptive
-				    ? ((d == 0U) ? ((top * 80U) / 100U) : ((top * 85U) / 100U))
+				const uint32_t p = ac_aggr ? (d == 0U ? 85U : 90U)
+				    : (batt_small ? 70U : (batt_prime ? 88U : (d == 0U ? 80U : 85U)));
+				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 75U) / 100U) : ((top * 80U) / 100U));
 			} else if (touch_active) {
-				inter_floor = adaptive
-				    ? ((d == 0U) ? ((top * 65U) / 100U) : ((top * 75U) / 100U))
+				const uint32_t p = ac_aggr ? (d == 0U ? 70U : 80U)
+				    : (batt_small ? 50U : (batt_prime ? 78U : (d == 0U ? 65U : 75U)));
+				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 65U) / 100U));
 			} else if (gpu_active) {
-				inter_floor = adaptive
-				    ? ((d == 0U) ? ((top * 50U) / 100U) : ((top * 60U) / 100U))
+				const uint32_t p = ac_aggr ? (d == 0U ? 55U : 65U)
+				    : (batt_small ? 40U : (batt_prime ? 62U : (d == 0U ? 50U : 60U)));
+				inter_floor = adaptive ? ((top * p) / 100U)
 				    : ((d == 0U) ? ((top * 40U) / 100U) : ((top * 48U) / 100U));
 			}
 			if ((disp_active || ext_active) && dtier <= 1U &&
 			    (busy >= WUJI_CPUFREQ_BUSY_MIN_PM || touch_active)) {
+				const uint32_t ep = ac_aggr ? (d == 0U ? 75U : 78U)
+				    : (batt_small ? 58U : (batt_prime ? 75U : (d == 0U ? 72U : 70U)));
+				const uint32_t dp = ac_aggr ? (d == 0U ? 65U : 68U)
+				    : (batt_small ? 50U : (batt_prime ? 65U : (d == 0U ? 62U : 60U)));
 				const uint32_t disp_floor = ext_active
-				    ? (adaptive ? ((d == 0U) ? ((top * 72U) / 100U) : ((top * 70U) / 100U))
+				    ? (adaptive ? ((top * ep) / 100U)
 				                : ((d == 0U) ? ((top * 65U) / 100U) : ((top * 60U) / 100U)))
-				    : (adaptive ? ((d == 0U) ? ((top * 62U) / 100U) : ((top * 60U) / 100U))
+				    : (adaptive ? ((top * dp) / 100U)
 				                : ((d == 0U) ? ((top * 55U) / 100U) : ((top * 50U) / 100U)));
 				if (disp_floor > inter_floor) inter_floor = disp_floor;
 			}
@@ -675,26 +716,27 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			}
 
 			if (adaptive) {
-				/* Keep launch (120 ms) and active UI bridge (64 ms, covering touch, GPU,
-				 * and USB/BT mouse display swaps) independent of the sampling period. */
+				const uint64_t launch_ms = ac_aggr ? 160ULL : (batt_prime ? 140ULL : 120ULL);
+				const uint64_t bridge_ms = ac_aggr ? 80ULL : 64ULL;
 				if (touch_start || (gpu_heavy && !gpu_was_active && !touch_active)) {
-					g->peak_until_ms[d] = now_ms + 120ULL;
+					g->peak_until_ms[d] = now_ms + launch_ms;
 				} else if ((touch_active || gpu_heavy || disp_active || ext_active) &&
-				           busy >= 450U && g->peak_until_ms[d] < now_ms + 64ULL) {
-					g->peak_until_ms[d] = now_ms + 64ULL;
+				           busy >= 450U && g->peak_until_ms[d] < now_ms + bridge_ms) {
+					g->peak_until_ms[d] = now_ms + bridge_ms;
 				}
-				const uint32_t hi_busy = (dtier == 0U) ? 600U : 700U;
+				const uint32_t hi_busy = (dtier == 0U)
+				    ? (ac_aggr ? (d == 0U ? 550U : 500U)
+				       : (batt_small ? 700U : (batt_prime ? 550U : 600U)))
+				    : 700U;
 				if (busy >= hi_busy || now_ms < g->peak_until_ms[d]) {
 					demand = top;
 				} else if (busy < 500U && inter_floor) {
-					/* Ramp the interactive floor between 15% and 50% busy.
-					 * A hard threshold here makes a lightly loaded sibling
-					 * bounce between two widely separated OPPs. */
-					uint32_t low = top * (d == 0U ? 45U : 38U) / 100U;
+					/* Ramp the interactive floor between 15% and 50% busy. */
+					uint32_t low = top * (d == 0U ? (batt_small ? 32U : 45U) : (ac_aggr ? 45U : 38U)) / 100U;
 					if ((disp_active || ext_active) && dtier <= 1U && busy >= WUJI_CPUFREQ_BUSY_MIN_PM) {
 						low = ext_active
-						    ? (top * (d == 0U ? 65U : 58U) / 100U)
-						    : (top * (d == 0U ? 58U : 52U) / 100U);
+						    ? (top * (d == 0U ? (batt_small ? 48U : 65U) : (ac_aggr ? 65U : 58U)) / 100U)
+						    : (top * (d == 0U ? (batt_small ? 40U : 58U) : (ac_aggr ? 58U : 52U)) / 100U);
 					}
 					const uint32_t load = busy > WUJI_CPUFREQ_BUSY_MIN_PM ? busy - WUJI_CPUFREQ_BUSY_MIN_PM : 0U;
 					if (inter_floor > low)
@@ -714,6 +756,12 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 			if (inter_floor > target_floor) target_floor = inter_floor;
 			if (demand > target_floor) target_floor = demand;
 
+			/* Battery small-core cap (bypassed automatically by batt_small_unlocked for FPS). */
+			if (batt_small) {
+				uint32_t scap = (top * batt_cap_pct) / 100U;
+				if (target_floor > scap) target_floor = scap;
+			}
+
 			if (target_floor >= cur) {
 				want = target_floor;
 			} else if (can_step_down) {
@@ -723,6 +771,11 @@ wuji_cpufreq_gov_step_ex(struct wuji_cpufreq_gov *g,
 				any_step_down = true;
 			} else {
 				want = cur;
+			}
+			/* Hard cap on battery small cluster when not unlocked (prevents lingering above cap). */
+			if (batt_small) {
+				uint32_t scap = (top * batt_cap_pct) / 100U;
+				if (want > scap) want = scap;
 			}
 		}
 
@@ -892,4 +945,92 @@ baldur_edge_fixpri_ctrl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_edge_fixpri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, baldur_edge_fixpri_ctrl, "I",
     "This boot only: route user-space FIXPRI threads to Prime cluster (0=E, 1=Prime)");
+
+static uint32_t g_baldur_sched_profile = WUJI_SCHED_PROFILE_AUTO;
+static uint32_t g_baldur_batt_small_cap_pct = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
+
+uint32_t
+baldur_sched_profile_get(void)
+{
+	return __atomic_load_n(&g_baldur_sched_profile, __ATOMIC_ACQUIRE);
+}
+
+void
+baldur_sched_profile_set(uint32_t value)
+{
+	if (value > WUJI_SCHED_PROFILE_LEGACY) value = WUJI_SCHED_PROFILE_AUTO;
+	__atomic_store_n(&g_baldur_sched_profile, value, __ATOMIC_RELEASE);
+}
+
+uint32_t
+baldur_batt_small_cap_pct_get(void)
+{
+	return __atomic_load_n(&g_baldur_batt_small_cap_pct, __ATOMIC_ACQUIRE);
+}
+
+void
+baldur_batt_small_cap_pct_set(uint32_t pct)
+{
+	if (pct == 0U) pct = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
+	if (pct < WUJI_BATT_SMALL_CAP_MIN_PCT) pct = WUJI_BATT_SMALL_CAP_MIN_PCT;
+	if (pct > WUJI_BATT_SMALL_CAP_MAX_PCT) pct = WUJI_BATT_SMALL_CAP_MAX_PCT;
+	__atomic_store_n(&g_baldur_batt_small_cap_pct, pct, __ATOMIC_RELEASE);
+}
+
+static int
+baldur_sched_profile_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)baldur_sched_profile_get(), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value < 0 || (uint32_t)value > WUJI_SCHED_PROFILE_LEGACY) return EINVAL;
+	baldur_sched_profile_set((uint32_t)value);
+	baldur_cpufreq_wake_now();
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sched_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_sched_profile_ctrl, "I",
+    "This boot only: power-aware scheduling profile (0=auto, 1=AC/bypass, 2=battery, 3=legacy)");
+
+static int
+baldur_batt_small_cap_ctrl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int value = (int)baldur_batt_small_cap_pct_get(), changed = 0;
+	if (req->newptr && req->newlen != sizeof(value)) return EINVAL;
+	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (err || !changed) return err;
+	if (value != 0 && (value < (int)WUJI_BATT_SMALL_CAP_MIN_PCT || value > (int)WUJI_BATT_SMALL_CAP_MAX_PCT)) {
+		return EINVAL;
+	}
+	baldur_batt_small_cap_pct_set((uint32_t)value);
+	baldur_cpufreq_wake_now();
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_batt_small_cap_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, baldur_batt_small_cap_ctrl, "I",
+    "This boot only: battery small-cluster OPP cap % (40..100, 0=default 65; auto-unlocks for FPS)");
+
+extern size_t baldur_sched_format_status(char *buf, size_t cap) __attribute__((weak_import));
+
+static int
+baldur_sched_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[256];
+	size_t n = baldur_sched_format_status ? baldur_sched_format_status(text, sizeof(text)) : 0U;
+	if (n == 0U) {
+		const char empty[] = "ready=0";
+		return SYSCTL_OUT(req, empty, sizeof(empty));
+	}
+	return SYSCTL_OUT(req, text, n + 1U);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, baldur_sched_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, baldur_sched_status_read, "A",
+    "Baldur power-aware scheduler status (profile, effective mode, external/bypass, caps, unlock, MHz)");
 #endif /* KERNEL */

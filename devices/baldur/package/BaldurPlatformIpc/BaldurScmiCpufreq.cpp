@@ -21,6 +21,10 @@ void baldur_a840_kick_touch(void) __attribute__((weak_import));
 uint64_t baldur_panel_swaps(void) __attribute__((weak_import));
 uint64_t baldur_dp_latches(uint64_t *underruns) __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern int baldur_power_source_state(void) __attribute__((weak_import));
+extern int baldur_power_bypass_active(void) __attribute__((weak_import));
+extern uint32_t baldur_edge_active_mode __attribute__((weak_import));
+extern void baldur_edge_apply_mode(uint32_t mode) __attribute__((weak_import));
 uint64_t baldur_cpu_idle_ticks(int cpu);
 bool baldur_cpu_tsens_snapshot(uint64_t at, int32_t hot[2], int32_t channel[2],
                                uint32_t valid[2], int32_t *dc, uint32_t *tier);
@@ -77,6 +81,7 @@ struct BaldurCpuFreqState {
 	uint32_t            peak[WUJI_SCMI_MAX_DOMAINS];
 	GovernorWindow      window;
 	bool                wasAsleep;
+	uint8_t             lastEffPowerMode;
 	int32_t             probeRc;
 	int32_t             lastScmiSt;
 	uint32_t            protoVer;
@@ -276,6 +281,14 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		if (PE_parse_boot_argn("baldur-therm-c", &thermBootC, sizeof(thermBootC))) {
 			(void)baldur_thermal_configure(thermBootC, thermBootC);
 		}
+		uint32_t schedProfBoot = WUJI_SCHED_PROFILE_AUTO;
+		if (PE_parse_boot_argn("baldur-sched-profile", &schedProfBoot, sizeof(schedProfBoot))) {
+			baldur_sched_profile_set(schedProfBoot);
+		}
+		uint32_t battSmallCapBoot = WUJI_BATT_SMALL_CAP_DEFAULT_PCT;
+		if (PE_parse_boot_argn("baldur-batt-small-cap", &battSmallCapBoot, sizeof(battSmallCapBoot))) {
+			baldur_batt_small_cap_pct_set(battSmallCapBoot);
+		}
 		uint32_t legacyBoost = 0;
 		PE_parse_boot_argn("tb-cpu-r27", &legacyBoost, sizeof(legacyBoost));
 		gCf.gov.legacy_boost = legacyBoost == 1U;
@@ -358,6 +371,27 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 	tflags |= wuji_cpufreq_tsens_flags(&gCf.gov, valid[0] | (valid[1] << 16), hottestBit);
 	if ((__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1U) != 0U) {
 		tflags |= WUJI_THERM_SCREEN_OFF;
+	}
+	const uint32_t reqProf = baldur_sched_profile_get();
+	const int extState = baldur_power_source_state ? baldur_power_source_state() : -1;
+	const int bypassOn = baldur_power_bypass_active ? baldur_power_bypass_active() : 0;
+	const uint8_t effMode = (reqProf == WUJI_SCHED_PROFILE_AUTO)
+	    ? ((extState == 0) ? (uint8_t)WUJI_SCHED_PROFILE_BATTERY : (uint8_t)WUJI_SCHED_PROFILE_AC)
+	    : (uint8_t)reqProf;
+	if (effMode == WUJI_SCHED_PROFILE_BATTERY) {
+		tflags |= WUJI_THERM_ON_BATTERY;
+	} else if (effMode == WUJI_SCHED_PROFILE_LEGACY) {
+		tflags |= WUJI_THERM_PROFILE_LEGACY;
+	}
+	gCf.gov.batt_small_cap_pct = (uint8_t)baldur_batt_small_cap_pct_get();
+	if (effMode != gCf.lastEffPowerMode) {
+		if (baldur_edge_apply_mode) {
+			baldur_edge_apply_mode(effMode);
+		}
+		baldur_boot_log("BALDUR-SCHED: mode=%u->%u req=%u ext=%d bypass=%d small_cap=%u%%\n",
+		                (unsigned)gCf.lastEffPowerMode, (unsigned)effMode, (unsigned)reqProf,
+		                extState, bypassOn, (unsigned)gCf.gov.batt_small_cap_pct);
+		gCf.lastEffPowerMode = effMode;
 	}
 
 	const uint64_t sample = mach_absolute_time(), now = nowMs();
@@ -540,10 +574,11 @@ void govCallback(thread_call_param_t, thread_call_param_t)
 		       gCf.busy[0], gCf.busy[1], gCf.domains[0].cur_mhz, gCf.domains[1].cur_mhz,
 		       gCf.domains[0].hw_get_raw, gCf.domains[1].hw_get_raw, gCf.peak[0], gCf.peak[1],
 		       gCf.cpuTempDc[0], gCf.cpuTempDc[1], gCf.gov.therm_tier, touchEv, gCf.gov.set_err);
-		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u sub12ms=%u held_cooling=%u\n",
+		printf("BALDUR-CPUFREQ: mean_MHz=%u/%u top_pm=%u/%u limit_pm=%u samples=%u gap_us=%u kick_us=%u r27=%u sub12ms=%u held_cooling=%u pm=%u ulk=%u\n",
 		       ratio(w.mhzUs[0], w.readUs[0]), ratio(w.mhzUs[1], w.readUs[1]),
 		       ratio(w.topUs[0] * 1000U, w.readUs[0]), ratio(w.topUs[1] * 1000U, w.readUs[1]),
-		       ratio(w.limitedUs * 1000U, w.sampleUs), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost, w.sub12ms, w.heldCooling);
+		       ratio(w.limitedUs * 1000U, w.sampleUs), w.samples, w.maxGapUs, w.maxKickUs, gCf.gov.legacy_boost, w.sub12ms, w.heldCooling,
+		       (unsigned)gCf.gov.eff_power_mode, (unsigned)gCf.gov.batt_small_unlocked);
 		w = {};
 		gCf.reportAt = now;
 		gCf.peak[0] = gCf.peak[1] = 0;
@@ -755,4 +790,25 @@ baldur_cpufreq_format_diag(char *buf, size_t cap)
 	                 gCf.numDomains > 1U ? gCf.domains[1].cur_mhz : 0U,
 	                 (int)gCf.cpuTempDc[0], (int)gCf.cpuTempDc[1], (unsigned)gCf.gov.therm_tier);
 	return (n > 0) ? ((size_t)n < cap ? (size_t)n : cap - 1U) : 0U;
+}
+
+extern "C" size_t
+baldur_sched_format_status(char *buf, size_t cap)
+{
+	if (!buf || cap < 32U) return 0U;
+	const uint32_t req = baldur_sched_profile_get();
+	const int ext = baldur_power_source_state ? baldur_power_source_state() : -1;
+	const int byp = baldur_power_bypass_active ? baldur_power_bypass_active() : 0;
+	const uint32_t emode = (&baldur_edge_active_mode != nullptr)
+	    ? __atomic_load_n(&baldur_edge_active_mode, __ATOMIC_ACQUIRE) : 0U;
+	int n = snprintf(buf, cap,
+	    "profile=%u eff=%u ext=%d bypass=%d edge=%u d0_cap_pct=%u small_unlock=%u "
+	    "d0_mhz=%u d1_mhz=%u busy=%u/%u tier=%u/%u/%u",
+	    (unsigned)req, (unsigned)gCf.gov.eff_power_mode, ext, byp, (unsigned)emode,
+	    (unsigned)baldur_batt_small_cap_pct_get(), (unsigned)gCf.gov.batt_small_unlocked,
+	    gCf.domains[0].cur_mhz, gCf.numDomains > 1U ? gCf.domains[1].cur_mhz : 0U,
+	    (unsigned)gCf.busy[0], (unsigned)gCf.busy[1],
+	    (unsigned)gCf.gov.therm_tier, (unsigned)gCf.gov.dom_tier[0], (unsigned)gCf.gov.dom_tier[1]);
+	if (n <= 0) return 0U;
+	return (size_t)n < cap ? (size_t)n : cap - 1U;
 }

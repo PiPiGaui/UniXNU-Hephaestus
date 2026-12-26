@@ -123,6 +123,17 @@ struct wuji_scmi_transport {
 #define WUJI_THERM_HOLD_COOL          (1U << 9)
 #define WUJI_THERM_DISP_ACTIVE        (1U << 10)
 #define WUJI_THERM_EXT_ACTIVE         (1U << 11)
+#define WUJI_THERM_ON_BATTERY         (1U << 12) /* R161: unplugged battery mode (limit small, Prime-first UI, FPS-first unlock) */
+#define WUJI_THERM_PROFILE_LEGACY     (1U << 13) /* R161: legacy R160 spread/DVFS for A/B rollback */
+
+/* R161 power-aware scheduling profile selector (hw.baldur_sched_profile). */
+#define WUJI_SCHED_PROFILE_AUTO       0U
+#define WUJI_SCHED_PROFILE_AC         1U
+#define WUJI_SCHED_PROFILE_BATTERY    2U
+#define WUJI_SCHED_PROFILE_LEGACY     3U
+#define WUJI_BATT_SMALL_CAP_DEFAULT_PCT 65U
+#define WUJI_BATT_SMALL_CAP_MIN_PCT     40U
+#define WUJI_BATT_SMALL_CAP_MAX_PCT     100U
 
 /* Joint CPU-display-thermal policy bits (hw.baldur_cpu_joint_policy, R160 default 3 = 7/3/1). */
 #define WUJI_CPU_JOINT_PER_CLUSTER_T1 (1U << 0)
@@ -173,6 +184,10 @@ struct wuji_cpufreq_gov {
 	uint32_t dom_hotspot_bit[WUJI_SCMI_MAX_DOMAINS]; /* per-cluster local hotspot channel bit */
 	uint64_t disp_hold_until_ms;                     /* display swap/latch activity hold */
 	uint64_t ext_hold_until_ms;                      /* external DP activity hold */
+	uint8_t  batt_small_cap_pct;                     /* R161: battery small-core cap % (40..100, default 65) */
+	uint8_t  batt_small_unlocked;                    /* R161: 1 when FPS-first escape hatch lifted small-core cap */
+	uint8_t  eff_power_mode;                         /* R161: 1=AC/bypass, 2=Battery, 3=Legacy */
+	uint64_t batt_unlock_until_ms;                   /* R161: hold small-core unlock for 200 ms */
 };
 
 static inline uint32_t
@@ -221,10 +236,15 @@ uint32_t wuji_cpufreq_tsens_flags_dom(struct wuji_cpufreq_gov *g, uint32_t domai
 #ifdef KERNEL
 uint32_t baldur_cpu_joint_policy_get(void);
 void     baldur_cpu_joint_policy_set(uint32_t value);
+uint32_t baldur_sched_profile_get(void);
+void     baldur_sched_profile_set(uint32_t value);
+uint32_t baldur_batt_small_cap_pct_get(void);
+void     baldur_batt_small_cap_pct_set(uint32_t pct);
 uint32_t baldur_cpufreq_get_mode(void);
 bool     baldur_cpu_util_snapshot(uint64_t *at, uint64_t *total_us,
                                   uint16_t busy_pm[WUJI_CPUFREQ_NUM_CPUS],
                                   uint64_t active_us[WUJI_CPUFREQ_NUM_CPUS]);
+size_t   baldur_sched_format_status(char *buf, size_t cap);
 #endif
 void     wuji_cpufreq_gov_init(struct wuji_cpufreq_gov *g, uint32_t mode,
                                const struct wuji_scmi_domain domains[WUJI_SCMI_MAX_DOMAINS],

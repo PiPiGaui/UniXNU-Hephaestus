@@ -129,9 +129,91 @@ int main(void) {
 
     /* Screen off clears display hold and ignores busy */
     wuji_cpufreq_gov_step_ex(&g, doms, 2, 4050, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_SCREEN_OFF | WUJI_THERM_EXT_ACTIVE, busy_hi, out);
-    assert(g.disp_hold_until_ms == 0ULL && g.ext_hold_until_ms == 0ULL);
+    assert(g.disp_hold_until_ms == 0ULL && g.ext_hold_until_ms == 0ULL && g.batt_small_unlocked == 0U);
 
-    puts("PASS CPUFREQ Joint DVFS (legacy, per-cluster T1, -6C sibling, T2/T3 wall, dom_hold_cool, disp boost, screen_off)");
+    /* 4. R161 AC/Bypass aggressive dual-cluster profile (default when !ON_BATTERY && !LEGACY) */
+    {
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        assert(g.batt_small_cap_pct == 65U);
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        uint16_t busy_ac[2] = {550, 500};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 5000, 0, 0, 500, WUJI_THERM_VALID, busy_ac, out);
+        assert(g.eff_power_mode == WUJI_SCHED_PROFILE_AC);
+        assert(out[0] == g.max_idx[0] && out[1] == g.max_idx[1]); /* hi_busy 550/500 jumps straight to 100% */
+        /* Idle stays at OPP0 even on AC */
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 5100, 0, 0, 500, WUJI_THERM_VALID, busy_idle, out);
+        assert(out[0] == 0U && out[1] == 0U);
+    }
+
+    /* 5. R161 Battery profile: cap small cluster (65%), keep Prime full-speed, auto-unlock for FPS */
+    {
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.joint_policy = WUJI_CPU_JOINT_MASK;
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        const uint32_t expected_cap = (g.max_idx[0] * 65U) / 100U;
+        /* 5a. Background heavy on small, Prime idle -> small capped at 65%, NOT unlocked */
+        uint16_t busy_bg[2] = {900, 100};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6000, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(g.eff_power_mode == WUJI_SCHED_PROFILE_BATTERY);
+        assert(g.batt_small_unlocked == 0U);
+        assert(out[0] <= expected_cap && out[0] == expected_cap);
+        /* 5b. Idle on battery -> OPP0 on both clusters */
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.joint_policy = WUJI_CPU_JOINT_MASK;
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6100, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_idle, out);
+        assert(out[0] == 0U && out[1] == 0U);
+        /* 5c. Frame-rate-first escape hatch: Prime busy >= 650 + EXT_ACTIVE -> small IMMEDIATELY unlocks to 100% */
+        uint16_t busy_fps[2] = {800, 700};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6200, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_EXT_ACTIVE, busy_fps, out);
+        assert(g.batt_small_unlocked == 1U);
+        assert(out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
+        /* Hold stays active inside 200 ms window */
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6350, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(g.batt_small_unlocked == 1U && out[0] == g.max_idx[0]);
+        /* After 200 ms with Prime idle, cap re-engages cleanly */
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6450, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(g.batt_small_unlocked == 0U && out[0] == expected_cap);
+        /* 5d. Prime >= 850 alone unlocks small cluster too */
+        uint16_t busy_p850[2] = {800, 860};
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6600, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_p850, out);
+        assert(g.batt_small_unlocked == 1U && out[0] == g.max_idx[0] && out[1] == g.max_idx[1]);
+        /* 5e. Thermal wall >= 95C overrides battery unlock strictly */
+        g.dom_temp_dc[0] = 955; g.dom_temp_dc[1] = 955;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 6650, 0, 0, 955,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_EXT_ACTIVE, busy_fps, out);
+        assert(g.therm_tier == 1U && out[0] <= (g.max_idx[0] * 70U) / 100U && out[1] <= (g.max_idx[1] * 55U) / 100U);
+        /* 5f. Custom small-core cap bounds (0->65, 10->40, 150->100, 50->50) */
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        g.batt_small_cap_pct = 10U;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7000, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(out[0] == (g.max_idx[0] * 40U) / 100U);
+        g.batt_small_cap_pct = 150U;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7050, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(out[0] == g.max_idx[0]);
+        g.batt_small_cap_pct = 50U;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7100, 0, 0, 500, WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY, busy_bg, out);
+        assert(out[0] == (g.max_idx[0] * 50U) / 100U);
+        /* 5g. Screen off clears unlock hold */
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 7150, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_ON_BATTERY | WUJI_THERM_SCREEN_OFF, busy_fps, out);
+        assert(g.batt_small_unlocked == 0U && g.batt_unlock_until_ms == 0ULL);
+        /* 5h. Legacy R160 profile flag reports mode=3 and matches R160 threshold */
+        wuji_cpufreq_gov_init(&g, 3, doms, 2);
+        g.dom_temp_dc[0] = 500; g.dom_temp_dc[1] = 500;
+        wuji_cpufreq_gov_step_ex(&g, doms, 2, 8000, 0, 0, 500,
+                                 WUJI_THERM_VALID | WUJI_THERM_PROFILE_LEGACY, busy_bg, out);
+        assert(g.eff_power_mode == WUJI_SCHED_PROFILE_LEGACY && out[0] == g.max_idx[0]);
+    }
+
+    puts("PASS CPUFREQ Joint DVFS + R161 AC/Battery dual-profile (Prime-first, small cap, FPS unlock, thermal wall, legacy)");
     return 0;
 }
 """
