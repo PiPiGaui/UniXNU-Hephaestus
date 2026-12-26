@@ -124,13 +124,37 @@ enum baldur_dpu_sspp_id {
 #define BALDUR_DPU_INTF_CONFIG          0x0004U
 #define BALDUR_DPU_INTF_HSYNC_CTL       0x0008U
 #define BALDUR_DPU_INTF_VSYNC_PERIOD_F0 0x000CU
+#define BALDUR_DPU_INTF_VSYNC_PULSE_F0  0x0014U
+#define BALDUR_DPU_INTF_DISP_V_START_F0 0x001CU
+#define BALDUR_DPU_INTF_DISP_V_END_F0   0x0024U
+#define BALDUR_DPU_INTF_ACT_V_START_F0  0x002CU
+#define BALDUR_DPU_INTF_ACT_V_END_F0    0x0034U
+#define BALDUR_DPU_INTF_DISP_HCTL       0x003CU
+#define BALDUR_DPU_INTF_ACT_HCTL        0x0040U
+#define BALDUR_DPU_INTF_HSYNC_SKEW      0x004CU
+#define BALDUR_DPU_INTF_POLARITY_CTL    0x0050U
+#define BALDUR_DPU_INTF_CONFIG2         0x0060U
+#define BALDUR_DPU_INTF_DISP_DATA_HCTL  0x0064U
+#define BALDUR_DPU_INTF_ACT_DATA_HCTL   0x0068U
 #define BALDUR_DPU_INTF_FRAME_COUNT     0x00ACU
 #define BALDUR_DPU_INTF_LINE_COUNT      0x00B0U
+#define BALDUR_DPU_INTF_PROG_FETCH_START 0x0170U
+#define BALDUR_DPU_INTF_PROG_FLUSH_SNAP 0x01B0U
 #define BALDUR_DPU_INTF_INTR_EN         0x01C0U
 #define BALDUR_DPU_INTF_INTR_STATUS     0x01C4U
 #define BALDUR_DPU_INTF_INTR_CLEAR      0x01C8U
 #define BALDUR_DPU_INTF_MUX             0x025CU /* low nibble selects PP, 0xf disconnects */
 #define BALDUR_DPU_INTF_STATUS          0x026CU
+#define BALDUR_DPU_INTF_AVR_CONTROL     0x0270U
+#define BALDUR_DPU_INTF_PROG_DR_START   0x0420U
+
+#define BALDUR_INTF_CFG_FLUSH_SNAPSHOT  (1U << 14)
+#define BALDUR_INTF_CFG_ACTIVE_H        (1U << 29)
+#define BALDUR_INTF_CFG_ACTIVE_V        (1U << 30)
+#define BALDUR_INTF_CFG_PROG_FETCH      (1U << 31)
+#define BALDUR_INTF_CFG2_WIDEBUS        (1U << 0)
+#define BALDUR_INTF_CFG2_DATA_HCTL      (1U << 4)
+#define BALDUR_INTF_CFG2_DSC            (1U << 12)
 
 /* SM8850P DPU v13.0 Video-Mode Interrupts (dpu_13_0_kaanapali.h, GICv3 SPI 83 / INTID 115) */
 #define BALDUR_DPU_MDSS_INTID           (BALDUR_MDSS_SPI + 32U) /* 115 */
@@ -163,11 +187,25 @@ enum baldur_dpu_sspp_id {
 #define BALDUR_DPU_IRQ_INTF2_VSYNC      (1U << 29) /* Internal CSOT NT36523 DSI1 */
 
 /* DSI v2.10 controller offsets (6G shift +4 already included) */
+#define BALDUR_DSI_HW_VERSION_OFF       0x0000U
 #define BALDUR_DSI_CTRL_OFF             0x0004U
 #define BALDUR_DSI_STATUS_OFF           0x0008U
+#define BALDUR_DSI_FIFO_STATUS_OFF      0x000CU
+#define BALDUR_DSI_VIDEO_MODE_CTRL_OFF  0x0010U
+#define BALDUR_DSI_VIDEO_DATA_CTRL_OFF  0x0020U
+#define BALDUR_DSI_ACTIVE_H_OFF         0x0024U
+#define BALDUR_DSI_ACTIVE_V_OFF         0x0028U
+#define BALDUR_DSI_TOTAL_OFF            0x002CU
+#define BALDUR_DSI_HSYNC_OFF            0x0030U
+#define BALDUR_DSI_VSYNC_HPOS_OFF       0x0034U
+#define BALDUR_DSI_VSYNC_VPOS_OFF       0x0038U
 #define BALDUR_DSI_ERR_INT_MASK0_OFF    0x010CU
 #define BALDUR_DSI_INT_CTRL_OFF         0x0110U
 #define BALDUR_DSI_INT_CTRL_W1C_MASK    0x51115501U
+#define BALDUR_DSI_TIMING_FLUSH_OFF     0x01E4U
+#define BALDUR_DSI_TIMING_DB_MODE_OFF   0x01E8U
+#define BALDUR_DSI_VIDEO_COMP_CTRL_OFF  0x02A0U
+#define BALDUR_DSI_FIFO_VIDEO_ERR_MASK  0x00000009U
 
 /* Apps SMMU v500 (0x15000000) — NEVER write CB_TLBIALL (0x618)! */
 #define BALDUR_DPU_SMMU_PA              BALDUR_APPS_SMMU_PA
@@ -343,6 +381,107 @@ uint32_t baldur_dpu_pt_map_int_slot(uint64_t *pt_va, unsigned layer, unsigned sl
 uint32_t baldur_dpu_compute_vfp_vtotal(uint32_t base_vtotal, uint32_t base_hz, uint32_t target_hz);
 uint32_t baldur_dpu_ticks_to_us(uint64_t dt_ticks, uint64_t ticks_per_sec);
 bool     baldur_dpu_line_in_unsafe_window(uint32_t line, uint32_t vt, uint32_t guard_end, uint32_t guard_start);
+
+/* R165: Stock TB323FU CSOT NT36523 fixed-link-clock dfps_custom (30/60/90/120/144/165 Hz). */
+#define BALDUR_DPU_DFPS_MODE_COUNT      6U
+#define BALDUR_DPU_DFPS_DSC_W           254U /* DIV_ROUND_UP(952 * 8, 30) */
+#define BALDUR_DPU_DFPS_WIDEBUS_D       159U /* DIV_ROUND_UP(952, 6) */
+
+struct baldur_dpu_dfps_mode {
+	uint32_t hz;
+	uint32_t hbp;
+	uint32_t hfp;
+	uint32_t hpw;
+	uint32_t vbp;
+	uint32_t vfp;
+	uint32_t vpw;
+	uint32_t htotal;
+	uint32_t vtotal;
+	uint32_t fetch_lines;
+};
+
+struct baldur_dpu_dsi_timing {
+	uint32_t hw_version;
+	uint32_t ctrl;
+	uint32_t status;
+	uint32_t fifo_status;
+	uint32_t video_ctrl;
+	uint32_t data_ctrl;
+	uint32_t active_h;
+	uint32_t active_v;
+	uint32_t total;
+	uint32_t hsync;
+	uint32_t vsync_hpos;
+	uint32_t vsync_vpos;
+	uint32_t db_mode;
+	uint32_t comp_ctrl;
+};
+
+struct baldur_dpu_intf_timing {
+	uint32_t timing_en;
+	uint32_t config;
+	uint32_t config2;
+	uint32_t hsync_ctl;
+	uint32_t vsync_period;
+	uint32_t vsync_pulse;
+	uint32_t disp_v_start;
+	uint32_t disp_v_end;
+	uint32_t act_v_start;
+	uint32_t act_v_end;
+	uint32_t disp_hctl;
+	uint32_t act_hctl;
+	uint32_t disp_data_hctl;
+	uint32_t act_data_hctl;
+	uint32_t hsync_skew;
+	uint32_t polarity_ctl;
+	uint32_t prog_fetch_start;
+	uint32_t prog_flush_snap;
+	uint32_t prog_dr_start;
+	uint32_t avr_control;
+};
+
+struct baldur_dpu_dfps_plan {
+	uint32_t target_hz;
+	uint32_t htotal;
+	uint32_t vtotal;
+	uint32_t fetch_lines;
+	uint32_t dsi_active_h;
+	uint32_t dsi_active_v;
+	uint32_t dsi_total;
+	uint32_t intf_config;
+	uint32_t intf_hsync_ctl;
+	uint32_t intf_vsync_period;
+	uint32_t intf_vsync_pulse;
+	uint32_t intf_v_start;
+	uint32_t intf_v_end;
+	uint32_t intf_hctl;
+	uint32_t intf_data_hctl;
+	uint32_t intf_prog_fetch_start;
+	uint32_t intf_prog_dr_start;
+	uint32_t intf_prog_flush_snap;
+	bool     has_active_h;
+	bool     has_active_v;
+	bool     has_data_hctl;
+	bool     has_act_data_hctl;
+	bool     has_prog_fetch;
+	bool     has_flush_snap;
+	bool     valid;
+};
+
+const struct baldur_dpu_dfps_mode *baldur_dpu_dfps_lookup(uint32_t hz);
+uint32_t baldur_dpu_dfps_snap_hz(uint32_t measured_millihz);
+bool     baldur_dpu_dfps_validate_baseline(const struct baldur_dpu_dsi_timing dsi[2],
+                                           const struct baldur_dpu_intf_timing intf[2],
+                                           uint32_t *out_w, uint32_t *out_d,
+                                           uint32_t *out_mismatch);
+bool     baldur_dpu_dfps_plan(const struct baldur_dpu_dsi_timing *base_dsi,
+                              const struct baldur_dpu_intf_timing *base_intf,
+                              uint32_t target_hz,
+                              struct baldur_dpu_dfps_plan *out);
+bool     baldur_dpu_dfps_watchdog_ok(uint32_t target_hz, uint64_t elapsed_us,
+                                     uint32_t df1, uint32_t df2,
+                                     uint32_t ur1_delta, uint32_t ur2_delta,
+                                     uint32_t fifo_err_mask, uint32_t flush_pending);
 
 /* Read-only snapshot. Caller holds the current HPD generation and DP pixel clock. */
 void baldur_dpu_log_dp_route(uint32_t generation);

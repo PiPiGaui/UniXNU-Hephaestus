@@ -3836,7 +3836,7 @@ static uint64_t gpu_stat_fast, gpu_stat_fallback;
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
 enum { GPU_KICK_RESUME = 1u, GPU_KICK_TOUCH = 2u, GPU_KICK_FOLLOW = 4u,
-       GPU_KICK_POWER = 8u, GPU_KICK_BACKLOG = 16u };
+       GPU_KICK_POWER = 8u, GPU_KICK_BACKLOG = 16u, GPU_KICK_DISPLAY = 32u };
 #define DCVS_TICK_MS        16u
 #define DCVS_WAKE_NS        (2ull * DCVS_TICK_MS * NSEC_PER_MSEC)
 #define DCVS_RESUME_NS      (50ull * NSEC_PER_MSEC)
@@ -3932,6 +3932,16 @@ void
 baldur_a840_kick_touch(void)
 {
 	if (__atomic_load_n(&gpu_touch_enabled, __ATOMIC_ACQUIRE)) gpu_dcvs_wake(GPU_KICK_TOUCH);
+}
+
+void baldur_a840_kick_display(void);
+void
+baldur_a840_kick_display(void)
+{
+	if (__atomic_load_n(&gpu_interactive_enabled, __ATOMIC_ACQUIRE) &&
+	    !(__atomic_load_n(&baldur_screen_state, __ATOMIC_ACQUIRE) & 1u)) {
+		gpu_dcvs_wake(GPU_KICK_DISPLAY);
+	}
 }
 
 void baldur_a840_display_power_notify(void);
@@ -5312,6 +5322,9 @@ gpu_thermal_limit(const struct gpu_thermal_state *s)
 #define DCVS_BATT_QUIET_NS  (64ull * NSEC_PER_MSEC)
 #define DCVS_UI_HZ          902000000u
 #define DCVS_UI_COOL_HZ     1000000000u
+#define DCVS_AC_IDLE_HZ     578000000u
+#define DCVS_AC_DISP_HZ     646000000u
+#define DCVS_DISP_HOLD_NS   (250ull * NSEC_PER_MSEC)
 
 enum gpu_boost_reason {
 	GPU_BOOST_NONE, GPU_BOOST_WAKE, GPU_BOOST_TOUCH, GPU_BOOST_QUEUE, GPU_BOOST_BUSY, GPU_BOOST_BURST,
@@ -5325,7 +5338,7 @@ static enum gpu_boost_reason
 gpu_pick_boost(uint32_t kicks, uint32_t submitted, uint32_t depth, uint64_t busy_ns, uint64_t ns)
 {
 	const bool wake = (kicks & GPU_KICK_RESUME) != 0;
-	if (kicks & GPU_KICK_TOUCH) return GPU_BOOST_TOUCH;
+	if (kicks & (GPU_KICK_TOUCH | GPU_KICK_DISPLAY)) return GPU_BOOST_TOUCH;
 	if (depth > 1 || (depth && !wake)) return GPU_BOOST_QUEUE;
 	if (busy_ns * 4 >= ns) return GPU_BOOST_BUSY;
 	if (submitted >= (wake ? 3u : 2u)) return GPU_BOOST_BURST;
@@ -5340,7 +5353,7 @@ static const uint8_t gpu_opp_bw_tuned[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 5, 5, 
  * update from continuous mouse/touch compositing. Use our own OPP table:
  * the initial WindowServer + rotation pair counts as one quiet update. */
 struct gpu_ui_window {
-	uint64_t last_submit, ui_until, wake_until, peak_until;
+	uint64_t last_submit, ui_until, wake_until, peak_until, display_until;
 	uint32_t streak;
 };
 
@@ -5367,7 +5380,10 @@ gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t
 		ui->last_submit = now;
 		ui->wake_until = now + DCVS_WAKE_NS;
 	}
-	if (kicks & GPU_KICK_TOUCH) ui->ui_until = now + DCVS_UI_HOLD_NS;
+	if (kicks & (GPU_KICK_TOUCH | GPU_KICK_DISPLAY)) {
+		ui->ui_until = now + DCVS_UI_HOLD_NS;
+		ui->display_until = now + DCVS_DISP_HOLD_NS;
+	}
 	/* Watch the same outstanding fence, not a new single fence in each
 	 * sample. Keep a short peak for a backlog or a missed frame budget. */
 	const bool backlog = depth > ((kicks & GPU_KICK_RESUME) ? 2u : 1u);
@@ -5379,7 +5395,13 @@ gpu_ui_floor_ex(struct gpu_ui_window *ui, uint64_t now, uint32_t kicks, uint32_t
 	    ui->ui_until - now <= DCVS_UI_HOLD_NS - DCVS_BATT_QUIET_NS)
 		ui->ui_until = 0;
 	if (now < ui->ui_until) return ui_hz;
-	return now < ui->wake_until ? DCVS_WAKE_HZ : 0;
+	if (now < ui->wake_until) return DCVS_WAKE_HZ;
+	/* R165: On AC/bypass while panel is awake, avoid 222 MHz / BW1 cold-frame
+	 * rotation stalls (11.6 ms) by keeping a cool 578/646 MHz interactive floor. */
+	if (!battery) {
+		return (now < ui->display_until) ? DCVS_AC_DISP_HZ : DCVS_AC_IDLE_HZ;
+	}
+	return 0;
 }
 
 static uint32_t
@@ -5761,6 +5783,53 @@ dpu_layers_en_ctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_layers_en, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, dpu_layers_en_ctl, "I", "This boot only: 0 single-layer fallback, 1 enable DPU13 multi-layer compositing, 2 run live 10-frame 4-layer flip self-test");
 
+extern size_t baldur_dpu_format_timing(char *buf, size_t cap) __attribute__((weak_import));
+extern size_t baldur_dpu_format_dfps_status(char *buf, size_t cap) __attribute__((weak_import));
+extern uint32_t baldur_dpu_refresh_get(void) __attribute__((weak_import));
+extern int baldur_dpu_refresh_set(uint32_t target_hz) __attribute__((weak_import));
+
+static int
+dpu_timing_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[768];
+	size_t n = baldur_dpu_format_timing
+	    ? baldur_dpu_format_timing(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_timing, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, dpu_timing_read, "A", "Read-only ABL DSI0/1 + DPU13 INTF1/2 timing register census");
+
+static int
+dpu_dfps_status_read SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[256];
+	size_t n = baldur_dpu_format_dfps_status
+	    ? baldur_dpu_format_dfps_status(text, sizeof(text))
+	    : (size_t)snprintf(text, sizeof(text), "unavailable");
+	if (n >= sizeof(text)) n = sizeof(text) - 1;
+	return SYSCTL_OUT(req, text, n + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_dfps_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, dpu_dfps_status_read, "A", "Baldur DPU13 fixed-clock dfps_custom status and watchdog counters");
+
+static int
+dpu_refresh_hz_ctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	int val = baldur_dpu_refresh_get ? (int)baldur_dpu_refresh_get() : 120;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err || !req->newptr) return err;
+	if (!baldur_dpu_refresh_set) return ENOTSUP;
+	if (val <= 0) return EINVAL;
+	return baldur_dpu_refresh_set((uint32_t)val);
+}
+SYSCTL_PROC(_hw, OID_AUTO, baldur_dpu_refresh_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, dpu_refresh_hz_ctl, "I", "Runtime DPU13+DSI dfps_custom panel refresh rate (30/60/90/120/144/165 Hz)");
+
 extern size_t baldur_cam_run_phase0_census(char *dst, size_t cap) __attribute__((weak_import));
 extern size_t baldur_cam_format_status(char *dst, size_t cap) __attribute__((weak_import));
 extern int baldur_cam_trigger_probe(int mode) __attribute__((weak_import));
@@ -6074,7 +6143,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			const uint32_t hz = gpu_ui_floor_ex(&ui, since, kicks, submitted, depth, head_ns, heavy,
 			    ui_hz, gpu_opps[top - 1].hz);
 			floor = gpu_level_for(hz, top);
-			tick_ms = hz || active ? DCVS_ACTIVE_MS : DCVS_QUIET_MS;
+			tick_ms = (hz > DCVS_AC_DISP_HZ) || active ? DCVS_ACTIVE_MS : DCVS_QUIET_MS;
 		} else {
 			tick_ms = DCVS_TICK_MS;
 			if (kicks & GPU_KICK_RESUME) {

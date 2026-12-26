@@ -32,6 +32,14 @@ uint32_t baldur_dpu_panel_iova(void);
 uint32_t baldur_dpu_panel_stride(void);
 uint32_t baldur_dpu_live_hz(void);
 bool     baldur_dpu_set_refresh_hz(uint32_t target_hz);
+int      baldur_dpu_refresh_set(uint32_t target_hz);
+int      baldur_dpu_refresh_set_ex(uint32_t target_hz, bool notify_gop);
+uint32_t baldur_dpu_refresh_get(void);
+bool     baldur_dpu_dfps_ready(void);
+uint32_t baldur_dpu_dfps_gen(void);
+uint32_t baldur_dpu_dfps_rollbacks(void);
+size_t   baldur_dpu_format_timing(char *buf, size_t cap);
+size_t   baldur_dpu_format_dfps_status(char *buf, size_t cap);
 void     baldur_dpu_display_init(void);
 size_t   baldur_dpu_format_diag(char *buf, size_t cap);
 /* Optional, bounded observation of the stock two-pipe panel. Only the

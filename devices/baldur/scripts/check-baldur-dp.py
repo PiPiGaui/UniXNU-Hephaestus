@@ -14,6 +14,7 @@ HOST = r"""
 #include <algorithm>
 #include "BaldurDpVideo.h"
 #include "BaldurDpModes.inc"
+#include "BaldurPanelModeData.h"
 using IOLock = int;
 using IOMemoryMap = int;
 using IOMemoryDescriptor = int;
@@ -1081,7 +1082,118 @@ static void checkCadence() {
     printf("PASS scan count wrap, pre-arm gaps and confirmation intervals\n");
 }
 
+static void checkPanelModes() {
+    static constexpr uint32_t expIds[5]   = {1000U, 1001U, 1002U, 1003U, 1004U};
+    static constexpr uint32_t expHz[5]    = {165U, 144U, 120U, 90U, 60U};
+    static constexpr uint32_t expPclk[5]  = {1017456000U, 887961600U, 739968000U, 554976000U, 369984000U};
+    static constexpr uint64_t expNs[5]    = {6060606ULL, 6944444ULL, 8333333ULL, 11111111ULL, 16666667ULL};
+    static_assert(BALDUR_PANEL_COLOR_ID == 100U && BALDUR_PANEL_COLOR_ID != 200U);
+    static_assert(BALDUR_PANEL_MODE_COUNT == 5U && BALDUR_PANEL_MODE_ALL_MASK == 0x1FU);
+
+    /* 1. Exact mode table, IOAV 80-byte timing elements, periods, and disjointness from DP 2000+ */
+    for (unsigned i = 0U; i < BALDUR_PANEL_MODE_COUNT; ++i) {
+        assert(kBaldurPanelModes[i].id == expIds[i] && kBaldurPanelModes[i].hz == expHz[i]);
+        assert(kBaldurPanelModes[i].id < 2000U);
+        assert(baldur_panel_mode_index_by_id(expIds[i]) == int(i));
+        assert(baldur_panel_mode_index_by_hz(expHz[i]) == int(i));
+        assert(baldur_panel_mode_hz(expIds[i]) == expHz[i]);
+        assert(baldur_panel_mode_id(expHz[i]) == expIds[i]);
+        assert(baldur_panel_period_ns(expHz[i]) == expNs[i]);
+        assert(baldur_panel_q32_interval(expHz[i]) == (1ULL << 32) / expHz[i]);
+
+        uint32_t td[20] = {};
+        assert(baldur_panel_fill_ioav_timing(3040U, 1904U, expHz[i], td));
+        assert(td[1] == 3200U && td[2] == 3040U && td[3] == 32U && td[4] == 80U && td[5] == 48U && td[7] == 1U);
+        assert(td[9] == 1927U && td[10] == 1904U && td[11] == 6U && td[12] == 14U && td[13] == 3U);
+        assert(td[14] == (expHz[i] << 16) && td[17] == expPclk[i]);
+
+        /* Preferred scoring: exactly one 200000U entry per preferred ID */
+        unsigned prefCount = 0U;
+        for (unsigned j = 0U; j < BALDUR_PANEL_MODE_COUNT; ++j) {
+            const uint32_t sc = baldur_panel_mode_score(expIds[j], expIds[i], expHz[j]);
+            if (j == i) { assert(sc == 200000U); ++prefCount; }
+            else { assert(sc == 100000U + expHz[j] && sc < 200000U); }
+        }
+        assert(prefCount == 1U);
+    }
+
+    /* 2. Reject invalid / external / diagnostic IDs and filtered-out modes */
+    assert(baldur_panel_mode_hz(999U) == 0U && baldur_panel_mode_hz(1005U) == 0U && baldur_panel_mode_hz(2000U) == 0U);
+    assert(baldur_panel_mode_id(30U) == 0U && baldur_panel_mode_id(75U) == 0U && baldur_panel_mode_id(0U) == 0U);
+    assert(!baldur_panel_mode_enabled(BALDUR_PANEL_MODE_ALL_MASK & ~1U, BALDUR_PANEL_ID_165HZ));
+    assert(baldur_panel_mode_enabled(BALDUR_PANEL_MODE_ALL_MASK & ~1U, BALDUR_PANEL_ID_120HZ));
+    assert(!baldur_panel_mode_enabled(BALDUR_PANEL_MODE_ALL_MASK, 2000U));
+
+    /* 3. 256-byte EDID 1.4 + DisplayID 2.0 ContainerID + 4 Type VII round-trip through parseEdidModes() */
+    const uint8_t uuid[16] = {0x35,0x1a,0x24,0x63,0xd6,0x9e,0x58,0x6f,0x8c,0x3f,0xc8,0x2c,0xc1,0x08,0xcc,0x09};
+    for (unsigned pi = 0U; pi < BALDUR_PANEL_MODE_COUNT; ++pi) {
+        uint8_t edid[256] = {};
+        assert(baldur_panel_build_edid(edid, 3040U, 1904U, 189U, 118U, uuid, BALDUR_PANEL_MODE_ALL_MASK, expHz[pi]));
+        /* Check both 128-byte EDID checksums */
+        for (unsigned blk = 0U; blk < 2U; ++blk) {
+            uint8_t s = 0U;
+            for (unsigned k = 0U; k < 128U; ++k) s = uint8_t(s + edid[blk * 128U + k]);
+            assert(s == 0U);
+        }
+        /* Check Base DTD is exact 60 Hz (36998 * 10 kHz, NOT saturated 0xFFFF!) */
+        const uint16_t baseClk = uint16_t(edid[54] | (uint16_t(edid[55]) << 8));
+        assert(baseClk == 36998U && baseClk != 0xFFFFU);
+        /* Check DisplayID 2.0 header, preserved ContainerID UUID, Type VII block & section checksum */
+        const uint8_t *x = edid + 128;
+        assert(x[0] == 0x70U && x[1] == 0x20U && x[2] == 102U);
+        assert(x[5] == 0x29U && x[6] == 0x00U && x[7] == 16U);
+        assert(memcmp(x + 8, uuid, 16U) == 0);
+        assert(x[24] == 0x22U && x[25] == 0x00U && x[26] == 80U);
+        uint8_t didSum = 0U;
+        for (unsigned k = 1U; k <= 5U + x[2]; ++k) didSum = uint8_t(didSum + x[k]);
+        assert(didSum == 0U);
+        unsigned prefFlags = 0U;
+        for (unsigned k = 0U; k < 4U; ++k) {
+            const uint8_t f = x[27U + k * 20U + 3U];
+            if (f & 0x80U) ++prefFlags;
+        }
+        assert(prefFlags == (expHz[pi] > 60U ? 1U : 0U));
+
+        /* Round-trip through production EDID+DisplayID parser */
+        DpState st = makeState();
+        memcpy(st.edid, edid, sizeof(edid));
+        st.edidLen = sizeof(edid);
+        parseEdidModes(&st);
+        unsigned seenMask = 0U;
+        for (unsigned m = 0U; m < st.modeCount; ++m) {
+            if (st.modes[m].width == 3040U && st.modes[m].height == 1904U) {
+                const int idx = baldur_panel_mode_index_by_hz(st.modes[m].refresh_hz);
+                assert(idx >= 0);
+                seenMask |= (1U << unsigned(idx));
+            }
+        }
+        assert(seenMask == BALDUR_PANEL_MODE_ALL_MASK);
+    }
+
+    /* 4. Single-mode fallback (uncalibrated 120 Hz only) still produces valid 256-byte EDID */
+    {
+        uint8_t edid[256] = {};
+        assert(baldur_panel_build_edid(edid, 3040U, 1904U, 189U, 118U, uuid, 1U << 2, 120U));
+        assert(edid[128 + 2] == 42U && edid[128 + 24] == 0x22U && edid[128 + 26] == 20U);
+        DpState st = makeState();
+        memcpy(st.edid, edid, sizeof(edid));
+        st.edidLen = sizeof(edid);
+        parseEdidModes(&st);
+        unsigned seenMask = 0U;
+        for (unsigned m = 0U; m < st.modeCount; ++m) {
+            if (st.modes[m].width == 3040U && st.modes[m].height == 1904U) {
+                const int idx = baldur_panel_mode_index_by_hz(st.modes[m].refresh_hz);
+                assert(idx >= 0);
+                seenMask |= (1U << unsigned(idx));
+            }
+        }
+        assert(seenMask == ((1U << 2) | (1U << 4))); /* Base 60 Hz DTD + 120 Hz Type VII */
+    }
+    puts("PASS R165 built-in panel 5-mode IOAV table, 256B DisplayID Type VII EDID round-trip and DP isolation");
+}
+
 int main(int argc,char **argv) {
+    checkPanelModes();
     checkLatchSleep();
     checkCadence();
     checkOpenRetry();
@@ -1222,11 +1334,12 @@ def main():
         text = text.replace("@" + name + "@", snippet)
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "check"
-        opts = ["-fsanitize=address,undefined", "-g"] if args.sanitize else []
+        opts = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"] if args.sanitize else []
         ipc = DP.parent / "BaldurPlatformIpc" / "BaldurQcomGlink.c"
+        gop_inc = DP.parent / "BaldurGopDisplay"
         obj = out.with_suffix(".o")
         subprocess.run(["clang", "-std=c11", "-O1", *opts, "-c", ipc, "-o", obj], check=True)
-        subprocess.run(["clang++", "-std=c++17", "-O1", *opts, "-I", DP, obj, "-x", "c++", "-", "-o", out],
+        subprocess.run(["clang++", "-std=c++17", "-O1", *opts, "-I", DP, "-I", gop_inc, obj, "-x", "c++", "-", "-o", out],
                        text=True, input=text, check=True)
         subprocess.run([out, *args.edid], check=True)
 

@@ -763,6 +763,49 @@ extern "C" void native_legacy_surface_rejected(uint64_t width, uint64_t height, 
  * counters for admission even when the compositor has no VBlank subscriber.
  * A pacing vote is independent of both the compositor and external DP. */
 extern "C" bool baldur_dpu_pacing_vote(void (*cb)(void));
+extern "C" uint32_t baldur_dpu_live_hz(void) __attribute__((weak_import));
+extern "C" void baldur_a840_kick_display(void) __attribute__((weak_import));
+
+static uint32_t panelPeriodUs(void)
+{
+    uint32_t hz = baldur_dpu_live_hz ? baldur_dpu_live_hz() : 120u;
+    if (hz < 30u || hz > 240u) hz = 120u;
+    return (1000000u + hz / 2u) / hz;
+}
+
+static uint32_t panelWatchdogUs(void)
+{
+    return panelPeriodUs() + 700u;
+}
+
+static uint64_t panelBudgetTicks(void)
+{
+    uint64_t ticks = 0;
+    const uint64_t us = (uint64_t)panelPeriodUs() * 2ull + 1000ull;
+    nanoseconds_to_absolutetime(us * 1000ull, &ticks);
+    return ticks;
+}
+
+static uint64_t panelWaitTicks(void)
+{
+    uint64_t ticks = 0;
+    nanoseconds_to_absolutetime((uint64_t)panelWatchdogUs() * 1000ull, &ticks);
+    return ticks;
+}
+
+static void kickGpuDisplayPreboost(uint64_t nowAbs)
+{
+    if (!baldur_a840_kick_display) return;
+    static uint64_t gLastDispKickAbs = 0;
+    const uint64_t last = __atomic_load_n(&gLastDispKickAbs, __ATOMIC_RELAXED);
+    if (last && nowAbs > last) {
+        uint64_t dtNs = 0;
+        absolutetime_to_nanoseconds(nowAbs - last, &dtNs);
+        if (dtNs < 8000000ull) return;
+    }
+    __atomic_store_n(&gLastDispKickAbs, nowAbs, __ATOMIC_RELAXED);
+    baldur_a840_kick_display();
+}
 namespace {
 /* SM8850P (Kaanapali / TB323FU) MDSS + DPU v13.0 offsets relative to MDSS (0x09800000):
  *   INTF_1 (DSI0 master) = 0x0018F000, INTF_FRAME_COUNT = +0x0AC -> 0x0018F0AC
@@ -773,8 +816,7 @@ constexpr uint32_t kScanoutCtlBytes = 0x1c9000u;
 constexpr uint32_t kIntfFrameCounter[2] = {0x18f0acu, 0x1900acu};
 constexpr uint32_t kCtlFlushStatus = 0x20018u;
 
-/* Share the existing 16 ms poll budget with the optional interrupt wait. */
-constexpr unsigned kScanoutWaitPolls = 64;
+/* Poll stride for synchronous scanout wait; total budget scales with live Hz. */
 constexpr unsigned kScanoutWaitPollUs = 250;
 
 /* If the counters do not move for this many swaps in a row the display is not the one this
@@ -849,7 +891,6 @@ unsigned gPacingRequested; /* 0=poll (default), 1=blocking IRQ, 2=non-blocking I
 bool gPacingActive, gPacingOverride;
 unsigned gPacingBackoff;
 uint32_t gPacingSeq;
-uint64_t gPacingWaitTicks, gScanoutBudgetTicks;
 const void *gAsyncReq;
 uint64_t gAsyncStart;
 uint32_t gAsyncSeq;
@@ -866,10 +907,6 @@ volatile uint32_t *scanoutCtl(void)
     (void)PE_parse_boot_argn("tb-vbl", &mode, sizeof(mode));
     if (!gPacingOverride && (mode == 1u || mode == 2u))
         gPacingRequested = mode;
-    // Keep polling by default. A later IRQ request needs both deadlines
-    // even when the boot menu did not select tb-vbl.
-    nanoseconds_to_absolutetime(9000000ull, &gPacingWaitTicks);
-    nanoseconds_to_absolutetime(kScanoutWaitPolls * kScanoutWaitPollUs * 1000ull, &gScanoutBudgetTicks);
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
         kScanoutCtlBase, kScanoutCtlBytes, kIODirectionIn);
     if (!desc) return nullptr;
@@ -926,7 +963,7 @@ void waitScanoutVblank(volatile uint32_t *ctl, uint64_t start, uint32_t epoch)
     // Close both races: hardware can advance while unmasking the interrupt,
     // or the ISR can run before this thread is registered on the wait queue.
     if (assert_wait_deadline(reinterpret_cast<event_t>(&gPacingSeq), THREAD_UNINT,
-                             start + gPacingWaitTicks) == THREAD_WAITING) {
+                             start + panelWaitTicks()) == THREAD_WAITING) {
         if (epoch != baldur_dpu_panel_epoch() ||
             __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE) != seq ||
             scanoutWord(ctl, kIntfFrameCounter[0]) != gScanoutCounter[0] ||
@@ -1104,7 +1141,8 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
     const bool canVote = gPacingActive && !gPacingBackoff;
     const bool observe = baldur_dpu_vig_window(start, epoch);
     if (gPacingBackoff) --gPacingBackoff;
-    for (unsigned poll = 0; poll < kScanoutWaitPolls; ++poll) {
+    const unsigned maxPolls = (panelWatchdogUs() * 2u + kScanoutWaitPollUs - 1u) / kScanoutWaitPollUs;
+    for (unsigned poll = 0; poll < maxPolls; ++poll) {
         if (epoch != baldur_dpu_panel_epoch()) return true;
         uint32_t left, right;
         readScanoutPair(ctl, left, right);
@@ -1127,7 +1165,7 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
             waitScanoutVblank(ctl, start, epoch);
             continue; // Always verify both counters and CTL after the wake.
         }
-        if (gPacingActive && mach_absolute_time() - start >= gScanoutBudgetTicks) break;
+        if (gPacingActive && mach_absolute_time() - start >= panelBudgetTicks()) break;
         ++gTiming.polled;
         IODelay(kScanoutWaitPollUs);
     }
@@ -1145,6 +1183,7 @@ static bool prepareScanout(uint64_t start, uint32_t epoch)
 extern "C" bool native_legacy_prepare_scanout(void)
 {
     const uint64_t start = mach_absolute_time();
+    kickGpuDisplayPreboost(start);
     const uint32_t epoch = baldur_dpu_panel_epoch();
     const bool ok = prepareScanout(start, epoch);
     const uint64_t stamp = mach_absolute_time();
@@ -1180,6 +1219,7 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
         gAsyncReq = request;
         gAsyncStart = now;
         gAsyncIrqWaiting = false;
+        kickGpuDisplayPreboost(now);
     } else if (gAsyncIrqWaiting) {
         const uint32_t curSeq = __atomic_load_n(&gPacingSeq, __ATOMIC_ACQUIRE);
         if (curSeq != gAsyncSeq) {
@@ -1244,7 +1284,7 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
         gScanoutCounter[1] = right;
         gScanoutCounterValid = true;
     }
-    if (now - gAsyncStart >= gScanoutBudgetTicks) {
+    if (now - gAsyncStart >= panelBudgetTicks()) {
         if (epoch != baldur_dpu_panel_epoch()) return finish(false, epoch);
         ++gTiming.missedEdges;
         gScanoutCounter[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
@@ -1252,15 +1292,16 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
         if (++gScanoutMisses >= kScanoutGiveUpAfter) gScanoutDisabled = true;
         return finish(false, epoch);
     }
+    const uint32_t wdUs = panelWatchdogUs();
     if (gAsyncIrqWaiting) {
         /* Stale wake (e.g. from a prior raced request): re-arm ISR wake and
-         * refresh remaining 9 ms watchdog so tbVblTimer never runs unarmed. */
+         * refresh remaining frame watchdog so tbVblTimer never runs unarmed. */
         __atomic_store_n(&gScanoutWakeArmed, 1u, __ATOMIC_RELEASE);
         if (retryUs) {
             uint64_t elNs = 0;
             absolutetime_to_nanoseconds(now > gAsyncStart ? now - gAsyncStart : 0, &elNs);
             const uint64_t elUs = elNs / 1000ull;
-            *retryUs = elUs < 8750ull ? uint32_t(9000ull - elUs) : 250u;
+            *retryUs = (elUs + 250ull < wdUs) ? uint32_t(wdUs - elUs) : 250u;
         }
         return 0;
     }
@@ -1294,7 +1335,7 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
                 }
             } else {
                 gAsyncIrqWaiting = true;
-                if (retryUs) *retryUs = 9000u;
+                if (retryUs) *retryUs = wdUs;
                 return 0;
             }
         }
@@ -1304,13 +1345,23 @@ extern "C" int native_legacy_prepare_scanout_nb(const void *request, bool fromTi
     return 0;
 }
 
+extern "C" void baldur_gop_scanout_rate_reset(void)
+{
+    gScanoutCounterValid = false;
+    gScanoutFresh = false;
+    gScanoutDisabled = false;
+    gScanoutMisses = 0;
+    gPacingBackoff = 0;
+}
+
 static bool tbHwPaceEnabled(void)
 {
     static int cached = -1;
     int state = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (state < 0) {
-        unsigned mode = 0;
-        state = (PE_parse_boot_argn("tb-hw-pace", &mode, sizeof(mode)) && mode == 1u) ? 1 : 0;
+        unsigned mode = 1; /* R165: default HW VBlank pacing when live panel Hz matches; rollback tb-hw-pace=0 */
+        (void)PE_parse_boot_argn("tb-hw-pace", &mode, sizeof(mode));
+        state = (mode != 0u) ? 1 : 0;
         __atomic_store_n(&cached, state, __ATOMIC_RELEASE);
     }
     return state != 0;
@@ -1318,8 +1369,11 @@ static bool tbHwPaceEnabled(void)
 
 extern "C" bool baldur_gop_hw_pace_active(unsigned vsyncHz)
 {
-    return tbHwPaceEnabled() && vsyncHz == 120u &&
-           baldur_dpu_panel_epoch() != 0u && gScanoutCounterValid && !gScanoutDisabled;
+    const uint32_t live = baldur_dpu_live_hz ? baldur_dpu_live_hz() : 120u;
+    const bool hzMatch = live != 0u &&
+                         (vsyncHz == live || (vsyncHz + 2u >= live && live + 2u >= vsyncHz));
+    return tbHwPaceEnabled() && hzMatch &&
+           baldur_dpu_panel_epoch() != 0u && gScanoutCounterValid && !gScanoutDisabled && !gScanoutMisses;
 }
 
 extern "C" void native_legacy_transfer_observed(IOReturn status, const void *request, uint64_t bytes)

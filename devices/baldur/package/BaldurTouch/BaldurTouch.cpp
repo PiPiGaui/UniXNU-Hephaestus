@@ -668,6 +668,9 @@ void touchWorker(void *, wait_result_t)
             idlePolls = 11u; /* Re-read in 2 ms to confirm genuine lift vs torn SRAM frame */
         } else if (frame.count > 0u || prevHadTouch) {
             liftConfirm = 0u;
+            if (frame.count > 0u && baldur_cpufreq_kick_touch) {
+                baldur_cpufreq_kick_touch();
+            }
             int hidRc = baldur_hid_publish_touch(&frame, scanTime, nowAbs);
             if (!loggedContact && frame.count > 0u) {
                 printf("BALDUR Touch: first contact count=%u HID rc=%d\n", (unsigned)frame.count, hidRc);
@@ -676,18 +679,15 @@ void touchWorker(void *, wait_result_t)
             if (hidRc == 0) {
                 __atomic_fetch_add(&st->touchFrames, 1u, __ATOMIC_RELAXED);
             }
-            if (frame.count > 0u && baldur_cpufreq_kick_touch) {
-                baldur_cpufreq_kick_touch();
-            }
             prevHadTouch = (frame.count > 0u);
         }
 
         if (frame.pen_valid && (frame.pen.present || prevHadPen)) {
-            if (baldur_hid_publish_pen(&frame.pen, nowAbs) == 0) {
-                __atomic_fetch_add(&st->penFrames, 1u, __ATOMIC_RELAXED);
-            }
             if (frame.pen.present && baldur_cpufreq_kick_touch) {
                 baldur_cpufreq_kick_touch();
+            }
+            if (baldur_hid_publish_pen(&frame.pen, nowAbs) == 0) {
+                __atomic_fetch_add(&st->penFrames, 1u, __ATOMIC_RELAXED);
             }
             prevHadPen = (frame.pen.present != 0u);
         }

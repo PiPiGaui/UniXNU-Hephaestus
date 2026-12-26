@@ -979,7 +979,109 @@ int main(void) {
     assert(!baldur_dpu_line_in_unsafe_window(0U, 0U, 24U, 8U));
     assert(!baldur_dpu_line_in_unsafe_window(5U, 20U, 24U, 8U));
 
-    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU/VSync-Guard (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu same_rej=%llu)\n",
+    /* 8. R165: Stock TB323FU fixed-link-clock dfps_custom (30/60/90/120/144/165 Hz) */
+    {
+        struct baldur_dpu_dsi_timing dsi[2];
+        struct baldur_dpu_intf_timing intf[2];
+        memset(dsi, 0, sizeof(dsi));
+        memset(intf, 0, sizeof(intf));
+        for (unsigned i = 0; i < 2; ++i) {
+            dsi[i].active_h = 0x014E0050U;
+            dsi[i].active_v = 0x0D2E014EU;
+            dsi[i].total    = 0x0D4701A7U;
+            dsi[i].hsync    = 0x00100000U;
+            intf[i].timing_en        = 1U;
+            intf[i].config           = BALDUR_INTF_CFG_PROG_FETCH | BALDUR_INTF_CFG_FLUSH_SNAPSHOT;
+            intf[i].config2          = BALDUR_INTF_CFG2_WIDEBUS | BALDUR_INTF_CFG2_DATA_HCTL;
+            intf[i].hsync_ctl        = 0x01A80010U;
+            intf[i].vsync_period     = 0x0015FF40U;
+            intf[i].vsync_pulse      = 0x000006A0U;
+            intf[i].disp_v_start     = 0x00022930U;
+            intf[i].disp_v_end       = 0x0015D42FU;
+            intf[i].disp_hctl        = 0x014D0050U;
+            intf[i].disp_data_hctl   = 0x00EE0050U;
+            intf[i].prog_fetch_start = 0x0015FD99U;
+            intf[i].prog_flush_snap  = 0x0015F000U;
+            intf[i].prog_dr_start    = 0x00000D47U;
+        }
+        uint32_t out_w = 0, out_d = 0, bad = 99U;
+        assert(baldur_dpu_dfps_validate_baseline(dsi, intf, &out_w, &out_d, &bad));
+        assert(bad == 0U && out_w == 254U && out_d == 159U);
+
+        /* Baseline mismatch rejection: DSI0!=DSI1, wrong widebus, wrong total, disabled timing */
+        dsi[1].total ^= 1U;
+        assert(!baldur_dpu_dfps_validate_baseline(dsi, intf, NULL, NULL, &bad) && (bad & 1U));
+        dsi[1].total = dsi[0].total;
+        intf[0].timing_en = 0U;
+        assert(!baldur_dpu_dfps_validate_baseline(dsi, intf, NULL, NULL, &bad) && (bad & 2U));
+        intf[0].timing_en = 1U;
+        intf[0].disp_data_hctl = 0x00D00050U; intf[1].disp_data_hctl = 0x00D00050U;
+        assert(!baldur_dpu_dfps_validate_baseline(dsi, intf, NULL, NULL, &bad) && (bad & (1U << 6)));
+        intf[0].disp_data_hctl = 0x00EE0050U; intf[1].disp_data_hctl = 0x00EE0050U;
+
+        /* Snap helper */
+        assert(baldur_dpu_dfps_snap_hz(120000U) == 120U);
+        assert(baldur_dpu_dfps_snap_hz(165018U) == 165U);
+        assert(baldur_dpu_dfps_snap_hz(144020U) == 144U);
+        assert(baldur_dpu_dfps_snap_hz(90010U)  == 90U);
+        assert(baldur_dpu_dfps_snap_hz(60000U)  == 60U);
+        assert(baldur_dpu_dfps_snap_hz(30000U)  == 30U);
+        assert(baldur_dpu_dfps_snap_hz(75000U)  == 0U);
+
+        /* Bit-exact precomputed registers for ALL 6 modes (verified against Lenovo msm_drm.ko) */
+        struct exp_mode {
+            uint32_t hz, h, v, pf;
+            uint32_t ah, av, tot, hs, vp, vpw, vs, ve, hc, dh, pf_start, dr;
+        };
+        const struct exp_mode modes[6] = {
+            { 120U, 424U,  3400U,  2U, 0x014E0050U, 0x0D2E014EU, 0x0D4701A7U, 0x01A80010U,
+              0x0015FF40U, 0x000006A0U, 0x00022930U, 0x0015D42FU, 0x014D0050U, 0x00EE0050U, 0x0015FD99U, 0x00000D47U },
+            { 165U, 336U,  3120U, 26U, 0x011E0020U, 0x0C160036U, 0x0C2F014FU, 0x01500010U,
+              0x000FFF00U, 0x00000540U, 0x000046E0U, 0x000FDCDFU, 0x011D0020U, 0x00BE0020U, 0x000FDE31U, 0x00000C17U },
+            { 144U, 336U,  3575U, 42U, 0x011E0020U, 0x0C160036U, 0x0DF6014FU, 0x01500010U,
+              0x00125430U, 0x00000540U, 0x000046E0U, 0x000FDCDFU, 0x011D0020U, 0x00BE0020U, 0x00121E61U, 0x00000DCEU },
+            {  90U, 616U,  3120U,  6U, 0x018E0090U, 0x0C160036U, 0x0C2F0267U, 0x02680010U,
+              0x001D5380U, 0x000009A0U, 0x000081F0U, 0x001D14EFU, 0x018D0090U, 0x012E0090U, 0x001D4779U, 0x00000C2BU },
+            {  60U, 424U,  6800U,  2U, 0x014E0050U, 0x0D2E014EU, 0x1A8F01A7U, 0x01A80010U,
+              0x002BFE80U, 0x000006A0U, 0x00022930U, 0x0015D42FU, 0x014D0050U, 0x00EE0050U, 0x002BFCD9U, 0x00001A8FU },
+            {  30U, 424U, 13600U,  2U, 0x014E0050U, 0x0D2E014EU, 0x351F01A7U, 0x01A80010U,
+              0x0057FD00U, 0x000006A0U, 0x00022930U, 0x0015D42FU, 0x014D0050U, 0x00EE0050U, 0x0057FB59U, 0x0000351FU },
+        };
+        const uint32_t snap_lead = intf[0].vsync_period - intf[0].prog_flush_snap;
+        for (unsigned k = 0; k < 6U; ++k) {
+            struct baldur_dpu_dfps_plan p;
+            assert(baldur_dpu_dfps_plan(&dsi[0], &intf[0], modes[k].hz, &p));
+            assert(p.valid && p.target_hz == modes[k].hz);
+            assert(p.htotal == modes[k].h && p.vtotal == modes[k].v && p.fetch_lines == modes[k].pf);
+            assert(p.dsi_active_h == modes[k].ah && p.dsi_active_v == modes[k].av && p.dsi_total == modes[k].tot);
+            assert(p.intf_hsync_ctl == modes[k].hs && p.intf_vsync_period == modes[k].vp && p.intf_vsync_pulse == modes[k].vpw);
+            assert(p.intf_v_start == modes[k].vs && p.intf_v_end == modes[k].ve);
+            assert(p.intf_hctl == modes[k].hc && p.intf_data_hctl == modes[k].dh);
+            assert(p.has_prog_fetch && p.intf_prog_fetch_start == modes[k].pf_start && p.intf_prog_dr_start == modes[k].dr);
+            assert(p.has_flush_snap && p.intf_prog_flush_snap == p.intf_vsync_period - snap_lead);
+        }
+        struct baldur_dpu_dfps_plan badp;
+        assert(!baldur_dpu_dfps_plan(&dsi[0], &intf[0], 0U, &badp));
+        assert(!baldur_dpu_dfps_plan(&dsi[0], &intf[0], 75U, &badp));
+        assert(!baldur_dpu_dfps_plan(&dsi[0], &intf[0], 164U, &badp));
+
+        /* Watchdog health rules: clean 500 ms passes; underrun/FIFO/flush/skew/cadence drift all fail */
+        assert(baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 82U, 0U, 0U, 0U, 0U));
+        assert(baldur_dpu_dfps_watchdog_ok(144U, 500000ULL, 72U, 72U, 0U, 0U, 0U, 0U));
+        assert(baldur_dpu_dfps_watchdog_ok(120U, 500000ULL, 60U, 60U, 0U, 0U, 0U, 0U));
+        assert(baldur_dpu_dfps_watchdog_ok(90U,  500000ULL, 45U, 45U, 0U, 0U, 0U, 0U));
+        assert(baldur_dpu_dfps_watchdog_ok(60U,  500000ULL, 30U, 30U, 0U, 0U, 0U, 0U));
+        assert(baldur_dpu_dfps_watchdog_ok(30U,  500000ULL, 15U, 15U, 0U, 0U, 0U, 0U));
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 83U, 1U, 0U, 0U, 0U)); /* ur1 */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 83U, 0U, 1U, 0U, 0U)); /* ur2 */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 83U, 0U, 0U, 1U, 0U)); /* DSI FIFO overflow */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 83U, 0U, 0U, 8U, 0U)); /* DSI FIFO underflow */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 83U, 0U, 0U, 0U, 1U)); /* pending flush */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 83U, 81U, 0U, 0U, 0U, 0U)); /* skew > 1 */
+        assert(!baldur_dpu_dfps_watchdog_ok(165U, 500000ULL, 60U, 60U, 0U, 0U, 0U, 0U)); /* stuck at 120Hz */
+    }
+
+    printf("PASS DPU13 SMMU/Cursor/3-Buffer Flip/ZC-LRU/VSync-Guard/DFPS-6Mode (S2CR bypass->CB, L1[1..3], %u submits / %u vblanks, ZC hits=%llu evict=%llu same_rej=%llu)\n",
            submits, vblanks, (unsigned long long)zc.hits, (unsigned long long)zc.evictions,
            (unsigned long long)zc.same_slot_rejects);
     return 0;
