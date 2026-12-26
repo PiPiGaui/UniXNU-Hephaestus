@@ -301,6 +301,21 @@ struct wuji_bt_tx_filter {
 	uint32_t coex_clamps;
 };
 
+struct wuji_bt_links {
+	uint32_t bits[120];
+	uint32_t count;
+};
+
+void wuji_bt_note_event(struct wuji_bt_links *s, const uint8_t *p, size_t n);
+void wuji_bt_wire_sent(struct wuji_bt_tx_filter *f, const uint8_t *p, size_t n);
+static inline bool wuji_bt_wire_hold(const struct wuji_bt_tx_filter *w,
+                                     bool keep,
+                                     uint64_t now,
+                                     uint64_t cold,
+                                     uint64_t resume) {
+	return !w->type && (keep || now < cold || now < resume);
+}
+
 void wuji_bt_tx_filter_init(struct wuji_bt_tx_filter *f);
 void wuji_bt_tx_filter_reset_frame(struct wuji_bt_tx_filter *f);
 int  wuji_bt_tx_filter_feed(struct wuji_bt_tx_filter *f,

@@ -231,6 +231,8 @@ def main():
                         help="unroll dc civac 8x, run 4-thread parallel arm64e dc civac outside Rust mutex on >=4 MiB direct IOSurfaces, and dedup/gate capFence")
     parser.add_argument("--a840-private-ubwc6", action="store_true",
                         help="enable Adreno 840 Private 1x 2D render-target UBWC 6 compression (256..4096 RGBA16F/BGRA8/RGBA8)")
+    parser.add_argument("--a840-gmem-18mib", action="store_true",
+                        help="enable Adreno 840 18 MiB on-chip GMEM binning/tiling (usable 0xFCC000; kill-switch NATIVE_METAL_DISABLE_GMEM / BALDUR_A840_DISABLE_GMEM / /tmp/nm_disable_gmem)")
     args = parser.parse_args()
     if args.buffer_shape and args.descriptor_snapshot:
         parser.error("--buffer-shape and --descriptor-snapshot select different descriptor caches")
@@ -298,6 +300,8 @@ def main():
         run("git", "apply", DEVICE / "patches/native-metal/baldur-direct-ios-fast-inv.patch", cwd=src)
     if args.a840_private_ubwc6:
         run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-private-ubwc6.patch", cwd=src)
+    if args.a840_gmem_18mib:
+        run("git", "apply", DEVICE / "patches/native-metal/baldur-a840-gmem-18mib.patch", cwd=src)
     # Only host-mock and NM_V2_HOST_TEST consume BALDUR_HOST_A840=1.
     run("git", "apply", DEVICE / "patches/native-metal/baldur-host-a840.patch", cwd=src)
     run(sys.executable, "-c", "from pathlib import Path; from tools.run_cpp_tests import "

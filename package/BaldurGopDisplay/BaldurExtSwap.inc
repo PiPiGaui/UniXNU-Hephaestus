@@ -775,6 +775,14 @@ bool tbExtComplete(const OriginalLegacySwapRequest *request) {
     tbExtMaybeLogSignals(report);
     return true;
 }
+enum class TbEdge { Pass, Done, Restart };
+TbEdge tbExtBeforeVbl(const OriginalLegacySwapRequest *r, uint64_t seen, bool ready) {
+    if(!r || r!=tbExtHead || !tbExtHeldZc || !tbExtLastWasZc ||
+       tbExtStage!=TbExtStage::Copied || tbExtZcRelbufSplit() ||
+       !tbExtConnected || tbExtDraining || !tbExtWaitLatchSeq ||
+       seen!=tbExtWaitLatchSeq || !ready) return TbEdge::Pass;
+    return tbExtComplete(r)?TbEdge::Done:TbEdge::Restart;
+}
 void tbExtSubmit() {
     const auto *request=pendingSwapRequest();
     auto *ticket=request?tbExtTicket(request):nullptr;
@@ -979,11 +987,37 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
         }
         if(latched)++tbExtPerf.wakes;
         tbExtFlushDeferredRelbuf(false);
+        bool advanced=false;
         if(vsyncWanted()) {
             const uint64_t edge=tbExtWake && (latched || !tbExtNext) ?
                 baldur_gop_external_phase(tbExtModes[tbExtSelected].pclk_khz) : 0;
-            const uint64_t now=mach_absolute_time();
+            uint64_t now=mach_absolute_time();
             tbExtAlign(now,edge);
+            if(tbExtEdgeMode==1 && tbExtWidth==3840 && tbExtHeight==2160 &&
+               tbExtHz==120 && now>=tbExtNext && tbExtHeldZc && tbExtRelbuf &&
+               &baldur_dp_external_latched_seq && &baldur_dp_external_slot_ready &&
+               baldur_gop_relbuf_client(this)) {
+                const auto *r=pendingSwapRequest();
+                const auto epoch=tbExtStreamEpoch;
+                const auto due=tbExtNext;
+                const uint64_t seen=baldur_dp_external_latched_seq();
+                const bool ready=r && isValidated(r) && seen==tbExtWaitLatchSeq &&
+                    baldur_dp_external_slot_ready() && tbExtDelivery.epoch==epoch &&
+                    baldur_gop_external_epoch()==epoch;
+                const auto result=tbExtBeforeVbl(r,seen,ready);
+                if(result!=TbEdge::Pass) {
+                    if(result==TbEdge::Restart || timer!=tbExtTimer || !tbExtConnected ||
+                       tbExtAsleep || tbExtDrainPending || tbExtDraining ||
+                       tbExtNext!=due || tbExtHeldZc!=r || !vsyncWanted() ||
+                       epoch!=baldur_gop_external_epoch()) {
+                        tbExtTicking=false;
+                        if(timer==tbExtTimer)timer->setTimeoutUS(1);
+                        return;
+                    }
+                    advanced=true;
+                    now=mach_absolute_time();
+                }
+            }
             if(now>=tbExtNext) {
                 const uint64_t skipped=(now-tbExtNext)/tbExtInterval;
                 tbExtPerf.missed+=unsigned(skipped);
@@ -1022,7 +1056,7 @@ void tbExtTick(IOTimerEventSource *timer,bool latched=false) {
             const auto *before=pendingSwapRequest();
             tbExtSubmit();
             const auto *after=pendingSwapRequest();
-            if(after && after!=before && isValidated(after) &&
+            if(!advanced && after && after!=before && isValidated(after) &&
                tbExtConnected && !tbExtDrainPending && timer==tbExtTimer) {
                 tbExtSubmit();
             }

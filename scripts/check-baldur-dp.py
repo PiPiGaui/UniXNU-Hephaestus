@@ -859,12 +859,19 @@ static void checkQueue() {
         assert(!zc.tbExtCanRetireHeldZc());
         assert(!zc.tbExtComplete(&zc.entries[1]));
         assert(zc.tbExtHeldZc==&zc.entries[0] && zc.completeCalls==0);
-        // Hardware latches Frame 1 (seq=2) -> Frame 0 relbuf fires, Frame 1 now held!
+        // Hardware latches Frame 1 (seq=2) -> test R164 tbExtBeforeVbl pre-VSync promotion!
+        using E=Queue::TbEdge;
+        assert(zc.tbExtBeforeVbl(&zc.entries[1],1,true)==E::Pass);
+        assert(zc.tbExtBeforeVbl(&zc.entries[1],2,false)==E::Pass);
+        assert(zc.tbExtBeforeVbl(&zc.entries[1],3,true)==E::Pass);
+        assert(zc.completeCalls==0);
         mockLatchedSeq=2;
         assert(zc.tbExtCanRetireHeldZc());
-        assert(zc.tbExtComplete(&zc.entries[1]));
+        assert(zc.tbExtBeforeVbl(&zc.entries[1],2,true)==E::Done);
         assert(zc.completeCalls==1 && zc.lastReleased==&zc.entries[0]);
         assert(zc.tbExtHeldZc==&zc.entries[1]);
+        assert(zc.tbExtBeforeVbl(&zc.entries[1],2,true)==E::Pass);
+        assert(zc.completeCalls==1);
         // Switch mode=2 -> mode=1 (Frame 2 is static copy, seq=3) -> waits for seq=3, then retires both!
         zc.validated[2]=&zc.entries[2];
         zc.tbExtHead=&zc.entries[2];
@@ -906,7 +913,7 @@ static void checkQueue() {
         zc.tbExtWaitLatchSeq=6;
         mockLatchedSeq=6;
         zc.clearOnReturn=true; /* triggers clear_up_swap_queue_gated inside parent complete of entries[4] */
-        assert(!zc.tbExtComplete(&zc.entries[5]));
+        assert(zc.tbExtBeforeVbl(&zc.entries[5],6,true)==Queue::TbEdge::Restart);
         assert(zc.tbExtHeldZc==nullptr && zc.tbExtHead==nullptr);
     }
     puts("PASS R156/R158 zero-copy deferred relbuf, mode=2->1 transition, blank-on-clear and B4 reentrancy");

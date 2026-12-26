@@ -1,0 +1,2379 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+index dfcd3af..25b59e8 100644
+--- a/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/gmem_a740.h
+@@ -33,6 +33,39 @@ extern "C" {
+ #define NM_A750_GMEM_USABLE_BYTES       UINT32_C(0x002AC000)
+ #define NM_A750_SYSMEM_VPC_ATTR_SIZE    UINT32_C(0x00020000)
+ #define NM_A750_SYSMEM_VPC_ATTR_OFFSET  UINT32_C(0x001E0000)
++/* Adreno 840 (0x44050a31, 3 slices / 6 CCU / 18 MiB GMEM, a8xx_gen2 + a8xx_vpc_cache_lg).
++ * Locked to Mesa 0db4b3b3 freedreno_devices.py A840 table + fd6_gmem_cache.h
++ * (fd6_calc_gmem_cache_offsets CHIP==8 path, num_ccu=6):
++ *   GMEM total 0x1200000; depth CCU 6 x 256 KiB (FULL)   @ 0xFCC000..0x114C000
++ *                               color CCU 6 x 16 KiB (EIGHTH) @ 0x114C000..0x1164000
++ *                               VPC pos 0x6000 @ 0x1164000, attr 0xC000 @ 0x1188000,
++ *                               bv_pos 0x8000 @ 0x11D0000 -> usable tile window 0xFCC000
++ *   SYSMEM: depth CCU 6 x 192 KiB (THREE_QUARTER) @ 0xED0000..0xFF0000
++ *           color CCU 6 x 128 KiB (FULL)          @ 0xFF0000..0x10B0000
++ *           VPC pos 0x10000 @ 0x10B0000, attr 0x20000 @ 0x1110000, bv_pos 0x8000 @ 0x11D0000
++ *   tile_align_w 96, tile_align_h 32, tile_max_w 16416, tile_max_h 16384, num_vsc_pipes 32 */
++#define NM_A840_GMEM_TOTAL_BYTES         UINT32_C(0x01200000) /* 18 MiB */
++#define NM_A840_GMEM_USABLE_BYTES        UINT32_C(0x00FCC000) /* 16,564,224 B */
++#define NM_A840_GMEM_DEPTH_CCU_OFFSET    UINT32_C(0x00FCC000)
++#define NM_A840_GMEM_COLOR_CCU_OFFSET    UINT32_C(0x0114C000)
++#define NM_A840_GMEM_VPC_POS_SIZE        UINT32_C(0x00006000)
++#define NM_A840_GMEM_VPC_POS_OFFSET      UINT32_C(0x01164000)
++#define NM_A840_GMEM_VPC_ATTR_SIZE       UINT32_C(0x0000C000)
++#define NM_A840_GMEM_VPC_ATTR_OFFSET     UINT32_C(0x01188000)
++#define NM_A840_GMEM_VPC_BV_POS_SIZE     UINT32_C(0x00008000)
++#define NM_A840_GMEM_VPC_BV_POS_OFFSET   UINT32_C(0x011D0000)
++#define NM_A840_SYSMEM_DEPTH_CCU_OFFSET  UINT32_C(0x00ED0000)
++#define NM_A840_SYSMEM_COLOR_CCU_OFFSET  UINT32_C(0x00FF0000)
++#define NM_A840_SYSMEM_VPC_POS_SIZE      UINT32_C(0x00010000)
++#define NM_A840_SYSMEM_VPC_POS_OFFSET    UINT32_C(0x010B0000)
++#define NM_A840_SYSMEM_VPC_ATTR_SIZE     UINT32_C(0x00020000)
++#define NM_A840_SYSMEM_VPC_ATTR_OFFSET   UINT32_C(0x01110000)
++#define NM_A840_SYSMEM_VPC_BV_POS_SIZE   UINT32_C(0x00008000)
++#define NM_A840_SYSMEM_VPC_BV_POS_OFFSET UINT32_C(0x011D0000)
++#define NM_A840_TILE_ALIGN_W             UINT32_C(96)
++#define NM_A840_TILE_ALIGN_H             UINT32_C(32)
++#define NM_A840_TILE_MAX_W               UINT32_C(16416)
++#define NM_A840_TILE_MAX_H               UINT32_C(16384)
+ #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
+ #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
+ #define NM_A740_TILE_MAX_W              UINT32_C(2016)
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 4e7e7a3..3373dd2 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -860,7 +860,7 @@ private:
+     bool sysmem_fast_chain_ = false;
+     uint32_t sysmem_fast_gras_sc_ = 0u;
+     bool concurrent_bin_active_ = false;
+-    int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)
++    int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750/A8XX VPC_ATTR_BUF/POS/BV GMEM_* + CP_THREAD_CONTROL)
+     bool in_barrier_emit_ = false;
+     NmBarrierOrigin barrier_origin_ = NmBarrierOrigin::Other;
+     bool barrier_uche_flushed_ = false;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index cd26886..51fbeb5 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -495,8 +495,9 @@ std::atomic<uint64_t> g_vsc_diag_over_budget{0};
+ 
+ // OPT-NM1 (Mesa Turnip tu_cmd_buffer.cc:2919-2965): Build 1..8 non-bindless SB6_FS_TEX
+ // descriptors for [[color(0..7)]] framebuffer fetch, either patched for on-chip GMEM
+-// (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, WZYX, pitch = bin_w * cpp, ubwc = 0)
+-// or direct SYSMEM backing.
++// (TILE6_2 @ chip-aware GMEM address: A740/A750 NM_ADRENO740_GMEM_BASE + gmem_offset, A8XX raw
++// gmem_offset per Mesa fd6_gmem.cc:511-543 patch_fb_read_gmem<A8XX>; WZYX, pitch = bin_w * cpp,
++// ubwc = 0) or direct SYSMEM backing.
+ bool pack_fb_fetch_descriptors(uint32_t chip_id,
+                                const NmRenderPassBeginPayload &rp,
+                                const NmA740GmemTilePlan *gmem_plan,
+@@ -551,7 +552,16 @@ bool pack_fb_fetch_descriptors(uint32_t chip_id,
+                 g_pm4_last_tag = "fb_gmem_pitch";
+                 return false;
+             }
+-            tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            const uint64_t gmem_offset = static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            // OPD2511 M7: chip-aware GMEM TILE6_2 FB-fetch address. Gen8 (A8XX) descriptors carry
++            // the RAW gmem_offset (Mesa fd6_gmem.cc:511-543 patch_fb_read_gmem<A8XX>: "base address
++            // is simply GMEM location when using GMEM tiling", tu_cmd_buffer.cc:3144-3149,
++            // tu_clear_blit.cc:1723-1727); gen7 adds NM_ADRENO740_GMEM_BASE. The A8XX descriptor
++            // packer rejects gpu_va == 0 / unaligned, so feed a 64B-aligned non-zero placeholder
++            // when color0 sits at GMEM offset 0; DW0/DW1 are overwritten from the raw offset below.
++            tp.gpu_va = chip_is_a8xx
++                ? (gmem_offset != 0ULL ? gmem_offset : 0x40ULL)
++                : (NM_ADRENO740_GMEM_BASE + gmem_offset);
+             tp.width = rp.render_width;
+             tp.height = rp.render_height;
+             tp.depth_or_layers = 1u;
+@@ -597,13 +607,6 @@ bool pack_fb_fetch_descriptors(uint32_t chip_id,
+         if (gmem_plan && !chip_is_a8xx) {
+             // Patch word 0 for GMEM (TILE6_2 + WZYX; UBWC already 0 via NM_LAYOUT_LINEAR) and
+             // clear DW3 array_pitch for 1-layer GMEM (matching Mesa tu_cmd_buffer.cc:2953).
+-            //
+-            // A8xx only: these three fields are not in DW0 there. DW0 is BASE_LO[6:31] and
+-            // DW3 is FMT|SWAP|SWIZ, so the A6xx masks below would rewrite the address and
+-            // then clear the format. The A8xx GMEM path is not enabled yet; if it is turned
+-            // on, this needs the A8XX_TEX_MEMOBJ_4 TILE_MODE and DW3 field patches instead
+-            // of an A6xx patch. Sysmem (gmem_plan == nullptr) never reaches this block, so
+-            // the A8xx sysmem FB-fetch path is unaffected either way.
+             dst[0] = (dst[0] & ~(A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK | A6XX_TEX_MEMOBJ_0_SWAP__MASK)) |
+                      A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
+                      A6XX_TEX_MEMOBJ_0_SWAP(WZYX);
+@@ -611,6 +614,32 @@ bool pack_fb_fetch_descriptors(uint32_t chip_id,
+                 dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
+             }
+             dst[3] = 0u;
++        } else if (gmem_plan && chip_is_a8xx) {
++            // OPD2511 M7: A8XX_TEX_MEMOBJ_* GMEM FB-fetch patch (Mesa fd6_gmem.cc:511-543
++            // patch_fb_read_gmem<A8XX>, tu_cmd_buffer.cc:3125-3150 tu_emit_input_attachments,
++            // a8xx_descriptors.xml.h A8XX_TEX_MEMOBJ_0..7, tu_descriptor_set.h tu_desc_set_*<A8XX>).
++            // The A6XX-style DW0 rewrite above would corrupt A8XX DW0 (BASE_LO[6:31]) and fault
++            // the SMMU, so rewrite the A8XX fields explicitly:
++            //   DW0 = BASE_LO(raw gmem_offset), DW1 BASE_HI = offset >> 32 (0 for 18 MiB GMEM),
++            //   DW3 = FMT | SWAP(WZYX) | SWIZ (format A1BGR5 -> FMT6_5_5_5_1_UNORM for TILE6_2),
++            //   DW4 = TILE_MODE(TILE6_2) | SRGB (FLAG / TILE_ALL cleared; ubwc = 0),
++            //   DW6 already holds TEX_LINE_OFFSET = (bin_w * cpp) * 8 bits, MIN_LINE_OFFSET 0,
++            //   DW7 = 0 (single layer: ARRAY_SLICE_OFFSET = 0 per tu_cmd_buffer.cc:3136-3140).
++            const uint64_t gmem_offset = static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            const enum a6xx_format gmem_fmt = (att.pixel_format == NM_FMT_A1BGR5_UNORM)
++                ? FMT6_5_5_5_1_UNORM
++                : static_cast<enum a6xx_format>(dst[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK);
++            dst[0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(gmem_offset));
++            dst[1] = (dst[1] & ~A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) |
++                     A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>((gmem_offset >> 32u) & 0x1FFFFu));
++            dst[3] = (dst[3] & ~(A8XX_TEX_MEMOBJ_3_FMT__MASK | A8XX_TEX_MEMOBJ_3_SWAP__MASK)) |
++                     A8XX_TEX_MEMOBJ_3_FMT(gmem_fmt) |
++                     A8XX_TEX_MEMOBJ_3_SWAP(WZYX);
++            dst[4] = (dst[4] & ~(A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK |
++                                 A8XX_TEX_MEMOBJ_4_FLAG |
++                                 A8XX_TEX_MEMOBJ_4_TILE_ALL)) |
++                     A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2);
++            dst[7] = 0u;
+         }
+     }
+     out_num_tex = num_tex;
+@@ -3836,10 +3865,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         [&limits, sep_stencil_ptr, nm_chip_a8xx](const NmRenderPassBeginPayload &src_rp,
+                                                    NmMsaaSysmemClearPrepassPlan *out) -> NmEmitStatus {
+                         *out = NmMsaaSysmemClearPrepassPlan{};
+-                        // OPD2511 M2.4: this prepass turns a sysmem MSAA clear into an empty GMEM
+-                        // Clear+Store pass. A840 is sysmem-only (M1 policy, metal-plan
+-                        // gmem_tiling_allowed_for_chip()==false), and the GMEM path still carries
+-                        // A7XX-only register packs, so keep A840 MSAA clears on the A2D CP_BLIT path.
++                        // OPD2511 M2.4/M7: this prepass turns a sysmem MSAA clear into an empty GMEM
++                        // Clear+Store pass. A840 GMEM tiling is now enabled (gmem_tiling_allowed_
++                        // for_chip()==true), but keep A840 sysmem MSAA clears on the A2D CP_BLIT path
++                        // for this first M7 cut (the prepass can be enabled for A8XX once validated
++                        // on target silicon).
+                         if (nm_chip_a8xx && src_rp.render_mode == NM_RENDER_MODE_SYSMEM) {
+                             return NM_EMIT_OK;
+                         }
+@@ -4038,12 +4068,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;
+                     const PassFacts facts = inspect_pass(ci, hdr.command_count, false);
+                     const uint32_t gmem_end_ci = facts.end;
+-                    // OPD2511 M2.4: A840 is sysmem-only. If a caller still asks for GMEM, route the
+-                    // pass to the sysmem renderer instead of emitting A7XX-only GMEM state.
+-                    if (nm_chip_a8xx && rp.render_mode == NM_RENDER_MODE_GMEM &&
+-                        can_fallback_to_sysmem(rp)) {
+-                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+-                    }
++                    // OPD2511 M7: the M2.4 "A840 is sysmem-only" GMEM->SYSMEM forced fallback was
++                    // removed: A840 (18 MiB GMEM) now runs the GMEM binning/tile/A2D path with the
++                    // A8XX register/descriptor programming. If the planner rejects the pass
++                    // (UNSUPPORTED_FEATURE), the fallback below still routes it to SYSMEM.
+                     uint64_t pending_fb_probe_sig = 0ULL;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index fd7f050..bf34f07 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1124,7 +1124,8 @@ enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
+ }
+ 
+ // Match Mesa 85fda3b36405 tu_clear_blit.cc:5983-6081 (`store_cp_blit`):
+-// Resolves MSAA GMEM (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset) into a 1x Sysmem target
++// Resolves MSAA GMEM (TILE6_2 @ chip-aware GMEM source address: A740/A750 add NM_ADRENO740_GMEM_BASE,
++// A8XX/OPD2511 M7 uses the RAW gmem_offset per tu_clear_blit.cc:6031-6035) into a 1x Sysmem target
+ // (Linear, TILE6_3, or UBWC 4.0) via A2D CP_BLIT with SAMPLES_AVERAGE = true.
+ // Used for formats that BLIT_EVENT_STORE cannot hardware-average (e.g. EDR RGBA16_FLOAT, RG8_UNORM),
+ // keeping MSAA CLEAR in GMEM (BLIT_EVENT_CLEAR) so A2D never writes dst.samples > 1 (#228.1).
+@@ -1182,19 +1183,24 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+ 
+     bool dummy_dis = false;
+     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
+-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
++    // OPD2511 M7: chip-aware GMEM TILE6_2 source address. Mesa gen8 (A8XX) uses the RAW gmem_offset
++    // (tu_clear_blit.cc:6031-6035 `if (CHIP < A8XX) va += gmem_base;`), gen7 adds GMEM_BASE.
++    const uint64_t gmem_va = nm_gmem_tile6_2_va_for_chip(
++        writer.is_a8xx() ? NM_ADRENO840_CHIP_ID : NM_ADRENO740_CHIP_ID,
++        static_cast<uint64_t>(gmem_offset));
+ 
+     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
+-    const auto d_tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+-    const auto d_br = GRAS_A2D_DEST_BR(A7XX, .x = render_w - 1u, .y = render_h - 1u);
++    // OPD2511 M6.2: GRAS_A2D_* moved 0x84xx (A7XX) -> 0x85xx (A8XX); dispatch per chip.
++    const auto d_tl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_DEST_TL, .x = 0, .y = 0);
++    const auto d_br = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_DEST_BR, .x = render_w - 1u, .y = render_h - 1u);
+     const uint32_t dest_rect[2] = {static_cast<uint32_t>(d_tl.value), static_cast<uint32_t>(d_br.value)};
+     NmEmitStatus st = writer.emit_pkt4(d_tl.reg, dest_rect, 2);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
+-    const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(render_w - 1u));
+-    const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
+-    const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(render_h - 1u));
++    const auto sx0 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SRC_XMIN, .gras_a2d_src_xmin = 0);
++    const auto sx1 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SRC_XMAX, .gras_a2d_src_xmax = static_cast<int32_t>(render_w - 1u));
++    const auto sy0 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SRC_YMIN, .gras_a2d_src_ymin = 0);
++    const auto sy1 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SRC_YMAX, .gras_a2d_src_ymax = static_cast<int32_t>(render_h - 1u));
+     const uint32_t src_rect[4] = {
+         static_cast<uint32_t>(sx0.value),
+         static_cast<uint32_t>(sx1.value),
+@@ -1211,11 +1217,11 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+         .rotate = ROTATE_0, .solid_color = false, .color_format = dst_hw_fmt,
+         .scissor = true, .mask = 0xFu, .ifmt = dst_ifmt));
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+-        A7XX, .rotate = ROTATE_0, .solid_color = false, .color_format = dst_hw_fmt,
++    st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_BLT_CNTL,
++        .rotate = ROTATE_0, .solid_color = false, .color_format = dst_hw_fmt,
+         .scissor = true, .mask = 0xFu, .ifmt = dst_ifmt));
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .raw_copy = false, .type = A6XX_TEX_2D));
++    st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_BLT_CNTL, .raw_copy = false, .type = A6XX_TEX_2D));
+     if (st != NM_EMIT_OK) return st;
+     // Mesa tu_clear_blit.cc:798 (#240.4): half_precision is strictly fp16 / rg11b10f (false for RGB10A2_UNORM).
+     const bool dst_half_prec =
+@@ -1223,8 +1229,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+          dst_1x.pixel_format == NM_FMT_RG16_FLOAT ||
+          dst_1x.pixel_format == NM_FMT_RGBA16_FLOAT ||
+          dst_1x.pixel_format == NM_FMT_RG11B10_FLOAT);
+-    st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+-        A7XX,
++    st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), SP_A2D_OUTPUT_INFO,
+         .half_precision = dst_half_prec,
+         .ifmt_type = map_gmem_a2d_output_ifmt_type(dst_1x.pixel_format),
+         .color_format = sp_hw_fmt,
+@@ -1254,10 +1259,10 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+     st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // 4. MSAA GMEM source (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, pitch = bin_w * gmem_cpp).
++    // 4. MSAA GMEM source (TILE6_2 @ chip-aware GMEM address per nm_gmem_tile6_2_va_for_chip,
++    //    pitch = bin_w * gmem_cpp).
+     const bool is_pure_int = is_gmem_pure_int_format(dst_1x.pixel_format);
+-    const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+-        A7XX,
++    const auto src_info = NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_SRC_TEXTURE_INFO,
+         .color_format = src_hw_fmt,
+         .tile_mode = TILE6_2,
+         .color_swap = WZYX,
+@@ -1270,8 +1275,8 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+         .unk20 = true,
+         .unk22 = true,
+     );
+-    const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = render_w, .height = render_h);
+-    const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = bin_w * gmem_cpp);
++    const auto src_size = NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_SRC_TEXTURE_SIZE, .width = render_w, .height = render_h);
++    const auto src_pitch = NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_SRC_TEXTURE_PITCH, .pitch = bin_w * gmem_cpp);
+     const uint32_t src_regs[5] = {
+         static_cast<uint32_t>(src_info.value),
+         static_cast<uint32_t>(src_size.value),
+@@ -1282,7 +1287,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+     st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg;
++    const uint32_t src_flag_reg = NM_PM4_TMPL_A7_A8(writer.is_a8xx(), __TPL1_A2D_SRC_TEXTURE_FLAG_BASE, {}).reg;
+     const uint32_t zero_flags[3] = {0u, 0u, 0u};
+     st = writer.emit_pkt4(src_flag_reg, zero_flags, 3);
+     if (st != NM_EMIT_OK) return st;
+@@ -1298,6 +1303,11 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+     if (st != NM_EMIT_OK) return st;
+ 
+     const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++    if (writer.is_a8xx()) {
++        // OPD2511 M6.2: A8XX-only TPL1_A2D_FILTER_CNTL (0xb2d7), default 0 (raw / nearest copy).
++        st = writer.emit_reg32(TPL1_A2D_FILTER_CNTL(A8XX, .dword = 0u));
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
+@@ -1528,8 +1538,16 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     }
+     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
+     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
++    // OPD2511 M7: chip-aware usable GMEM tile window.
++    //   A740 0x2F4000 (3 MiB - 48 KiB color CCU)
++    //   A750 0x2AC000 (Mesa fd6_gmem_cache.h has_gmem_vpc_attr_buf path)
++    //   A840 0xFCC000 (Mesa 0db4b3b3 fd6_gmem_cache.h CHIP==8 / fd6_calc_gmem_cache_offsets with
++    //     freedreno_devices.py A840: 18 MiB total - 6x256 KiB depth CCU @0xFCC000 - 6x16 KiB color
++    //     CCU @0x114C000 - VPC pos 0x6000@0x1164000 / attr 0xC000@0x1188000 / bv_pos 0x8000@0x11D0000)
+     const uint32_t usable_gmem_bytes =
+-        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES : NM_A740_GMEM_USABLE_BYTES;
++        (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES :
++        (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_GMEM_USABLE_BYTES :
++                                            NM_A740_GMEM_USABLE_BYTES;
+     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
+ 
+     uint32_t rem_cpp = cpp_total;
+@@ -1563,14 +1581,19 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+     }
+ 
+     // Choose largest square-ish (bin_w, bin_h) aligned to (tile_align_w, tile_align_h)
+-    // fitting within max_pixels and clamped to A740 tile_max_w (2016) x tile_max_h (2032).
++    // fitting within max_pixels and clamped to the chip tile_max_w x tile_max_h.
++    //   A740/A750: 2016 x 2032; A840: 16416 x 16384 (Mesa 0db4b3b3 freedreno_devices.py A840 entry).
+     // Floor max_h down to a multiple of tile_align_h (32 -> max 2016, never 2032 % 32 == 16;
+     // Mesa freedreno_devices.py:1079-1082 & tu_util.cc:296-304).
++    const uint32_t tile_max_w =
++        (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_TILE_MAX_W : NM_A740_TILE_MAX_W;
++    const uint32_t tile_max_h =
++        (chip_id == NM_ADRENO840_CHIP_ID) ? NM_A840_TILE_MAX_H : NM_A740_TILE_MAX_H;
+     const uint32_t max_w =
+-        (std::min(NM_A740_TILE_MAX_W, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
++        (std::min(tile_max_w, align_up_u32(rp->render_width, tile_align_w)) / tile_align_w) *
+         tile_align_w;
+     const uint32_t max_h =
+-        (std::min(NM_A740_TILE_MAX_H, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
++        (std::min(tile_max_h, align_up_u32(rp->render_height, tile_align_h)) / tile_align_h) *
+         tile_align_h;
+ 
+     static const bool sLinearWideTiles = []() {
+@@ -1764,6 +1787,11 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+ 
+         // Bit-exact A740 (0x2F4000) / A750 (0x2AC000, below 6*0xC000 VPC attr buf @ 0x2B8000) GMEM CCU carveout.
+         // Mesa Turnip (tu_cmd_buffer.cc:671,1564-1565,3566-3567) emits RB_CCU_CACHE_CNTL on BR only.
++        // OPD2511 M7: A8XX (A840, 18 MiB / 6 CCU) uses the Mesa fd6_gmem_cache.h CHIP==8 GMEM partition:
++        //   depth CCU 6 x 256 KiB (FULL)    @ 0xFCC000..0x114C000
++        //   color CCU 6 x 16 KiB (EIGHTH)   @ 0x114C000..0x1164000
++        // (Mesa emit_rb_ccu_cntl<A8XX> passes cfg->depth_ccu_offset / cfg->color_ccu_offset directly;
++        // the pre-M7 code emitted depth_offset=0 and the A740 color offset 0x2F4000 here.)
+         const uint32_t gmem_ccu_offset =
+             writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
+         // OPD2511 M2.4: A8XX RB_CCU_CACHE_CNTL packs (offset >> 12) into 14-bit fields
+@@ -1772,9 +1800,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+         const auto ccu_cache = writer.is_a8xx()
+             ? RB_CCU_CACHE_CNTL(A8XX,
+                   .depth_cache_size = CCU_CACHE_SIZE_FULL,
+-                  .depth_offset = 0,
++                  .depth_offset = NM_A840_GMEM_DEPTH_CCU_OFFSET,
+                   .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
+-                  .color_offset = gmem_ccu_offset)
++                  .color_offset = NM_A840_GMEM_COLOR_CCU_OFFSET)
+             : RB_CCU_CACHE_CNTL(A7XX,
+                   .depth_offset_hi = 0,
+                   .color_offset_hi = gmem_ccu_offset >> 21u,
+@@ -1800,11 +1828,11 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+ 
+     if (!skip_ccu_setup) {
+         // tu7_emit_tile_render_begin_regs (tu_cmd_buffer.cc:1562-1566): ALL targets in GMEM!
+-        const auto buf_cntl = RB_BUFFER_CNTL(A7XX, .dword = 0u);
+-        const auto clear_tgt = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_GMEM);
++        const auto buf_cntl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_BUFFER_CNTL, .dword = 0u);
++        const auto clear_tgt = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_CLEAR_TARGET, .clear_mode = CLEAR_MODE_GMEM);
+         // OPD2511 M2.6: GRAS_BIN_FOVEAT moved 0x8008 (A7XX) -> 0x8206 (A8XX).
+         const auto gras_fov = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_BIN_FOVEAT, .dword = 0u);
+-        const auto rb_fov = RB_BIN_FOVEAT(A7XX, .dword = 0u);
++        const auto rb_fov = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_BIN_FOVEAT, .dword = 0u);
+         st = writer.emit_a750_vpc_attr_buf(true, concurrent_bin);
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(buf_cntl);
+@@ -1823,18 +1851,21 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const auto rb_render = RB_RENDER_CNTL(
++    // OPD2511 M6.2: Mesa tu6_emit_render_cntl<A8XX> is an EMPTY specialisation (same policy as
++    // M2.5 in sysmem_3d.cpp): the A8XX stream never writes RB/GRAS_SU/SP_RENDER_CNTL from CP.
++    // Yield a zero reg_pair on A8XX so the rp_pkt4 loop below skips them.
++    const auto rb_render = writer.is_a8xx() ? fd_reg_pair{} : RB_RENDER_CNTL(
+         A7XX,
+         .fs_disable = false,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+     );
+-    const auto gras_render_init = GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
+-    const auto sp_render_init = SP_RENDER_CNTL(A7XX, .fs_disable = false);
++    const auto gras_render_init = writer.is_a8xx() ? fd_reg_pair{} : GRAS_SU_RENDER_CNTL(A7XX, .fs_disable = false);
++    const auto sp_render_init = writer.is_a8xx() ? fd_reg_pair{} : SP_RENDER_CNTL(A7XX, .fs_disable = false);
+     const auto fb_prim_mode =
+-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+-    const auto gras_sc = GRAS_SC_CNTL(
+-        A7XX,
++        (writer.is_a750() || writer.is_a8xx()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
++    // OPD2511 M6.2: GRAS_SC_CNTL moved 0x80a0 (A7XX) -> 0x8230 (A8XX).
++    const auto gras_sc = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_CNTL,
+         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+@@ -1886,7 +1917,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+     st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, NM_DYN_RESET_ALL);
+     if (st != NM_EMIT_OK) return st;
+     const auto rb_dither = A6XX_RB_DITHER_CNTL(.dword = 0u);
+-    const auto sp_dither = SP_DITHER_CNTL(A7XX, .dword = 0u);
++    const auto sp_dither = NM_PM4_PACK_A7_A8(writer.is_a8xx(), SP_DITHER_CNTL, .dword = 0u);
+     const uint32_t arr_sz = (rp.reserved > 1u) ? std::min<uint32_t>(rp.reserved - 1u, 2047u) : 0u;
+     // OPD2511 M2.6: GRAS_CL_ARRAY_SIZE moved 0x8004 (A7XX) -> 0x8204 (A8XX).
+     const auto array_sz = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_CL_ARRAY_SIZE, .gras_cl_array_size = arr_sz);
+@@ -1905,6 +1936,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+         gras_z_plane,
+     };
+     for (const auto &r : rp_pkt4) {
++        if (r.reg == 0u) continue; // A8XX: register intentionally not written on this chip
+         st = writer.emit_reg32(r);
+         if (st != NM_EMIT_OK) return st;
+     }
+@@ -1952,8 +1984,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+             const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
+             const uint64_t pixel_va = is_ubwc ? c_pixel_va : att.va;
+-            const auto info = RB_MRT_BUF_INFO(
+-                A7XX, i, .color_format = hw_fmt, .color_tile_mode = tile,
++            const auto info = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_MRT_BUF_INFO,
++                i, .color_format = hw_fmt, .color_tile_mode = tile,
+                 .color_swap = eff_sw, .losslesscompen = is_ubwc);
+             const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
+             const uint32_t arr_pitch = is_ubwc
+@@ -2041,8 +2073,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             const uint32_t st_pitch_val = is_tiled63 ? tiled.pixel_pitch : 0u;
+             const uint32_t st_apitch_val = is_tiled63 ? tiled.layer_size : 0u;
+ 
+-            const auto dinfo = RB_DEPTH_BUFFER_INFO(
+-                A7XX, .depth_format = DEPTH6_32, .tilemode = TILE6_3, .losslesscompen = false);
++            const auto dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_DEPTH_BUFFER_INFO,
++                .depth_format = DEPTH6_32, .tilemode = TILE6_3, .losslesscompen = false);
+             // OPD2511 M2.6: GRAS_SU_DEPTH_BUFFER_INFO moved 0x8098 (A7XX) -> 0x808d (A8XX).
+             const auto gras_dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SU_DEPTH_BUFFER_INFO, .depth_format = DEPTH6_32);
+             const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = st_pitch_val);
+@@ -2066,8 +2098,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+             if (st != NM_EMIT_OK) return st;
+ 
+-            const auto st_info = RB_STENCIL_BUFFER_INFO(
+-                A7XX, .separate_stencil = true, .tilemode = TILE6_3);
++            const auto st_info = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_STENCIL_BUFFER_INFO,
++                .separate_stencil = true, .tilemode = TILE6_3);
+             const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = st_pitch_val);
+             const auto st_apitch = A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch = st_apitch_val);
+             const auto st_base = pack_A6XX_RB_STENCIL_BUFFER_BASE({.qword = st_va});
+@@ -2088,8 +2120,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+         const auto dtile = TILE6_3;
+         const uint64_t flag_va = is_ubwc ? ds_ubwc_fva : 0ULL;
+         const uint64_t pixel_va = is_ubwc ? ds_ubwc_pva : ds.va;
+-        const auto dinfo = RB_DEPTH_BUFFER_INFO(
+-            A7XX, .depth_format = dfmt, .tilemode = dtile, .losslesscompen = is_ubwc);
++        const auto dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_DEPTH_BUFFER_INFO,
++            .depth_format = dfmt, .tilemode = dtile, .losslesscompen = is_ubwc);
+         const auto gras_dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SU_DEPTH_BUFFER_INFO, .depth_format = dfmt);
+         const auto dpitch = A6XX_RB_DEPTH_BUFFER_PITCH(.rb_depth_buffer_pitch = ds.stride_bytes);
+         const uint32_t darr = is_ubwc
+@@ -2194,8 +2226,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                     st_apitch_val = tiled.layer_size;
+                 }
+             }
+-            const auto st_info = RB_STENCIL_BUFFER_INFO(
+-                A7XX, .separate_stencil = true, .tilemode = TILE6_3);
++            const auto st_info = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_STENCIL_BUFFER_INFO,
++                .separate_stencil = true, .tilemode = TILE6_3);
+             const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = st_pitch_val);
+             const auto st_apitch = A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH(.rb_stencil_buffer_array_pitch = st_apitch_val);
+             const auto st_base = pack_A6XX_RB_STENCIL_BUFFER_BASE({.qword = st_va});
+@@ -2211,12 +2243,12 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             };
+             return writer.emit_pkt4(st_info.reg, st_regs, 6);
+         } else {
+-            st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
++            st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_STENCIL_BUFFER_INFO, .dword = 0u));
+             if (st != NM_EMIT_OK) return st;
+             return writer.emit_reg32(A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u));
+         }
+     } else {
+-        const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
++        const auto dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_DEPTH_BUFFER_INFO, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
+         const auto gras_dinfo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SU_DEPTH_BUFFER_INFO, .depth_format = DEPTH6_NONE);
+         const auto dgmem = A6XX_RB_DEPTH_GMEM_BASE(.dword = 0u);
+         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
+@@ -2229,7 +2261,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+         const uint32_t df_zero[3] = {0u, 0u, 0u};
+         st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
++        st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_STENCIL_BUFFER_INFO, .dword = 0u));
+         if (st != NM_EMIT_OK) return st;
+         return writer.emit_reg32(A6XX_RB_STENCIL_GMEM_BASE(.dword = 0u));
+     }
+@@ -2276,9 +2308,14 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
+                          uint32_t chip_id) {
+     out_vsc = {};
+     const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
++    const bool is_a8xx = (chip_id == NM_ADRENO840_CHIP_ID);
+     const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+-    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
+-        vsc_bo_bytes < min_bo_bytes) {
++    // OPD2511 M7: A840 (18 MiB GMEM, tile_max 16416x16384) tiles small panels into a single bin.
++    // Accept the degenerate 1-pipe VSC plan for A8XX so the A8XX GMEM register-port tests can
++    // still drive the VSC binning helpers; the emitter keeps its own >=2-tile gate in
++    // `vsc_tile_draw_fit`, and A740/A750 single-tile behavior is unchanged.
++    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u ||
++        (plan.total_tiles < 2u && !is_a8xx) || vsc_bo_bytes < min_bo_bytes) {
+         return false;
+     }
+     uint32_t prim_pitch = 0u;
+@@ -2431,20 +2468,42 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z,
+     );
+-    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
++    // OPD2511 M6.2: A8XX RB_RESOLVE_CNTL_3 packs BINW/BINH as a8xx_bin_size (BINH << 16, not << 8).
++    const auto res_cntl3 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_RESOLVE_CNTL_3, .binw = plan.bin_w, .binh = plan.bin_h);
+     st = writer.emit_reg32(gras_bin);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(rb_cntl);
+     if (st != NM_EMIT_OK) return st;
++    // OPD2511 M6.2: A8XX tu6_emit_bin_size() extra registers (Mesa tu_cmd_buffer.cc:974-995,
++    // CHIP >= A8XX): TPL1/SP bin size + 8x RB_MRT_GMEM_DIMENSION + RB depth/stencil GMEM
++    // dimension. GMEM programs the real bin extents (sysmem render begin uses 0,0).
++    if (writer.is_a8xx()) {
++        st = writer.emit_reg32(TPL1_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(TPL1_A2D_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(SP_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        for (uint32_t i = 0; i < 8u; ++i) {
++            st = writer.emit_reg32(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = plan.bin_w, .height = plan.bin_h));
++            if (st != NM_EMIT_OK) return st;
++        }
++        st = writer.emit_reg32(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = plan.bin_w, .height = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = plan.bin_w, .height = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = writer.emit_reg32(res_cntl3);
+     if (st != NM_EMIT_OK) return st;
+ 
+     const uint32_t wx2 = std::min<uint32_t>(rp.render_width, 16384u) - 1u;
+     const uint32_t wy2 = std::min<uint32_t>(rp.render_height, 16384u) - 1u;
+-    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
+-    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
++    // OPD2511 M6.2: GRAS_SC_WINDOW_SCISSOR_{TL,BR} moved 0x80f0/0x80f1 -> 0x8235/0x8236 and
++    // GRAS_A2D_SCISSOR_{TL,BR} moved 0x840a/0x840b -> 0x8507/0x8508 on A8XX.
++    const auto win_tl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_WINDOW_SCISSOR_TL, .x = 0, .y = 0);
++    const auto win_br = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_WINDOW_SCISSOR_BR, .x = wx2, .y = wy2);
++    const auto a2d_tl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SCISSOR_TL, .x = 0, .y = 0);
++    const auto a2d_br = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SCISSOR_BR, .x = wx2, .y = wy2);
+     const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
+     const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
+     st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
+@@ -2468,7 +2527,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     if (st != NM_EMIT_OK) return st;
+ 
+     // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642).
+-    st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
++    // OPD2511 M6.2: A8XX VSC_BIN_SIZE packs BINH << 16 (a8xx_bin_size), not << 8.
++    st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), VSC_BIN_SIZE, .binw = plan.bin_w, .binh = plan.bin_h));
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
+     if (st != NM_EMIT_OK) return st;
+@@ -2493,7 +2553,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false));
++    st = writer.emit_reg32(NM_PM4_PACK_A7_A8(writer.is_a8xx(), SP_PS_CONST_CONFIG, .constlen = 4u, .enabled = false));
+     if (st != NM_EMIT_OK) return st;
+ 
+     st = emit_event_write7(writer, VSC_BINNING_START);
+@@ -2728,24 +2788,45 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = gmem_lrz_feedback_mask,
+     );
+-    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
++    // OPD2511 M6.2: A8XX RB_RESOLVE_CNTL_3 uses a8xx_bin_size (BINH << 16).
++    const auto res_cntl3 = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_RESOLVE_CNTL_3, .binw = plan.bin_w, .binh = plan.bin_h);
+     const auto vfd_mode = A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS);
+ 
+-    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+-    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = x2, .y = y2);
+-    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = x1, .y = y1);
+-    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = x2, .y = y2);
++    // OPD2511 M6.2: GRAS_SC_WINDOW_SCISSOR_{TL,BR} moved 0x80f0/0x80f1 -> 0x8235/0x8236 and
++    // GRAS_A2D_SCISSOR_{TL,BR} moved 0x840a/0x840b -> 0x8507/0x8508 on A8XX.
++    const auto win_tl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_WINDOW_SCISSOR_TL, .x = x1, .y = y1);
++    const auto win_br = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_WINDOW_SCISSOR_BR, .x = x2, .y = y2);
++    const auto a2d_tl = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SCISSOR_TL, .x = x1, .y = y1);
++    const auto a2d_br = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_A2D_SCISSOR_BR, .x = x2, .y = y2);
+ 
+     const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = x1, .y = y1);
+     const auto rbr_wo = A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = x1, .y = y1);
+-    const auto sp_wo = SP_WINDOW_OFFSET(A7XX, .x = x1, .y = y1);
++    // OPD2511 M6.2: SP_WINDOW_OFFSET moved 0xab21 (A7XX) -> 0xab07 (A8XX).
++    const auto sp_wo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), SP_WINDOW_OFFSET, .x = x1, .y = y1);
+     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = x1, .y = y1);
+-    const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = x1, .y = y1);
++    const auto tpla_wo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_WINDOW_OFFSET, .x = x1, .y = y1);
+ 
+     st = writer.emit_reg32(gras_bin);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(rb_cntl);
+     if (st != NM_EMIT_OK) return st;
++    // OPD2511 M6.2: A8XX tu6_emit_bin_size() extra registers (same set as binning pass begin).
++    if (writer.is_a8xx()) {
++        st = writer.emit_reg32(TPL1_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(TPL1_A2D_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(SP_BIN_SIZE(A8XX, .binw = plan.bin_w, .binh = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        for (uint32_t i = 0; i < 8u; ++i) {
++            st = writer.emit_reg32(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = plan.bin_w, .height = plan.bin_h));
++            if (st != NM_EMIT_OK) return st;
++        }
++        st = writer.emit_reg32(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = plan.bin_w, .height = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = plan.bin_w, .height = plan.bin_h));
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = writer.emit_reg32(res_cntl3);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(vfd_mode);
+@@ -3668,8 +3749,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+               .depth_offset = 0,
+               .color_cache_size = CCU_CACHE_SIZE_FULL,
+               .color_offset = 0x180000u);
+-    const auto buf_sys = RB_BUFFER_CNTL(
+-        A7XX,
++    const auto buf_sys = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_BUFFER_CNTL,
+         .z_sysmem = true,
+         .s_sysmem = true,
+         .rt0_sysmem = true,
+@@ -3681,7 +3761,7 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+         .rt6_sysmem = true,
+         .rt7_sysmem = true,
+     );
+-    const auto clear_sys = RB_CLEAR_TARGET(A7XX, .clear_mode = CLEAR_MODE_SYSMEM);
++    const auto clear_sys = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_CLEAR_TARGET, .clear_mode = CLEAR_MODE_SYSMEM);
+     const auto gras_bin_sys = NM_PM4_PACK_A7_A8(writer.is_a8xx(), GRAS_SC_BIN_CNTL,
+         .binw = 0,
+         .binh = 0,
+@@ -3696,12 +3776,12 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+         .buffers_location = BUFFERS_IN_SYSMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z,
+     );
+-    const auto res_cntl3_sys = RB_RESOLVE_CNTL_3(A7XX, .binw = 0, .binh = 0);
++    const auto res_cntl3_sys = NM_PM4_PACK_A7_A8(writer.is_a8xx(), RB_RESOLVE_CNTL_3, .binw = 0, .binh = 0);
+     const auto rb_wo = A6XX_RB_WINDOW_OFFSET(.x = 0, .y = 0);
+     const auto rbr_wo = A6XX_RB_RESOLVE_WINDOW_OFFSET(.x = 0, .y = 0);
+-    const auto sp_wo = SP_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
++    const auto sp_wo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), SP_WINDOW_OFFSET, .x = 0, .y = 0);
+     const auto tpl_wo = A6XX_TPL1_WINDOW_OFFSET(.x = 0, .y = 0);
+-    const auto tpla_wo = TPL1_A2D_WINDOW_OFFSET(A7XX, .x = 0, .y = 0);
++    const auto tpla_wo = NM_PM4_PACK_A7_A8(writer.is_a8xx(), TPL1_A2D_WINDOW_OFFSET, .x = 0, .y = 0);
+ 
+     st = writer.emit_reg32(ccu_sys);
+     if (st != NM_EMIT_OK) return st;
+@@ -3716,6 +3796,24 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(rb_cntl_sys);
+     if (st != NM_EMIT_OK) return st;
++    // OPD2511 M6.2: restore the A8XX tu6_emit_bin_size() extra registers to the canonical
++    // SYSMEM state (binw = binh = 0), matching sysmem_3d.cpp emit_sysmem_render_pass_begin_mrt.
++    if (writer.is_a8xx()) {
++        st = writer.emit_reg32(TPL1_BIN_SIZE(A8XX, .binw = 0u, .binh = 0u));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(TPL1_A2D_BIN_SIZE(A8XX, .binw = 0u, .binh = 0u));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(SP_BIN_SIZE(A8XX, .binw = 0u, .binh = 0u));
++        if (st != NM_EMIT_OK) return st;
++        for (uint32_t i = 0; i < 8u; ++i) {
++            st = writer.emit_reg32(RB_MRT_GMEM_DIMENSION_REG(A8XX, i, .width = 0u, .height = 0u));
++            if (st != NM_EMIT_OK) return st;
++        }
++        st = writer.emit_reg32(RB_DEPTH_GMEM_DIMENSION(A8XX, .width = 0u, .height = 0u));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(RB_STENCIL_GMEM_DIMENSION(A8XX, .width = 0u, .height = 0u));
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = writer.emit_reg32(res_cntl3_sys);
+     if (st != NM_EMIT_OK) return st;
+ 
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 43be4f0..b1065fc 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2836,25 +2836,41 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+ }
+ 
+ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
+-    // OPD2511 M2.2: A8XX sysmem-only VPC/PC attr/pos/bv_pos buffer configuration
+-    // (Mesa emit_vpc_attr_buf<A8XX>, tu_cmd_buffer.cc:595-624; fd6_gmem_cache.h sysmem layout for
+-    // 18 MiB GMEM / 6 CCU: attr=0x1110000 size 0x20000, pos=0x10B0000 size 0x10000,
+-    // bv_pos=0x11D0000 size 0x8000). M2.2 stays sysmem-only on A840; gmem => no-op.
++    // OPD2511 M2.2/M7: A8XX VPC/PC pos/attr/bv_pos buffer configuration.
++    // Mesa emit_vpc_attr_buf<A8XX> (tu_cmd_buffer.cc:595-624) + fd6_gmem_cache.h CHIP==8 layout
++    // (18 MiB GMEM / 6 CCU; freedreno_devices.py A840 a8xx_vpc_cache_lg):
++    //   GMEM:   pos 0x6000 @ 0x1164000, attr 0xC000 @ 0x1188000, bv_pos 0x8000 @ 0x11D0000
++    //   SYSMEM: pos 0x10000 @ 0x10B0000, attr 0x20000 @ 0x1110000, bv_pos 0x8000 @ 0x11D0000
++    // M7 removes the M2.2 sysmem-only `gmem => no-op` shortcut and switches CP threads around the
++    // 9-reg CRB exactly like Mesa tu_emit_cache_flush_ccu (emit RB_CCU_CACHE_CNTL on BR, then
++    // CP_THREAD_CONTROL(CP_SET_THREAD_BOTH) -> emit_vpc_attr_buf<A8XX> -> BR fallback via
++    // tu7_set_thread_br_patchpoint: CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE without CB).
+     if (is_a8xx()) {
+-        if (gmem) return NM_EMIT_OK;
+-        constexpr int8_t want_mode_a8 = 0;
++        const int8_t want_mode_a8 = gmem ? 1 : 0;
+         if (!already_both_threads && limits_.emit_ib1_preamble && last_vpc_attr_gmem_ == want_mode_a8) {
+             return NM_EMIT_OK;
+         }
+-        const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = 131072u);
+-        const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = 0x1110000u);
+-        const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = 131072u);
+-        const auto r_pos_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = 65536u);
+-        const auto r_pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = 0x10B0000u);
+-        const auto r_pc_pos_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = 65536u);
+-        const auto r_bv_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = 0x11D0000u);
+-        const auto r_bv_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = 32768u);
+-        const auto r_pc_bv_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = 32768u);
++        const uint32_t pos_sz = gmem ? NM_A840_GMEM_VPC_POS_SIZE : NM_A840_SYSMEM_VPC_POS_SIZE;
++        const uint32_t pos_base = gmem ? NM_A840_GMEM_VPC_POS_OFFSET : NM_A840_SYSMEM_VPC_POS_OFFSET;
++        const uint32_t attr_sz = gmem ? NM_A840_GMEM_VPC_ATTR_SIZE : NM_A840_SYSMEM_VPC_ATTR_SIZE;
++        const uint32_t attr_base = gmem ? NM_A840_GMEM_VPC_ATTR_OFFSET : NM_A840_SYSMEM_VPC_ATTR_OFFSET;
++        const uint32_t bv_sz = gmem ? NM_A840_GMEM_VPC_BV_POS_SIZE : NM_A840_SYSMEM_VPC_BV_POS_SIZE;
++        const uint32_t bv_base = gmem ? NM_A840_GMEM_VPC_BV_POS_OFFSET : NM_A840_SYSMEM_VPC_BV_POS_OFFSET;
++        NmEmitStatus st = NM_EMIT_OK;
++        if (!already_both_threads) {
++            const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
++            st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
++        const auto r_vpc_sz = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz);
++        const auto r_vpc_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_base);
++        const auto r_pc_sz = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz);
++        const auto r_pos_sz = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = pos_sz);
++        const auto r_pos_base = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = pos_base);
++        const auto r_pc_pos_sz = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = pos_sz);
++        const auto r_bv_base = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = bv_base);
++        const auto r_bv_sz = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = bv_sz);
++        const auto r_pc_bv_sz = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = bv_sz);
+         const std::pair<uint32_t, uint32_t> bunch[9] = {
+             {r_vpc_sz.reg, static_cast<uint32_t>(r_vpc_sz.value)},
+             {r_vpc_base.reg, static_cast<uint32_t>(r_vpc_base.value)},
+@@ -2866,8 +2882,16 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
+             {r_bv_sz.reg, static_cast<uint32_t>(r_bv_sz.value)},
+             {r_pc_bv_sz.reg, static_cast<uint32_t>(r_pc_bv_sz.value)},
+         };
+-        NmEmitStatus st = emit_context_reg_bunch(bunch, 9);
+-        if (st != NM_EMIT_OK) return st;
++        st = emit_context_reg_bunch(bunch, 9);
++        if (st != NM_EMIT_OK) return st;
++        if (!already_both_threads) {
++            const uint32_t br_thr = concurrent_bin_active_
++                ? CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR)
++                : (CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++                   CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE);
++            st = emit_pkt7(CP_THREAD_CONTROL, &br_thr, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+         last_vpc_attr_gmem_ = want_mode_a8;
+         return NM_EMIT_OK;
+     }
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index be73c40..95a3aa4 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -15,12 +15,14 @@
+ #include <limits>
+ #include <string>
+ #include <vector>
++#include <algorithm>
+ 
+ #include "native_metal/command_batch.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
++#include "a8xx_reg_allowlist.h"
+ 
+ // Last value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH in a PM4 word stream.
+ static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
+@@ -16278,6 +16280,752 @@ static void test_m65_a8xx_barrier_quirk_gates() {
+     std::printf("PASS: M6.5 A8XX ubwc_coherency_quirk barrier fast-path gates (tex/heap/UBWC isolation)\n");
+ }
+ 
++// ---------- OPD2511 M7: A840 18 MiB GMEM tiling enablement ----------
++// Work order: enable GMEM binning on A840 (18 MiB / 6 CCU; Mesa 0db4b3b3 freedreno_devices.py
++// A840 + fd6_gmem_cache.h CHIP==8). A8XX TILE6_2 GMEM addresses are RAW gmem offsets (Mesa gen8:
++// fd6_gmem.cc:511-543 patch_fb_read_gmem<A8XX>, tu_cmd_buffer.cc:3144-3149, tu_clear_blit.cc:6031-6035);
++// NM_ADRENO840_GMEM_BASE (0x04000000) is the kernel-reported GMEM aperture base (GET_DEVICE_INFO /
++// A840_UCHE_CCHE_GC_GMEM_RANGE_MIN), never added into A8XX TILE6_2 descriptors.
++static bool m7_reg_in_allowlist(uint32_t reg) {
++    return std::binary_search(kA8xxAllowedRegs, kA8xxAllowedRegs + kA8xxAllowedRegCount, reg);
++}
++
++// Collect every value written to `reg` (Type-4 + CP_CONTEXT_REG_BUNCH) in stream order.
++static void m7_collect_reg_values(const std::vector<uint32_t> &words, uint32_t reg,
++                                  std::vector<uint32_t> &out) {
++    out.clear();
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t hdr = words[i];
++        const uint32_t type = hdr >> 28u;
++        if (type == 4u) {
++            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
++            const uint32_t cnt = hdr & 0x7Fu;
++            if (i + 1u + cnt > words.size()) break;
++            for (uint32_t k = 0; k < cnt; ++k) {
++                if (base + k == reg) out.push_back(words[i + 1u + k]);
++            }
++            i += 1u + cnt;
++        } else if (type == 7u) {
++            const uint32_t op = (hdr >> 16u) & 0x7Fu;
++            const uint32_t cnt = hdr & 0x7FFFu;
++            if (i + 1u + cnt > words.size()) break;
++            if (op == CP_CONTEXT_REG_BUNCH) {
++                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
++                    if (words[i + 1u + k] == reg) out.push_back(words[i + 2u + k]);
++                }
++            }
++            i += 1u + cnt;
++        } else if (type == 0u) {
++            ++i;
++        } else {
++            break;
++        }
++    }
++}
++
++static uint32_t m7_count_pkt7(const std::vector<uint32_t> &words, uint32_t target_op) {
++    uint32_t n = 0u;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t hdr = words[i];
++        const uint32_t type = hdr >> 28u;
++        if (type == 7u) {
++            const uint32_t op = (hdr >> 16u) & 0x7Fu;
++            const uint32_t cnt = hdr & 0x7FFFu;
++            assert(i + 1u + cnt <= words.size());
++            if (op == target_op) ++n;
++            i += 1u + cnt;
++        } else if (type == 4u) {
++            const uint32_t cnt = hdr & 0x7Fu;
++            assert(i + 1u + cnt <= words.size());
++            i += 1u + cnt;
++        } else if (type == 0u) {
++            ++i;
++        } else {
++            assert(false);
++        }
++    }
++    return n;
++}
++
++static uint32_t m7_count_ev7(const std::vector<uint32_t> &words, enum vgt_event_type ev) {
++    uint32_t n = 0u;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t hdr = words[i];
++        const uint32_t type = hdr >> 28u;
++        if (type == 7u) {
++            const uint32_t op = (hdr >> 16u) & 0x7Fu;
++            const uint32_t cnt = hdr & 0x7FFFu;
++            assert(i + 1u + cnt <= words.size());
++            if (op == CP_EVENT_WRITE7 && cnt >= 1u &&
++                (words[i + 1u] & 0x3Fu) == static_cast<uint32_t>(ev)) {
++                ++n;
++            }
++            i += 1u + cnt;
++        } else if (type == 4u) {
++            const uint32_t cnt = hdr & 0x7Fu;
++            assert(i + 1u + cnt <= words.size());
++            i += 1u + cnt;
++        } else if (type == 0u) {
++            ++i;
++        } else {
++            assert(false);
++        }
++    }
++    return n;
++}
++
++// A8XX CP_PROTECT guard: every Type-4 / CRB register must be in the Mesa-derived A8XX allowlist,
++// outside IcelandA840Protect[54], and never RB_CCU_CNTL 0x8e07.
++static uint32_t m7_check_a8xx_words(const std::vector<uint32_t> &words, const char *label) {
++    uint32_t checked = 0u;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t hdr = words[i];
++        const uint32_t type = hdr >> 28u;
++        if (type == 4u) {
++            const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
++            const uint32_t cnt = hdr & 0x7Fu;
++            if (i + 1u + cnt > words.size()) {
++                std::fprintf(stderr, "M7 %s: truncated Type-4 at %zu\n", label, i);
++                assert(false);
++            }
++            for (uint32_t k = 0; k < cnt; ++k) {
++                const uint32_t reg = base + k;
++                const bool allowed = m7_reg_in_allowlist(reg);
++                const bool prot = nm::pm4::a8xx_reg_cp_protected(reg);
++                if (!allowed || prot || reg == 0x8e07u) {
++                    std::fprintf(stderr,
++                                 "M7 %s: illegal A8XX Type-4 reg 0x%05x (allowed=%d cp_protect=%d)\n",
++                                 label, reg, allowed ? 1 : 0, prot ? 1 : 0);
++                    assert(false);
++                }
++                ++checked;
++            }
++            i += 1u + cnt;
++        } else if (type == 7u) {
++            const uint32_t op = (hdr >> 16u) & 0x7Fu;
++            const uint32_t cnt = hdr & 0x7FFFu;
++            if (i + 1u + cnt > words.size()) {
++                std::fprintf(stderr, "M7 %s: truncated Type-7 at %zu\n", label, i);
++                assert(false);
++            }
++            if (op == CP_CONTEXT_REG_BUNCH) {
++                for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
++                    const uint32_t reg = words[i + 1u + k];
++                    const bool allowed = m7_reg_in_allowlist(reg);
++                    const bool prot = nm::pm4::a8xx_reg_cp_protected(reg);
++                    if (!allowed || prot || reg == 0x8e07u) {
++                        std::fprintf(stderr,
++                                     "M7 %s: illegal A8XX CRB reg 0x%05x (allowed=%d cp_protect=%d)\n",
++                                     label, reg, allowed ? 1 : 0, prot ? 1 : 0);
++                        assert(false);
++                    }
++                    ++checked;
++                }
++            }
++            i += 1u + cnt;
++        } else if (type == 0u) {
++            ++i;
++        } else {
++            std::fprintf(stderr, "M7 %s: unexpected PM4 packet type %u at word %zu (hdr 0x%08x)\n",
++                         label, type, i, hdr);
++            assert(false);
++        }
++    }
++    return checked;
++}
++
++static void test_m7_a840_gmem_18mib_planner() {
++    // 1. Schema / kernel GMEM aperture contract (A840 18 MiB @ 0x04000000 vs A740/A750 3 MiB).
++    assert(NM_ADRENO840_GMEM_BASE == 0x04000000ULL);
++    assert(NM_ADRENO840_GMEM_BYTES == 18874368u);
++    assert(NM_A840_GMEM_TOTAL_BYTES == 18874368u);
++    assert(NM_A840_GMEM_USABLE_BYTES == 0x00FCC000u && NM_A840_GMEM_USABLE_BYTES == 16564224u);
++    assert(NM_A840_GMEM_USABLE_BYTES < NM_A840_GMEM_TOTAL_BYTES);
++    assert(NM_ADRENO740_GMEM_BASE == 0x01000000ULL);
++    assert(NM_ADRENO740_GMEM_BYTES == 3145728u);
++    assert(NM_A740_GMEM_USABLE_BYTES == 0x002F4000u);
++    assert(nm_gmem_base_for_chip(NM_ADRENO840_CHIP_ID) == NM_ADRENO840_GMEM_BASE);
++    assert(nm_gmem_base_for_chip(NM_ADRENO740_CHIP_ID) == NM_ADRENO740_GMEM_BASE);
++    assert(nm_gmem_base_for_chip(NM_ADRENO750_CHIP_ID) == NM_ADRENO740_GMEM_BASE);
++    assert(nm_gmem_bytes_for_chip(NM_ADRENO840_CHIP_ID) == NM_ADRENO840_GMEM_BYTES);
++    assert(nm_gmem_bytes_for_chip(NM_ADRENO740_CHIP_ID) == NM_ADRENO740_GMEM_BYTES);
++    assert(nm_gmem_bytes_for_chip(NM_ADRENO750_CHIP_ID) == NM_ADRENO740_GMEM_BYTES);
++    // Gen8 (A8XX) TILE6_2 addresses carry the RAW gmem offset; gen7 adds NM_ADRENO740_GMEM_BASE.
++    assert(nm_gmem_tile6_2_va_for_chip(NM_ADRENO840_CHIP_ID, 0u) == 0ULL);
++    assert(nm_gmem_tile6_2_va_for_chip(NM_ADRENO840_CHIP_ID, 0x7E6000u) == 0x7E6000ULL);
++    assert(nm_gmem_tile6_2_va_for_chip(NM_ADRENO740_CHIP_ID, 0x1000u) == NM_ADRENO740_GMEM_BASE + 0x1000u);
++    assert(nm_gmem_tile6_2_va_for_chip(NM_ADRENO750_CHIP_ID, 0u) == NM_ADRENO740_GMEM_BASE);
++
++    auto set_color = [](NmRenderPassBeginPayload &rp, uint32_t i, uint64_t va, uint32_t w, uint32_t h,
++                        uint32_t stride, uint16_t fmt) {
++        rp.colors[i].va = va;
++        rp.colors[i].size_bytes = static_cast<uint64_t>(stride) * h;
++        rp.colors[i].width = w;
++        rp.colors[i].height = h;
++        rp.colors[i].stride_bytes = stride;
++        rp.colors[i].pixel_format = fmt;
++        rp.colors[i].layout = NM_LAYOUT_LINEAR;
++        rp.colors[i].load_action = NM_LOAD_ACTION_CLEAR;
++        rp.colors[i].store_action = NM_STORE_ACTION_STORE;
++    };
++
++    // 2. 1024x768 BGRA8: A840 fits one 1056x768 bin in its 0xFCC000 window; A740 still fits in 0x2F4000.
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_GMEM;
++    rp.color_count = 1u;
++    rp.sample_count = 1u;
++    rp.render_width = 1024u;
++    rp.render_height = 768u;
++    set_color(rp, 0u, 0x0000000180000000ULL, 1024u, 768u, 4096u, NM_FMT_BGRA8_UNORM);
++    NmA740GmemTilePlan plan{};
++    assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, nullptr, 0u, &plan) == NM_EMIT_OK);
++    assert(plan.color_count == 1u);
++    assert(plan.color_cpp[0] == 4u && plan.color0_cpp == 4u);
++    assert(plan.color_gmem_offset[0] == 0u && plan.color0_gmem_offset == 0u);
++    assert(plan.gmem_bytes_used == NM_A840_GMEM_USABLE_BYTES);
++    assert(plan.bin_w == 1056u && plan.bin_h == 768u);
++    assert(plan.tile_count_x == 1u && plan.tile_count_y == 1u && plan.total_tiles == 1u);
++    NmA740VscPlan vsc{};
++    assert(nm::pm4::plan_gmem_vsc_pipes(plan, vsc, NM_A740_VSC_MIN_BO_BYTES, NM_ADRENO840_CHIP_ID));
++    assert(vsc.used_pipes == 1u && vsc.pipe_w == 1u && vsc.pipe_h == 1u);
++
++    // A740 128x128 BGRA8 stays a single bin; plan_gmem_vsc_pipes keeps rejecting 1-tile A740 plans.
++    {
++        NmRenderPassBeginPayload rp_s{};
++        rp_s.render_mode = NM_RENDER_MODE_GMEM;
++        rp_s.color_count = 1u;
++        rp_s.sample_count = 1u;
++        rp_s.render_width = 128u;
++        rp_s.render_height = 128u;
++        set_color(rp_s, 0u, 0x0000000180100000ULL, 128u, 128u, 512u, NM_FMT_BGRA8_UNORM);
++        NmA740GmemTilePlan p_s{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rp_s, nullptr, 0u, &p_s) == NM_EMIT_OK);
++        assert(p_s.total_tiles == 1u && p_s.bin_w == 192u && p_s.bin_h == 128u);
++        assert(p_s.gmem_bytes_used == NM_A740_GMEM_USABLE_BYTES);
++        NmA740VscPlan vsc_s{};
++        assert(!nm::pm4::plan_gmem_vsc_pipes(p_s, vsc_s, NM_A740_VSC_MIN_BO_BYTES, NM_ADRENO740_CHIP_ID));
++    }
++
++    // 3. 4x RGBA16F 512x512: all four MRTs sit inside the 18 MiB window with exact block offsets.
++    {
++        NmRenderPassBeginPayload rp4{};
++        rp4.render_mode = NM_RENDER_MODE_GMEM;
++        rp4.color_count = 4u;
++        rp4.sample_count = 1u;
++        rp4.render_width = 512u;
++        rp4.render_height = 512u;
++        for (uint32_t i = 0; i < 4u; ++i) {
++            set_color(rp4, i, 0x0000000181000000ULL + static_cast<uint64_t>(i) * 0x00100000ULL,
++                      512u, 512u, 4096u, NM_FMT_RGBA16_FLOAT);
++        }
++        NmA740GmemTilePlan p4{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp4, nullptr, 0u, &p4) == NM_EMIT_OK);
++        assert(p4.color_count == 4u);
++        static const uint32_t kExpOff[4] = {0x00000000u, 0x003F0000u, 0x007E0000u, 0x00BD6000u};
++        for (uint32_t i = 0; i < 4u; ++i) {
++            assert(p4.color_cpp[i] == 8u);
++            assert(p4.color_gmem_offset[i] == kExpOff[i]);
++        }
++        assert(p4.color0_cpp == 8u && p4.color0_gmem_offset == 0u);
++        assert(p4.gmem_bytes_used == NM_A840_GMEM_USABLE_BYTES);
++        assert(p4.bin_w == 576u && p4.bin_h == 512u);
++        assert(p4.tile_count_x == 1u && p4.tile_count_y == 1u && p4.total_tiles == 1u);
++    }
++
++    // 4. 2048x1024 BGRA8: A840 tile_max_w 16416 gives one 2112x1024 bin; A740 tile_max_w 2016 splits 4x.
++    {
++        NmRenderPassBeginPayload rpw{};
++        rpw.render_mode = NM_RENDER_MODE_GMEM;
++        rpw.color_count = 1u;
++        rpw.sample_count = 1u;
++        rpw.render_width = 2048u;
++        rpw.render_height = 1024u;
++        set_color(rpw, 0u, 0x0000000182000000ULL, 2048u, 1024u, 8192u, NM_FMT_BGRA8_UNORM);
++        NmA740GmemTilePlan p840{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rpw, nullptr, 0u, &p840) == NM_EMIT_OK);
++        assert(p840.bin_w == 2112u && p840.bin_h == 1024u);
++        assert(p840.tile_count_x == 1u && p840.tile_count_y == 1u && p840.total_tiles == 1u);
++        assert(p840.gmem_bytes_used == NM_A840_GMEM_USABLE_BYTES);
++        NmA740GmemTilePlan p740{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO740_CHIP_ID, &rpw, nullptr, 0u, &p740) == NM_EMIT_OK);
++        assert(p740.bin_w == 672u && p740.bin_h == 1024u);
++        assert(p740.tile_count_x == 4u && p740.tile_count_y == 1u && p740.total_tiles == 4u);
++        assert(p740.gmem_bytes_used == NM_A740_GMEM_USABLE_BYTES);
++        NmA740VscPlan vsc4{};
++        assert(nm::pm4::plan_gmem_vsc_pipes(p740, vsc4, NM_A740_VSC_MIN_BO_BYTES, NM_ADRENO740_CHIP_ID));
++        assert(vsc4.used_pipes == 4u);
++    }
++
++    // 5. 1bpp R8_UNORM 384x64: doubles tile_align_w 96 -> 192 on A840 but still fits one bin.
++    {
++        NmRenderPassBeginPayload rp1{};
++        rp1.render_mode = NM_RENDER_MODE_GMEM;
++        rp1.color_count = 1u;
++        rp1.sample_count = 1u;
++        rp1.render_width = 384u;
++        rp1.render_height = 64u;
++        set_color(rp1, 0u, 0x0000000183000000ULL, 384u, 64u, 384u, NM_FMT_R8_UNORM);
++        NmA740GmemTilePlan p1{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp1, nullptr, 0u, &p1) == NM_EMIT_OK);
++        assert(p1.color_cpp[0] == 1u);
++        assert((p1.bin_w % (NM_A840_TILE_ALIGN_W * 2u)) == 0u);
++        assert(p1.bin_w == 384u && p1.bin_h == 64u);
++        assert(p1.total_tiles == 1u);
++    }
++    std::printf("PASS: M7 A840 GMEM 18 MiB (0xFCC000 usable) planner + tile_align/tile_max + A8XX gen8 raw offsets\n");
++}
++
++static void test_m7_a840_gmem_pass_registers() {
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_GMEM;
++    rp.color_count = 1u;
++    rp.sample_count = 1u;
++    rp.render_width = 1024u;
++    rp.render_height = 768u;
++    rp.colors[0].va = 0x0000000184000000ULL;
++    rp.colors[0].size_bytes = 4096ULL * 768ULL;
++    rp.colors[0].width = 1024u;
++    rp.colors[0].height = 768u;
++    rp.colors[0].stride_bytes = 4096u;
++    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++
++    NmA740GmemTilePlan plan{};
++    assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, nullptr, 0u, &plan) == NM_EMIT_OK);
++    assert(plan.total_tiles == 1u && plan.bin_w == 1056u && plan.bin_h == 768u);
++
++    nm::pm4::IbLimits lim{};
++    lim.chip_id = NM_ADRENO840_CHIP_ID;
++    lim.emit_ib1_preamble = false;
++    nm::pm4::IbWriter w(lim);
++    assert(w.is_a8xx() && w.has_ubwc_coherency_quirk());
++    assert(w.ensure_budget(16384u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++    assert(nm::pm4::emit_gmem_pass_preamble(w, rp, plan) == NM_EMIT_OK);
++    assert(nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, nullptr) == NM_EMIT_OK);
++    assert(nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, nullptr, 0u, nullptr, false) == NM_EMIT_OK);
++    assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
++    nm::pm4::SegmentedBatch sb{};
++    assert(w.finish(sb) == NM_EMIT_OK);
++    const std::vector<uint32_t> &words = sb.words;
++
++    // 1. Every register written must be A8XX-valid and outside CP_PROTECT (zero hits), no 0x8e07.
++    const uint32_t checked = m7_check_a8xx_words(words, "m7-gmem-pass");
++    assert(checked > 100u);
++
++    // 2. RB_CCU_CACHE_CNTL (0x88e5): GMEM 18 MiB partition on entry, SYSMEM restore on exit.
++    const uint32_t kGmemCcu = static_cast<uint32_t>(RB_CCU_CACHE_CNTL(A8XX,
++        .depth_cache_size = CCU_CACHE_SIZE_FULL,
++        .depth_offset = NM_A840_GMEM_DEPTH_CCU_OFFSET,
++        .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
++        .color_offset = NM_A840_GMEM_COLOR_CCU_OFFSET).value);
++    const uint32_t kSysmemCcu = static_cast<uint32_t>(RB_CCU_CACHE_CNTL(A8XX,
++        .depth_cache_size = CCU_CACHE_SIZE_THREE_QUARTER,
++        .depth_offset = NM_A840_SYSMEM_DEPTH_CCU_OFFSET,
++        .color_cache_size = CCU_CACHE_SIZE_FULL,
++        .color_offset = NM_A840_SYSMEM_COLOR_CCU_OFFSET).value);
++    assert(kGmemCcu == 0x0FCCD14Cu);
++    assert(kSysmemCcu == 0xCED00FF0u);
++    std::vector<uint32_t> vals;
++    m7_collect_reg_values(words, 0x88e5u, vals);
++    assert(vals.size() == 2u);
++    assert(vals[0] == kGmemCcu && vals[1] == kSysmemCcu);
++
++    // 3. A8XX VPC/PC attribute/position/BV buffers: GMEM partition first, SYSMEM restore second.
++    auto expect_vpc = [&](uint32_t reg, uint32_t gmem_val, uint32_t sysmem_val) {
++        m7_collect_reg_values(words, reg, vals);
++        assert(vals.size() == 2u);
++        assert(vals[0] == gmem_val);
++        assert(vals[1] == sysmem_val);
++    };
++    expect_vpc(0x9314u, NM_A840_GMEM_VPC_ATTR_SIZE, NM_A840_SYSMEM_VPC_ATTR_SIZE);
++    expect_vpc(0x9315u, NM_A840_GMEM_VPC_ATTR_OFFSET, NM_A840_SYSMEM_VPC_ATTR_OFFSET);
++    expect_vpc(0x9b16u, NM_A840_GMEM_VPC_ATTR_SIZE, NM_A840_SYSMEM_VPC_ATTR_SIZE);
++    expect_vpc(0x9316u, NM_A840_GMEM_VPC_POS_SIZE, NM_A840_SYSMEM_VPC_POS_SIZE);
++    expect_vpc(0x9317u, NM_A840_GMEM_VPC_POS_OFFSET, NM_A840_SYSMEM_VPC_POS_OFFSET);
++    expect_vpc(0x9b17u, NM_A840_GMEM_VPC_POS_SIZE, NM_A840_SYSMEM_VPC_POS_SIZE);
++    expect_vpc(0x9318u, NM_A840_GMEM_VPC_BV_POS_SIZE, NM_A840_SYSMEM_VPC_BV_POS_SIZE);
++    expect_vpc(0x9319u, NM_A840_GMEM_VPC_BV_POS_OFFSET, NM_A840_SYSMEM_VPC_BV_POS_OFFSET);
++    expect_vpc(0x9b18u, NM_A840_GMEM_VPC_BV_POS_SIZE, NM_A840_SYSMEM_VPC_BV_POS_SIZE);
++    assert(NM_A840_GMEM_VPC_ATTR_SIZE == 0xC000u && NM_A840_GMEM_VPC_ATTR_OFFSET == 0x1188000u);
++    assert(NM_A840_SYSMEM_VPC_ATTR_SIZE == 0x20000u && NM_A840_SYSMEM_VPC_ATTR_OFFSET == 0x1110000u);
++    assert(NM_A840_GMEM_VPC_POS_SIZE == 0x6000u && NM_A840_GMEM_VPC_POS_OFFSET == 0x1164000u);
++    assert(NM_A840_GMEM_VPC_BV_POS_SIZE == 0x8000u && NM_A840_GMEM_VPC_BV_POS_OFFSET == 0x11D0000u);
++
++    // 4. CP_THREAD_CONTROL: BOTH -> 9-reg CRB -> BR|CONCURRENT_BIN_DISABLE for each of GMEM/SYSMEM.
++    std::vector<uint32_t> tc;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t hdr = words[i];
++        const uint32_t type = hdr >> 28u;
++        if (type == 4u) {
++            i += 1u + (hdr & 0x7Fu);
++            continue;
++        }
++        if (type == 7u) {
++            const uint32_t op = (hdr >> 16u) & 0x7Fu;
++            const uint32_t cnt = hdr & 0x7FFFu;
++            assert(i + 1u + cnt <= words.size());
++            if (op == CP_THREAD_CONTROL && cnt == 1u) tc.push_back(words[i + 1u]);
++            i += 1u + cnt;
++            continue;
++        }
++        if (type == 0u) {
++            ++i;
++            continue;
++        }
++        assert(false);
++    }
++    const uint32_t kBoth = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
++    const uint32_t kBrDisable = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++                                CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++    assert(tc.size() == 4u);
++    assert(tc[0] == kBoth && tc[1] == kBrDisable && tc[2] == kBoth && tc[3] == kBrDisable);
++    assert(m7_count_pkt7(words, CP_THREAD_CONTROL) == 4u);
++
++    // 5. ubwc_coherency_quirk barrier: CACHE_CLEAN (never CACHE_FLUSH7) + CACHE_INVALIDATE7 present.
++    assert(m7_count_ev7(words, CACHE_FLUSH7) == 0u);
++    assert(m7_count_ev7(words, CACHE_CLEAN) >= 1u);
++    assert(m7_count_ev7(words, CACHE_INVALIDATE7) >= 1u);
++    std::printf("PASS: M7 A840 18 MiB GMEM pass regs (CCU 0x0FCCD14C, VPC/PC GMEM->SYSMEM, 0 CP_PROTECT, 0 CACHE_FLUSH7)\n");
++}
++
++static void test_m7_a840_gmem_a2d_raw_src_va() {
++    const uint32_t W = 512u, H = 512u;
++    NmA740Ubwc4Layout msaa_ubwc{}, res_ubwc{};
++    assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 4u, 1u, 1u, &msaa_ubwc) == NM_EMIT_OK);
++    assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &res_ubwc) == NM_EMIT_OK);
++
++    auto run = [&](uint32_t chip_id, uint32_t exp_gmem0, uint32_t exp_gmem1,
++                   uint32_t exp_src0, uint32_t exp_src1, bool check_a8xx) {
++        NmRenderPassBeginPayload rp{};
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++        rp.render_width = 511u;
++        rp.render_height = 509u;
++        rp.sample_count = 4u;
++        rp.color_count = 2u;
++        NmRenderPassAttachmentDesc res[2]{};
++        for (uint32_t i = 0; i < 2u; ++i) {
++            rp.colors[i].va = 0x0000000182000000ULL + static_cast<uint64_t>(i) * 0x00400000ULL;
++            rp.colors[i].size_bytes = msaa_ubwc.total_bo_bytes;
++            rp.colors[i].width = W;
++            rp.colors[i].height = H;
++            rp.colors[i].stride_bytes = msaa_ubwc.pixel_pitch;
++            rp.colors[i].pixel_format = NM_FMT_BGRA8_UNORM;
++            rp.colors[i].layout = NM_LAYOUT_UBWC_4;
++            rp.colors[i].load_action = NM_LOAD_ACTION_CLEAR;
++            rp.colors[i].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++            res[i].va = 0x0000000186000000ULL + static_cast<uint64_t>(i) * 0x00400000ULL;
++            res[i].size_bytes = res_ubwc.total_bo_bytes;
++            res[i].width = W;
++            res[i].height = H;
++            res[i].stride_bytes = res_ubwc.pixel_pitch;
++            res[i].pixel_format = NM_FMT_BGRA8_UNORM;
++            res[i].layout = NM_LAYOUT_UBWC_4;
++            res[i].load_action = NM_LOAD_ACTION_DONT_CARE;
++            res[i].store_action = NM_STORE_ACTION_STORE;
++        }
++        NmA740GmemTilePlan plan{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(chip_id, &rp, res, 3u, &plan) == NM_EMIT_OK);
++        assert(plan.color_count == 2u);
++        assert(plan.color_cpp[0] == 16u && plan.color_cpp[1] == 16u);
++        assert(plan.color_gmem_offset[0] == exp_gmem0 && plan.color_gmem_offset[1] == exp_gmem1);
++
++        nm::pm4::IbLimits lim{};
++        lim.chip_id = chip_id;
++        lim.emit_ib1_preamble = false;
++        nm::pm4::IbWriter w(lim);
++        assert(w.ensure_budget(16384u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_preamble(w, rp, plan) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, nullptr) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, res, 3u, nullptr, false) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
++        nm::pm4::SegmentedBatch sb{};
++        assert(w.finish(sb) == NM_EMIT_OK);
++
++        std::vector<uint32_t> lo, hi;
++        m7_collect_reg_values(sb.words, 0xb2c2u, lo);
++        m7_collect_reg_values(sb.words, 0xb2c3u, hi);
++        assert(lo.size() == 2u && hi.size() == 2u);
++        if (lo[0] != exp_src0 || lo[1] != exp_src1) {
++            std::fprintf(stderr,
++                         "M7 A2D src base chip=0x%08x got lo=[0x%x,0x%x] hi=[0x%x,0x%x] exp=[0x%x,0x%x]\n",
++                         chip_id, lo[0], lo[1], hi[0], hi[1], exp_src0, exp_src1);
++        }
++        assert(lo[0] == exp_src0 && lo[1] == exp_src1);
++        assert(hi[0] == 0u && hi[1] == 0u);
++        if (check_a8xx) {
++            assert(m7_check_a8xx_words(sb.words, "m7-a2d-resolve") > 100u);
++            assert(m7_count_ev7(sb.words, CACHE_FLUSH7) == 0u);
++            assert(m7_count_ev7(sb.words, CACHE_CLEAN) >= 1u);
++        }
++    };
++    // A840: RAW gmem offsets 0 and 0x7E0000 (NOT 0x04000000 + offset).
++    run(NM_ADRENO840_CHIP_ID, 0u, 0x007E0000u, 0u, 0x007E0000u, true);
++    // A740 regression: gen7 adds NM_ADRENO740_GMEM_BASE (0x01000000) to plan offsets 0 / 0x174000.
++    run(NM_ADRENO740_CHIP_ID, 0u, 0x00174000u, 0x01000000u, 0x01174000u, false);
++    std::printf("PASS: M7 A840 A2D MSAA resolve raw gmem src VA (0/0x7E0000 vs A740 0x1000000/0x1174000)\n");
++}
++
++static void test_m7_a840_gmem_fb_fetch_descriptors() {
++    constexpr uint64_t as_gen = 0x779ULL;
++    constexpr uint32_t W = 1440u, H = 2048u;
++    constexpr uint32_t stride0 = W * 4u; // BGRA8
++    constexpr uint32_t stride1 = W * 2u; // A1BGR5
++    const uint64_t sz0 = static_cast<uint64_t>(stride0) * H;
++    const uint64_t sz1 = static_cast<uint64_t>(stride1) * H;
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(1, NM_RES_SHADER_BINARY, 0x0000000170000000ULL, 4096, as_gen),
++        make_res(2, NM_RES_SHADER_BINARY, 0x0000000170010000ULL, 4096, as_gen),
++        make_res(3, NM_RES_TEXTURE_2D, 0x0000000171000000ULL, sz0, as_gen,
++                 NM_FMT_BGRA8_UNORM, W, H, stride0, NM_LAYOUT_LINEAR),
++        make_res(4, NM_RES_TEXTURE_2D, 0x0000000172000000ULL, sz1, as_gen,
++                 NM_FMT_A1BGR5_UNORM, W, H, stride1, NM_LAYOUT_LINEAR),
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_GMEM;
++    rp.color_count = 2u;
++    rp.sample_count = 1u;
++    rp.render_width = W;
++    rp.render_height = H;
++    for (uint32_t i = 0; i < 2u; ++i) {
++        rp.colors[i].va = ress[2u + i].gpu_addr.va;
++        rp.colors[i].size_bytes = ress[2u + i].gpu_addr.size_bytes;
++        rp.colors[i].width = W;
++        rp.colors[i].height = H;
++        rp.colors[i].stride_bytes = (i == 0u) ? stride0 : stride1;
++        rp.colors[i].pixel_format = (i == 0u) ? NM_FMT_BGRA8_UNORM : NM_FMT_A1BGR5_UNORM;
++        rp.colors[i].layout = NM_LAYOUT_LINEAR;
++        rp.colors[i].load_action = NM_LOAD_ACTION_CLEAR;
++        rp.colors[i].store_action = NM_STORE_ACTION_STORE;
++    }
++    NmA740GmemTilePlan plan{};
++    assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, nullptr, 0u, &plan) == NM_EMIT_OK);
++    assert(plan.color_count == 2u);
++    assert(plan.color_cpp[0] == 4u && plan.color_cpp[1] == 2u);
++    assert(plan.color_gmem_offset[0] == 0u && plan.color_gmem_offset[1] == 0x00A86000u);
++    assert(plan.gmem_bytes_used == NM_A840_GMEM_USABLE_BYTES);
++    assert(plan.bin_w == 1440u && plan.bin_h == 1888u);
++    assert(plan.tile_count_x == 1u && plan.tile_count_y == 2u && plan.total_tiles == 2u);
++
++    NmRenderPipelinePayload pso{};
++    pso.vs_va = ress[0].gpu_addr.va;
++    pso.vs_instrlen = 1u;
++    pso.vs_constlen_vec4s = 4u;
++    pso.vs_full_regs = 4u;
++    pso.fs_va = ress[1].gpu_addr.va;
++    pso.fs_instrlen = 1u;
++    pso.fs_constlen_vec4s = 4u;
++    pso.fs_full_regs = 4u;
++    pso.fs_flags = (3u << 8u); // fb_fetch_mask = color(0) | color(1)
++    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
++    pso.color_write_mask = 0xFu;
++    pso.sample_count = 1u;
++    pso.vs_out_count = 1u;
++    pso.pos_loc = 0u;
++    pso.vfd_vertex_regid = 0xFCu;
++    pso.vfd_instance_regid = 0xFCu;
++    pso.ps_ij_persp_pixel_regid = 0xFCu;
++    pso.ps_output_regid = 0u;
++    NmRenderPipelineMrtExtPayload ext{};
++    ext.mrt_count = 2u;
++    ext.fs_depth_regid = 0xFCu;
++    ext.fs_smask_regid = 0xFCu;
++    ext.mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    ext.mrts[0].color_write_mask = 0xFu;
++    ext.mrts[1].pixel_format = NM_FMT_A1BGR5_UNORM;
++    ext.mrts[1].color_write_mask = 0xFu;
++    ext.mrts[1].ps_output_regid = 4u;
++
++    std::vector<uint8_t> pl;
++    auto push_pod = [&](const void *p, size_t n) -> uint32_t {
++        while (pl.size() % 8u != 0u) pl.push_back(0u);
++        const uint32_t off = static_cast<uint32_t>(pl.size());
++        pl.resize(off + n);
++        std::memcpy(pl.data() + off, p, n);
++        return off;
++    };
++    const uint32_t rp_off = push_pod(&rp, sizeof(rp));
++    std::vector<uint8_t> pso_buf(sizeof(pso) + sizeof(ext));
++    std::memcpy(pso_buf.data(), &pso, sizeof(pso));
++    std::memcpy(pso_buf.data() + sizeof(pso), &ext, sizeof(ext));
++    const uint32_t pso_off = push_pod(pso_buf.data(), pso_buf.size());
++
++    std::vector<NmCommandRecord> cmds;
++    NmCommandRecord bp{};
++    bp.opcode = NM_CMD_BEGIN_PASS;
++    bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++    bp.pass_id = 1u;
++    bp.resource_start = 2u;
++    bp.resource_count = 2u;
++    bp.payload_offset = rp_off;
++    bp.payload_bytes = static_cast<uint32_t>(sizeof(rp));
++    bp.inline_args[0] = 1u;
++    bp.inline_args[1] = 1u;
++    // M7: flag the pass as UCHE-dirty so the generic epilogue barrier must take the A8XX
++    // ubwc_coherency_quirk clean path (CACHE_CLEAN, never CACHE_FLUSH7) end-to-end.
++    bp.inline_args[2] = NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES;
++    cmds.push_back(bp);
++
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
++    bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++    bind.pass_id = 1u;
++    bind.resource_start = 0u;
++    bind.resource_count = 2u;
++    bind.payload_offset = pso_off;
++    bind.payload_bytes = static_cast<uint32_t>(pso_buf.size());
++    cmds.push_back(bind);
++
++    NmCommandRecord bar{};
++    bar.opcode = NM_CMD_BARRIER;
++    bar.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++    bar.pass_id = 1u;
++    bar.inline_args[0] = 1ULL; // fb_fetch_only
++    cmds.push_back(bar);
++
++    NmCommandRecord draw{};
++    draw.opcode = NM_CMD_DRAW_PRIMITIVES;
++    draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++    draw.pass_id = 1u;
++    draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++    draw.inline_args[1] = 3ULL << 32u;
++    draw.inline_args[2] = 1ULL;
++    cmds.push_back(draw);
++
++    NmCommandRecord ep{};
++    ep.opcode = NM_CMD_END_PASS;
++    ep.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++    ep.pass_id = 1u;
++    ep.inline_args[0] = 1u;
++    cmds.push_back(ep);
++
++    auto bytes = build_batch(as_gen, cmds, ress, {}, {}, pl);
++    nm::pm4::IbLimits lim{};
++    lim.chip_id = NM_ADRENO840_CHIP_ID;
++    lim.max_dwords_per_ib = 65536u;
++    lim.enable_gmem_ib2 = true;
++    nm::pm4::SegmentedBatch batch{};
++    const NmEmitStatus est = nm::pm4::emit_command_batch(bytes.data(), bytes.size(), as_gen, lim, batch);
++    if (est != NM_EMIT_OK) {
++        std::fprintf(stderr, "M7 fb-fetch: emit_command_batch status=%d\n", static_cast<int>(est));
++    }
++    assert(est == NM_EMIT_OK);
++    assert(batch.segments.size() == 1u);
++
++    // Pass stayed in GMEM on A840: GMEM CCU partition emitted and restored to SYSMEM at epilogue.
++    std::vector<uint32_t> ccu_vals;
++    m7_collect_reg_values(batch.words, 0x88e5u, ccu_vals);
++    assert(ccu_vals.size() >= 2u);
++    assert(ccu_vals[ccu_vals.size() - 2u] == 0x0FCCD14Cu);
++    assert(ccu_vals.back() == 0xCED00FF0u);
++
++    // Build the expected A8XX TILE6_2 FB-fetch descriptors from the chip-aware packer + M7 patch.
++    const uint16_t fmts[2] = {NM_FMT_BGRA8_UNORM, NM_FMT_A1BGR5_UNORM};
++    const uint32_t pitches[2] = {plan.bin_w * plan.color_cpp[0], plan.bin_w * plan.color_cpp[1]};
++    uint32_t exp[2][16]{};
++    for (uint32_t i = 0; i < 2u; ++i) {
++        NmA740TextureDescParams tp{};
++        const uint64_t gmem_offset = static_cast<uint64_t>(plan.color_gmem_offset[i]);
++        tp.gpu_va = gmem_offset != 0ULL ? gmem_offset : 0x40ULL;
++        tp.width = rp.render_width;
++        tp.height = rp.render_height;
++        tp.depth_or_layers = 1u;
++        tp.stride_bytes = pitches[i];
++        tp.array_pitch_bytes = 0u;
++        tp.mip_levels = 1u;
++        tp.sample_count = 1u;
++        tp.pixel_format = fmts[i];
++        tp.layout = NM_LAYOUT_LINEAR;
++        tp.tex_type = NM_A740_TEX_2D;
++        uint32_t raw[16]{};
++        assert(nm_a740_pack_texture_descriptor_ex_for_chip(NM_ADRENO840_CHIP_ID, &tp, nullptr, 0.0f, raw) ==
++               NM_EMIT_OK);
++        for (uint32_t k = 0; k < 16u; ++k) exp[i][k] = raw[k];
++        const enum a6xx_format gmem_fmt = (fmts[i] == NM_FMT_A1BGR5_UNORM)
++            ? FMT6_5_5_5_1_UNORM
++            : static_cast<enum a6xx_format>(raw[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK);
++        exp[i][0] = A8XX_TEX_MEMOBJ_0_BASE_LO(static_cast<uint32_t>(gmem_offset));
++        exp[i][1] = (raw[1] & ~A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) |
++                    A8XX_TEX_MEMOBJ_1_BASE_HI(static_cast<uint32_t>((gmem_offset >> 32u) & 0x1FFFFu));
++        exp[i][3] = (raw[3] & ~(A8XX_TEX_MEMOBJ_3_FMT__MASK | A8XX_TEX_MEMOBJ_3_SWAP__MASK)) |
++                    A8XX_TEX_MEMOBJ_3_FMT(gmem_fmt) | A8XX_TEX_MEMOBJ_3_SWAP(WZYX);
++        exp[i][4] = (raw[4] & ~(A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK | A8XX_TEX_MEMOBJ_4_FLAG |
++                                A8XX_TEX_MEMOBJ_4_TILE_ALL)) |
++                    A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2);
++        exp[i][7] = 0u;
++    }
++    // Explicit A8XX FB-fetch GMEM field contract (a8xx_descriptors.xml.h; raw offsets, no 0x04000000).
++    assert(exp[0][0] == 0u && exp[1][0] == 0x00A86000u);
++    assert(exp[1][0] != static_cast<uint32_t>(NM_ADRENO840_GMEM_BASE) + 0x00A86000u);
++    for (uint32_t i = 0; i < 2u; ++i) {
++        assert((exp[i][0] & ~A8XX_TEX_MEMOBJ_0_BASE_LO__MASK) == 0u);
++        assert((exp[i][1] & A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) == 0u);
++        assert((exp[i][1] & A8XX_TEX_MEMOBJ_1_TYPE__MASK) == A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_2D));
++        assert((exp[i][1] & A8XX_TEX_MEMOBJ_1_DEPTH__MASK) == A8XX_TEX_MEMOBJ_1_DEPTH(1u));
++        assert((exp[i][2] & A8XX_TEX_MEMOBJ_2_WIDTH__MASK) == A8XX_TEX_MEMOBJ_2_WIDTH(W));
++        assert((exp[i][2] & A8XX_TEX_MEMOBJ_2_HEIGHT__MASK) == A8XX_TEX_MEMOBJ_2_HEIGHT(H));
++        assert((exp[i][2] & A8XX_TEX_MEMOBJ_2_SAMPLES__MASK) == A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE));
++        assert((exp[i][3] & A8XX_TEX_MEMOBJ_3_SWAP__MASK) == A8XX_TEX_MEMOBJ_3_SWAP(WZYX));
++        assert((exp[i][4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) == A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_2));
++        assert((exp[i][4] & (A8XX_TEX_MEMOBJ_4_FLAG | A8XX_TEX_MEMOBJ_4_TILE_ALL)) == 0u);
++        assert((exp[i][4] & A8XX_TEX_MEMOBJ_4_SRGB) == 0u);
++        assert(exp[i][5] == 0u);
++        assert(exp[i][6] == A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(pitches[i] * 8u));
++        assert(exp[i][7] == 0u && exp[i][8] == 0u && exp[i][9] == 0u);
++        for (uint32_t k = 10u; k < 16u; ++k) assert(exp[i][k] == 0u);
++    }
++    assert((exp[0][3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) == A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_8_8_8_UNORM));
++    assert((exp[1][3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) == A8XX_TEX_MEMOBJ_3_FMT(FMT6_5_5_5_1_UNORM));
++    assert(exp[0][6] == A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(5760u * 8u)); // bin_w(1440) * cpp(4) * 8
++    assert(exp[1][6] == A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET(2880u * 8u)); // bin_w(1440) * cpp(2) * 8
++
++    // Locate the 32-dword (2 x 16) descriptor block in ib2_words.
++    size_t desc_idx = static_cast<size_t>(-1);
++    for (size_t i = 0; i + 32u <= batch.ib2_words.size(); ++i) {
++        bool match = true;
++        for (uint32_t k = 0; k < 16u; ++k) {
++            if (batch.ib2_words[i + k] != exp[0][k] ||
++                batch.ib2_words[i + 16u + k] != exp[1][k]) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            desc_idx = i;
++            break;
++        }
++    }
++    if (desc_idx == static_cast<size_t>(-1)) {
++        const size_t n = batch.ib2_words.size();
++        std::fprintf(stderr, "M7 fb-fetch: A8XX GMEM descriptor block not found (ib2_words=%zu patches=%zu)\n",
++                     n, batch.ib2_patches.size());
++        const size_t from = n > 64u ? n - 64u : 0u;
++        for (size_t j = from; j < n; ++j) {
++            std::fprintf(stderr, "  ib2[%zu]=0x%08x\n", j, batch.ib2_words[j]);
++        }
++        assert(false);
++    }
++    std::vector<uint32_t> ib2_pm4(batch.ib2_words.data(), batch.ib2_words.data() + desc_idx);
++    assert(m7_check_a8xx_words(batch.words, "m7-fb-fetch-ib1") > 100u);
++    assert(m7_check_a8xx_words(ib2_pm4, "m7-fb-fetch-ib2") > 8u);
++    const uint32_t flush7 = m7_count_ev7(batch.words, CACHE_FLUSH7) +
++                            m7_count_ev7(ib2_pm4, CACHE_FLUSH7);
++    const uint32_t clean_ev = m7_count_ev7(batch.words, CACHE_CLEAN) +
++                              m7_count_ev7(ib2_pm4, CACHE_CLEAN);
++    const uint32_t inv7 = m7_count_ev7(batch.words, CACHE_INVALIDATE7) +
++                          m7_count_ev7(ib2_pm4, CACHE_INVALIDATE7);
++    if (flush7 != 0u || clean_ev < 1u || inv7 < 1u) {
++        std::fprintf(stderr, "M7 fb-fetch barrier counts: CACHE_FLUSH7=%u CACHE_CLEAN=%u CACHE_INVALIDATE7=%u\n",
++                     flush7, clean_ev, inv7);
++    }
++    assert(flush7 == 0u);
++    assert(clean_ev >= 1u);
++    assert(inv7 >= 1u);
++    std::printf("PASS: M7 A840 GMEM FB-fetch 2-MRT descriptors (raw offsets 0/0xA86000, TILE6_2, WZYX, LINE_OFFSET 5760/2880)\n");
++}
++
+ int main(int argc, char **argv) {
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+@@ -19130,6 +19878,10 @@ int main(int argc, char **argv) {
+     }
+     test_m65_a8xx_ycbcr_2plane_descriptors();
+     test_m65_a8xx_barrier_quirk_gates();
+-    std::printf("PASS: pm4_a740_test (M65-A8XX-YCbCr-BarrierQuirk/Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
++    test_m7_a840_gmem_18mib_planner();
++    test_m7_a840_gmem_pass_registers();
++    test_m7_a840_gmem_a2d_raw_src_va();
++    test_m7_a840_gmem_fb_fetch_descriptors();
++    std::printf("PASS: pm4_a740_test (M7-A840-GMEM18MiB/M65-A8XX-YCbCr-BarrierQuirk/Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+     return 0;
+ }
+diff --git a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+index edbf7c6..ae9b9af 100644
+--- a/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a8xx_test.cpp
+@@ -13,6 +13,7 @@
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/pm4_a740_cabi.h"
++#include "pm4_a740/ubwc_a740.h"
+ #include "a8xx_reg_allowlist.h"
+ 
+ 
+@@ -644,6 +645,251 @@ static void test_m42_mip_pitch_and_ccu() {
+     std::printf("PASS: M4.2 mip pitch alignment + A8XX CCU config-once/clean-before-invalidate/submit-end-clean\n");
+ }
+ 
++// ---------- OPD2511 M6.2: A8XX GMEM binning / tile / A2D resolve register port ----------
++// gmem_a740.cpp used to hard-code A7XX pack variants. On Adreno 840 those registers moved
++// (GRAS_SC_CNTL 0x80a0->0x8230, GRAS_SC_WINDOW_SCISSOR 0x80f0/1->0x8235/6, GRAS_A2D_* 0x84xx->0x85xx,
++// SP_WINDOW_OFFSET 0xab21->0xab07), RB_RESOLVE_CNTL_3/VSC_BIN_SIZE use a8xx_bin_size (BINH << 16),
++// and tu6_emit_bin_size<A8XX> adds 13 registers. This test emits full A840 GMEM passes and checks
++// every Type-4/CRB register against the A8XX allowlist and the CP_PROTECT table.
++static void test_m62_gmem_a8xx_regs() {
++    auto collect = [](const std::vector<uint32_t> &words, uint32_t reg, std::vector<uint32_t> *out) {
++        for (size_t i = 0; i < words.size();) {
++            const uint32_t hdr = words[i];
++            const uint32_t type = hdr >> 28u;
++            if (type == 4u) {
++                const uint32_t base = (hdr >> 8u) & 0x3FFFFu;
++                const uint32_t cnt = hdr & 0x7Fu;
++                for (uint32_t k = 0; k < cnt && i + 1u + k < words.size(); ++k) {
++                    if (base + k == reg) out->push_back(words[i + 1u + k]);
++                }
++                i += 1u + cnt;
++            } else if (type == 7u) {
++                const uint32_t op = (hdr >> 16u) & 0x7Fu;
++                const uint32_t cnt = hdr & 0x7FFFu;
++                if (op == CP_CONTEXT_REG_BUNCH) {
++                    for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
++                        if (i + 1u + k + 1u < words.size() && words[i + 1u + k] == reg)
++                            out->push_back(words[i + 2u + k]);
++                    }
++                }
++                i += 1u + cnt;
++            } else {
++                ++i;
++            }
++        }
++    };
++    auto has_reg = [&](const std::vector<uint32_t> &words, uint32_t reg) {
++        std::vector<uint32_t> v;
++        collect(words, reg, &v);
++        return !v.empty();
++    };
++    auto saw_value = [&](const std::vector<uint32_t> &words, uint32_t reg, uint32_t want) {
++        std::vector<uint32_t> v;
++        collect(words, reg, &v);
++        return std::find(v.begin(), v.end(), want) != v.end();
++    };
++    auto last_value = [&](const std::vector<uint32_t> &words, uint32_t reg) -> uint32_t {
++        std::vector<uint32_t> v;
++        collect(words, reg, &v);
++        assert(!v.empty());
++        return v.back();
++    };
++    auto check_a8xx_stream = [&](const char *label, const std::vector<uint32_t> &words) {
++        const uint32_t n = validate_a8xx_words(words);
++        if (g_cp_protect_hit_count != 0u) {
++            std::fprintf(stderr, "A840 M6.2 %s: %u register write(s) inside CP_PROTECT\n",
++                         label, g_cp_protect_hit_count);
++            assert(false);
++        }
++        static const uint32_t kForbidden[] = {
++            0x80a0u, 0x80f0u, 0x80f1u,                                              // GRAS_SC_CNTL / SC window scissor (A7XX)
++            0x8400u, 0x8401u, 0x8402u, 0x8403u, 0x8404u, 0x8405u, 0x8406u,          // GRAS_A2D_* (A7XX)
++            0x840au, 0x840bu,                                                        // GRAS_A2D_SCISSOR_* (A7XX)
++            0xab21u,                                                                 // SP_WINDOW_OFFSET (A7XX)
++            0x8801u, 0x8116u, 0xa9aau,                                               // RB/GRAS_SU/SP_RENDER_CNTL (Mesa A8XX emits none)
++            0x8e07u,                                                                 // RB_CCU_CNTL (CP_PROTECT)
++        };
++        for (uint32_t reg : kForbidden) {
++            if (has_reg(words, reg)) {
++                std::fprintf(stderr, "A840 M6.2 %s: A8XX GMEM stream wrote A7XX-only/protected reg 0x%05x\n",
++                             label, reg);
++                assert(false);
++            }
++        }
++        return n;
++    };
++
++    // 1) 4x MSAA UBWC color (512x512) + unaligned 1x UBWC resolve target (render 511x509) -> forces
++    //    the A2D CP_BLIT resolve path (emit_gmem_store_cp_blit_resolve) on A8XX.
++    {
++        const uint32_t W = 512u, H = 512u;
++        NmA740Ubwc4Layout msaa_ubwc{}, res_ubwc{};
++        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 4, 1, 1, &msaa_ubwc) == NM_EMIT_OK);
++        assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1, 1, 1, &res_ubwc) == NM_EMIT_OK);
++        NmRenderPassBeginPayload rp{};
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++        rp.render_width = 511;
++        rp.render_height = 509;
++        rp.sample_count = 4;
++        rp.color_count = 1;
++        rp.colors[0].va = 0x0000000182000000ULL;
++        rp.colors[0].size_bytes = msaa_ubwc.total_bo_bytes;
++        rp.colors[0].width = W;
++        rp.colors[0].height = H;
++        rp.colors[0].stride_bytes = msaa_ubwc.pixel_pitch;
++        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++        rp.colors[0].layout = NM_LAYOUT_UBWC_4;
++        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++        NmRenderPassAttachmentDesc res_att{};
++        res_att.va = 0x0000000182400000ULL;
++        res_att.size_bytes = res_ubwc.total_bo_bytes;
++        res_att.width = W;
++        res_att.height = H;
++        res_att.stride_bytes = res_ubwc.pixel_pitch;
++        res_att.pixel_format = NM_FMT_BGRA8_UNORM;
++        res_att.layout = NM_LAYOUT_UBWC_4;
++        res_att.load_action = NM_LOAD_ACTION_DONT_CARE;
++        res_att.store_action = NM_STORE_ACTION_STORE;
++
++        NmA740GmemTilePlan plan{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, &res_att, 1u, &plan) == NM_EMIT_OK);
++        NmA740VscPlan vsc{};
++        assert(nm::pm4::plan_gmem_vsc_pipes(plan, vsc, NM_A740_VSC_MIN_BO_BYTES, NM_ADRENO840_CHIP_ID));
++
++        nm::pm4::IbLimits lim{};
++        lim.chip_id = NM_ADRENO840_CHIP_ID;
++        lim.emit_ib1_preamble = false;
++        nm::pm4::IbWriter w(lim);
++        assert(w.ensure_budget(16384u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_preamble(w, rp, plan) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_binning_pass_begin(w, rp, plan, vsc, 0x00000001C0000000ULL) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_binning_pass_end(w, 0x00000001C0000000ULL, false, &vsc) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u, 0u, 0u, 0u, false, nullptr, &vsc) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_end_mrt(w, rp, plan, &res_att, 1u, nullptr, true) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
++        nm::pm4::SegmentedBatch sb{};
++        assert(w.finish(sb) == NM_EMIT_OK);
++        const uint32_t checked = check_a8xx_stream("msaa-cpblit", sb.words);
++        assert(checked > 100u);
++        const auto &words = sb.words;
++
++        // A8XX a8xx_bin_size layout: BINW = bin_w >> 5 [9:0], BINH = bin_h >> 4 [26:16].
++        const uint32_t exp_bin =
++            ((plan.bin_w >> 5u) & 0x3FFu) | (((plan.bin_h >> 4u) & 0x7FFu) << 16u);
++        assert(saw_value(words, 0x88d3u, exp_bin));                 // RB_RESOLVE_CNTL_3 (A8XX bin-size layout)
++        assert(last_value(words, 0x88d3u) == 0u);                   // epilogue restores binw=binh=0
++        assert(saw_value(words, 0x0c02u, exp_bin));                 // VSC_BIN_SIZE (A8XX bin-size layout)
++        assert(saw_value(words, 0xb304u, exp_bin));                 // TPL1_BIN_SIZE
++        assert(saw_value(words, 0xb2d6u, exp_bin));                 // TPL1_A2D_BIN_SIZE
++        assert(saw_value(words, 0xab06u, exp_bin));                 // SP_BIN_SIZE
++        assert(last_value(words, 0xb304u) == 0u);
++        assert(last_value(words, 0xb2d6u) == 0u);
++        assert(last_value(words, 0xab06u) == 0u);
++        // RB_MRT_GMEM_DIMENSION[0..7], RB_DEPTH/STENCIL_GMEM_DIMENSION: width=bin_w, height=bin_h.
++        const uint32_t exp_dim = (plan.bin_w & 0x7FFFu) | ((plan.bin_h & 0x7FFFu) << 16u);
++        for (uint32_t i = 0; i < 8u; ++i) {
++            assert(saw_value(words, 0x8930u + i, exp_dim));
++            assert(last_value(words, 0x8930u + i) == 0u);
++        }
++        assert(saw_value(words, 0x8813u, exp_dim));
++        assert(saw_value(words, 0x8814u, exp_dim));
++        assert(last_value(words, 0x8813u) == 0u);
++        assert(last_value(words, 0x8814u) == 0u);
++
++        // A8XX bin/cntl layout on GRAS_SC_BIN_CNTL (0x8231) and RB_CNTL (0x8800): BINW [9:0],
++        // RENDER_MODE [13:11], BINH [26:16].
++        std::vector<uint32_t> bin_cntl_vals;
++        collect(words, 0x8231u, &bin_cntl_vals);
++        assert(bin_cntl_vals.size() >= 2u);
++        const uint32_t exp_bin_binning = static_cast<uint32_t>(GRAS_SC_BIN_CNTL(A8XX,
++            .binw = plan.bin_w, .binh = plan.bin_h, .render_mode = BINNING_PASS,
++            .buffers_location = BUFFERS_IN_GMEM,
++            .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_LATE_Z).value);
++        const uint32_t exp_bin_tile = static_cast<uint32_t>(GRAS_SC_BIN_CNTL(A8XX,
++            .binw = plan.bin_w, .binh = plan.bin_h, .render_mode = RENDERING_PASS,
++            .buffers_location = BUFFERS_IN_GMEM,
++            .lrz_feedback_zmode_mask = LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z).value);
++        assert(std::find(bin_cntl_vals.begin(), bin_cntl_vals.end(), exp_bin_binning) != bin_cntl_vals.end());
++        assert(std::find(bin_cntl_vals.begin(), bin_cntl_vals.end(), exp_bin_tile) != bin_cntl_vals.end());
++        // A8XX a8xx_bin_cntl: BINW = bin_w >> 5 [9:0], BINH = bin_h >> 4 [26:16].
++        assert((exp_bin_tile & 0x3FFu) == ((plan.bin_w >> 5u) & 0x3FFu));
++        assert(((exp_bin_tile >> 16u) & 0x7FFu) == ((plan.bin_h >> 4u) & 0x7FFu));
++        assert(has_reg(words, 0x8800u));                            // RB_CNTL
++        // A8XX moved GRAS/SP offsets present, A7XX ones absent (checked above).
++        assert(has_reg(words, 0x8230u));                            // GRAS_SC_CNTL (A8XX)
++        assert(has_reg(words, 0x8235u) && has_reg(words, 0x8236u)); // GRAS_SC_WINDOW_SCISSOR_TL/BR
++        assert(has_reg(words, 0x8507u) && has_reg(words, 0x8508u)); // GRAS_A2D_SCISSOR_TL/BR
++        assert(has_reg(words, 0xab07u));                            // SP_WINDOW_OFFSET (A8XX)
++        assert(has_reg(words, 0xb2d1u));                            // TPL1_A2D_WINDOW_OFFSET
++        assert(has_reg(words, 0x8206u));                            // GRAS_BIN_FOVEAT (A8XX)
++        assert(has_reg(words, 0x8204u));                            // GRAS_CL_ARRAY_SIZE (A8XX)
++        assert(has_reg(words, 0x8089u));                            // GRAS_SU_DEPTH_PLANE_CNTL (A8XX)
++        assert(has_reg(words, 0x8232u) && has_reg(words, 0x8233u) && has_reg(words, 0x8237u));
++        assert(has_reg(words, 0x8103u));                            // GRAS_LRZ_MRT_BUFFER_INFO_0 (A8XX)
++        assert(has_reg(words, 0x9305u));                            // VPC_SO_OVERRIDE (A8XX)
++        // A2D CP_BLIT resolve path (0x85xx + A8XX-only TPL1_A2D_FILTER_CNTL 0xb2d7).
++        assert(has_reg(words, 0x8500u));                            // GRAS_A2D_BLT_CNTL (A8XX)
++        for (uint32_t r = 0x8501u; r <= 0x8506u; ++r) assert(has_reg(words, r));
++        assert(has_reg(words, 0xb2d7u));                            // TPL1_A2D_FILTER_CNTL (A8XX-only)
++        assert(has_reg(words, 0xb2d2u));                            // TPL1_A2D_BLT_CNTL
++        assert(has_reg(words, 0xa9bfu));                            // SP_A2D_OUTPUT_INFO
++        assert(has_reg(words, 0xb2c0u) && has_reg(words, 0xb2c1u) && has_reg(words, 0xb2c4u));
++        assert(has_reg(words, 0xb2cau));                            // TPL1_A2D_SRC_TEXTURE_FLAG_BASE lo
++        assert(has_reg(words, 0x8c17u));                            // RB_A2D_DEST_BUFFER_INFO
++    }
++
++    // 2) 1x linear GMEM color + memoryless Depth32F: exercises the depth/stencil buffer-info
++    //    A8XX pack paths (RB_DEPTH_BUFFER_INFO 0x8872, GRAS_SU_DEPTH_BUFFER_INFO 0x808d).
++    {
++        const uint32_t W = 256u, H = 256u;
++        NmRenderPassBeginPayload rp{};
++        rp.render_mode = NM_RENDER_MODE_GMEM;
++        rp.render_width = W;
++        rp.render_height = H;
++        rp.sample_count = 1;
++        rp.color_count = 1;
++        rp.colors[0].va = 0x0000000180000000ULL;
++        rp.colors[0].size_bytes = static_cast<uint64_t>(W) * 4u * H;
++        rp.colors[0].width = W;
++        rp.colors[0].height = H;
++        rp.colors[0].stride_bytes = W * 4u;
++        rp.colors[0].array_pitch_bytes = W * 4u * H;
++        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++        rp.colors[0].layout = NM_LAYOUT_LINEAR;
++        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++        rp.has_depth_stencil = 1;
++        rp.depth_stencil.va = 0; // memoryless GMEM depth
++        rp.depth_stencil.width = W;
++        rp.depth_stencil.height = H;
++        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
++        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
++        NmA740GmemTilePlan plan{};
++        assert(nm_a740_plan_gmem_tiles_mrt_for_chip(NM_ADRENO840_CHIP_ID, &rp, nullptr, 0u, &plan) == NM_EMIT_OK);
++        nm::pm4::IbLimits lim{};
++        lim.chip_id = NM_ADRENO840_CHIP_ID;
++        lim.emit_ib1_preamble = false;
++        nm::pm4::IbWriter w(lim);
++        assert(w.ensure_budget(8192u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_preamble(w, rp, plan) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_begin(w, rp, plan, 0u, 0u) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_tile_end(w, rp, plan) == NM_EMIT_OK);
++        assert(nm::pm4::emit_gmem_pass_epilogue(w) == NM_EMIT_OK);
++        nm::pm4::SegmentedBatch sb{};
++        assert(w.finish(sb) == NM_EMIT_OK);
++        (void)check_a8xx_stream("depth-linear", sb.words);
++        assert(has_reg(sb.words, 0x8872u));                         // RB_DEPTH_BUFFER_INFO
++        assert(has_reg(sb.words, 0x808du));                         // GRAS_SU_DEPTH_BUFFER_INFO (A8XX)
++        assert(has_reg(sb.words, 0x8881u));                         // RB_STENCIL_BUFFER_INFO
++    }
++
++    std::printf("PASS: M6.2 A840 GMEM binning/tile/A2D-resolve stream uses A8XX registers (0 CP_PROTECT, no A7XX offsets)\n");
++}
++
++
+ int main(int argc, char **argv) {
+     // Compare the production index against the independent linear reference.
+     for (uint32_t r = 0; r <= 0x42000u; ++r) {
+@@ -1476,6 +1722,7 @@ int main(int argc, char **argv) {
+                 seg.words.size(), checked, g_cp_protect_hit_count);
+     test_m210_sysmem_fb_fetch_packs_a8xx();
+     test_m42_mip_pitch_and_ccu();
++    test_m62_gmem_a8xx_regs();
+     // Baldur R150: Compute SP_CS_CNTL_0.BRANCHSTACK is a 7-bit field (0x000fe000, shift 13).
+     // A840 permits branchstack=64 (matching VS/PS) and rejects 65; A740 remains capped at 63.
+     {
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 79cb69d..0532634 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -7,8 +7,9 @@ use std::mem::size_of;
+ use native_metal_schema::{
+     ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
+     ADRENO740_MACROTILE_MODE, ADRENO740_UBWC_SWIZZLE, ADRENO740_UBWC_VERSION,
+-    ADRENO740_UCHE_TRAP_BASE, ADRENO740_VA_SIZE, ADRENO740_VA_START, GOP_SCANOUT_HEIGHT,
+-    GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
++    ADRENO740_UCHE_TRAP_BASE, ADRENO740_VA_SIZE, ADRENO740_VA_START, ADRENO840_CHIP_ID,
++    ADRENO840_GMEM_BASE, ADRENO840_GMEM_BYTES, GOP_SCANOUT_HEIGHT, GOP_SCANOUT_STRIDE_BYTES,
++    GOP_SCANOUT_TOTAL_BYTES, GOP_SCANOUT_WIDTH,
+ };
+ 
+ use crate::abi::{
+@@ -853,10 +854,14 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 Ok(b.len())
+             }
+             method::GET_DEVICE_INFO => {
++                // OPD2511 M7: report the 18 MiB @ 0x04000000 GMEM aperture for A840 overrides
++                // (matches IcelandGpuPower.cpp GMEM_SIZE / GMEM range min); A740 stays 3 MiB.
++                let chip_id = self.chip_id_override.unwrap_or(ADRENO740_CHIP_ID);
++                let is_a840 = chip_id == ADRENO840_CHIP_ID;
+                 let info = NativeAdrenoAbiDeviceInfo {
+-                    chip_id: self.chip_id_override.unwrap_or(ADRENO740_CHIP_ID),
+-                    gmem_bytes: ADRENO740_GMEM_BYTES,
+-                    gmem_base: ADRENO740_GMEM_BASE,
++                    chip_id,
++                    gmem_bytes: if is_a840 { ADRENO840_GMEM_BYTES } else { ADRENO740_GMEM_BYTES },
++                    gmem_base: if is_a840 { ADRENO840_GMEM_BASE } else { ADRENO740_GMEM_BASE },
+                     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
+                     va_start: ADRENO740_VA_START,
+                     va_size: self.va_size_override.unwrap_or(ADRENO740_VA_SIZE),
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 968ee03..894d319 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -849,6 +849,13 @@ impl CommandPlan {
+         self.batch_id = batch_id;
+     }
+ 
++    /// OPD2511 M7: re-stamp the batch capability flags on a pooled plan at checkout so
++    /// runtime switches (e.g. the GMEM kill switch) take effect without a reflash.
++    #[inline]
++    pub fn set_batch_flags(&mut self, batch_flags: u32) {
++        self.batch_flags = batch_flags;
++    }
++
+     #[inline]
+     pub fn explicit_lease_count(&self) -> usize {
+         self.explicit_leases.len()
+@@ -4435,8 +4442,9 @@ impl CommandPlan {
+                 }
+             }
+         }
+-        // M1: Adreno 840 is forced onto the Sysmem renderer and non-UBWC layouts regardless of
+-        // the caller-requested batch flags; A740/A750 behavior is unchanged.
++        // OPD2511 M7: Adreno 840 now plans GMEM when the caller passes ALLOW_GMEM_BINNING
++        // (the FFI derives batch flags per chip and honors the GMEM kill switch); unported gen8
++        // chips still fall back to Sysmem in `gmem_tiling_allowed_for_chip`.
+         let allow_gmem_batch = crate::layout::gmem_tiling_allowed_for_chip(self.chip_id)
+             && (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
+         let allow_ubwc_batch = crate::layout::ubwc_allowed_for_chip(self.chip_id)
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 9fc6cd6..f284932 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -5,33 +5,43 @@
+ use native_metal_schema::{
+     is_adreno8xx_chip, is_supported_adreno_chip, visibility_flags, ImageLayout,
+     NmResourceDescriptor, PixelFormat, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8,
+-    ADRENO740_LINEAR_ALIGN_RGBA16F, ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT,
++    ADRENO740_LINEAR_ALIGN_RGBA16F, ADRENO750_CHIP_ID, ADRENO840_CHIP_ID, GOP_SCANOUT_HEIGHT,
+     GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
+ };
+ 
+-/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) GMEM hardware constants
+-/// locked to Mesa `85fda3b36405` (`freedreno_devices.py`, `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
++/// Adreno 740 (`0x43050a01`, FD740) / Adreno 750 (`0x43051401`, FD750) / Adreno 840
++/// (`0x44050a31`, FD840) GMEM hardware constants locked to Mesa `0db4b3b3` (`freedreno_devices.py`,
++/// `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
+ pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
+ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
++/// OPD2511 M7: Adreno 840 18 MiB (0x1200000) GMEM with 3 slices / 6 CCU. Mesa
++/// `fd6_gmem_cache.h` (`fd6_calc_gmem_cache_offsets`, CHIP == 8, `freedreno_devices.py` A840 entry
++/// `a8xx_gen2` + `a8xx_vpc_cache_lg`):
++///   depth CCU 6 x 256 KiB (FULL)          @ 0xFCC000..0x114C000
++///   color CCU 6 x 16 KiB (EIGHTH)         @ 0x114C000..0x1164000
++///   VPC pos 0x6000 @ 0x1164000, attr 0xC000 @ 0x1188000, bv_pos 0x8000 @ 0x11D0000
++/// -> usable on-chip tile window = 0xFCC000 (16,564,224 B).
++pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000;
+ 
+ #[inline]
+ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
+     if chip_id == ADRENO750_CHIP_ID {
+         ADRENO750_GMEM_USABLE_BYTES
++    } else if chip_id == ADRENO840_CHIP_ID {
++        ADRENO840_GMEM_USABLE_BYTES
+     } else {
+         ADRENO740_GMEM_USABLE_BYTES
+     }
+ }
+ 
+-/// M1 Adreno 840 bring-up policy: GMEM tiling is disabled so every render pass is planned
+-/// through the existing Sysmem renderer (`sysmem_3d.cpp`). A740/A750 keep their GMEM paths.
++/// OPD2511 M7: GMEM tiling is enabled for A840 (Adreno 8xx gen8_2_1, 18 MiB GMEM); any other
++/// gen8 chip id not yet ported stays on the Sysmem renderer. A740/A750 keep their GMEM paths.
+ #[inline]
+ pub const fn gmem_tiling_allowed_for_chip(chip_id: u32) -> bool {
+-    !is_adreno8xx_chip(chip_id)
++    !is_adreno8xx_chip(chip_id) || chip_id == ADRENO840_CHIP_ID
+ }
+ 
+-/// M1 Adreno 840 bring-up policy: UBWC 4.0 is disabled for the gen8 bring-up chip (the
+-/// planner validates only non-UBWC layouts). A740/A750 keep UBWC enabled.
++/// UBWC 4.0 is enabled for A740/A750 and A840 (non-UBWC layouts are still validated separately).
+ #[inline]
+ pub const fn ubwc_allowed_for_chip(chip_id: u32) -> bool {
+     let _ = chip_id;
+@@ -44,6 +54,13 @@ pub const ADRENO740_TILE_MAX_H: u32 = 2032;
+ pub const ADRENO740_GMEM_ALIGN_W: u32 = 16;
+ pub const ADRENO740_GMEM_ALIGN_H: u32 = 4;
+ pub const ADRENO740_GMEM_MAX_TILES: u32 = 256;
++/// Adreno 840 tile parameters from Mesa `freedreno_devices.py` A840 (`0x44050a31`) entry:
++/// tile_align_w = 96, tile_align_h = 32, tile_max_w = 16416, tile_max_h = 16384,
++/// gmem_align_w = 16, gmem_align_h = 4 (a8xx defaults), num_vsc_pipes = 32.
++pub const ADRENO840_TILE_ALIGN_W: u32 = 96;
++pub const ADRENO840_TILE_ALIGN_H: u32 = 32;
++pub const ADRENO840_TILE_MAX_W: u32 = 16416;
++pub const ADRENO840_TILE_MAX_H: u32 = 16384;
+ 
+ /// Adreno 740 (`0x43050a01`) UBWC 4.0 hardware layout constants locked to Mesa `85fda3b36405`
+ /// (`fd6_layout.c`, `fd6_view.cc`) and `cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`.
+@@ -1201,12 +1218,10 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+     allow_gmem_flag: bool,
+     has_self_feedback: bool,
+ ) -> RenderModeDecision {
+-    // M1: Adreno 840 always uses the Sysmem renderer, even if a caller still passes
+-    // `allow_gmem_flag == true` (defence in depth on top of the batch-flag masking in
+-    // `batch_builder.rs`).
++    // OPD2511 M7: only unported gen8 chips fall back to Sysmem; A840/A740/A750 plan GMEM.
+     if !gmem_tiling_allowed_for_chip(chip_id) {
+         return RenderModeDecision::Sysmem {
+-            reason: "a840_m1_sysmem_only",
++            reason: "gmem_unsupported_chip",
+         };
+     }
+     if !allow_gmem_flag {
+@@ -1333,7 +1348,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+         }
+     }
+ 
+-    // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
++    // Exact Mesa 0db4b3b3 tu_pass.cc:748-835 GMEM block layout math (A740/A750/A840 all share
++    // tile_align_w = 96, tile_align_h = 32; A840 uses the 18 MiB / 0xFCC000 usable window and
++    // tile_max 16416 x 16384 from freedreno_devices.py A840).
+     let mut tile_align_w = ADRENO740_TILE_ALIGN_W;
+     let mut block_align_shift = 3u32;
+     if min_cpp == 1 && (tile_align_w % 64) != 0 {
+@@ -1360,10 +1377,13 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
+     }
+ 
+-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+-        * tile_align_w;
+-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+-        * tile_align_h;
++    let (tile_max_w, tile_max_h) = if chip_id == ADRENO840_CHIP_ID {
++        (ADRENO840_TILE_MAX_W, ADRENO840_TILE_MAX_H)
++    } else {
++        (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
++    };
++    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w) * tile_align_w;
++    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h) * tile_align_h;
+     let mut best_w = 0u32;
+     let mut best_h = 0u32;
+     let mut best_tiles = u32::MAX;
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 7d73bcd..ca12b39 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -6347,15 +6347,22 @@ mod tests {
+         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
+     }
+     #[test]
+-    fn a840_m1_sysmem_only_planner_and_pipeline_key_contract() {
++    fn a840_m7_gmem_planner_18mib_and_pipeline_key_contract() {
+         use native_metal_schema::{ADRENO840_CHIP_ID, ADRENO750_CHIP_ID};
+-        // Chip-scoped M1 policy: only A840 is forced off GMEM/UBWC; A740/A750 stay as before.
+-        assert!(!gmem_tiling_allowed_for_chip(ADRENO840_CHIP_ID));
++        // OPD2511 M7: A840 (gen8) enables GMEM tiling with its own 18 MiB capacity/tile params;
++        // A740/A750 stay as before.
++        assert!(gmem_tiling_allowed_for_chip(ADRENO840_CHIP_ID));
+         assert!(ubwc_allowed_for_chip(ADRENO840_CHIP_ID));
+         assert!(gmem_tiling_allowed_for_chip(ADRENO740_CHIP_ID));
+         assert!(gmem_tiling_allowed_for_chip(ADRENO750_CHIP_ID));
+         assert!(ubwc_allowed_for_chip(ADRENO740_CHIP_ID));
+         assert!(ubwc_allowed_for_chip(ADRENO750_CHIP_ID));
++        // 18 MiB - 6*256 KiB depth CCU - 6*16 KiB color CCU - VPC pos/attr/bv buffers
++        // (Mesa fd6_gmem_cache.h CHIP == 8 + freedreno_devices.py A840) = 0xFCC000.
++        assert_eq!(gmem_usable_bytes_for_chip(ADRENO840_CHIP_ID), 0x00FC_C000);
++        assert_eq!(gmem_usable_bytes_for_chip(ADRENO840_CHIP_ID), 16_564_224);
++        assert_eq!(gmem_usable_bytes_for_chip(ADRENO740_CHIP_ID), 0x002F_4000);
++        assert_eq!(gmem_usable_bytes_for_chip(ADRENO750_CHIP_ID), 0x002A_C000);
+ 
+         // GMEM fast-resolve eligible 1024x768 BGRA8 (64B-aligned stride, 16x4 padded, backend-approved).
+         let mut desc = make_buffer_desc(
+@@ -6388,21 +6395,60 @@ mod tests {
+             ),
+             RenderModeDecision::Gmem { .. }
+         ));
+-        // A840 is downgraded to Sysmem even when the caller still passes allow_gmem_flag=true.
++        // A840 plans one 1056x768 tile (tile_align_w = 96, cpp = 4 -> 3,244,032 B <= 0xFCC000).
+         let a840 = decide_render_mode_for_pass_mrt_checked_for_chip(
+             ADRENO840_CHIP_ID, &checks, &[], 1024, 768, 1, true, false,
+         );
+-        assert!(
+-            matches!(a840, RenderModeDecision::Sysmem { reason } if reason == "a840_m1_sysmem_only"),
+-            "unexpected A840 render-mode decision: {a840:?}"
++        assert_eq!(
++            a840,
++            RenderModeDecision::Gmem {
++                bin_width: 1056,
++                bin_height: 768,
++                gmem_bytes_per_bin: 1056 * 768 * 4,
++            }
+         );
++        // Explicit kill-switch flag (batch flags without ALLOW_GMEM_BINNING) still yields Sysmem.
+         assert!(matches!(
+             decide_render_mode_for_pass_mrt_checked_for_chip(
+                 ADRENO840_CHIP_ID, &checks, &[], 1024, 768, 1, false, false
+             ),
+-            RenderModeDecision::Sysmem { .. }
++            RenderModeDecision::Sysmem { reason } if reason == "gmem_disabled_by_batch_flag"
+         ));
+ 
++        // A840 tile_max_w = 16416 (vs A740's 2016): 2048x1024 BGRA8 fits one 2112x1024 tile.
++        desc.width = 2048;
++        desc.height = 1024;
++        desc.stride_bytes = 8192;
++        desc.gpu_addr.size_bytes = 8192u64 * 1024;
++        let checks_wide = [GmemAttachmentCheck {
++            desc: &desc,
++            needs_load: true,
++            needs_store: true,
++            is_color: true,
++            skip_stencil_plane: false,
++            stencil_plane_only: false,
++            explicit_ubwc: None,
++        }];
++        assert_eq!(
++            decide_render_mode_for_pass_mrt_checked_for_chip(
++                ADRENO840_CHIP_ID, &checks_wide, &[], 2048, 1024, 1, true, false
++            ),
++            RenderModeDecision::Gmem {
++                bin_width: 2112,
++                bin_height: 1024,
++                gmem_bytes_per_bin: 2112 * 1024 * 4,
++            }
++        );
++        assert!(
++            matches!(
++                decide_render_mode_for_pass_mrt_checked_for_chip(
++                    ADRENO740_CHIP_ID, &checks_wide, &[], 2048, 1024, 1, true, false
++                ),
++                RenderModeDecision::Gmem { .. }
++            ),
++            "A740 must stay on its 2016-wide multi-tile plan"
++        );
++
+         // PipelineCacheKeyInput::compute_digest admits A840 and keys it distinctly from A740.
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO840_CHIP_ID,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 17e5696..9621a90 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -644,20 +644,48 @@ const PENDING_DESTROYS_HIGH_WATER: usize = 256;
+ const XNU_BATCH_FLAGS_FULL: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+     | native_metal_schema::batch_flags::ALLOW_UBWC;
+-const XNU_BATCH_FLAGS_SYSMEM_ONLY: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
++const XNU_BATCH_FLAGS_SYSMEM_UBWC: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+     | native_metal_schema::batch_flags::ALLOW_UBWC;
+ 
+-/// M1: Adreno 840 is planned Sysmem-only (no GMEM binning, no UBWC) until the A8XX PM4 /
+-/// descriptor paths are validated. A740/A750 keep the historical full XNU batch flags.
++/// OPD2511 M7 / Baldur R164 zero-reflash emergency switch: when `/tmp/nm_disable_gmem` exists
++/// (or `NATIVE_METAL_DISABLE_GMEM` / `BALDUR_A840_DISABLE_GMEM` is set to a non-empty value other
++/// than `0`/`false`), Adreno 840 batches are planned as Sysmem + UBWC. Default is GMEM on.
+ #[inline]
+-fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
+-    if native_metal_schema::is_adreno8xx_chip(chip_id) {
+-        XNU_BATCH_FLAGS_SYSMEM_ONLY
++fn xnu_gmem_kill_switch_state(env_value: Option<&str>, flag_file_exists: bool) -> bool {
++    let env_engaged = env_value.is_some_and(|v| {
++        let v = v.trim();
++        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
++    });
++    env_engaged || flag_file_exists
++}
++
++fn xnu_gmem_kill_switch_engaged() -> bool {
++    let env_value = std::env::var("NATIVE_METAL_DISABLE_GMEM")
++        .ok()
++        .or_else(|| std::env::var("BALDUR_A840_DISABLE_GMEM").ok());
++    xnu_gmem_kill_switch_state(
++        env_value.as_deref(),
++        std::path::Path::new("/tmp/nm_disable_gmem").exists(),
++    )
++}
++
++/// OPD2511 M7 / Baldur R164: A840 (gen8) defaults to the full batch flags (RELEASE_NO_SAMPLING +
++/// ALLOW_GMEM_BINNING + ALLOW_UBWC) for 18 MiB GMEM tiling; the kill switch reverts gen8 chips
++/// to Sysmem + UBWC. A740/A750 keep the historical full XNU batch flags.
++#[inline]
++fn xnu_batch_flags_for_chip_with_disable(chip_id: u32, gmem_disabled: bool) -> u32 {
++    if native_metal_schema::is_adreno8xx_chip(chip_id) && gmem_disabled {
++        XNU_BATCH_FLAGS_SYSMEM_UBWC
+     } else {
+         XNU_BATCH_FLAGS_FULL
+     }
+ }
+ 
++#[inline]
++fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
++    xnu_batch_flags_for_chip_with_disable(chip_id, xnu_gmem_kill_switch_engaged())
++}
++
+ impl BatchPools {
+     /// A plan for a new command buffer: a pooled one when available, else a fresh one.
+     fn checkout_plan(&mut self, batch_id: u64, chip_id: u32) -> CommandPlan {
+@@ -1588,8 +1616,10 @@ impl NmV2DeviceCore {
+         };
+         let mut plan = match pooled_plan {
+             Some(mut p) => {
+-                // Already reset by `checkin_plan` before insertion; only stamp the new batch_id.
++                // Already reset by `checkin_plan` before insertion; only stamp the new batch_id
++                // and re-derive the chip/kill-switch dependent batch flags.
+                 p.set_batch_id_only(batch_id);
++                p.set_batch_flags(xnu_batch_flags_for_chip(self.chip_id));
+                 p
+             }
+             None => {
+@@ -2381,7 +2411,11 @@ pub extern "C" fn nm_v2_device_get_info(
+         unsafe {
+             *out_info = NmV2DeviceInfo {
+                 chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
+-                gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
++                gmem_bytes: if di.gmem_bytes != 0 {
++                    di.gmem_bytes
++                } else {
++                    native_metal_schema::nm_gmem_bytes_for_chip(di.chip_id)
++                },
+                 gpu_core_count: 8,
+                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
+                 va_start: di.va_start,
+@@ -14603,18 +14637,49 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a840_m1_ffi_admits_chip_and_emits_sysmem_3d_pm4() {
+-        use native_metal_schema::ADRENO840_CHIP_ID;
++    fn a840_m7_gmem_batch_flags_and_kill_switch_contract() {
++        use native_metal_schema::{
++            batch_flags, ADRENO740_CHIP_ID, ADRENO750_CHIP_ID, ADRENO840_CHIP_ID,
++        };
++        // Default (no env var, no flag file): GMEM enabled for A840, full flags on all chips.
++        assert!(!xnu_gmem_kill_switch_state(None, false));
++        assert!(!xnu_gmem_kill_switch_state(Some(""), false));
++        assert!(!xnu_gmem_kill_switch_state(Some("0"), false));
++        assert!(!xnu_gmem_kill_switch_state(Some("false"), false));
++        assert!(xnu_gmem_kill_switch_state(Some("1"), false));
++        assert!(xnu_gmem_kill_switch_state(Some(" true "), false));
++        assert!(xnu_gmem_kill_switch_state(None, true));
++        let full = xnu_batch_flags_for_chip_with_disable(ADRENO840_CHIP_ID, false);
++        assert_eq!(full, XNU_BATCH_FLAGS_FULL);
++        assert_ne!(full & batch_flags::ALLOW_GMEM_BINNING, 0);
++        assert_ne!(full & batch_flags::ALLOW_UBWC, 0);
++        assert_ne!(full & batch_flags::RELEASE_NO_SAMPLING, 0);
++        // Kill switch engaged: gen8 reverts to Sysmem + UBWC (ALLOW_GMEM_BINNING cleared).
++        let off = xnu_batch_flags_for_chip_with_disable(ADRENO840_CHIP_ID, true);
++        assert_eq!(off, XNU_BATCH_FLAGS_SYSMEM_UBWC);
++        assert_eq!(off & batch_flags::ALLOW_GMEM_BINNING, 0);
++        assert_ne!(off & batch_flags::ALLOW_UBWC, 0);
++        // A740/A750 are unaffected by the gen8 kill switch.
++        for chip in [ADRENO740_CHIP_ID, ADRENO750_CHIP_ID] {
++            assert_eq!(xnu_batch_flags_for_chip_with_disable(chip, false), XNU_BATCH_FLAGS_FULL);
++            assert_eq!(xnu_batch_flags_for_chip_with_disable(chip, true), XNU_BATCH_FLAGS_FULL);
++        }
++    }
++
++    #[test]
++    fn a840_m7_ffi_admits_chip_and_emits_gmem_3d_pm4() {
++        use native_metal_schema::{ADRENO840_CHIP_ID, ADRENO840_GMEM_BYTES};
+         let mut dev = make_test_device_with_chip_id(ADRENO840_CHIP_ID);
+         assert!(!dev.is_null());
+         let mut info = NmV2DeviceInfo::default();
+         assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+         assert_eq!(info.chip_id, ADRENO840_CHIP_ID);
++        assert_eq!(info.gmem_bytes, ADRENO840_GMEM_BYTES, "A840 must report 18 MiB GMEM");
+ 
+         let mut rt = NmV2ResourceInfo::default();
+         let mut vs = NmV2ResourceInfo::default();
+         let mut fs = NmV2ResourceInfo::default();
+-        // 512x512 linear BGRA8 render target (stride 2048) for the Sysmem 3D path.
++        // 512x512 linear BGRA8 render target (stride 2048) for the A840 3D path.
+         assert_eq!(
+             nm_v2_resource_alloc(
+                 dev,
+@@ -14642,7 +14707,7 @@ mod tests {
+         let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+         assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+         let mut rp = NmV2RenderPassDesc::default();
+-        // The caller still requests GMEM; A840 M1 must downgrade the pass to Sysmem.
++        // OPD2511 M7: A840 plans this GMEM-requested pass in the 18 MiB GMEM window.
+         rp.render_mode = RenderMode::Gmem as u32;
+         rp.color_count = 1;
+         rp.has_depth_stencil = 0;
+@@ -14685,9 +14750,9 @@ mod tests {
+ 
+         let mut t = NmV2TelemetrySnapshot::default();
+         assert_eq!(nm_v2_device_get_telemetry(dev, &mut t), NM_V2_OK);
+-        assert_eq!(t.gmem_pass_count, 0, "A840 M1 must not plan any GMEM pass");
++        assert_eq!(t.gmem_pass_count, 1, "A840 M7 must plan the pass in 18 MiB GMEM");
+         assert_eq!(t.gmem_fused_pass_count, 0);
+-        assert_eq!(t.sysmem_pass_count, 1, "the single render pass must run through Sysmem");
++        assert_eq!(t.sysmem_pass_count, 0, "GMEM-enabled A840 must not downgrade to Sysmem");
+         assert_eq!(t.ubwc_pass_count, 0);
+         assert_eq!(t.ubwc_alloc_count, 0);
+         assert!(t.submit_count >= 1, "PM4 emission/submit must succeed for A840");
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index 1ef2fd4..9a7f352 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -16,6 +16,12 @@ extern "C" {
+ #define NM_ADRENO840_CHIP_ID              UINT32_C(0x44050a31)
+ #define NM_ADRENO740_GMEM_BASE            UINT64_C(0x0000000001000000)
+ #define NM_ADRENO740_GMEM_BYTES           UINT32_C(3145728)
++/* OPD2511 M7: Adreno 840 (0x44050a31) GMEM aperture reported by the kernel
++ * (UniXNU-iceland IcelandGpuPower.cpp:278-281,471-472,506,1334 / IcelandA840HwInit.h:97,129:
++ * A840_UCHE_CCHE_GC_GMEM_RANGE_MIN 0x00f08 / A840_SP_HLSQ_GC_GMEM_RANGE_MIN 0x0ae10 = 0x04000000,
++ * GMEM_SIZE = 18 MiB; GET_DEVICE_INFO gmem_bytes = 18 MiB, gmem_base = 0x04000000). */
++#define NM_ADRENO840_GMEM_BASE            UINT64_C(0x0000000004000000)
++#define NM_ADRENO840_GMEM_BYTES           UINT32_C(18874368)
+ #define NM_ADRENO740_VA_START             UINT64_C(0x0000000100000000)
+ #define NM_ADRENO740_VA_SIZE              UINT64_C(0x0000ffff00000000)
+ #define NM_ADRENO740_VA_INPUT_BITS        UINT32_C(48)
+@@ -284,6 +290,37 @@ static inline int nm_is_adreno8xx(uint32_t chip_id) {
+     return chip_id == NM_ADRENO840_CHIP_ID;
+ }
+ 
++/* OPD2511 M7: chip-aware GMEM aperture base/bytes. A740/A750 (gen7) keep 0x01000000 / 3 MiB;
++ * A840 (gen8) reports 18 MiB @ 0x04000000 from the kernel. */
++static inline uint64_t nm_gmem_base_for_chip(uint32_t chip_id) {
++    return nm_is_adreno8xx(chip_id) ? NM_ADRENO840_GMEM_BASE : NM_ADRENO740_GMEM_BASE;
++}
++
++static inline uint32_t nm_gmem_bytes_for_chip(uint32_t chip_id) {
++    return nm_is_adreno8xx(chip_id) ? NM_ADRENO840_GMEM_BYTES : NM_ADRENO740_GMEM_BYTES;
++}
++
++/* OPD2511 M7: address encoded in a GMEM TILE6_2 descriptor / TPL1_A2D_SRC_TEXTURE_BASE for a
++ * surface at byte offset `gmem_offset` inside the GMEM aperture.
++ *
++ * Gen8 (A8XX) uses the RAW GMEM offset, NOT gmem_base + offset:
++ *   - Mesa tu_cmd_buffer.cc:3144-3149 (tu_emit_input_attachments): "uint64_t va = gmem_offset;
++ *     if (CHIP < A8XX) va += gmem_base;" with the comment "For gen8, address is simply
++ *     gmem_offset if tile_mode is gmem tiling (TILE6_2)".
++ *   - Mesa tu_clear_blit.cc:1723-1727 (r3d_src_gmem) and :6031-6035 (store_cp_blit):
++ *     identical "if (CHIP < A8XX) va += gmem_base;".
++ *   - Mesa fd6_gmem.cc:511-543 (patch_fb_read_gmem<A8XX>): base address is simply the GMEM
++ *     location when using GMEM tiling: "uint64_t base = gmem->cbuf_base[buf];".
++ *   - Mesa fd6_blitter.cc:1341-1346: gen8 simply uses the gmem offset when GMEM tiling
++ *     (TILE6_2) is specified: "if (CHIP < A8XX) { base += screen->gmem_base; ... }".
++ * Adding NM_ADRENO840_GMEM_BASE to a TILE6_2 address on A8XX would point outside the on-chip
++ * GMEM window and fault the SMMU. Gen7 (A740/A750) still adds NM_ADRENO740_GMEM_BASE. */
++static inline uint64_t nm_gmem_tile6_2_va_for_chip(uint32_t chip_id, uint64_t gmem_offset) {
++    return nm_is_adreno8xx(chip_id)
++        ? gmem_offset
++        : (NM_ADRENO740_GMEM_BASE + gmem_offset);
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/schema/resource_contract.schema b/schema/resource_contract.schema
+index 2f82188..f8e91e8 100644
+--- a/schema/resource_contract.schema
++++ b/schema/resource_contract.schema
+@@ -15,6 +15,8 @@
+     "ADRENO740_CHIP_ID": "0x43050a01",
+     "ADRENO740_GMEM_BASE": "0x0000000001000000",
+     "ADRENO740_GMEM_BYTES": 3145728,
++    "ADRENO840_GMEM_BASE": "0x0000000004000000",
++    "ADRENO840_GMEM_BYTES": 18874368,
+     "ADRENO740_VA_START": "0x0000000100000000",
+     "ADRENO740_VA_SIZE": "0x0000ffff00000000",
+     "ADRENO740_VA_INPUT_BITS": 48,
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index cdee02b..3b70a81 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -18,6 +18,31 @@ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+ }
+ pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+ pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
++/// OPD2511 M7: Adreno 840 GMEM aperture reported by the kernel (IcelandGpuPower.cpp GMEM range
++/// min 0x04000000 / GMEM_SIZE = 18 MiB; GET_DEVICE_INFO gmem_bytes = 18874368, gmem_base =
++/// 0x04000000).
++pub const ADRENO840_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
++pub const ADRENO840_GMEM_BYTES: u32 = 18_874_368;
++
++/// OPD2511 M7: chip-aware GMEM aperture size (18 MiB on A840, 3 MiB on A740/A750).
++#[inline]
++pub const fn nm_gmem_bytes_for_chip(chip_id: u32) -> u32 {
++    if is_adreno8xx_chip(chip_id) {
++        ADRENO840_GMEM_BYTES
++    } else {
++        ADRENO740_GMEM_BYTES
++    }
++}
++
++/// OPD2511 M7: chip-aware GMEM aperture base reported by the kernel.
++#[inline]
++pub const fn nm_gmem_base_for_chip(chip_id: u32) -> u64 {
++    if is_adreno8xx_chip(chip_id) {
++        ADRENO840_GMEM_BASE
++    } else {
++        ADRENO740_GMEM_BASE
++    }
++}
+ pub const ADRENO740_VA_START: u64 = 0x0000_0001_0000_0000;
+ pub const ADRENO740_VA_SIZE: u64 = 0x0000_FFFF_0000_0000;
+ pub const ADRENO740_VA_INPUT_BITS: u32 = 48;
+@@ -325,4 +350,17 @@ mod tests {
+         // Unknown/neighbouring chip ids stay rejected.
+         assert!(!is_supported_adreno_chip(0x4405_0A32));
+     }
++
++    #[test]
++    fn a840_gmem_aperture_constants() {
++        // OPD2511 M7: A840 18 MiB GMEM @ 0x04000000; A740 stays 3 MiB @ 0x01000000.
++        assert_eq!(ADRENO840_GMEM_BASE, 0x0400_0000);
++        assert_eq!(ADRENO840_GMEM_BYTES, 18 * 1024 * 1024);
++        assert_eq!(ADRENO740_GMEM_BASE, 0x0100_0000);
++        assert_eq!(ADRENO740_GMEM_BYTES, 3 * 1024 * 1024);
++        assert_eq!(nm_gmem_base_for_chip(ADRENO840_CHIP_ID), ADRENO840_GMEM_BASE);
++        assert_eq!(nm_gmem_bytes_for_chip(ADRENO840_CHIP_ID), ADRENO840_GMEM_BYTES);
++        assert_eq!(nm_gmem_base_for_chip(ADRENO740_CHIP_ID), ADRENO740_GMEM_BASE);
++        assert_eq!(nm_gmem_bytes_for_chip(ADRENO750_CHIP_ID), ADRENO740_GMEM_BYTES);
++    }
+ }

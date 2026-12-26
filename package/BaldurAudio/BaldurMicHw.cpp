@@ -585,8 +585,11 @@ baldur_mic_hw_start_dec(void)
 		regWr(gMic.txm, txmVolCtl(d), regRd(gMic.txm, txmVolCtl(d)));
 	}
 	/* TB323FU ADC_LP uses 4.8 MHz SWR TX clock rate (0x3405 = 0x11 across both banks) */
-	(void)cdcField(0x3405U, gMic.curBank ? 0xF0U : 0x0FU, 1U);
-	(void)cdcField(0x3405U, gMic.curBank ? 0x0FU : 0xF0U, 1U);
+	if (!cdcField(0x3405U, gMic.curBank ? 0xF0U : 0x0FU, 1U) ||
+	    !cdcField(0x3405U, gMic.curBank ? 0x0FU : 0xF0U, 1U)) {
+		baldur_boot_log("baldur-mic: SWR TX 4.8 MHz clock config failed (keeping PGA muted)\r\n");
+		return -10;
+	}
 
 	for (uint32_t d = 0U; d < gMic.channels; ++d) {
 		regUpd(gMic.txm, txmPathCtl(d), 0x10U, 0U); /* PGA_MUTE = 0 (live!) */

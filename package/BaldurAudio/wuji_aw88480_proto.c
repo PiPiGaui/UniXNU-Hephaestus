@@ -791,6 +791,16 @@ wuji_aw88480_stop(struct wuji_aw88480_dev *dev)
 	if (!dev || !dev->initialized) {
 		return WUJI_AWPA_ERR_INVAL;
 	}
+	/* R164: Never clear PWDN/AMPPD on a faulted or already-standby PA during stop. */
+	if (dev->state != WUJI_AW88480_ST_RUNNING) {
+		int rc_safe = aw_wr16(dev, WUJI_AW88480_REG_SYSCTRL,
+		                      (uint16_t)(dev->sysctrl_base | WUJI_AW88480_SYSCTRL_SAFE_OFF));
+		if (dev->state != WUJI_AW88480_ST_FAULT) {
+			dev->state = WUJI_AW88480_ST_STANDBY;
+		}
+		dev->last_err = rc_safe;
+		return rc_safe;
+	}
 
 	/* Mandatory click-free stop order:
 	 * 1. Set ULS_HMUTE

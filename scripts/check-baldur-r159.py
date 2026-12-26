@@ -155,6 +155,23 @@ static void test_iris_buf_and_bitstream(void) {
     assert(baldur_iris_vpu4x_plan_decode(BALDUR_IRIS_CODEC_HEVC, 3840U, 2160U, 4U, &plan));
     assert(plan.raw.y_stride == 3840U && plan.raw.total_bytes >= 3840U * 2160U * 3U / 2U);
 
+    /* R164 (R04/R05/R14): Verify P010 10-bit linear layout & all 4 VPU 4.0 codecs (H264/HEVC/VP9/AV1) */
+    struct baldur_iris_nv12_layout lin;
+    assert(baldur_iris_vpu4x_linear_layout(192U, 128U, false, &lin));
+    assert(lin.y_stride == 256U && lin.y_bytes == 32768U && lin.total_bytes == 49152U);
+    assert(baldur_iris_vpu4x_linear_layout(1920U, 1080U, true, &lin));
+    assert(lin.y_stride == 3840U && lin.y_scanlines == 1088U && lin.uv_scanlines == 544U);
+    assert(lin.y_bytes == 4177920U && lin.total_bytes == 6266880U);
+    assert((((lin.y_stride / 2U) << 16) | lin.y_scanlines) == 0x07800440U);
+    assert(baldur_iris_vpu4x_linear_layout(129U, 65U, false, &lin) && lin.total_bytes == 36864U);
+
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_HEVC, 1920U, 1088U, 8U, true, &plan));
+    assert(plan.line_bytes >= 0x1D7800U && plan.raw.y_stride == 3840U && plan.dpb_bytes > 0U);
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_VP9, 1920U, 1080U, 8U, true, &plan));
+    assert(plan.line_bytes >= 0x1D7800U && plan.raw.total_bytes == 6266880U);
+    assert(baldur_iris_vpu4x_plan_decode_ex(BALDUR_IRIS_CODEC_AV1, 1920U, 1080U, 8U, false, &plan));
+    assert(plan.persist_bytes >= 4U * 1024U * 1024U && plan.raw.total_bytes == 3133440U);
+
     assert(sizeof(baldur_iris_test_h264_128x128) == 307U);
     assert(baldur_iris_test_h264_128x128[0] == 0x00U && baldur_iris_test_h264_128x128[3] == 0x01U);
     /* Verify freestanding CRC32 against known IEEE 802.3 vector "123456789" -> 0xCBF43926 */

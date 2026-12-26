@@ -137,11 +137,15 @@ static uint32_t gBootResetLogged = 0U;
 static uint32_t gRscTimeoutCount = 0U;
 static RegWin   gTlmmWin  = {};
 
-/* Persistent 16 KiB Warm-Reset Flight Recorder at 0xFDEF0000 inside cont_splash unused gap
- * [0xFDEE0000, 0xFDF00000) — strictly above cursor slots (0xFDE20000..0xFDEE0000) and
- * strictly below DP overlay slot 0 (0xFDF00000). Preserved across warm reset. */
-constexpr uint64_t kFlightRecPa         = 0xFDEF0000ULL;
+/* Persistent 16 KiB Warm-Reset Flight Recorder at 0xAF000000: inside UEFI NoHob
+ * DBI_Dump [0xAA980000, 0xB00F0000) (plain HLOS DDR in stock /memory [0xA5A00000,
+ * 0xC2000000), never XPU-locked, never allocated by UEFI DXE_Heap or ABL boot load,
+ * disjoint from darwinboot-memory-outside-kept [0xB0000000+) and High_RAM). */
+constexpr uint64_t kFlightRecPa         = 0xAF000000ULL;
 constexpr uint32_t kFlightRecSize       = 0x00004000U;
+static_assert((kFlightRecPa & 0x3FFFULL) == 0ULL, "Flight recorder PA must be VM16K-aligned");
+static_assert(kFlightRecPa >= 0xAA980000ULL && kFlightRecPa + kFlightRecSize <= 0xB0000000ULL,
+              "Flight recorder must stay in UEFI NoHob DBI_Dump below outside-kept 0xB0000000");
 constexpr uint32_t kFlightMagicLive     = 0x424C4652U; /* "BLFR" */
 constexpr uint32_t kFlightMagicPanic    = 0x424C504EU; /* "BLPN" */
 constexpr uint32_t kFlightVersion       = 1U;
@@ -194,6 +198,13 @@ static uint32_t flightChecksumParts(const BaldurFlightRec &r, const char *text, 
 	return h;
 }
 
+static bool flightValid(const BaldurFlightRec &r) {
+	return (r.magic == kFlightMagicLive || r.magic == kFlightMagicPanic) &&
+	       r.version == kFlightVersion &&
+	       r.panic_len <= kFlightPanicCap &&
+	       flightChecksumParts(r, r.panic_text, r.panic_len) == r.checksum;
+}
+
 static void initFlightRecorderOnce() {
 	if (gFlightRec) return;
 	IODeviceMemory *m = IODeviceMemory::withRange(kFlightRecPa, kFlightRecSize);
@@ -214,8 +225,7 @@ static void initFlightRecorderOnce() {
 		const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(rec);
 		uint8_t *dst = reinterpret_cast<uint8_t *>(&prev);
 		for (size_t i = 0; i < sizeof(prev); ++i) dst[i] = src[i];
-		const uint32_t plen = prev.panic_len <= kFlightPanicCap ? prev.panic_len : 0U;
-		if (prev.panic_len <= kFlightPanicCap && flightChecksumParts(prev, prev.panic_text, plen) == prev.checksum) {
+		if (flightValid(prev)) {
 			const char *kind = (prev.magic == kFlightMagicPanic || prev.panic_flag) ? "panic" : "heartbeat";
 			int off = snprintf(gLastFlightSummary, sizeof(gLastFlightSummary),
 			    "prev=%s seq=%u up_ms=%llu cpu_dC=%d gpu_dC=%d d0/d1=%u/%u gpu_cap=%u "
@@ -245,14 +255,18 @@ static void initFlightRecorderOnce() {
 		snprintf(gLastFlightSummary, sizeof(gLastFlightSummary), "prev=cold magic=0x%08x", mag);
 	}
 
-	/* Arm live slot for current boot. */
+	/* Arm live slot atomically with a valid initial checksum (reusing BSS scratch, never stack). */
+	memset(&prev, 0, sizeof(prev));
+	prev.magic = kFlightMagicLive;
+	prev.version = kFlightVersion;
+	prev.checksum = flightChecksumParts(prev, prev.panic_text, 0U);
+	rec->magic = 0U;
+	__asm__ volatile("dsb sy" ::: "memory");
+	auto *outBytes = reinterpret_cast<volatile uint8_t *>(rec);
+	const auto *inBytes = reinterpret_cast<const uint8_t *>(&prev);
+	for (size_t i = 4U; i < sizeof(prev); ++i) outBytes[i] = inBytes[i];
+	__asm__ volatile("dsb sy" ::: "memory");
 	rec->magic = kFlightMagicLive;
-	rec->version = kFlightVersion;
-	rec->seq = 0U;
-	rec->panic_flag = 0U;
-	rec->uptime_ms = 0ULL;
-	rec->panic_len = 0U;
-	rec->checksum = 0U;
 	__asm__ volatile("dsb sy" ::: "memory");
 	__atomic_store_n(&gFlightRec, rec, __ATOMIC_RELEASE);
 }

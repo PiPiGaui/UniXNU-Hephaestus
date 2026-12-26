@@ -2,6 +2,7 @@
 // NativeLegacyDisplay members, macOS 26C5035r. The DP worker supplies a
 // generation-consistent EDID and the ordered subset it can actually scan.
 bool tbExtRelbuf = false;
+unsigned tbExtEdgeMode = 0;
 bool tbExtBaseline()
 {
     if (tbExtBaselineReady) return true;
@@ -29,6 +30,7 @@ bool tbExtBaseline()
         // promise a callback if the family's real release sender is absent.
         unsigned enable = 1;
         PE_parse_boot_argn("tb-rel", &enable, sizeof(enable));
+        (void)PE_parse_boot_argn("tb-zc-edge", &tbExtEdgeMode, sizeof(tbExtEdgeMode));
         tbExtRelbuf = enable == 1 && legacyRelbufInfoEnabled() && baldur_gop_relbuf_available() &&
                       setProperty("SupportRelbufInfoCb", 1ULL, 32);
         native_legacy_hotplug_notify(this, 0);

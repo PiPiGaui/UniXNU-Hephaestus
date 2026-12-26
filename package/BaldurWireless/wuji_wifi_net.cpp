@@ -589,6 +589,10 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 		                ((uint32_t)info.ip_src[2] << 8) | info.ip_src[3];
 		__atomic_store_n(&gLeaseAddr, addr, __ATOMIC_RELAXED);
 		__atomic_store_n(&gLeaseState, info.dhcp_msg_type, __ATOMIC_RELEASE);
+		if (info.dhcp_msg_type == 6u) {
+			/* R164: Clear cached gateway on matching DHCP NAK so keepalive never targets a stale router. */
+			__atomic_store_n(&gGatewayIp4, 0U, __ATOMIC_RELEASE);
+		}
 	}
 	static uint32_t dhcpShown[2];
 	uint32_t idx = __atomic_fetch_add(&dhcpShown[out ? 1 : 0], 1U, __ATOMIC_RELAXED);
@@ -619,7 +623,11 @@ void noteFrame(const uint8_t *eth, size_t len, bool out) {
 		uint8_t olen = b[o + 1U];
 		if (o + 2U + olen > bl) break;
 		const uint8_t *v = b + o + 2U;
-		if (code == 3U && olen >= 4U && info.dhcp_msg_type == 5U) {
+		if (code == 3U && olen >= 4U && (olen & 3U) == 0U &&
+		    info.dhcp_msg_type == 5U &&
+		    id == __atomic_load_n(&gRequestId, __ATOMIC_ACQUIRE) &&
+		    b[0] == 2U && b[1] == 1U && b[2] == 6U &&
+		    memcmp(b + 28U, gMac, 6U) == 0) {
 			uint32_t gw = (static_cast<uint32_t>(v[0]) << 24) |
 			              (static_cast<uint32_t>(v[1]) << 16) |
 			              (static_cast<uint32_t>(v[2]) << 8) | v[3];
@@ -651,11 +659,11 @@ void noteMbuf(mbuf_t m, size_t len, bool out) {
 		noteFrame(static_cast<const uint8_t *>(mbuf_data(m)), len, out);
 		return;
 	}
-	uint8_t hdr[64];
+	uint8_t hdr[82];
 	size_t peek = len < sizeof(hdr) ? len : sizeof(hdr);
 	if (mbuf_copydata(m, 0, peek, hdr) != 0) return;
-	if (wuji_wifi_classify_eth(hdr, peek, nullptr) == WUJI_PKT_DHCP && len <= 600U) {
-		uint8_t frame[600];
+	if (wuji_wifi_classify_eth(hdr, peek, nullptr) == WUJI_PKT_DHCP && len <= 1518U) {
+		uint8_t frame[1518];
 		if (mbuf_copydata(m, 0, len, frame) == 0) {
 			noteFrame(frame, len, out);
 			return;
@@ -753,7 +761,10 @@ void onRxPacket(void *ctx, size_t length, nw_packet_reader reader) {
 		size_t room = mbuf_maxlen(seg) - lead;
 		if (first) {
 			if (room < kAlign + 14U) break;
-			mbuf_setdata(seg, static_cast<uint8_t *>(mbuf_datastart(seg)) + lead + kAlign, 0);
+			if (mbuf_setdata(seg, static_cast<uint8_t *>(mbuf_datastart(seg)) + lead + kAlign, 0) != 0) {
+				done = 0U;
+				break;
+			}
 			room -= kAlign;
 		}
 		size_t take = (length - done) < room ? (length - done) : room;
